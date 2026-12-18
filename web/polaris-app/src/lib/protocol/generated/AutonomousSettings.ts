@@ -10,4 +10,9 @@ export type AutonomousSettings = { enabled: boolean, host_telemetry_enabled: boo
 /**
  * Optional user-selected daily token soft ceiling. None means adaptive pacing only.
  */
-daily_token_budget: number | null, };
+daily_token_budget: number | null,
+/**
+ * Optional HTTP(S) webhook URL for offline mobile/chat notifications (e.g. Bark, Feishu,
+ * Slack, Discord, DingTalk, WeCom, ntfy, or generic JSON webhook).
+ */
+notification_webhook_url: string | null, };

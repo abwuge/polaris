@@ -673,7 +673,13 @@ impl ModelProvider for ChatGptProvider {
                 models,
             })
         });
-        Ok(AccountLogin { url, finish })
+        Ok(AccountLogin {
+            url,
+            needs_code: false,
+            detected_email: None,
+            attempt_id: None,
+            finish,
+        })
     }
 
     async fn sign_out(&self, id: &str) -> Result<bool> {

@@ -178,6 +178,35 @@ pub struct MemoryUsage {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
+pub struct ReflectionMetrics {
+    pub requests: u32,
+    pub timeouts: u32,
+    pub reused_sessions: u32,
+    pub tool_rounds: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_effort: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_first_progress_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_first_text_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_finished_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_duration_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_outcome: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryJob {
     pub id: String,
@@ -190,6 +219,9 @@ pub struct MemoryJob {
     pub output_tokens: Option<u32>,
     pub cached_input_tokens: Option<u32>,
     pub unconfirmed_tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub metrics: Option<ReflectionMetrics>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

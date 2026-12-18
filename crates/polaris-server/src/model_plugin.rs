@@ -6,14 +6,22 @@ use async_trait::async_trait;
 use polaris_core::{ModelOption, ProviderAccount, ProviderProfile};
 use polaris_plugin_sdk::{
     llm::{
-        models::{AccountLogin, ModelProvider},
+        models::{AccountLogin, AccountLoginMode, ModelProvider},
         CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse,
     },
 };
+use serde::Deserialize;
 use uuid::Uuid;
 
 mod agent;
 pub use agent::Privacy as AgentPrivacy;
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum BeginLoginReply {
+    Rich(Uuid, String, bool, Option<String>),
+    Legacy(Uuid, String),
+}
 
 pub struct AccountPlugin {
     pub worker: Arc<Worker>,
@@ -61,12 +69,44 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn begin(&self, id: Option<String>) -> Result<AccountLogin> {
-        let (attempt, url): (Uuid, String) = self.worker.call("begin_login", id).await?;
+        self.begin_with_mode(id, None).await
+    }
+
+    async fn begin_with_mode(
+        &self,
+        id: Option<String>,
+        mode: Option<AccountLoginMode>,
+    ) -> Result<AccountLogin> {
+        let reply: BeginLoginReply = match mode {
+            Some(mode) => self.worker.call("begin_login_mode", (id, mode)).await?,
+            None => self.worker.call("begin_login", id).await?,
+        };
+        let (attempt, url, needs_code, detected_email) = match reply {
+            BeginLoginReply::Rich(attempt, url, needs_code, detected_email) => {
+                (attempt, url, needs_code, detected_email)
+            }
+            BeginLoginReply::Legacy(attempt, url) => (attempt, url, false, None),
+        };
         let worker = self.worker.clone();
         Ok(AccountLogin {
             url,
+            needs_code,
+            detected_email,
+            attempt_id: Some(attempt.to_string()),
             finish: Box::pin(async move { worker.call("finish_login", attempt).await }),
         })
+    }
+
+    async fn submit_login_code(&self, attempt: &str, code: &str) -> Result<()> {
+        let attempt = Uuid::parse_str(attempt)?;
+        let _: () = self.worker.call("submit_login_code", (attempt, code)).await?;
+        Ok(())
+    }
+
+    async fn cancel_login(&self, attempt: &str) -> Result<()> {
+        let attempt = Uuid::parse_str(attempt)?;
+        let _: () = self.worker.call("cancel_login", attempt).await?;
+        Ok(())
     }
 
     async fn sign_out(&self, id: &str) -> Result<bool> {

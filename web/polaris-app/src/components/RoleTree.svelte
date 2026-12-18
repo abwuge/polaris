@@ -10,6 +10,7 @@
   } from "../lib/protocol/generated";
   import { t, taskStatusLabel } from "../lib/i18n";
   import { inRole } from "../lib/chat";
+  import { taskDisplayTitle } from "../lib/sidebar-tasks";
 
   let {
     nodes,
@@ -69,7 +70,7 @@
             <span class="channel-icon"><GitFork size={13} /></span>
             <div class="channel-body">
               <div class="channel-top">
-                <strong>{task.title || task.goal_text}</strong>
+                <strong>{taskDisplayTitle(task)}</strong>
                 <span class="muted">{taskStatusLabel(task.status)}</span>
               </div>
             </div>

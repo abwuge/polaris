@@ -551,3 +551,260 @@ async fn redacted_tool_and_review_evidence_remain_openable_and_witnessed() {
         assert!(!text.contains("fake-value"));
     }
 }
+
+#[tokio::test]
+async fn bounded_multipage_session_reuses_and_rotates_cleanly_across_backlog() {
+    use polaris_plugin_sdk::agent::AgentEvent::Progress;
+
+    let (_dir, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.reflection_page_kib = 4;
+    service.store.save_app_settings(&settings).await.unwrap();
+
+    // Create 9 pages (~3.2 KiB each with 4 KiB page budget -> 1 source per page).
+    let mut expected_ids = Vec::new();
+    for i in 0..9 {
+        let content = format!("item-{i:02} {}", "x".repeat(3100));
+        let ev = service
+            .store
+            .memory_evidence(task, "user_statement", &content)
+            .await
+            .unwrap();
+        expected_ids.push(ev.id);
+    }
+    service.store.memory_enqueue(task).await.unwrap();
+
+    // Session 1 handles pages 1..=6 (MAX_SESSION_PAGES=6), Session 2 handles pages 7..=9.
+    let session1: Vec<_> = (0..6)
+        .flat_map(|_| vec![Progress, Text(r#"{"changes":[]}"#.into()), finish()])
+        .collect();
+    let session2: Vec<_> = (0..3)
+        .flat_map(|_| vec![Progress, Text(r#"{"changes":[]}"#.into()), finish()])
+        .collect();
+    let script = Script::new(vec![session1, session2]);
+    let client: Arc<dyn LlmClient> = script.clone();
+
+    let mut processed = 0;
+    while service
+        .process_next_job(Some((client.clone(), binding())))
+        .await
+        .unwrap()
+    {
+        processed += 1;
+        assert!(processed <= 12, "backlog did not converge");
+    }
+    assert_eq!(processed, 9);
+
+    // Only 2 cold starts instead of 9, with 7 follow-up messages on live sessions.
+    assert_eq!(script.assignments.lock().unwrap().len(), 2);
+    let followups: Vec<_> = script
+        .replies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|input| matches!(input, AgentInput::Message { .. }))
+        .cloned()
+        .collect();
+    assert_eq!(followups.len(), 7);
+    assert!(service
+        .store
+        .memory_reflection_evidence(task, 1)
+        .await
+        .unwrap()
+        .is_empty());
+
+    let snapshot = service.snapshot(None, None).await.unwrap();
+    let job = &snapshot.jobs[0];
+    assert_eq!(job.status, "completed");
+    assert_eq!(job.input_tokens, Some(40 * 9));
+    assert_eq!(job.output_tokens, Some(3 * 9));
+    assert_eq!(job.unconfirmed_tokens, 0);
+    let metrics = job.metrics.as_ref().expect("reflection metrics recorded");
+    assert_eq!(metrics.requests, 9);
+    assert_eq!(metrics.timeouts, 0);
+    assert_eq!(metrics.reused_sessions, 7);
+    assert_eq!(metrics.last_model.as_deref(), Some("reviewer"));
+    assert_eq!(metrics.last_effort.as_deref(), Some("provider-extra"));
+    assert_eq!(metrics.last_outcome.as_deref(), Some("completed"));
+    assert!(metrics.last_first_progress_ms.is_some());
+    assert!(metrics.last_first_text_ms.is_some());
+    assert!(metrics.last_finished_ms.is_some());
+    assert!(metrics.last_duration_ms.is_some());
+
+    // After draining the task's final page, the session cache must be empty.
+    assert!(service.reflection_session.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn session_pool_isolates_tasks_and_drops_on_pause() {
+    let (dir, service, task_a) = setup().await;
+    let task_b = task(&service, dir.path().to_str().unwrap()).await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.reflection_page_kib = 4;
+    service.store.save_app_settings(&settings).await.unwrap();
+
+    // Two pages for task_a so page 1 caches a live session.
+    for i in 0..2 {
+        service
+            .store
+            .memory_evidence(task_a, "user_statement", &format!("a-{i} {}", "a".repeat(3200)))
+            .await
+            .unwrap();
+    }
+    service.store.memory_enqueue(task_a).await.unwrap();
+    service
+        .store
+        .memory_evidence(task_b, "user_statement", &format!("b-0 {}", "b".repeat(3200)))
+        .await
+        .unwrap();
+
+    let script = Script::new(vec![
+        vec![Text(r#"{"changes":[]}"#.into()), finish()],
+        vec![Text(r#"{"changes":[]}"#.into()), finish()],
+    ]);
+    let client: Arc<dyn LlmClient> = script.clone();
+
+    // Page 1 of task_a completes and caches a live session because page 2 remains.
+    assert!(service
+        .process_next_job(Some((client.clone(), binding())))
+        .await
+        .unwrap());
+    assert!(service.reflection_session.lock().await.is_some());
+
+    // Pausing maintenance immediately clears any cached session.
+    settings.memory.maintenance_paused = true;
+    service.store.save_app_settings(&settings).await.unwrap();
+    assert!(!service
+        .process_next_job(Some((client.clone(), binding())))
+        .await
+        .unwrap());
+    assert!(service.reflection_session.lock().await.is_none());
+
+    // Resume and enqueue task_b ahead of task_a (by deferring task_a's next_run):
+    // task_b starts a brand-new session rather than reusing task_a's.
+    settings.memory.maintenance_paused = false;
+    service.store.save_app_settings(&settings).await.unwrap();
+    sqlx::query("UPDATE memory_jobs SET next_run=unixepoch()+3600 WHERE task_id=?")
+        .bind(task_a.to_string())
+        .execute(&service.store.pool)
+        .await
+        .unwrap();
+    service.store.memory_enqueue(task_b).await.unwrap();
+    assert!(service
+        .process_next_job(Some((client.clone(), binding())))
+        .await
+        .unwrap());
+    assert_eq!(script.assignments.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn progress_events_extend_idle_timeout_and_record_phase_timestamps() {
+    use polaris_plugin_sdk::agent::AgentEvent::Progress;
+    use std::sync::Mutex;
+
+    struct PacedAgent {
+        runs: Mutex<std::collections::VecDeque<Vec<(u64, polaris_plugin_sdk::agent::AgentEvent)>>>,
+    }
+    struct PacedSession {
+        steps: tokio::sync::Mutex<std::collections::VecDeque<(u64, polaris_plugin_sdk::agent::AgentEvent)>>,
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for PacedAgent {
+        fn agent(&self) -> Option<&dyn AgentClient> {
+            Some(self)
+        }
+        async fn complete(&self, _: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            panic!("expected agent")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentClient for PacedAgent {
+        async fn start(&self, _: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+            let steps = self.runs.lock().unwrap().pop_front().expect("paced run");
+            Ok(Box::new(PacedSession {
+                steps: tokio::sync::Mutex::new(steps.into()),
+            }))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl AgentSession for PacedSession {
+        async fn input(&self, _: AgentInput) -> anyhow::Result<()> {
+            Ok(())
+        }
+        async fn poll(&self) -> anyhow::Result<Vec<polaris_plugin_sdk::agent::AgentEvent>> {
+            let next = self.steps.lock().await.pop_front();
+            match next {
+                Some((delay_ms, event)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    Ok(vec![event])
+                }
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    let (_dir, service, task) = setup().await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.memory.reflection_timeout_secs = 1;
+    service.store.save_app_settings(&settings).await.unwrap();
+    let source = enqueue(&service, task).await;
+
+    // Run 1: emits Progress at 450ms and 450ms (900ms), then tool call at 250ms (1150ms > 1s idle),
+    // then final Text + Finished at 100ms (1250ms < 2s hard cap) -> succeeds with full timestamps!
+    let agent = Arc::new(PacedAgent {
+        runs: Mutex::new(
+            vec![vec![
+                (450, Progress),
+                (450, Progress),
+                (250, open("call-1", &[&source.id])),
+                (100, Text(r#"{"changes":[]}"#.into())),
+                (20, finish()),
+            ]]
+            .into(),
+        ),
+    });
+    assert!(service
+        .process_next_job(Some((agent, binding())))
+        .await
+        .unwrap());
+    let job = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(job.status, "completed", "{}", job.message);
+    let metrics = job.metrics.expect("metrics present");
+    assert_eq!(metrics.requests, 1);
+    assert_eq!(metrics.timeouts, 0);
+    assert_eq!(metrics.tool_rounds, 1);
+    let fp = metrics.last_first_progress_ms.expect("first_progress_ms");
+    let ft = metrics.last_first_text_ms.expect("first_text_ms");
+    let fin = metrics.last_finished_ms.expect("finished_ms");
+    assert!(fp < ft && ft <= fin, "fp={fp} ft={ft} fin={fin}");
+    assert!(fin >= 1000, "expected progress-extended turn beyond 1s idle: {fin}ms");
+
+    // Run 2: emits one Progress at 120ms then stalls -> times out with first_progress_ms recorded,
+    // first_text_ms=None, outcome='timeout', and unconfirmed_tokens > 0 (never reported as billed).
+    service
+        .store
+        .memory_evidence(task, "user_statement", "stalled after thinking")
+        .await
+        .unwrap();
+    service.store.memory_enqueue(task).await.unwrap();
+    let stalled = Arc::new(PacedAgent {
+        runs: Mutex::new(vec![vec![(120, Progress)]].into()),
+    });
+    assert!(service
+        .process_next_job(Some((stalled, binding())))
+        .await
+        .unwrap());
+    let timed_out = service.snapshot(None, None).await.unwrap().jobs.remove(0);
+    assert_eq!(timed_out.status, "pending");
+    assert!(timed_out.unconfirmed_tokens > 0);
+    assert_eq!(timed_out.input_tokens, None);
+    let m = timed_out.metrics.expect("timeout metrics recorded");
+    assert_eq!(m.timeouts, 1);
+    assert_eq!(m.last_outcome.as_deref(), Some("timeout"));
+    assert!(m.last_first_progress_ms.is_some());
+    assert!(m.last_first_text_ms.is_none());
+    assert!(m.last_finished_ms.is_none());
+}

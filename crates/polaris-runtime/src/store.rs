@@ -659,6 +659,83 @@ impl Store {
         images: InitialImages<'_>,
         model_plan: Option<&crate::llm::models::ModelPlan>,
     ) -> Result<TaskId> {
+        self.create_submitted_task_inner(
+            id, digest, text, workspace, use_memory, temporary, status, images, model_plan, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_submitted_autonomous_task_with_digest(
+        &self,
+        id: TaskId,
+        digest: &str,
+        text: String,
+        workspace: &str,
+        use_memory: bool,
+        temporary: bool,
+        status: TaskStatus,
+        images: InitialImages<'_>,
+        model_plan: Option<&crate::llm::models::ModelPlan>,
+    ) -> Result<TaskId> {
+        self.create_submitted_autonomous_task_with_options(
+            id,
+            digest,
+            text,
+            workspace,
+            use_memory,
+            temporary,
+            status,
+            images,
+            model_plan,
+            crate::autonomous::AutonomousTaskOptions::default(),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_submitted_autonomous_task_with_options(
+        &self,
+        id: TaskId,
+        digest: &str,
+        text: String,
+        workspace: &str,
+        use_memory: bool,
+        temporary: bool,
+        status: TaskStatus,
+        images: InitialImages<'_>,
+        model_plan: Option<&crate::llm::models::ModelPlan>,
+        options: crate::autonomous::AutonomousTaskOptions<'_>,
+    ) -> Result<TaskId> {
+        self.create_submitted_task_inner(
+            id,
+            digest,
+            text,
+            workspace,
+            use_memory,
+            temporary,
+            status,
+            images,
+            model_plan,
+            Some(options),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_submitted_task_inner(
+        &self,
+        id: TaskId,
+        digest: &str,
+        text: String,
+        workspace: &str,
+        use_memory: bool,
+        temporary: bool,
+        status: TaskStatus,
+        images: InitialImages<'_>,
+        model_plan: Option<&crate::llm::models::ModelPlan>,
+        autonomous: Option<crate::autonomous::AutonomousTaskOptions<'_>>,
+    ) -> Result<TaskId> {
         validate_images(images.attachments()).map_err(|error| StoreError::Invalid(error.into()))?;
         let images = images.attachments();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -698,29 +775,34 @@ impl Store {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
-        Ok(task_id)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub async fn create_submitted_autonomous_task_with_digest(
-        &self,
-        id: TaskId,
-        digest: &str,
-        text: String,
-        workspace: &str,
-        use_memory: bool,
-        temporary: bool,
-        status: TaskStatus,
-        images: InitialImages<'_>,
-        model_plan: Option<&crate::llm::models::ModelPlan>,
-    ) -> Result<TaskId> {
-        let task_id = self
-            .create_submitted_task_with_digest(
-                id, digest, text, workspace, use_memory, temporary, status, images, model_plan,
+        let mut notify_autonomous = false;
+        let mut notify_title = false;
+        if let Some(opts) = autonomous {
+            let initial_title = opts
+                .initial_title
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            sqlx::query(
+                "UPDATE tasks
+                 SET autonomous = 1, autonomous_kind = ?, display_goal = ?, title = COALESCE(?, title)
+                 WHERE id = ?",
             )
+            .bind(opts.kind)
+            .bind(opts.display_goal)
+            .bind(initial_title)
+            .bind(task_id.to_string())
+            .execute(&mut *tx)
             .await?;
-        self.set_task_autonomous(task_id, true).await?;
+            notify_autonomous = true;
+            notify_title = initial_title.is_some();
+        }
+        tx.commit().await?;
+        if notify_autonomous {
+            self.notify_autonomous_changed();
+        }
+        if notify_title {
+            self.notify_task_metadata();
+        }
         Ok(task_id)
     }
 
@@ -952,6 +1034,7 @@ impl Store {
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
                     t.owner_task_id, t.owner_agent_id, t.title, t.updated_at,
                     COALESCE(t.autonomous, 0) AS autonomous,
+                    t.autonomous_kind, t.display_goal,
                     COALESCE(a.temporary,0) AS temporary, a.archived_at,
                     o.revision AS unread_revision, o.message_id AS unread_message_id
              FROM tasks t
@@ -974,7 +1057,28 @@ impl Store {
                 }),
                 _ => None,
             };
-            let goal_text: Option<String> = r.try_get("goal_text")?;
+            let autonomous = r.try_get::<i64, _>("autonomous")? != 0;
+            let autonomous_kind: Option<String> = r.try_get("autonomous_kind")?;
+            let display_goal: Option<String> = r.try_get("display_goal")?;
+            let raw_goal = r
+                .try_get::<Option<String>, _>("goal_text")?
+                .unwrap_or_else(|| "(unknown goal)".to_string());
+            let visible_goal = crate::autonomous::user_visible_goal_text(
+                autonomous,
+                autonomous_kind.as_deref(),
+                display_goal.as_deref(),
+                &raw_goal,
+            );
+            let title = r
+                .try_get::<Option<String>, _>("title")?
+                .filter(|t| !t.trim().is_empty())
+                .or_else(|| {
+                    crate::autonomous::fallback_autonomous_title(
+                        autonomous,
+                        autonomous_kind.as_deref(),
+                        &raw_goal,
+                    )
+                });
             let updated_at_raw: String = r.try_get("updated_at")?;
             let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
                 .map(|dt| dt.with_timezone(&Utc))
@@ -982,7 +1086,7 @@ impl Store {
             out.push(TaskSummary {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 temporary: r.try_get("temporary")?,
-                autonomous: r.try_get::<i64, _>("autonomous")? != 0,
+                autonomous,
                 archived_at: r.try_get("archived_at")?,
                 unread: match r.try_get::<Option<&str>, _>("unread_revision")? {
                     Some(revision) => Some(polaris_core::UnreadOutcome {
@@ -993,8 +1097,8 @@ impl Store {
                     None => None,
                 },
                 owner,
-                title: r.try_get("title")?,
-                goal_text: goal_text.unwrap_or_else(|| "(unknown goal)".to_string()),
+                title,
+                goal_text: visible_goal,
                 status: parse_task_status(r.get("status"))?,
                 workspace: r.get("workspace"),
                 updated_at,

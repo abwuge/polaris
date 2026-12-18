@@ -93,6 +93,12 @@
   const allRecords = $derived(snapshot?.records ?? []);
   const recallCounts = $derived(countMemoryRecalls(snapshot?.usages ?? []));
 
+  function formatPhaseMs(ms: number | null | undefined): string {
+    if (ms === null || ms === undefined) return "—";
+    if (ms < 1000) return `${ms}ms`;
+    return `${(ms / 1000).toFixed(1)}s`;
+  }
+
   const liveRecords = $derived(
     allRecords.filter((r) => !["archived", "deleted"].includes(r.status)),
   );
@@ -1486,6 +1492,32 @@
                   </button>
                 {/if}
               </div>
+              {#if job.metrics}
+                {@const m = job.metrics}
+                <div class="job-metrics muted tabular">
+                  {#if m.last_model}
+                    <span class="mono">{m.last_model}{m.last_effort ? ` · ${m.last_effort}` : ""}</span>
+                  {/if}
+                  {#if m.requests > 1 || m.reused_sessions > 0}
+                    <span>{t("memory.jobReused", { reused: m.reused_sessions, total: m.requests })}</span>
+                  {/if}
+                  {#if m.timeouts > 0}
+                    <span class="metric-warn">{t("memory.jobTimeouts", { count: m.timeouts })}</span>
+                  {/if}
+                  {#if m.tool_rounds > 0}
+                    <span>{t("memory.jobToolRounds", { count: m.tool_rounds })}</span>
+                  {/if}
+                  {#if m.last_duration_ms !== null && m.last_duration_ms !== undefined}
+                    <span>
+                      {t("memory.jobTiming", {
+                        progress: formatPhaseMs(m.last_first_progress_ms),
+                        text: formatPhaseMs(m.last_first_text_ms),
+                        total: formatPhaseMs(m.last_finished_ms ?? m.last_duration_ms),
+                      })}
+                    </span>
+                  {/if}
+                </div>
+              {/if}
               {#if job.message}
                 <p class="job-message">{tDynamic(job.message)}</p>
               {/if}
@@ -2264,6 +2296,18 @@
     gap: 10px;
     font-size: 12px;
     padding: 3px 0;
+  }
+
+  .job-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 12px;
+    font-size: 11.5px;
+    margin-top: 6px;
+  }
+
+  .job-metrics .metric-warn {
+    color: var(--status-warn, #d97706);
   }
 
   .job-message {

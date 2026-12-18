@@ -69,7 +69,7 @@ impl Assignment {
         loop {
             match self.next().await? {
                 AgentEvent::Finished { usage } => return Ok(Some(usage.unwrap_or_default())),
-                AgentEvent::Text(_) => {}
+                AgentEvent::Text(_) | AgentEvent::Progress => {}
                 AgentEvent::Tool(call) => {
                     self.input(AgentInput::ToolResult {
                         call_id: call.call_id,
@@ -93,6 +93,7 @@ impl Assignment {
                     text.push_str(&chunk);
                     preview.event(StreamEvent::Text(chunk));
                 }
+                AgentEvent::Progress => {}
                 AgentEvent::Tool(call) => {
                     preview.event(StreamEvent::ToolDone(call.clone()));
                     return Ok(DecisionInput {

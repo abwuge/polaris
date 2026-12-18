@@ -31,10 +31,15 @@ impl Account {
     }
 }
 
+struct PendingAttempt {
+    id: Uuid,
+    allow_switch: bool,
+}
+
 pub struct Registration {
     root: PathBuf,
     account: Option<Account>,
-    pending: Option<Uuid>,
+    pending: Option<PendingAttempt>,
 }
 
 impl Registration {
@@ -75,21 +80,43 @@ impl Registration {
     }
 
     pub fn begin(&mut self, id: Option<String>) -> Result<Uuid> {
+        self.begin_with_mode(id, false)
+    }
+
+    pub fn begin_with_mode(&mut self, id: Option<String>, allow_switch: bool) -> Result<Uuid> {
+        let allow_switch = id.is_none() && allow_switch;
         if let Some(id) = id {
             ensure!(self.account(&id).is_some(), NOT_CONNECTED);
         }
         let attempt = Uuid::new_v4();
-        self.pending = Some(attempt);
+        self.pending = Some(PendingAttempt {
+            id: attempt,
+            allow_switch,
+        });
         Ok(attempt)
     }
 
     pub fn check_attempt(&self, id: Uuid) -> Result<()> {
-        ensure!(self.pending == Some(id), STALE);
+        ensure!(
+            self.pending.as_ref().is_some_and(|pending| pending.id == id),
+            STALE
+        );
         Ok(())
     }
 
-    pub async fn connect(config: &Config) -> Result<(String, Vec<polaris_core::ModelOption>)> {
-        let email = cli::login(config).await?;
+    pub fn cancel_attempt(&mut self, id: Uuid) -> bool {
+        if self.pending.as_ref().is_some_and(|pending| pending.id == id) {
+            self.pending = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn complete_connect(
+        email: String,
+        config: &Config,
+    ) -> Result<(String, Vec<polaris_core::ModelOption>)> {
         let catalog = acp::models(config).await?;
         cli::verify(&email, config).await?;
         Ok((email, catalog))
@@ -101,17 +128,22 @@ impl Registration {
         email: String,
         models: Vec<polaris_core::ModelOption>,
     ) -> Result<ConnectedAccount> {
-        self.check_attempt(attempt)?;
+        let allow_switch = match self.pending.as_ref() {
+            Some(pending) if pending.id == attempt => pending.allow_switch,
+            _ => anyhow::bail!(STALE),
+        };
         let default_model = models
             .first()
             .context("Antigravity 没有可用的模型")?
             .id
             .clone();
         let id = if let Some(account) = &self.account {
-            ensure!(
-                account.email == email,
-                "本机 agy 已切换 Google 账号，请先删除旧连接"
-            );
+            if !allow_switch {
+                ensure!(
+                    account.email == email,
+                    "本机 agy 已切换 Google 账号，请先删除旧连接"
+                );
+            }
             account.id.clone()
         } else {
             format!("antigravity-{}", Uuid::new_v4())
@@ -177,5 +209,34 @@ mod tests {
         assert!(load().email(&id).is_err());
         accounts.disconnect(&id, true).unwrap();
         assert!(load().account(&id).is_none());
+    }
+
+    #[test]
+    fn explicit_switch_updates_email_while_preserving_provider_id() {
+        let data = tempfile::tempdir().unwrap();
+        let load = || Registration::load(data.path().to_owned()).unwrap();
+        let mut accounts = load();
+        let initial = accounts.begin_with_mode(None, true).unwrap();
+        let id = accounts
+            .finish(initial, "first@example.invalid".into(), sample())
+            .unwrap()
+            .profile
+            .id;
+        assert_eq!(load().email(&id).unwrap(), "first@example.invalid");
+
+        // Switching without a pinned provider_id updates email and reuses the existing profile ID.
+        let switch = accounts.begin_with_mode(None, true).unwrap();
+        let switched = accounts
+            .finish(switch, "second@example.invalid".into(), sample())
+            .unwrap();
+        assert_eq!(switched.profile.id, id);
+        assert_eq!(load().email(&id).unwrap(), "second@example.invalid");
+
+        // Reconnecting a pinned provider_id still forbids rebinding to another email even if allow_switch is passed.
+        let pinned = accounts.begin_with_mode(Some(id.clone()), true).unwrap();
+        assert!(accounts
+            .finish(pinned, "third@example.invalid".into(), sample())
+            .is_err());
+        assert_eq!(load().email(&id).unwrap(), "second@example.invalid");
     }
 }

@@ -26,7 +26,17 @@ pub(super) async fn build_snapshot(
         TaskStatus::Aborted | TaskStatus::Failed | TaskStatus::Halted
     ) && std::path::Path::new(&workspace).is_dir();
     let goal = store.get_goal(task.goal_id).await?;
-    let stored_title = store.task_title(task_id).await?;
+    let (autonomous, autonomous_kind, display_goal) = store.task_autonomous_display(task_id).await?;
+    let visible_goal = polaris_runtime::autonomous::user_visible_goal_text(
+        autonomous,
+        autonomous_kind.as_deref(),
+        display_goal.as_deref(),
+        &goal.text,
+    );
+    let stored_title = store
+        .task_title(task_id)
+        .await?
+        .filter(|t| !t.trim().is_empty());
     let tuning = store.tuning();
     let recent_events = store.recent_events(task_id, tuning.recent_events_limit).await?;
     // Include a title updated after task_title and before the event cursor.
@@ -37,7 +47,14 @@ pub(super) async fn build_snapshot(
             polaris_core::EventKind::TaskTitleChanged { title } => Some(title.clone()),
             _ => None,
         })
-        .or(stored_title);
+        .or(stored_title)
+        .or_else(|| {
+            polaris_runtime::autonomous::fallback_autonomous_title(
+                autonomous,
+                autonomous_kind.as_deref(),
+                &goal.text,
+            )
+        });
     let decisions = store.list_decisions(task_id).await?;
     let (steps, tokens_used, wall_clock_secs, pct_used) =
         store.get_progress(task_id).await?.unwrap_or_default();
@@ -74,7 +91,7 @@ pub(super) async fn build_snapshot(
             use_memory: store.memory_task_enabled(task_id).await?,
             decisions,
             status: task.status,
-            goal_text: goal.text,
+            goal_text: visible_goal,
             initial_images: store.initial_images(task_id).await?,
             progress,
         },

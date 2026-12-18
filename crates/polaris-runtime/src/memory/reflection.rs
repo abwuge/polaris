@@ -11,10 +11,62 @@ use polaris_core::*;
 use polaris_plugin_sdk::agent::AgentAssignment;
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::{Arc, Weak}, time::Duration};
 use uuid::Uuid;
 
 const TIMED_OUT: &str = "reflection timed out";
+const MAX_SESSION_PAGES: u32 = 6;
+const MAX_SESSION_BYTES: usize = 96 * 1024;
+const MAX_SESSION_IDLE: Duration = Duration::from_secs(120);
+
+#[derive(Clone)]
+enum ClientTag {
+    Managed,
+    Explicit(Weak<dyn LlmClient>),
+}
+
+impl ClientTag {
+    fn matches(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Managed, Self::Managed) => true,
+            (Self::Explicit(a), Self::Explicit(b)) => a.upgrade().is_some() && a.ptr_eq(b),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct SessionKey {
+    task_id: TaskId,
+    capacity_key: String,
+    model_id: String,
+    effort: String,
+    instructions_hash: String,
+    has_evidence_tool: bool,
+}
+
+pub(super) struct CachedSession {
+    key: SessionKey,
+    client_tag: ClientTag,
+    session: agent_evidence::Session,
+    pages_used: u32,
+    bytes_sent: usize,
+    last_used_at: tokio::time::Instant,
+}
+
+impl CachedSession {
+    fn can_reuse(&self, key: &SessionKey, client_tag: &ClientTag, next_bytes: usize) -> bool {
+        self.key == *key
+            && self.client_tag.matches(client_tag)
+            && self.pages_used < MAX_SESSION_PAGES
+            && self.bytes_sent.saturating_add(next_bytes) <= MAX_SESSION_BYTES
+            && self.last_used_at.elapsed() < MAX_SESSION_IDLE
+    }
+
+    fn can_continue(&self) -> bool {
+        self.pages_used < MAX_SESSION_PAGES && self.bytes_sent < MAX_SESSION_BYTES
+    }
+}
 const SAVE_PAGE: &str = "INSERT INTO memory_reflection_pages VALUES(?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET
     source_id=excluded.source_id,next_char=excluded.next_char,page_bytes=excluded.page_bytes,capacity_key=excluded.capacity_key";
 pub(super) const CONTEXT_REJECTED: &str = "maintenance model rejected the input context";
@@ -273,12 +325,17 @@ pub(super) fn reflection_candidates(
 }
 
 impl MemoryService {
+    async fn clear_reflection_session(&self) {
+        let _ = self.reflection_session.lock().await.take();
+    }
+
     pub async fn process_next_job(
         &self,
         client: Option<(Arc<dyn LlmClient>, ModelId)>,
     ) -> Result<bool> {
         let settings = self.store.load_app_settings().await?;
         if !settings.memory.enabled || settings.memory.maintenance_paused {
+            self.clear_reflection_session().await;
             return Ok(false);
         }
         let day = Utc::now().format("%Y-%m-%d").to_string();
@@ -422,6 +479,10 @@ impl MemoryService {
         }
         if !sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM memory_pending_evidence WHERE task_id=?)")
             .bind(task_id.to_string()).fetch_one(&self.store.pool).await? { return Ok(false); }
+        let client_tag = match &client {
+            Some((c, _)) => ClientTag::Explicit(Arc::downgrade(c)),
+            None => ClientTag::Managed,
+        };
         let (client, model) = match client {
             Some(c) => c,
             None => {
@@ -435,25 +496,41 @@ impl MemoryService {
         };
         let (limits, capacity_key) = self.maintenance_limits(Some(task_id), settings, &model.id).await?;
         let agent = client.agent().is_some();
-        let Some(batch) = self.reflection_batch(task_id, capacity_key, agent).await? else { return Ok(false); };
+        let Some(batch) = self.reflection_batch(task_id, capacity_key, agent).await? else {
+            self.clear_reflection_session().await;
+            return Ok(false);
+        };
         let job = ReflectionJob { id: job_id, task: task_id, store: &self.store, batch: &batch };
         let mut request = batch.request(model, retrying, agent)?;
         request.max_tokens = settings.reflection_max_tokens;
         let mut opened = std::collections::HashSet::new();
         let started = tokio::time::Instant::now();
+        let mut reusable_session: Option<CachedSession> = None;
         let result = loop {
             let room = crate::llm::capacity::Room::for_request(&request, limits, None, None);
             if limits.is_some() && room.bytes == 0 {
                 break Err(StoreError::Invalid(CONTEXT_REJECTED.into()));
             }
-            let answer = match self.memory_completion(
-                Some(&job), settings, client.clone(), request.clone(),
-            ).await {
-                Ok((answer, _)) => answer,
+            let (answer, live_session) = match self
+                .memory_completion_observed(
+                    Some(&job),
+                    settings,
+                    client.clone(),
+                    request.clone(),
+                    retrying,
+                    batch.page_bytes,
+                    client_tag.clone(),
+                )
+                .await
+            {
+                Ok((answer, _, live_session)) => (answer, live_session),
                 Err(error) => break Err(error),
             };
             match serde_json::from_str(maintenance_json(&*client, &answer))? {
-                ReflectionOutput::Changes { changes } => break Ok(changes),
+                ReflectionOutput::Changes { changes } => {
+                    reusable_session = live_session;
+                    break Ok(changes);
+                }
                 ReflectionOutput::Open { open_evidence } => {
                     if client.agent().is_some() {
                         // An agent opens evidence inside its single assignment.
@@ -501,6 +578,11 @@ impl MemoryService {
             self.store.tuning().reflection_recovery_pct,
         );
         self.apply_reflection(task_id, &batch, result?, progress).await?;
+        if batch.next.is_some() {
+            if let Some(session) = reusable_session.filter(CachedSession::can_continue) {
+                *self.reflection_session.lock().await = Some(session);
+            }
+        }
         Ok(batch.next.is_some())
     }
 
@@ -1004,8 +1086,25 @@ impl MemoryService {
         job: Option<&ReflectionJob<'_>>,
         settings: &MemorySettings,
         client: Arc<dyn LlmClient>,
-        mut request: LlmRequest,
+        request: LlmRequest,
     ) -> Result<(String, u32)> {
+        let (text, tokens, _) = self
+            .memory_completion_observed(job, settings, client, request, false, 0, ClientTag::Managed)
+            .await?;
+        Ok((text, tokens))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn memory_completion_observed(
+        &self,
+        job: Option<&ReflectionJob<'_>>,
+        settings: &MemorySettings,
+        client: Arc<dyn LlmClient>,
+        mut request: LlmRequest,
+        retrying: bool,
+        page_bytes: usize,
+        client_tag: ClientTag,
+    ) -> Result<(String, u32, Option<CachedSession>)> {
         let agent = client.agent();
         if agent.is_some() {
             // Neither a per-run nor a daily ceiling can be enforced inside
@@ -1024,7 +1123,32 @@ impl MemoryService {
         let input_bytes = request.messages.iter().map(|message| message.content.len()).sum::<usize>()
             + request.system.as_ref().map_or(0, String::len);
         let input_estimate = input_bytes.min(u32::MAX as usize) as u32;
+        let model_id = request.model.id.clone();
+        let effort_str = request.model.effort.as_str().to_owned();
+        let instructions_str = request.system.clone().unwrap_or_default();
+        let has_evidence_tool = job.is_some_and(|job| job.batch.has_excerpts());
+        let session_key = job.filter(|_| agent.is_some()).map(|job| SessionKey {
+            task_id: job.task,
+            capacity_key: job.batch.capacity_key.clone(),
+            model_id: model_id.clone(),
+            effort: effort_str.clone(),
+            instructions_hash: super::hash(&instructions_str),
+            has_evidence_tool,
+        });
+        let reusable = if let Some(key) = &session_key {
+            let cached = self.reflection_session.lock().await.take();
+            if !retrying {
+                cached.filter(|entry| entry.can_reuse(key, &client_tag, page_bytes))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let session_reused = reusable.is_some();
+
         let day = Utc::now().format("%Y-%m-%d").to_string();
+        let started_at = Utc::now().timestamp();
         let mut budget_tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         if job_id.is_none() && !super::dreaming::idle(&mut budget_tx).await? {
             return Err(StoreError::Invalid(
@@ -1047,12 +1171,21 @@ impl MemoryService {
         sqlx::query("INSERT INTO memory_budget VALUES(?,?) ON CONFLICT(day) DO UPDATE SET tokens=tokens+excluded.tokens")
             .bind(&day).bind(usage_estimate).execute(&mut *budget_tx).await?;
         let request_seq = if let Some(id) = job_id {
-            let seq = sqlx::query("INSERT INTO memory_reflection_requests(job_id,reserved_tokens) VALUES(?,?)")
-                .bind(id)
-                .bind(usage_estimate)
-                .execute(&mut *budget_tx)
-                .await?
-                .last_insert_rowid();
+            let seq = sqlx::query(
+                "INSERT INTO memory_reflection_requests(
+                    job_id,reserved_tokens,model,reasoning_effort,page_bytes,session_reused,started_at,outcome
+                 ) VALUES(?,?,?,?,?,?,?,'running')",
+            )
+            .bind(id)
+            .bind(usage_estimate)
+            .bind(&model_id)
+            .bind(&effort_str)
+            .bind(page_bytes as i64)
+            .bind(i64::from(session_reused))
+            .bind(started_at)
+            .execute(&mut *budget_tx)
+            .await?
+            .last_insert_rowid();
             sqlx::query("UPDATE memory_jobs SET tokens_used=tokens_used+? WHERE id=?")
                 .bind(usage_estimate)
                 .bind(id)
@@ -1067,37 +1200,139 @@ impl MemoryService {
             None
         };
         budget_tx.commit().await?;
-        let operation = async {
+
+        let idle_timeout = Duration::from_secs(settings.reflection_timeout_secs);
+        let hard_cap = idle_timeout.saturating_mul(2);
+        let started = tokio::time::Instant::now();
+        let mut telemetry = agent_evidence::TurnTelemetry::default();
+        let mut next_cached: Option<CachedSession> = None;
+
+        let result: std::result::Result<(String, crate::llm::TokenUsage), LlmError> =
             if let Some(agent) = agent {
-                let mut goal = if job.is_some() {
-                    String::from("Review this batch of observations for reusable knowledge. Return only the final changes JSON.")
-                } else {
-                    String::from("Compare these memory revisions against their witnesses. Return only the final decision JSON.")
-                };
-                for item in request.messages {
-                    goal.push('\n');
-                    goal.push_str(&item.content);
-                }
-                let assignment = AgentAssignment {
-                    model: request.model,
-                    instructions: request.system.unwrap_or_default(),
-                    goal,
-                    images: vec![],
-                    tools: vec![],
-                    fork_from: None,
-                    session_key: None,
-                    resume: false,
-                };
-                let originals = job.filter(|job| job.batch.has_excerpts())
+                let originals = job
+                    .filter(|job| job.batch.has_excerpts())
                     .map(|job| job as &dyn agent_evidence::Evidence);
-                agent_evidence::run(agent, assignment, originals).await
+                let active = if let Some(cached) = reusable {
+                    let mut body = String::from(
+                        "Review the next batch of observations for the same task. Return only the final changes JSON.",
+                    );
+                    for item in request.messages.iter().skip(1) {
+                        body.push('\n');
+                        body.push_str(&item.content);
+                    }
+                    match tokio::time::timeout(
+                        idle_timeout,
+                        cached.session.follow_up(Message {
+                            role: Role::User,
+                            images: Vec::new(),
+                            content: body,
+                        }),
+                    )
+                    .await
+                    {
+                        Ok(Ok(())) => Ok((Some(cached.key), cached.pages_used, cached.bytes_sent, cached.session)),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(LlmError::Transient {
+                            kind: crate::llm::TransientKind::Timeout,
+                            retry_after: None,
+                        }),
+                    }
+                } else {
+                    let mut goal = if job.is_some() {
+                        String::from("Review this batch of observations for reusable knowledge. Return only the final changes JSON.")
+                    } else {
+                        String::from("Compare these memory revisions against their witnesses. Return only the final decision JSON.")
+                    };
+                    for item in request.messages {
+                        goal.push('\n');
+                        goal.push_str(&item.content);
+                    }
+                    let assignment = AgentAssignment {
+                        model: request.model,
+                        instructions: instructions_str,
+                        goal,
+                        images: vec![],
+                        tools: vec![],
+                        fork_from: None,
+                        session_key: None,
+                        resume: false,
+                    };
+                    match tokio::time::timeout(
+                        idle_timeout,
+                        agent_evidence::Session::start(agent, assignment, originals.is_some()),
+                    )
+                    .await
+                    {
+                        Ok(Ok(session)) => Ok((session_key, 0u32, 0usize, session)),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(LlmError::Transient {
+                            kind: crate::llm::TransientKind::Timeout,
+                            retry_after: None,
+                        }),
+                    }
+                };
+                match active {
+                    Ok((key_opt, prev_pages, prev_bytes, mut session)) => {
+                        let turn = session
+                            .receive_observed(originals, idle_timeout, hard_cap, started, &mut telemetry)
+                            .await;
+                        if turn.is_ok() {
+                            if let Some(key) = key_opt {
+                                next_cached = Some(CachedSession {
+                                    key,
+                                    client_tag,
+                                    session,
+                                    pages_used: prev_pages.saturating_add(1),
+                                    bytes_sent: prev_bytes.saturating_add(page_bytes),
+                                    last_used_at: tokio::time::Instant::now(),
+                                });
+                            }
+                        }
+                        turn
+                    }
+                    Err(err) => Err(err),
+                }
             } else {
-                client.complete(request).await.map(|response| (response.text, response.usage))
-            }
+                match tokio::time::timeout(idle_timeout, client.complete(request)).await {
+                    Ok(Ok(response)) => {
+                        telemetry.note_text(started);
+                        telemetry.note_finished(started);
+                        Ok((response.text, response.usage))
+                    }
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(LlmError::Transient {
+                        kind: crate::llm::TransientKind::Timeout,
+                        retry_after: None,
+                    }),
+                }
+            };
+
+        let duration_ms = started.elapsed().as_millis().min(i64::MAX as u128) as i64;
+        let outcome = match &result {
+            Ok(_) => "completed",
+            Err(LlmError::ContextLength) => "context_rejected",
+            Err(LlmError::Transient { kind: crate::llm::TransientKind::Timeout, .. }) => "timeout",
+            Err(LlmError::Incomplete { .. }) => "incomplete",
+            Err(_) => "failed",
         };
-        let result = tokio::time::timeout(Duration::from_secs(settings.reflection_timeout_secs), operation)
-            .await
-            .map_err(|_| StoreError::Invalid(TIMED_OUT.into()))?;
+        if let Some(seq) = request_seq {
+            sqlx::query(
+                "UPDATE memory_reflection_requests
+                 SET first_progress_ms=?,first_text_ms=?,last_progress_ms=?,tool_rounds=?,finished_ms=?,duration_ms=?,outcome=?
+                 WHERE seq=?",
+            )
+            .bind(telemetry.first_progress_ms.map(|v| v as i64))
+            .bind(telemetry.first_text_ms.map(|v| v as i64))
+            .bind(telemetry.last_progress_ms.map(|v| v as i64))
+            .bind(i64::from(telemetry.tool_rounds))
+            .bind(telemetry.finished_ms.map(|v| v as i64))
+            .bind(duration_ms)
+            .bind(outcome)
+            .bind(seq)
+            .execute(&self.store.pool)
+            .await?;
+        }
+
         // A terminal receipt can be authoritative even when the answer is
         // unusable. Settle it once, without accepting or advancing the page.
         let usage = match &result {
@@ -1114,7 +1349,7 @@ impl MemoryService {
         // Match the task ledger: a missing or output-only receipt does
         // not release the input reservation or imply a cache miss.
         let Some(usage) = usage.filter(|u| u.input_tokens > 0) else {
-            return answer.map(|text| (text, usage_estimate));
+            return answer.map(|text| (text, usage_estimate, next_cached));
         };
         let tokens = usage.total();
         let delta = tokens as i64 - usage_estimate as i64;
@@ -1144,7 +1379,7 @@ impl MemoryService {
                 .await?;
         }
         budget_tx.commit().await?;
-        answer.map(|text| (text, tokens))
+        answer.map(|text| (text, tokens, next_cached))
     }
     pub(super) async fn prepare_proposal(
         &self,

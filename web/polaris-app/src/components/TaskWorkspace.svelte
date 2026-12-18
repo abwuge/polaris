@@ -16,6 +16,7 @@
   import { observeRead } from "../lib/read-receipt";
   import { connectionDetailLabel, t, tDynamic, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
+  import { sanitizeTaskGoal, taskDisplayTitle } from "../lib/sidebar-tasks";
   import {
     assistantMainMessages,
     conversationKey,
@@ -265,6 +266,17 @@
     activeChannel === "assistant" || activeChannel === "all",
   );
 
+  const visibleInitialGoal = $derived(
+    showInitialGoal ? sanitizeTaskGoal(session.goal) : "",
+  );
+
+  const headerTitle = $derived(
+    (session.taskTitle?.trim() ? tDynamic(session.taskTitle.trim()) : "") ||
+      sanitizeTaskGoal(session.goal) ||
+      (ownTask ? taskDisplayTitle(ownTask) : "") ||
+      (session.initialImages.length ? t("app.imageConversation") : t("ws.loadingTask")),
+  );
+
   const fallbackResult = $derived(
     showInitialGoal &&
       !session.messages.some((message) => message.kind === "delivery") &&
@@ -365,13 +377,11 @@
           </span>
         {/if}
         {#if parentTask}
-          <button type="button" class="sm ghost" title={parentTask.title || parentTask.goal_text}
+          <button type="button" class="sm ghost" title={taskDisplayTitle(parentTask)}
             onclick={() => onOpen(parentTask.id)}>{t("ws.parentTask")}</button>
         {/if}
-        <h2 class="ws-goal" title={session.taskTitle || session.goal}>
-          {session.taskTitle ||
-            session.goal ||
-            (session.initialImages.length ? t("app.imageConversation") : t("ws.loadingTask"))}
+        <h2 class="ws-goal" title={headerTitle}>
+          {headerTitle}
         </h2>
       </div>
       {#if activeSubtitle}
@@ -487,7 +497,7 @@
             mode={chatMode}
             role={activeAgentId}
             title={activeTitle}
-            initialMessage={showInitialGoal ? session.goal : ""}
+            initialMessage={visibleInitialGoal}
             initialImages={showInitialGoal ? session.initialImages : []}
             result={fallbackResult}
             failedTask={session.status === "failed"}

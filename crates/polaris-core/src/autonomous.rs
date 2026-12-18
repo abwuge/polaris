@@ -38,6 +38,10 @@ pub struct AutonomousSettings {
     /// Optional user-selected daily token soft ceiling. None means adaptive pacing only.
     #[serde(default)]
     pub daily_token_budget: Option<u64>,
+    /// Optional HTTP(S) webhook URL for offline mobile/chat notifications (e.g. Bark, Feishu,
+    /// Slack, Discord, DingTalk, WeCom, ntfy, or generic JSON webhook).
+    #[serde(default)]
+    pub notification_webhook_url: Option<String>,
 }
 
 impl Default for AutonomousSettings {
@@ -48,8 +52,43 @@ impl Default for AutonomousSettings {
             onboarding_dismissed: false,
             launchpad_style: AutonomousLaunchpadStyle::Orbit,
             daily_token_budget: None,
+            notification_webhook_url: None,
         }
     }
+}
+
+/// Validate an optional autonomous notification webhook URL.
+/// Returns `Ok(None)` for empty/whitespace-only input, `Ok(Some(trimmed))` for valid `http(s)`
+/// URLs with a non-empty host, or `Err(reason)` for malformed or unsupported schemes.
+pub fn validate_notification_webhook_url(raw: &str) -> Result<Option<String>, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.len() > 2048 {
+        return Err("Notification webhook URL must be at most 2048 characters");
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("Notification webhook URL cannot contain whitespace");
+    }
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .ok_or("Notification webhook URL must start with http:// or https://")?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host = if host_port.starts_with('[') {
+        host_port
+            .strip_prefix('[')
+            .and_then(|s| s.split(']').next())
+            .unwrap_or("")
+    } else {
+        host_port.split(':').next().unwrap_or("")
+    };
+    if host.is_empty() {
+        return Err("Notification webhook URL must include a valid host");
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -197,5 +236,22 @@ mod tests {
         assert!(!settings.onboarding_dismissed);
         assert_eq!(settings.launchpad_style, AutonomousLaunchpadStyle::Orbit);
         assert_eq!(settings.daily_token_budget, None);
+        assert_eq!(settings.notification_webhook_url, None);
+    }
+
+    #[test]
+    fn validates_notification_webhook_urls() {
+        assert_eq!(validate_notification_webhook_url("   "), Ok(None));
+        assert_eq!(
+            validate_notification_webhook_url(" https://api.day.app/abc/ "),
+            Ok(Some("https://api.day.app/abc/".to_string()))
+        );
+        assert_eq!(
+            validate_notification_webhook_url("http://127.0.0.1:8080/hook"),
+            Ok(Some("http://127.0.0.1:8080/hook".to_string()))
+        );
+        assert!(validate_notification_webhook_url("ftp://example.com/hook").is_err());
+        assert!(validate_notification_webhook_url("https://").is_err());
+        assert!(validate_notification_webhook_url("https://example.com/has space").is_err());
     }
 }

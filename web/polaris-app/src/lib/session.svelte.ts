@@ -1,4 +1,9 @@
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
+import {
+  AGENT_USAGE_POLL_MS,
+  AGENT_USAGE_STALE_MS,
+  isAgentUsageStale,
+} from "./agent-usage";
 import { rootAssistant } from "./chat";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
@@ -24,6 +29,7 @@ import type {
   AppSettings,
   AgentNode,
   AutonomousFeedbackKind,
+  AutonomousItem,
   AutonomousLaunchpadStyle,
   AutonomousSnapshot,
   Command,
@@ -47,7 +53,37 @@ export type AgentUsageState = {
   groups: AgentUsageGroup[];
   error?: string;
   updatedAt?: number;
+  attemptedAt?: number;
 };
+
+export type AutonomousBannerAlert = {
+  id: string;
+  kind: "arrival" | "catchup";
+  count: number;
+  itemId?: string;
+  itemKind?: AutonomousItem["kind"];
+  title: string;
+  summary: string;
+};
+
+export type BrowserNotificationSupport =
+  | "unsupported"
+  | "insecure"
+  | "default"
+  | "granted"
+  | "denied";
+
+export function readNotificationSupport(): BrowserNotificationSupport {
+  if (typeof window === "undefined" || !("Notification" in window)) {
+    return "unsupported";
+  }
+  if (window.isSecureContext === false) {
+    return "insecure";
+  }
+  const perm = Notification.permission;
+  if (perm === "granted" || perm === "denied") return perm;
+  return "default";
+}
 
 type WorkCommand = Extract<Command, { type: "start_task" | "start_project_todo" | "retry_task" | "resume_task" | "send_message" }>;
 type UnconfirmedWork = {
@@ -206,6 +242,7 @@ export class Session {
   providers = $state<ProviderListItem[]>([]);
   modelCatalogs = $state<Record<string, ModelCatalog>>({});
   agentUsage = $state<Record<string, AgentUsageState>>({});
+  usageNow = $state(Date.now());
   settings = $state<AppSettings | null>(null);
   settingsError = $state("");
   #workspaceChoice = $state<{ profile: string; path: string } | null>(null);
@@ -313,6 +350,13 @@ export class Session {
     ? this.todoList.todos.filter((todo) => !todo.closed).length : 0);
   memory = $state<MemorySnapshot | null>(null);
   autonomous = $state<AutonomousSnapshot | null>(null);
+  autonomousAlert = $state<AutonomousBannerAlert | null>(null);
+  pendingAutonomousModalItemId = $state<string | null>(null);
+  notificationStatus = $state<BrowserNotificationSupport>(readNotificationSupport());
+  autonomousUnreadItems = $derived(
+    (this.autonomous?.items ?? []).filter((item) => item.status === "active" && item.unread),
+  );
+  autonomousUnreadCount = $derived(this.autonomousUnreadItems.length);
   miniChat = $state<MiniChatState | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
   // Keep the launch draft through a trip to settings, never across servers.
@@ -385,6 +429,9 @@ export class Session {
   #usageRevision = 0;
   #usageRevisions = new Map<string, number>();
   #usageInflight = new Map<string, Promise<void>>();
+  #usageClockTimer = 0;
+  #usageTaskTimer = 0;
+  #usageVisibilityHandler: (() => void) | null = null;
   memoryHistoryRows = $state(0);
   memoryPageRows(): number {
     const style=window.getComputedStyle(document.documentElement);
@@ -400,6 +447,11 @@ export class Session {
     return this.settings?.tuning ?? this.#retryTuning;
   }
   #resuming = false;
+  #lastProfile: ConnectionProfile | null = null;
+  #reconnectPendingCatchup = false;
+  #seenAutonomousProfile = "";
+  #seenAutonomousIds = new Set<string>();
+  #seenAutonomousSeeded = false;
   #suppressTaskStartedNav = 0;
   #notificationPermissionRequested = false;
   #unconfirmedWork = new Set<UnconfirmedWork>();
@@ -475,10 +527,14 @@ export class Session {
     }, delay);
   }
   async connect(profile: ConnectionProfile, resume?: { task: string | null }): Promise<boolean> {
+    this.#lastProfile = profile;
     if (!resume) {
       this.#reconnectAttempts = 0;
       this.#resuming = false;
+      this.#reconnectPendingCatchup = false;
       this.#rejectUnconfirmedWork();
+    } else {
+      this.#reconnectPendingCatchup = true;
     }
     const generation = ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
@@ -495,6 +551,7 @@ export class Session {
     this.agentUsage = {};
     this.#usageInflight.clear();
     this.#usageRevisions.clear();
+    this.#stopUsageLifecycle();
     this.enabledProtocols = [];
     this.plugins = [];
     clearPreviewPlugins();
@@ -540,10 +597,9 @@ export class Session {
           this.miniChat?.generations.clear();
           this.client = null;
           this.connection = "failed";
+          this.#stopUsageLifecycle();
           this.error = t("session.error.disconnected");
-          if (profile.transport === "websocket") {
-            this.#scheduleReconnect(profile, generation, { task: this.selected });
-          }
+          this.#scheduleReconnect(profile, generation, { task: this.selected });
         },
       }, () => this.#clientTuning);
       if (generation !== this.#generation) {
@@ -555,6 +611,7 @@ export class Session {
       this.#resuming = false;
       this.connection = "connected";
       this.detail = "";
+      this.#startUsageLifecycle();
       this.#refreshState();
       if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
       if (this.miniChat && this.miniChat.taskId !== this.selected) {
@@ -581,6 +638,7 @@ export class Session {
     this.#inflight.clear();
     this.#usageInflight.clear();
     this.#usageRevisions.clear();
+    this.#stopUsageLifecycle();
     this.client?.close();
     this.client = null;
   }
@@ -856,41 +914,238 @@ export class Session {
       this.#refreshCommand({ type: "get_autonomous_snapshot" });
     }
   }
+  refreshNotificationStatus(): BrowserNotificationSupport {
+    const status = readNotificationSupport();
+    this.notificationStatus = status;
+    return status;
+  }
+  async requestNotificationPermission(): Promise<BrowserNotificationSupport> {
+    const current = this.refreshNotificationStatus();
+    if (current !== "default") return current;
+    this.#notificationPermissionRequested = true;
+    try {
+      await Notification.requestPermission();
+    } catch {
+      // Ignore environments that reject permission prompts.
+    }
+    return this.refreshNotificationStatus();
+  }
   #requestNotificationPermissionLazily(): void {
     if (this.#notificationPermissionRequested) return;
     this.#notificationPermissionRequested = true;
     try {
-      if (typeof window !== "undefined" && "Notification" in window && Notification.permission === "default") {
-        void Notification.requestPermission().catch(() => {});
+      if (this.refreshNotificationStatus() === "default") {
+        void Notification.requestPermission()
+          .then(() => this.refreshNotificationStatus())
+          .catch(() => {});
       }
     } catch {
       // Ignore unsupported notification environments.
     }
   }
-  #notifyAutonomousItemReady(payload: unknown): void {
+  #seenAutonomousStorageKey(profileId: string): string {
+    return `polaris.autonomous.seen/${encodeURIComponent(profileId)}`;
+  }
+  #ensureSeenAutonomousLoaded(): void {
+    const profileId = this.connectionProfileId;
+    if (!profileId || this.#seenAutonomousProfile === profileId) return;
+    this.#seenAutonomousProfile = profileId;
+    this.#seenAutonomousIds = new Set();
+    this.#seenAutonomousSeeded = false;
     try {
-      if (typeof window === "undefined" || !("Notification" in window) || Notification.permission !== "granted") {
+      const raw = localStorage.getItem(this.#seenAutonomousStorageKey(profileId));
+      if (raw !== null) {
+        const parsed: unknown = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (typeof entry === "string" && entry) this.#seenAutonomousIds.add(entry);
+          }
+          this.#seenAutonomousSeeded = true;
+        }
+      }
+    } catch {
+      // Storage is optional.
+    }
+  }
+  #saveSeenAutonomousIds(): void {
+    const profileId = this.#seenAutonomousProfile || this.connectionProfileId;
+    if (!profileId) return;
+    this.#seenAutonomousProfile = profileId;
+    this.#seenAutonomousSeeded = true;
+    try {
+      const list = [...this.#seenAutonomousIds].slice(-200);
+      localStorage.setItem(this.#seenAutonomousStorageKey(profileId), JSON.stringify(list));
+    } catch {
+      // Storage is optional.
+    }
+  }
+  #markAutonomousIdsSeen(ids: Iterable<string>): void {
+    this.#ensureSeenAutonomousLoaded();
+    let changed = false;
+    for (const id of ids) {
+      if (id && !this.#seenAutonomousIds.has(id)) {
+        this.#seenAutonomousIds.add(id);
+        changed = true;
+      }
+    }
+    if (changed || !this.#seenAutonomousSeeded) {
+      this.#saveSeenAutonomousIds();
+    }
+  }
+  #shouldShowInAppBanner(isCatchup: boolean): boolean {
+    if (isCatchup) return true;
+    if (this.view !== "tasks" || this.selected !== null) return true;
+    if (this.autonomous?.settings.launchpad_style === "tray") return true;
+    if (typeof document !== "undefined" && document.hidden) return true;
+    return false;
+  }
+  #reconcileAutonomousSnapshot(snapshot: AutonomousSnapshot): void {
+    this.#ensureSeenAutonomousLoaded();
+    const active = snapshot.items.filter((item) => item.status === "active");
+    const unread = active.filter((item) => item.unread);
+    const isReconnect = this.#reconnectPendingCatchup;
+    this.#reconnectPendingCatchup = false;
+
+    const unseenUnread = unread.filter((item) => !this.#seenAutonomousIds.has(item.id));
+    const shouldCatchup = (this.#seenAutonomousSeeded || isReconnect) && unseenUnread.length > 0;
+
+    if (shouldCatchup) {
+      const first = unseenUnread[0];
+      if (this.#shouldShowInAppBanner(true)) {
+        this.autonomousAlert = unseenUnread.length === 1
+          ? {
+              id: first.id,
+              kind: "catchup",
+              count: 1,
+              itemId: first.id,
+              itemKind: first.kind,
+              title: first.title || t("autonomous.alert.title"),
+              summary: first.summary || t("autonomous.alert.ready"),
+            }
+          : {
+              id: `catchup:${first.id}:${unseenUnread.length}`,
+              kind: "catchup",
+              count: unseenUnread.length,
+              itemId: first.id,
+              itemKind: first.kind,
+              title: t("autonomous.alert.catchupTitle", { count: unseenUnread.length }),
+              summary: unseenUnread.slice(0, 2).map((item) => item.title).filter(Boolean).join(" · ")
+                || t("autonomous.alert.ready"),
+            };
+      }
+      if (isReconnect && unseenUnread.length > 0) {
+        const title = unseenUnread.length === 1
+          ? (first.title || t("autonomous.alert.title"))
+          : t("autonomous.alert.catchupTitle", { count: unseenUnread.length });
+        const body = unseenUnread.length === 1
+          ? (first.summary || t("autonomous.alert.ready"))
+          : (unseenUnread.slice(0, 2).map((item) => item.title).filter(Boolean).join(" · ")
+              || t("autonomous.alert.ready"));
+        this.#showBrowserNotification(title, body, first.id);
+      }
+    }
+
+    this.#markAutonomousIdsSeen(active.map((item) => item.id));
+  }
+  dismissAutonomousAlert(): void {
+    this.autonomousAlert = null;
+  }
+  openAutonomousItem(itemId?: string | null): void {
+    this.autonomousAlert = null;
+    this.view = "tasks";
+    this.archiveOpen = false;
+    if (this.selected !== null) {
+      this.newTask();
+    }
+    this.pendingAutonomousModalItemId = itemId ?? null;
+    if (itemId && !this.autonomous?.items.some((item) => item.id === itemId && item.status === "active")) {
+      this.#refreshCommand({ type: "get_autonomous_snapshot" });
+    }
+  }
+  handleForegroundResume(): void {
+    this.refreshNotificationStatus();
+    if (this.connected) {
+      this.#refreshCommand({ type: "get_autonomous_snapshot" });
+      this.#refreshCommand({ type: "list_tasks" });
+      return;
+    }
+    if (this.#lastProfile && this.connection !== "connecting") {
+      void this.connect(this.#lastProfile, { task: this.selected });
+    }
+  }
+  #showBrowserNotification(title: string, body: string, itemId?: string): void {
+    try {
+      if (this.refreshNotificationStatus() !== "granted") {
         return;
       }
-      const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
-      const title = typeof record?.title === "string" && record.title.trim()
-        ? record.title.trim()
-        : t("autonomous.alert.title");
-      const body = typeof record?.summary === "string" && record.summary.trim()
-        ? record.summary.trim()
-        : t("autonomous.alert.ready");
-      const itemId = typeof record?.item_id === "string"
-        ? record.item_id
-        : typeof record?.id === "string"
-          ? record.id
-          : undefined;
-      new Notification(title, {
-        body,
-        ...(itemId ? { tag: `polaris-autonomous-${itemId}` } : {}),
-      });
+      const tag = itemId ? `polaris-autonomous-${itemId}` : "polaris-autonomous";
+      const sw = typeof navigator !== "undefined" ? navigator.serviceWorker : undefined;
+      if (sw && typeof sw.getRegistration === "function") {
+        void sw.getRegistration().then((reg) => {
+          if (reg?.active && typeof reg.showNotification === "function") {
+            return reg.showNotification(title, { body, tag, data: { itemId: itemId ?? null } });
+          }
+          this.#showWindowNotification(title, body, tag, itemId);
+        }).catch(() => {
+          this.#showWindowNotification(title, body, tag, itemId);
+        });
+        return;
+      }
+      this.#showWindowNotification(title, body, tag, itemId);
     } catch {
       // Gracefully ignore unsupported browser or WebView notification APIs.
     }
+  }
+  #showWindowNotification(title: string, body: string, tag: string, itemId?: string): void {
+    try {
+      const notification = new Notification(title, { body, tag });
+      notification.onclick = () => {
+        try {
+          window.focus();
+        } catch {
+          // Ignore focus restrictions.
+        }
+        this.openAutonomousItem(itemId);
+        notification.close();
+      };
+    } catch {
+      // Ignore environments where direct Notification constructor is restricted.
+    }
+  }
+  #notifyAutonomousItemReady(payload: unknown): void {
+    const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+    const title = typeof record?.title === "string" && record.title.trim()
+      ? record.title.trim()
+      : t("autonomous.alert.title");
+    const body = typeof record?.summary === "string" && record.summary.trim()
+      ? record.summary.trim()
+      : t("autonomous.alert.ready");
+    const itemId = typeof record?.item_id === "string"
+      ? record.item_id
+      : typeof record?.id === "string"
+        ? record.id
+        : undefined;
+    const rawKind = record?.kind;
+    const itemKind: AutonomousItem["kind"] | undefined =
+      rawKind === "ask" || rawKind === "preview" || rawKind === "topic" || rawKind === "done"
+        ? rawKind
+        : undefined;
+
+    if (itemId) {
+      this.#markAutonomousIdsSeen([itemId]);
+    }
+    if (this.#shouldShowInAppBanner(false)) {
+      this.autonomousAlert = {
+        id: itemId ?? crypto.randomUUID(),
+        kind: "arrival",
+        count: 1,
+        itemId,
+        itemKind,
+        title,
+        summary: body,
+      };
+    }
+    this.#showBrowserNotification(title, body, itemId);
   }
   async refreshAutonomous(): Promise<void> {
     await this.#coalesce("get_autonomous_snapshot", () =>
@@ -1044,10 +1299,64 @@ export class Session {
       if (current) current.sending = false;
     }
   }
-  #syncAgentUsage(): void {
-    const readyAgents = this.providers.filter(
+  #isTerminalTaskStatus(status: string): boolean {
+    return (
+      status === "succeeded" ||
+      status === "failed" ||
+      status === "aborted" ||
+      status === "halted"
+    );
+  }
+  #startUsageLifecycle(): void {
+    this.#stopUsageLifecycle();
+    this.usageNow = Date.now();
+    this.#usageClockTimer = window.setInterval(() => {
+      if (typeof document !== "undefined" && document.visibilityState !== "visible") {
+        return;
+      }
+      this.usageNow = Date.now();
+      if (this.connected) {
+        this.refreshAllAgentUsage({ ttlMs: AGENT_USAGE_POLL_MS });
+      }
+    }, 30_000);
+    if (typeof document !== "undefined") {
+      this.#usageVisibilityHandler = () => {
+        if (document.visibilityState !== "visible") return;
+        this.usageNow = Date.now();
+        if (this.connected) {
+          this.refreshAllAgentUsage({ ttlMs: AGENT_USAGE_STALE_MS });
+        }
+      };
+      document.addEventListener("visibilitychange", this.#usageVisibilityHandler);
+    }
+  }
+  #stopUsageLifecycle(): void {
+    window.clearInterval(this.#usageClockTimer);
+    this.#usageClockTimer = 0;
+    window.clearTimeout(this.#usageTaskTimer);
+    this.#usageTaskTimer = 0;
+    if (this.#usageVisibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.#usageVisibilityHandler);
+    }
+    this.#usageVisibilityHandler = null;
+  }
+  #scheduleAgentUsageRefresh(delayMs = 300): void {
+    if (!this.connected) return;
+    window.clearTimeout(this.#usageTaskTimer);
+    const generation = this.#generation;
+    this.#usageTaskTimer = window.setTimeout(() => {
+      this.#usageTaskTimer = 0;
+      if (generation !== this.#generation || !this.connected) return;
+      this.refreshAllAgentUsage({ force: true });
+    }, delayMs);
+  }
+  #readyAgentProviders(): ProviderListItem[] {
+    return this.providers.filter(
       (provider) => provider.ready && this.isAgent(provider.profile.protocol),
     );
+  }
+  #syncAgentUsage(): void {
+    const readyAgents = this.#readyAgentProviders();
     const readyIds = new Set(readyAgents.map((provider) => provider.profile.id));
     for (const id of Object.keys(this.agentUsage)) {
       if (!readyIds.has(id)) {
@@ -1063,6 +1372,35 @@ export class Session {
       }
     }
   }
+  refreshAgentUsageIfStale(
+    providerId: string,
+    ttlMs = AGENT_USAGE_STALE_MS,
+  ): Promise<void> {
+    if (!this.connected) return Promise.resolve();
+    const provider = this.providers.find(
+      (item) =>
+        item.profile.id === providerId &&
+        item.ready &&
+        this.isAgent(item.profile.protocol),
+    );
+    if (!provider) return Promise.resolve();
+    if (!isAgentUsageStale(this.agentUsage[providerId], Date.now(), ttlMs)) {
+      return Promise.resolve();
+    }
+    return this.refreshAgentUsage(providerId);
+  }
+  refreshAllAgentUsage(options?: { force?: boolean; ttlMs?: number }): void {
+    if (!this.connected) return;
+    const ttlMs = options?.ttlMs ?? AGENT_USAGE_STALE_MS;
+    for (const provider of this.#readyAgentProviders()) {
+      const { id } = provider.profile;
+      if (options?.force) {
+        void this.refreshAgentUsage(id);
+      } else {
+        void this.refreshAgentUsageIfStale(id, ttlMs);
+      }
+    }
+  }
   refreshAgentUsage(providerId: string): Promise<void> {
     const existing = this.#usageInflight.get(providerId);
     if (existing) return existing;
@@ -1074,6 +1412,7 @@ export class Session {
       status: "loading",
       groups: prev?.groups ?? [],
       updatedAt: prev?.updatedAt,
+      attemptedAt: prev?.attemptedAt,
     };
     const promise = (async () => {
       try {
@@ -1091,10 +1430,13 @@ export class Session {
           throw new Error(t("usage.error.unconfirmed"));
         }
         const groups = result.groups.filter((group) => group.buckets.length > 0);
+        const now = Date.now();
+        this.usageNow = now;
         this.agentUsage[providerId] = {
           status: "ready",
           groups,
-          updatedAt: Date.now(),
+          updatedAt: now,
+          attemptedAt: now,
         };
       } catch (error) {
         if (
@@ -1105,12 +1447,13 @@ export class Session {
         }
         this.agentUsage[providerId] = {
           status: "failed",
-          groups: [],
+          groups: prev?.groups ?? [],
           error:
             error instanceof Error
               ? connectionDetailLabel(error.message)
               : t("usage.error.loadFailed"),
           updatedAt: prev?.updatedAt,
+          attemptedAt: Date.now(),
         };
       } finally {
         if (this.#usageRevisions.get(providerId) === revision) {
@@ -1298,6 +1641,7 @@ export class Session {
       case "autonomous_snapshot": {
         const wasEnabled = this.autonomous?.settings.enabled;
         this.autonomous = event.snapshot;
+        this.#reconcileAutonomousSnapshot(event.snapshot);
         if (wasEnabled === false && event.snapshot.settings.enabled) {
           this.#requestNotificationPermissionLazily();
         }
@@ -1314,6 +1658,9 @@ export class Session {
           ? items.map((item, i) => (i === idx ? event.item : item))
           : [event.item, ...items];
         this.autonomous = { ...this.autonomous, items: next };
+        if (this.autonomousAlert?.itemId === event.item.id && (event.item.status !== "active" || !event.item.unread)) {
+          this.autonomousAlert = null;
+        }
         break;
       }
       case "autonomous_changed":
@@ -1411,6 +1758,9 @@ export class Session {
         if (this.miniChat?.taskId === event.task_id) {
           this.miniChat.status = event.status;
           if (event.status !== "running") this.miniChat.generations.clear();
+        }
+        if (this.#isTerminalTaskStatus(event.status)) {
+          this.#scheduleAgentUsageRefresh();
         }
         break;
       }
@@ -1515,6 +1865,7 @@ export class Session {
           this.notice = t("session.notice.taskStatus", {
             status: taskStatusLabel((event.payload as { status: string }).status),
           });
+          this.#scheduleAgentUsageRefresh();
         } else if (event.kind === "autonomous_item_ready") {
           this.#notifyAutonomousItemReady(event.payload);
           this.#refreshCommand({ type: "get_autonomous_snapshot" });

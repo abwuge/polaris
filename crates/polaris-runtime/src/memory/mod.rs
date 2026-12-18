@@ -163,6 +163,7 @@ pub struct MemoryService {
     models: Arc<crate::llm::models::Models>,
     index_cursor: Arc<tokio::sync::Mutex<i64>>,
     source_cache: source_context::Cache,
+    reflection_session: Arc<tokio::sync::Mutex<Option<reflection::CachedSession>>>,
 }
 
 impl MemoryService {
@@ -174,6 +175,7 @@ impl MemoryService {
             acquisition_ready: Default::default(),
             index_cursor: Default::default(),
             source_cache: Default::default(),
+            reflection_session: Default::default(),
         })
     }
     pub fn with_models(mut self: Arc<Self>, models: Arc<crate::llm::models::Models>) -> Arc<Self> {

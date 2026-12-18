@@ -454,6 +454,9 @@ pub async fn handle_text_connection(
                                 app.store.put_provider(&profile).await?;
                                 app.store.invalidate_secret_cache().await;
                                 app.models.invalidate_provider(&id);
+                                if let Some(plugins) = &app.plugins {
+                                    plugins.invalidate_agent_usage(&id).await;
+                                }
                                 Ok::<_, anyhow::Error>(id)
                             }
                             .await;
@@ -541,6 +544,9 @@ pub async fn handle_text_connection(
                 match result {
                     Ok(revocation_confirmed) => {
                         state.models.invalidate_provider(&provider_id);
+                        if let Some(plugins) = &state.plugins {
+                            plugins.invalidate_agent_usage(&provider_id).await;
+                        }
                         reply.send(ServerEvent::AccountSignedOut {
                             revocation_confirmed,
                         });
@@ -570,7 +576,9 @@ pub async fn handle_text_connection(
                             Command::GetAgentUsage { provider_id } => {
                                 let profile = models_service.profile(&provider_id).await?;
                                 let manager = plugins.ok_or_else(|| anyhow::anyhow!("插件管理未启用"))?;
-                                let groups = manager.agent_usage(&profile).await?;
+                                let groups = manager
+                                    .agent_usage_cached(&profile, Duration::from_secs(5))
+                                    .await?;
                                 ServerEvent::AgentUsage { provider_id, groups }
                             }
                             _ => unreachable!(),
@@ -1002,6 +1010,9 @@ pub async fn handle_text_connection(
                         };
                     state.store.delete_provider(&id).await?;
                     state.models.invalidate_provider(&id);
+                    if let Some(plugins) = &state.plugins {
+                        plugins.invalidate_agent_usage(&id).await;
+                    }
                     Ok::<_, anyhow::Error>(confirmed)
                 }
                 .await;
@@ -1165,18 +1176,19 @@ async fn start_task(
         temporary,
         images,
         reasoning,
-        false,
+        None,
     )
     .await
 }
 
-pub(crate) async fn start_autonomous_task(
+pub(crate) async fn start_autonomous_task_with_options(
     state: &AppState,
     request: (TaskId, &str),
     goal_text: String,
     workspace: std::path::PathBuf,
     use_memory: bool,
     temporary: bool,
+    options: polaris_runtime::autonomous::AutonomousTaskOptions<'_>,
 ) -> anyhow::Result<TaskId> {
     start_task_with_autonomous(
         state,
@@ -1187,7 +1199,7 @@ pub(crate) async fn start_autonomous_task(
         temporary,
         InitialImages::Pasted(&[]),
         None,
-        true,
+        Some(options),
     )
     .await
 }
@@ -1202,7 +1214,7 @@ async fn start_task_with_autonomous(
     temporary: bool,
     images: InitialImages<'_>,
     reasoning: Option<TaskReasoning>,
-    autonomous: bool,
+    autonomous: Option<polaris_runtime::autonomous::AutonomousTaskOptions<'_>>,
 ) -> anyhow::Result<TaskId> {
     let digest = images.digest(signature);
     let mut admission = state.pool.maintenance.admission().await;
@@ -1237,9 +1249,9 @@ async fn start_task_with_autonomous(
     let workspace = std::fs::canonicalize(workspace)?;
     let workspace_text = workspace.display().to_string();
     let (orchestrator, initial) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
-    let task_id = if autonomous {
-        state.store.create_submitted_autonomous_task_with_digest(
-            request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial),
+    let task_id = if let Some(options) = autonomous {
+        state.store.create_submitted_autonomous_task_with_options(
+            request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial), options,
         ).await?
     } else {
         state.store.create_submitted_task_with_digest(
@@ -1496,6 +1508,12 @@ async fn run_task_round(
         if matches!(row.status, TaskStatus::Aborted | TaskStatus::Failed) {
             let _ = stop_task_tree(state, task).await;
         }
+        if matches!(
+            row.status,
+            TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Aborted | TaskStatus::Halted
+        ) {
+            prewarm_agent_usage_after_task(state);
+        }
     }
     // An update timeout may reopen admission just before this round records
     // Pending. Recheck after persisting the round, not just at the drain scan.
@@ -1504,6 +1522,33 @@ async fn run_task_round(
     {
         schedule_queued_task(state.clone(), task);
     }
+}
+
+fn prewarm_agent_usage_after_task(state: &AppState) {
+    let Some(plugins) = state.plugins.clone() else {
+        return;
+    };
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        let agent_protocols: std::collections::HashSet<String> = plugins
+            .list()
+            .await
+            .into_iter()
+            .filter(|info| info.enabled && info.manifest.kind == polaris_protocol::PluginKind::Agent)
+            .filter_map(|info| info.manifest.account.map(|account| account.protocol))
+            .collect();
+        if agent_protocols.is_empty() {
+            return;
+        }
+        let Ok(profiles) = store.list_providers().await else {
+            return;
+        };
+        for profile in profiles {
+            if agent_protocols.contains(&profile.protocol) {
+                plugins.refresh_agent_usage_background(profile);
+            }
+        }
+    });
 }
 
 // Box the dispatch boundary: run_queued_task can itself pause and schedule
@@ -4515,6 +4560,47 @@ mod memory_protocol_tests {
         };
         let row = tasks.iter().find(|t| t.id == onboard_id).unwrap();
         assert!(row.autonomous);
+        assert_eq!(
+            row.title.as_deref(),
+            Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE)
+        );
+        assert_eq!(row.goal_text, "Please only preview changes first.");
+        assert!(!row.goal_text.contains("[AUTONOMOUS_ONBOARDING]"));
+
+        // TaskSnapshot must also expose the clean title and only the user's note (no internal prompt).
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 80, Command::GetTaskSnapshot { task_id: onboard_id }).await,
+            ServerEvent::TaskSnapshot { title, goal_text, .. }
+                if title.as_deref() == Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE)
+                    && goal_text == "Please only preview changes first."
+        ));
+
+        // Proactive onboarding without initial_message hides goal_text completely so Polaris opens first.
+        let proactive_req = Uuid::new_v4();
+        let ServerEvent::TaskStarted { task_id: proactive_id } = roundtrip(
+            &tx,
+            &mut rx,
+            81,
+            Command::StartAutonomousOnboarding {
+                request_id: proactive_req,
+                workspace: Some(workspace.clone()),
+                initial_message: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected TaskStarted for proactive onboarding");
+        };
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 82, Command::GetTaskSnapshot { task_id: proactive_id }).await,
+            ServerEvent::TaskSnapshot { title, goal_text, .. }
+                if title.as_deref() == Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE)
+                    && goal_text.is_empty()
+        ));
+        assert_eq!(
+            store.latest_onboarding_task_id().await.unwrap(),
+            Some(proactive_id)
+        );
 
         // Wait for onboarding task to finish.
         tokio::time::timeout(Duration::from_secs(5), async {

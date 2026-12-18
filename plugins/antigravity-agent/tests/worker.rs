@@ -79,21 +79,35 @@ impl Worker {
         worker
     }
 
-    async fn request(&mut self, method: &str, data: Value) -> Result<Value, String> {
+    async fn send(&mut self, method: &str, data: Value) -> usize {
         self.seq += 1;
-        let message = json!({"Request":{"id":self.seq,"method":method,"data":data,"model":null}});
+        let id = self.seq;
+        let message = json!({"Request":{"id":id,"method":method,"data":data,"model":null}});
         self.input
             .write_all(format!("{message}\n").as_bytes())
             .await
             .unwrap();
+        self.input.flush().await.unwrap();
+        id
+    }
+
+    async fn recv(&mut self) -> (usize, Result<Value, String>) {
         let line = timeout(Duration::from_secs(15), self.output.next_line())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
         let frame: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(frame["id"], self.seq);
-        serde_json::from_value(frame["result"].clone()).unwrap()
+        let id = frame["id"].as_u64().unwrap() as usize;
+        let result = serde_json::from_value(frame["result"].clone()).unwrap();
+        (id, result)
+    }
+
+    async fn request(&mut self, method: &str, data: Value) -> Result<Value, String> {
+        let expected = self.send(method, data).await;
+        let (id, result) = self.recv().await;
+        assert_eq!(id, expected);
+        result
     }
 
     async fn call(&mut self, method: &str, data: Value) -> Value {
@@ -580,4 +594,128 @@ async fn discovery_requires_provider_support_and_read_only_tools_before_prompt()
     assert!(failed[0]["failed"].as_str().unwrap().contains("ACP"));
     assert!(!worker.home.path().join("prompts").exists());
     worker.close(id).await;
+}
+
+#[tokio::test]
+async fn no_browser_login_switches_account_with_authorization_code_and_rejects_bad_code() {
+    let mut worker = Worker::connect().await;
+    let original_id = worker.profile["id"].clone();
+    assert_eq!(
+        worker.call("account", original_id.clone()).await["email"],
+        "fixture@example.invalid"
+    );
+
+    // Re-running begin_login without an explicit mode reuses the detected local login.
+    let reused = worker.call("begin_login", Value::Null).await;
+    assert_eq!(reused[1], "");
+    assert_eq!(reused[2], false);
+    assert_eq!(reused[3], "fixture@example.invalid");
+    worker.call("cancel_login", reused[0].clone()).await;
+
+    // Explicit --no-browser login returns the OAuth URL + needs_code=true and rejects bad codes.
+    let bad_begin = worker
+        .call("begin_login_mode", json!([null, "code"]))
+        .await;
+    assert!(bad_begin[1]
+        .as_str()
+        .unwrap()
+        .starts_with("https://accounts.google.com/o/oauth2/auth?"));
+    assert_eq!(bad_begin[2], true);
+    assert_eq!(bad_begin[3], Value::Null);
+
+    let finish_bad_req = worker.send("finish_login", bad_begin[0].clone()).await;
+    let submit_bad_req = worker
+        .send("submit_login_code", json!([bad_begin[0], "bad"]))
+        .await;
+    let mut bad_replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (id, res) = worker.recv().await;
+        bad_replies.insert(id, res);
+    }
+    assert_eq!(bad_replies[&submit_bad_req].as_ref().unwrap(), &Value::Null);
+    assert!(bad_replies[&finish_bad_req].is_err());
+    assert_eq!(
+        worker.call("account", original_id.clone()).await["email"],
+        "fixture@example.invalid"
+    );
+
+    // Submitting a valid authorization code switches the account while keeping the provider profile ID.
+    let switch_begin = worker
+        .call("begin_login_mode", json!([null, "code"]))
+        .await;
+    assert!(switch_begin[1]
+        .as_str()
+        .unwrap()
+        .starts_with("https://accounts.google.com/o/oauth2/auth?"));
+    assert_eq!(switch_begin[2], true);
+    assert_eq!(switch_begin[3], Value::Null);
+
+    // Invalid control characters are rejected before consuming stdin.
+    assert!(worker
+        .request("submit_login_code", json!([switch_begin[0], "bad\ncode"]))
+        .await
+        .is_err());
+
+    let finish_ok_req = worker.send("finish_login", switch_begin[0].clone()).await;
+    let submit_ok_req = worker
+        .send(
+            "submit_login_code",
+            json!([switch_begin[0], "  valid-auth-code  "]),
+        )
+        .await;
+    let mut ok_replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (id, res) = worker.recv().await;
+        ok_replies.insert(id, res);
+    }
+    assert_eq!(ok_replies[&submit_ok_req].as_ref().unwrap(), &Value::Null);
+    let connected = ok_replies[&finish_ok_req].as_ref().unwrap();
+    assert_eq!(connected["profile"]["id"], original_id);
+    let account = worker.call("account", original_id).await;
+    assert_eq!(account["email"], "switched@example.invalid");
+    assert_eq!(account["authorized"], true);
+}
+
+#[tokio::test]
+async fn cancel_login_aborts_pending_cli_login_immediately() {
+    let mut worker = Worker::connect().await;
+    let begin = worker
+        .call("begin_login_mode", json!([null, "code"]))
+        .await;
+    assert_eq!(begin[2], true);
+
+    let finish_req = worker.send("finish_login", begin[0].clone()).await;
+    let cancel_req = worker.send("cancel_login", begin[0].clone()).await;
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (id, res) = timeout(Duration::from_secs(5), worker.recv()).await.unwrap();
+        replies.insert(id, res);
+    }
+    assert_eq!(replies[&cancel_req].as_ref().unwrap(), &Value::Null);
+    let finish_err = replies[&finish_req].as_ref().unwrap_err();
+    assert!(
+        finish_err.contains("取消") || finish_err.contains("失效"),
+        "{finish_err}"
+    );
+    assert!(worker
+        .request("submit_login_code", json!([begin[0], "late-code"]))
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn agent_usage_parses_models_and_orders_5h_before_weekly() {
+    let mut worker = Worker::connect().await;
+    let quota = worker
+        .call("agent_usage", worker.profile["id"].clone())
+        .await;
+    assert_eq!(quota[0]["name"], "Gemini");
+    assert_eq!(
+        quota[0]["models"],
+        json!(["Gemini 3 Pro", "Gemini 3 Flash"])
+    );
+    assert_eq!(quota[0]["buckets"][0]["name"], "5 小时");
+    assert_eq!(quota[0]["buckets"][0]["remaining_fraction"], 0.7);
+    assert_eq!(quota[0]["buckets"][1]["name"], "每周");
+    assert_eq!(quota[0]["buckets"][1]["remaining_fraction"], 0.9);
 }

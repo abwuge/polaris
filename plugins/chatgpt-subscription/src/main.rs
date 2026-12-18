@@ -67,6 +67,11 @@ async fn main() -> Result<()> {
                         .context("login attempt not found")?;
                     json!(attempt.finish.await?)
                 }
+                "cancel_login" => {
+                    let id = serde_json::from_value::<Uuid>(data)?;
+                    attempts.lock().await.remove(&id);
+                    json!(null)
+                }
                 "model_binding" => {
                     let profile: ProviderProfile = serde_json::from_value(data)?;
                     let client = provider.client(&profile).await?;

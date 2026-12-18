@@ -4,23 +4,25 @@ use polaris_plugin_sdk::{
     plugin_io::{PluginConfiguration, TransportHost, Worker, VERSION},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     io::{Read, Seek, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use chrono::{DateTime, Utc};
 use polaris_protocol::{AgentUsageGroup, PluginInfo, PluginKind, PluginManifest};
 use polaris_runtime::{
     llm::models::{ModelProvider, Models},
     memory::embedding::Embeddings,
 };
 use serde::{Deserialize, Serialize};
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{watch, Mutex, Notify};
 
 use crate::model_plugin::AccountPlugin;
 
@@ -98,6 +100,45 @@ struct Entry {
     error: Option<String>,
 }
 
+#[derive(Clone)]
+struct CachedAgentUsage {
+    groups: Vec<AgentUsageGroup>,
+    fetched_at: Instant,
+    fetched_at_utc: DateTime<Utc>,
+}
+
+struct InFlightAgentUsage {
+    id: u64,
+    tx: watch::Sender<Option<std::result::Result<Vec<AgentUsageGroup>, String>>>,
+}
+
+#[derive(Default)]
+struct AgentUsageCache {
+    next_id: u64,
+    generation: u64,
+    cached: HashMap<String, CachedAgentUsage>,
+    in_flight: HashMap<String, InFlightAgentUsage>,
+}
+
+fn reset_window_elapsed(
+    groups: &[AgentUsageGroup],
+    fetched_at_utc: DateTime<Utc>,
+    now_utc: DateTime<Utc>,
+) -> bool {
+    groups.iter().flat_map(|group| &group.buckets).any(|bucket| {
+        bucket
+            .reset_time
+            .is_some_and(|reset| fetched_at_utc < reset && reset <= now_utc)
+    })
+}
+
+impl CachedAgentUsage {
+    fn is_fresh(&self, max_age: Duration) -> bool {
+        self.fetched_at.elapsed() <= max_age
+            && !reset_window_elapsed(&self.groups, self.fetched_at_utc, Utc::now())
+    }
+}
+
 pub struct Plugins {
     root: PathBuf,
     home: PathBuf,
@@ -105,6 +146,7 @@ pub struct Plugins {
     token: String,
     entries: Mutex<BTreeMap<String, Entry>>,
     operations: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    agent_usage_cache: Arc<Mutex<AgentUsageCache>>,
     base: Vec<Arc<dyn ModelProvider>>,
     models: Arc<Models>,
     embeddings: Embeddings,
@@ -134,6 +176,7 @@ impl Plugins {
             token,
             entries: Mutex::new(BTreeMap::new()),
             operations: Default::default(),
+            agent_usage_cache: Arc::new(Mutex::new(AgentUsageCache::default())),
             base,
             models,
             embeddings,
@@ -295,19 +338,24 @@ impl Plugins {
             }
             Ok::<_, anyhow::Error>(worker)
         }.await;
-        let mut entries = self.entries.lock().await;
-        match result {
+        let result = match result {
             Ok(worker) => {
+                let mut entries = self.entries.lock().await;
                 entries.insert(id.clone(), Entry { manifest: manifest.clone(), web_sha256, settings, worker, error: None });
                 self.publish(&entries);
                 Ok((manifest, source))
             }
             Err(error) => {
+                let mut entries = self.entries.lock().await;
                 entries.remove(id);
                 fs::rename(&installed, staged.path()).context("无法撤销失败的插件安装")?;
                 Err(error)
             }
+        };
+        if result.is_ok() {
+            self.clear_agent_usage_cache().await;
         }
+        result
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
@@ -333,6 +381,7 @@ impl Plugins {
             entries.insert(id.to_owned(), Entry { manifest: entry.manifest, web_sha256: entry.web_sha256, settings, worker, error: None });
             self.publish(&entries);
         }
+        self.clear_agent_usage_cache().await;
         if let Some(previous) = entry.worker { previous.stop(); }
         Ok(())
     }
@@ -353,9 +402,12 @@ impl Plugins {
             }
             return Err(error);
         }
-        let mut entries = self.entries.lock().await;
-        entries.get_mut(id).context("找不到此插件")?.settings = settings;
-        self.publish(&entries);
+        {
+            let mut entries = self.entries.lock().await;
+            entries.get_mut(id).context("找不到此插件")?.settings = settings;
+            self.publish(&entries);
+        }
+        self.clear_agent_usage_cache().await;
         Ok(())
     }
 
@@ -370,6 +422,7 @@ impl Plugins {
         let entry = entries.remove(id).unwrap();
         self.publish(&entries);
         drop(entries);
+        self.clear_agent_usage_cache().await;
         if let Some(worker) = entry.worker { worker.stop(); }
         // Data and declared configuration remain in the private plugin-data directory.
         Ok(())
@@ -383,21 +436,182 @@ impl Plugins {
         read_web_source(&self.root.join(id))
     }
 
-    pub async fn agent_usage(&self, profile: &polaris_core::ProviderProfile) -> Result<Vec<AgentUsageGroup>> {
-        let worker = self.entries.lock().await.values()
-            .find(|entry| entry.manifest.kind == PluginKind::Agent &&
-                entry.manifest.account.as_ref().is_some_and(|account| account.protocol == profile.protocol))
+    async fn agent_worker(&self, protocol: &str) -> Result<Arc<Worker>> {
+        self.entries
+            .lock()
+            .await
+            .values()
+            .find(|entry| {
+                entry.manifest.kind == PluginKind::Agent
+                    && entry
+                        .manifest
+                        .account
+                        .as_ref()
+                        .is_some_and(|account| account.protocol == protocol)
+            })
             .and_then(|entry| entry.worker.clone())
-            .context("此连接未启用代理插件")?;
-        let groups: Vec<AgentUsageGroup> = worker
-            .call_with_timeout("agent_usage", &profile.id, worker.policy().agent_usage).await?;
-        anyhow::ensure!(
-            groups.iter().flat_map(|group| &group.buckets)
-                .filter_map(|bucket| bucket.remaining_fraction)
-                .all(|fraction| (0.0..=1.0).contains(&fraction)),
-            "插件返回的额度比例无效"
-        );
-        Ok(groups)
+            .context("此连接未启用代理插件")
+    }
+
+    pub async fn clear_agent_usage_cache(&self) {
+        let mut cache = self.agent_usage_cache.lock().await;
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.cached.clear();
+        cache.in_flight.clear();
+    }
+
+    pub async fn invalidate_agent_usage(&self, provider_id: &str) {
+        let mut cache = self.agent_usage_cache.lock().await;
+        cache.generation = cache.generation.wrapping_add(1);
+        cache.cached.remove(provider_id);
+        cache.in_flight.remove(provider_id);
+    }
+
+    pub async fn cached_agent_usage(
+        &self,
+        profile: &polaris_core::ProviderProfile,
+        max_age: Duration,
+    ) -> Option<Vec<AgentUsageGroup>> {
+        self.agent_worker(&profile.protocol).await.ok()?;
+        let cache = self.agent_usage_cache.lock().await;
+        cache
+            .cached
+            .get(&profile.id)
+            .filter(|entry| entry.fetched_at.elapsed() <= max_age)
+            .map(|entry| entry.groups.clone())
+    }
+
+    pub async fn agent_usage(
+        &self,
+        profile: &polaris_core::ProviderProfile,
+    ) -> Result<Vec<AgentUsageGroup>> {
+        self.fetch_agent_usage(profile, None).await
+    }
+
+    pub async fn agent_usage_cached(
+        &self,
+        profile: &polaris_core::ProviderProfile,
+        max_age: Duration,
+    ) -> Result<Vec<AgentUsageGroup>> {
+        self.fetch_agent_usage(profile, Some(max_age)).await
+    }
+
+    pub fn refresh_agent_usage_background(
+        self: &Arc<Self>,
+        profile: polaris_core::ProviderProfile,
+    ) {
+        let plugins = Arc::clone(self);
+        tokio::spawn(async move {
+            plugins.invalidate_agent_usage(&profile.id).await;
+            if let Err(error) = plugins.agent_usage(&profile).await {
+                tracing::debug!(
+                    provider = %profile.id,
+                    %error,
+                    "background agent_usage refresh skipped"
+                );
+            }
+        });
+    }
+
+    async fn fetch_agent_usage(
+        &self,
+        profile: &polaris_core::ProviderProfile,
+        max_age: Option<Duration>,
+    ) -> Result<Vec<AgentUsageGroup>> {
+        let worker = self.agent_worker(&profile.protocol).await?;
+        let mut rx = {
+            let mut cache = self.agent_usage_cache.lock().await;
+            if let Some(max_age) = max_age {
+                if let Some(entry) = cache.cached.get(&profile.id) {
+                    if entry.is_fresh(max_age) {
+                        return Ok(entry.groups.clone());
+                    }
+                }
+            }
+            if let Some(existing) = cache.in_flight.get(&profile.id) {
+                existing.tx.subscribe()
+            } else {
+                cache.next_id = cache.next_id.wrapping_add(1);
+                let req_id = cache.next_id;
+                let start_generation = cache.generation;
+                let (tx, rx) = watch::channel(None);
+                cache.in_flight.insert(
+                    profile.id.clone(),
+                    InFlightAgentUsage {
+                        id: req_id,
+                        tx: tx.clone(),
+                    },
+                );
+                let cache_ref = Arc::clone(&self.agent_usage_cache);
+                let provider_id = profile.id.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        let groups: Vec<AgentUsageGroup> = worker
+                            .call_with_timeout(
+                                "agent_usage",
+                                &provider_id,
+                                worker.policy().agent_usage,
+                            )
+                            .await?;
+                        anyhow::ensure!(
+                            groups
+                                .iter()
+                                .flat_map(|group| &group.buckets)
+                                .filter_map(|bucket| bucket.remaining_fraction)
+                                .all(|fraction| (0.0..=1.0).contains(&fraction)),
+                            "插件返回的额度比例无效"
+                        );
+                        Ok::<_, anyhow::Error>(groups)
+                    }
+                    .await;
+                    let shared = match result {
+                        Ok(groups) => {
+                            let mut guard = cache_ref.lock().await;
+                            if guard
+                                .in_flight
+                                .get(&provider_id)
+                                .is_some_and(|entry| entry.id == req_id)
+                            {
+                                guard.in_flight.remove(&provider_id);
+                            }
+                            if guard.generation == start_generation {
+                                guard.cached.insert(
+                                    provider_id.clone(),
+                                    CachedAgentUsage {
+                                        groups: groups.clone(),
+                                        fetched_at: Instant::now(),
+                                        fetched_at_utc: Utc::now(),
+                                    },
+                                );
+                            }
+                            Ok(groups)
+                        }
+                        Err(err) => {
+                            let mut guard = cache_ref.lock().await;
+                            if guard
+                                .in_flight
+                                .get(&provider_id)
+                                .is_some_and(|entry| entry.id == req_id)
+                            {
+                                guard.in_flight.remove(&provider_id);
+                            }
+                            Err(err.to_string())
+                        }
+                    };
+                    let _ = tx.send(Some(shared));
+                });
+                rx
+            }
+        };
+
+        let outcome = rx
+            .wait_for(|value| value.is_some())
+            .await
+            .map_err(|_| anyhow::anyhow!("代理额度查询已中断"))?;
+        match outcome.as_ref().expect("wait_for guaranteed Some") {
+            Ok(groups) => Ok(groups.clone()),
+            Err(message) => anyhow::bail!("{message}"),
+        }
     }
 
     pub async fn forget_agent_sessions(&self, keys: &[String]) {
@@ -962,5 +1176,150 @@ mod tests {
         assert_eq!(info.web_sha256, Some(polaris_runtime::util::hash(&updated)));
         reopened.remove("locale-zh-cn").await.unwrap();
         assert!(reopened.list().await.is_empty());
+    }
+
+    #[test]
+    fn reset_window_elapsed_triggers_only_when_crossing_reset_after_fetch() {
+        let fetched = DateTime::parse_from_rfc3339("2026-12-18T01:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let groups = vec![AgentUsageGroup {
+            name: "Gemini".into(),
+            models: None,
+            buckets: vec![polaris_protocol::AgentUsageBucket {
+                name: "5h".into(),
+                remaining_fraction: Some(0.5),
+                reset_time: Some(
+                    DateTime::parse_from_rfc3339("2026-12-18T02:00:00Z")
+                        .unwrap()
+                        .with_timezone(&Utc),
+                ),
+            }],
+        }];
+        let before_reset = DateTime::parse_from_rfc3339("2026-12-18T01:59:59Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let at_reset = DateTime::parse_from_rfc3339("2026-12-18T02:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!reset_window_elapsed(&groups, fetched, before_reset));
+        assert!(reset_window_elapsed(&groups, fetched, at_reset));
+        // If reset_time was already in the past when fetched, do not loop-invalidate.
+        let fetched_after = DateTime::parse_from_rfc3339("2026-12-18T02:01:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let later = DateTime::parse_from_rfc3339("2026-12-18T02:02:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(!reset_window_elapsed(&groups, fetched_after, later));
+    }
+
+    #[tokio::test]
+    async fn agent_usage_singleflight_and_cache_invalidation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+        let counter_file = tmp.path().join("usage-calls.txt");
+        let script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys, time
+counter = {counter:?}
+calls = 0
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "Cancel" in msg:
+        continue
+    req = msg["Request"]
+    method = req["method"]
+    if method == "describe":
+        val = [3, os.path.basename(os.environ["POLARIS_PLUGIN_DATA"])]
+    elif method == "configure":
+        val = None
+    elif method == "agent_usage":
+        calls += 1
+        time.sleep(0.15)
+        with open(counter, "w") as f:
+            f.write(str(calls))
+        val = [{{"name": "Gemini", "buckets": [{{"name": "5h", "remaining_fraction": round(1.0 - 0.1 * calls, 2), "reset_time": "2026-12-23T00:00:00Z"}}]}}]
+    else:
+        val = None
+    print(json.dumps({{"id": req["id"], "result": {{"Ok": val}}}}), flush=True)
+"#,
+            counter = counter_file.to_string_lossy()
+        );
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let manifest = json!({
+            "version": VERSION,
+            "id": "agent-cache-test",
+            "name": "Agent Cache Test",
+            "description": "test",
+            "kind": "agent",
+            "account": {
+                "protocol": "agent-cache-test",
+                "name": "Agent Cache Test",
+                "login": "Login",
+                "pending": "Pending",
+                "usage_url": null,
+                "cost_description": "test quota"
+            },
+            "settings": [],
+            "browser_extension": false
+        });
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        #[cfg(unix)]
+        let exec_opts = options.unix_permissions(0o755);
+        #[cfg(not(unix))]
+        let exec_opts = options;
+        zip.start_file(worker_name(), exec_opts).unwrap();
+        zip.write_all(script.as_bytes()).unwrap();
+        let pkg = zip.finish().unwrap();
+
+        plugins.install(pkg).await.unwrap();
+        let profile = ProviderProfile {
+            id: "agent-profile".into(),
+            name: "Agent".into(),
+            protocol: "agent-cache-test".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "model".into(),
+        };
+
+        // Concurrent calls coalesce into a single worker RPC.
+        let (a, b) = tokio::join!(
+            plugins.agent_usage(&profile),
+            plugins.agent_usage(&profile),
+        );
+        let a = a.unwrap();
+        let b = b.unwrap();
+        assert_eq!(a[0].buckets[0].remaining_fraction, Some(0.9));
+        assert_eq!(b[0].buckets[0].remaining_fraction, Some(0.9));
+        assert_eq!(fs::read_to_string(&counter_file).unwrap(), "1");
+
+        // Cached read within TTL returns immediately without calling the worker again.
+        let cached = plugins
+            .agent_usage_cached(&profile, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(cached[0].buckets[0].remaining_fraction, Some(0.9));
+        assert_eq!(fs::read_to_string(&counter_file).unwrap(), "1");
+        assert!(plugins
+            .cached_agent_usage(&profile, Duration::from_secs(60))
+            .await
+            .is_some());
+
+        // Invalidation clears cache so the next cached read fetches fresh quota.
+        plugins.invalidate_agent_usage(&profile.id).await;
+        assert!(plugins
+            .cached_agent_usage(&profile, Duration::from_secs(60))
+            .await
+            .is_none());
+        let refreshed = plugins
+            .agent_usage_cached(&profile, Duration::from_secs(60))
+            .await
+            .unwrap();
+        assert_eq!(refreshed[0].buckets[0].remaining_fraction, Some(0.8));
+        assert_eq!(fs::read_to_string(&counter_file).unwrap(), "2");
     }
 }

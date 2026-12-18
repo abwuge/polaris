@@ -86,3 +86,174 @@ test('only overflowing task titles scroll on hover, without adding a status line
   await longRow.hover();
   await expect(longRow.locator('.task-item-title > span')).toHaveCSS('animation-name', 'none');
 });
+
+test('autonomous onboarding hides internal prompt and opens with Polaris proactive message', async ({ page }) => {
+  const proactiveId = 'autonomous-onboard-1';
+  const legacyId = 'autonomous-onboard-legacy';
+  const greeting = 'Hello! Want to align how Polaris should help in the background?';
+  const legacyRawPrompt = '[AUTONOMOUS_ONBOARDING]\nYou are conducting a natural alignment conversation.';
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') {
+        return {
+          type: 'task_list',
+          tasks: [
+            {
+              id: proactiveId,
+              owner: null,
+              temporary: false,
+              autonomous: true,
+              archived_at: null,
+              unread: null,
+              title: 'Align autonomous preferences',
+              goal_text: '',
+              status: 'succeeded',
+              workspace: '/workspace/layout',
+              updated_at: '2026-12-18T01:00:00Z',
+            },
+            {
+              id: legacyId,
+              owner: null,
+              temporary: false,
+              autonomous: true,
+              archived_at: null,
+              unread: null,
+              title: null,
+              goal_text: legacyRawPrompt,
+              status: 'succeeded',
+              workspace: '/workspace/layout',
+              updated_at: '2026-12-18T00:00:00Z',
+            },
+          ],
+        };
+      }
+      if ((command.type === 'subscribe_task' || command.type === 'get_task_snapshot') && command.task_id === proactiveId) {
+        return {
+          type: 'task_snapshot',
+          task_id: proactiveId,
+          title: 'Align autonomous preferences',
+          can_resume: false,
+          recent_events: [],
+          models: [],
+          agents: [
+            {
+              id: 'assistant-1',
+              task_id: proactiveId,
+              parent_id: null,
+              role: 'assistant',
+              model_binding: null,
+              title: 'Assistant',
+              instruction: '',
+              verification: null,
+              status: 'succeeded',
+              result: greeting,
+            },
+          ],
+          messages: [
+            {
+              id: 'msg-greeting-1',
+              task_id: proactiveId,
+              seq: 1,
+              timestamp: '2026-12-18T01:00:01Z',
+              sender: { type: 'role', role: 'assistant-1' },
+              recipients: [],
+              kind: 'delivery',
+              content: greeting,
+              private: false,
+              reply_to: null,
+              quote: null,
+              deliveries: [],
+              images: [],
+            },
+          ],
+          use_memory: true,
+          decisions: [],
+          status: 'succeeded',
+          goal_text: '',
+          initial_images: [],
+          progress: {
+            steps: 1,
+            tokens_used: 0,
+            wall_clock_secs: 1,
+            pct_used: 0,
+            recorded_usage: { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0, metered_events: 0 },
+            subtree_usage: { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0, metered_events: 0 },
+          },
+        };
+      }
+      if ((command.type === 'subscribe_task' || command.type === 'get_task_snapshot') && command.task_id === legacyId) {
+        return {
+          type: 'task_snapshot',
+          task_id: legacyId,
+          title: null,
+          can_resume: false,
+          recent_events: [],
+          models: [],
+          agents: [
+            {
+              id: 'assistant-legacy',
+              task_id: legacyId,
+              parent_id: null,
+              role: 'assistant',
+              model_binding: null,
+              title: 'Assistant',
+              instruction: '',
+              verification: null,
+              status: 'succeeded',
+              result: greeting,
+            },
+          ],
+          messages: [
+            {
+              id: 'msg-greeting-legacy',
+              task_id: legacyId,
+              seq: 1,
+              timestamp: '2026-12-18T00:00:01Z',
+              sender: { type: 'role', role: 'assistant-legacy' },
+              recipients: [],
+              kind: 'delivery',
+              content: greeting,
+              private: false,
+              reply_to: null,
+              quote: null,
+              deliveries: [],
+              images: [],
+            },
+          ],
+          use_memory: true,
+          decisions: [],
+          status: 'succeeded',
+          goal_text: legacyRawPrompt,
+          initial_images: [],
+          progress: {
+            steps: 1,
+            tokens_used: 0,
+            wall_clock_secs: 1,
+            pct_used: 0,
+            recorded_usage: { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0, metered_events: 0 },
+            subtree_usage: { input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0, metered_events: 0 },
+          },
+        };
+      }
+    },
+  });
+
+  const rows = page.locator('[data-section="recent"] .task-item');
+  await expect(rows).toHaveCount(2);
+  await expect(rows.nth(0)).toContainText('Align autonomous preferences');
+  await expect(rows.nth(1)).toContainText('Align autonomous preferences');
+  await expect(rows.nth(1)).not.toContainText('[AUTONOMOUS_ONBOARDING]');
+
+  // Open structured proactive onboarding task: no user goal bubble, Polaris opens first.
+  await rows.nth(0).click();
+  await expect(page.getByRole('heading', { name: 'Align autonomous preferences' })).toBeVisible();
+  await expect(page.locator('#chat-message-goal')).toHaveCount(0);
+  await expect(page.locator('[aria-label="Assistant"]')).toContainText(greeting);
+
+  // Open legacy onboarding task: defensive sanitization hides [AUTONOMOUS_ONBOARDING] prompt too.
+  await rows.nth(1).click();
+  await expect(page.getByRole('heading', { name: 'Align autonomous preferences' })).toBeVisible();
+  await expect(page.locator('#chat-message-goal')).toHaveCount(0);
+  await expect(page.locator('[aria-label="Assistant"]')).not.toContainText('[AUTONOMOUS_ONBOARDING]');
+  await expect(page.locator('[aria-label="Assistant"]')).toContainText(greeting);
+});

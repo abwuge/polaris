@@ -23,12 +23,15 @@
     Trash2,
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
+  import { compactPercent, primaryBucket, quotaTone } from "./lib/agent-usage";
+  import { taskDisplayTitle } from "./lib/sidebar-tasks";
   import { t, tDynamic } from "./lib/i18n";
   import type { ProjectTodo, TaskRow } from "./lib/protocol/generated";
   import { Theme } from "./lib/theme.svelte";
   import ProjectTodos from "./components/ProjectTodos.svelte";
   import SidebarTaskList from "./components/SidebarTaskList.svelte";
   import TaskView from "./components/TaskView.svelte";
+  import AutonomousAlertHost from "./components/AutonomousAlertHost.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
 
@@ -160,6 +163,20 @@
   const archiveFocused = $derived(!todosFocused && session.archiveOpen);
   const tasksFocused = $derived(!todosFocused && !session.archiveOpen);
   const rootTasks = $derived(session.tasks.filter((task) => !task.owner && !task.archived_at));
+  const sidebarAgentQuotas = $derived(
+    session.connected
+      ? session.providers
+          .filter((provider) => {
+            if (!provider.ready || !session.isAgent(provider.profile.protocol)) return false;
+            const usage = session.agentUsage[provider.profile.id];
+            return Boolean(usage && usage.groups.length > 0);
+          })
+          .map((provider) => ({
+            provider,
+            groups: session.agentUsage[provider.profile.id].groups,
+          }))
+      : [],
+  );
 
   function showConversations(archive: boolean): void {
     const switching = archive !== session.archiveOpen;
@@ -265,17 +282,37 @@
         closeTaskMenu();
       }
     };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        session.handleForegroundResume();
+      }
+    };
+    const onOnline = () => {
+      session.handleForegroundResume();
+    };
+    const onServiceWorkerMessage = (event: MessageEvent) => {
+      const data = event.data as { type?: string; itemId?: string | null } | null;
+      if (data?.type === "polaris-open-autonomous-item") {
+        session.openAutonomousItem(data.itemId ?? null);
+      }
+    };
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("online", onOnline);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("contextmenu", onContextMenu);
     document.addEventListener("pointerdown", closeOutsideMenu);
+    navigator.serviceWorker?.addEventListener?.("message", onServiceWorkerMessage);
     return () => {
       stopTheme();
       window.removeEventListener(conversationEvent, openLinkedConversation);
       window.removeEventListener("hashchange", readConversationRoute);
       window.removeEventListener("popstate", readConversationRoute);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("online", onOnline);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("contextmenu", onContextMenu);
       document.removeEventListener("pointerdown", closeOutsideMenu);
+      navigator.serviceWorker?.removeEventListener?.("message", onServiceWorkerMessage);
       session.close();
     };
   });
@@ -330,7 +367,9 @@
   }
 </script>
 
-<svelte:head><title>Polaris</title></svelte:head>
+<svelte:head>
+  <title>{session.autonomousUnreadCount > 0 ? `(${session.autonomousUnreadCount}) Polaris` : "Polaris"}</title>
+</svelte:head>
 
 <div
   class="app-shell"
@@ -369,12 +408,30 @@
         </button>
       </div>
 
-      <button class="new-task-cta" aria-label={t("app.newTask")} onclick={openNewTask}>
+      <button
+        class="new-task-cta"
+        class:has-autonomous-unread={session.autonomousUnreadCount > 0}
+        aria-label={t("app.newTask")}
+        title={session.autonomousUnreadCount > 0
+          ? t("autonomous.unreadBadge", { count: session.autonomousUnreadCount })
+          : undefined}
+        onclick={openNewTask}
+      >
         <span class="new-task-cta-left">
           <Plus size={15} />
           <span>{t("app.newTask")}</span>
         </span>
-        <span class="kbd" aria-hidden="true">⌘N</span>
+        {#if session.autonomousUnreadCount > 0}
+          <span
+            class="autonomous-unread-badge tabular"
+            data-autonomous-unread-badge
+            aria-label={t("autonomous.unreadBadge", { count: session.autonomousUnreadCount })}
+          >
+            {session.autonomousUnreadCount > 99 ? "99+" : session.autonomousUnreadCount}
+          </span>
+        {:else}
+          <span class="kbd" aria-hidden="true">⌘N</span>
+        {/if}
       </button>
 
       <nav class="nav-tabs adaptive-nav" aria-label={t("app.navLabel")}>
@@ -466,6 +523,42 @@
       onNewTaskInWorkspace={openNewTaskInWorkspace}
     />
 
+    {#if sidebarAgentQuotas.length > 0}
+      <div class="sidebar-quota-wrap">
+        {#each sidebarAgentQuotas as entry (entry.provider.profile.id)}
+          <button
+            type="button"
+            class="sidebar-quota"
+            onclick={() => openSettings("models")}
+            aria-label={t("usage.sidebarLabel", { name: entry.provider.profile.name })}
+            title={t("usage.sidebarLabel", { name: entry.provider.profile.name })}
+          >
+            <span class="sidebar-quota-name">{entry.provider.profile.name}</span>
+            <span class="sidebar-quota-bars">
+              {#each entry.groups as group (group.name)}
+                {@const bucket = primaryBucket(group)}
+                {#if bucket}
+                  {@const remaining = bucket.remaining_fraction}
+                  {@const tone = quotaTone(remaining)}
+                  <span class="sidebar-quota-group">
+                    <span class="sidebar-quota-track" aria-hidden="true">
+                      <span
+                        class="sidebar-quota-fill tone-{tone}"
+                        style:width={`${remaining === null ? 0 : Math.max(0, Math.min(100, remaining * 100))}%`}
+                      ></span>
+                    </span>
+                    <span class="sidebar-quota-pct tabular tone-{tone}">
+                      {compactPercent(remaining)}
+                    </span>
+                  </span>
+                {/if}
+              {/each}
+            </span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
     <div class="sidebar-footer">
       <button
         class="connection-chip"
@@ -514,9 +607,21 @@
         </button>
         <span class="brand-name">Polaris</span>
       </div>
-      <button class="sm primary" onclick={openNewTask}>
+      <button
+        class="sm primary mobile-new-task-btn"
+        aria-label={t("app.newTask")}
+        title={session.autonomousUnreadCount > 0
+          ? t("autonomous.unreadBadge", { count: session.autonomousUnreadCount })
+          : undefined}
+        onclick={openNewTask}
+      >
         <Plus size={14} />
         {t("app.newTask")}
+        {#if session.autonomousUnreadCount > 0}
+          <span class="autonomous-unread-badge mobile-badge tabular" data-autonomous-unread-badge>
+            {session.autonomousUnreadCount > 99 ? "99+" : session.autonomousUnreadCount}
+          </span>
+        {/if}
       </button>
     </header>
 
@@ -570,6 +675,8 @@
     {:else}
       <TaskView {session} onOpen={selectTask} />
     {/if}
+
+    <AutonomousAlertHost {session} />
   </main>
 </div>
 
@@ -622,7 +729,7 @@
   {#if deleting}
     <form onsubmit={(event) => { event.preventDefault(); void removeConversation(); }}>
       <h2>{t("app.removeConversation")}</h2>
-      <p class="delete-title">{deleting.title || deleting.goal_text || t("app.imageConversation")}</p>
+      <p class="delete-title">{taskDisplayTitle(deleting)}</p>
       <div class="confirm-impact-list">
         <div class="confirm-impact-item loss">
           <X size={13} aria-hidden="true" />
@@ -643,6 +750,132 @@
 </dialog>
 
 <style>
+  .new-task-cta.has-autonomous-unread {
+    border-color: color-mix(in srgb, var(--link-color) 42%, var(--border));
+  }
+
+  .autonomous-unread-badge {
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--link-color);
+    color: #ffffff;
+    font-size: 10.5px;
+    font-weight: 700;
+    line-height: 1;
+    display: inline-grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+
+  .autonomous-unread-badge.mobile-badge {
+    background: var(--bg-canvas);
+    color: var(--text-primary);
+    border: 1px solid var(--border);
+  }
+
+  .sidebar-quota-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 0 12px 8px;
+    flex-shrink: 0;
+    min-width: 0;
+  }
+
+  .sidebar-quota {
+    width: 100%;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: stretch;
+    gap: 5px;
+    padding: 7px 10px;
+    border-radius: 9px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    text-align: left;
+  }
+
+  .sidebar-quota:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+  }
+
+  .sidebar-quota-name {
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-secondary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .sidebar-quota-bars {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    min-width: 0;
+  }
+
+  .sidebar-quota-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex: 1 1 68px;
+    min-width: 0;
+  }
+
+  .sidebar-quota-track {
+    flex: 1;
+    min-width: 16px;
+    height: 3px;
+    border-radius: 999px;
+    background: var(--border);
+    overflow: hidden;
+  }
+
+  .sidebar-quota-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: var(--text-muted);
+  }
+
+  .sidebar-quota-fill.tone-ok {
+    background: var(--status-success);
+  }
+
+  .sidebar-quota-fill.tone-warn {
+    background: var(--status-warn);
+  }
+
+  .sidebar-quota-fill.tone-danger {
+    background: var(--status-danger);
+  }
+
+  .sidebar-quota-pct {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    font-weight: 600;
+    flex-shrink: 0;
+    color: var(--text-secondary);
+  }
+
+  .sidebar-quota-pct.tone-ok {
+    color: var(--status-success);
+  }
+
+  .sidebar-quota-pct.tone-warn {
+    color: var(--status-warn);
+  }
+
+  .sidebar-quota-pct.tone-danger {
+    color: var(--status-danger);
+  }
+
   .task-context-menu {
     position: fixed;
     z-index: 100;

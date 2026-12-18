@@ -382,6 +382,19 @@
     return () => cancelAnimationFrame(frame);
   });
 
+  $effect(() => {
+    const targetId = session.pendingAutonomousModalItemId;
+    if (!targetId) return;
+    const matched = activeItems.find((item) => item.id === targetId);
+    if (!matched) return;
+    session.pendingAutonomousModalItemId = null;
+    trayOpen = false;
+    modalTarget = { mode: "item", item: matched };
+    if (matched.unread) {
+      void session.actOnAutonomousItem(matched.id, "open");
+    }
+  });
+
   async function handleStartOnboarding(): Promise<void> {
     if (speechBusy) return;
     const existingTaskId = session.autonomous?.onboarding_task_id;

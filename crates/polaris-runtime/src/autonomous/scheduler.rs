@@ -480,6 +480,7 @@ mod tests {
                 onboarding_dismissed: true,
                 launchpad_style: Default::default(),
                 daily_token_budget: None,
+                notification_webhook_url: None,
             },
             host: Some(HostTelemetrySample {
                 sampled_at: Utc::now(),

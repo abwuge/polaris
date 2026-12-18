@@ -232,6 +232,12 @@ impl Store {
                 "每日自主 token 上限必须大于 0；留空表示不设限".into(),
             ));
         }
+        let mut normalized = s.clone();
+        if let Some(raw_url) = s.autonomous.notification_webhook_url.as_deref() {
+            normalized.autonomous.notification_webhook_url =
+                polaris_core::validate_notification_webhook_url(raw_url)
+                    .map_err(|msg| StoreError::Invalid(msg.into()))?;
+        }
         if s.memory.reflection_max_tokens == Some(0) || s.memory.reflection_timeout_secs == 0 {
             return Err(StoreError::Invalid("反思输出上限和超时必须大于 0".into()));
         }
@@ -266,7 +272,7 @@ impl Store {
                 polaris_core::FileSettings::MAX_TOTAL_MIB_LIMIT
             )));
         }
-        let json = serde_json::to_string(s)?;
+        let json = serde_json::to_string(&normalized)?;
         // Publish in SQLite commit order even if two clients save together.
         let _writer = self.settings_writer.lock().await;
         sqlx::query(

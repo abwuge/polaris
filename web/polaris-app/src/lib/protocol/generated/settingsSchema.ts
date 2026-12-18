@@ -198,7 +198,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "host_telemetry_enabled": false,
     "onboarding_dismissed": false,
     "launchpad_style": "orbit",
-    "daily_token_budget": null
+    "daily_token_budget": null,
+    "notification_webhook_url": null
   },
   "default_max_revisions": null
 };

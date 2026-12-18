@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Layers, Orbit, PanelBottom } from "@lucide/svelte";
+  import { Bell, Layers, Orbit, PanelBottom, Webhook } from "@lucide/svelte";
   import type {
     AutonomousLaunchpadStyle,
     AutonomousSettings,
@@ -8,16 +8,49 @@
   } from "../lib/protocol/generated";
   import { formatDuration, formatTokens } from "../lib/format";
   import { t } from "../lib/i18n";
+  import type { Session } from "../lib/session.svelte";
+  import { invalidWebhookUrl } from "../lib/runtime-settings";
   import InfoHint from "./InfoHint.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
 
   let {
     config = $bindable(),
     snapshot = null,
+    session,
   }: {
     config: AutonomousSettings;
     snapshot: AutonomousSnapshot | null;
+    session: Session;
   } = $props();
+
+  let requestingPermission = $state(false);
+  const notificationStatus = $derived(session.notificationStatus);
+  const webhookInvalid = $derived(invalidWebhookUrl(config.notification_webhook_url));
+
+  const notificationStatusText = $derived.by(() => {
+    switch (notificationStatus) {
+      case "granted":
+        return t("autonomous.settings.notifications.granted");
+      case "denied":
+        return t("autonomous.settings.notifications.denied");
+      case "insecure":
+        return t("autonomous.settings.notifications.insecure");
+      case "unsupported":
+        return t("autonomous.settings.notifications.unsupported");
+      default:
+        return t("autonomous.settings.notifications.default");
+    }
+  });
+
+  async function enableBrowserNotifications(): Promise<void> {
+    if (requestingPermission) return;
+    requestingPermission = true;
+    try {
+      await session.requestNotificationPermission();
+    } finally {
+      requestingPermission = false;
+    }
+  }
 
   const styleOptions = $derived<Array<{ value: AutonomousLaunchpadStyle; label: string }>>([
     { value: "orbit", label: t("autonomous.layout.orbit") },
@@ -166,6 +199,67 @@
     bind:value={config.daily_token_budget}
   />
 
+  <div class="reachability-group">
+    <div class="setting-row static-row">
+      <div class="setting-info">
+        <span class="setting-title">
+          <Bell size={14} aria-hidden="true" />
+          <strong>{t("autonomous.settings.notifications.label")}</strong>
+          <InfoHint
+            text={t("autonomous.settings.notifications.hint")}
+            label={t("common.helpFor", { label: t("autonomous.settings.notifications.label") })}
+          />
+        </span>
+        <span
+          class="notif-status-text"
+          class:is-granted={notificationStatus === "granted"}
+          class:is-warn={notificationStatus === "denied" || notificationStatus === "insecure"}
+          data-notification-status={notificationStatus}
+        >
+          {notificationStatusText}
+        </span>
+      </div>
+      {#if notificationStatus === "default"}
+        <button
+          type="button"
+          class="sm primary"
+          disabled={requestingPermission}
+          onclick={() => void enableBrowserNotifications()}
+        >
+          {t("autonomous.settings.notifications.enable")}
+        </button>
+      {/if}
+    </div>
+
+    <div class="webhook-field">
+      <label class="field-label" for="autonomous-webhook-url">
+        <Webhook size={13} aria-hidden="true" />
+        <span>{t("autonomous.settings.webhook.label")}</span>
+        <InfoHint
+          text={t("autonomous.settings.webhook.hint")}
+          label={t("common.helpFor", { label: t("autonomous.settings.webhook.label") })}
+        />
+      </label>
+      <input
+        id="autonomous-webhook-url"
+        type="url"
+        inputmode="url"
+        autocomplete="off"
+        spellcheck="false"
+        placeholder={t("autonomous.settings.webhook.placeholder")}
+        aria-invalid={webhookInvalid ? "true" : undefined}
+        value={config.notification_webhook_url ?? ""}
+        oninput={(event) => {
+          const next = event.currentTarget.value.trim();
+          config.notification_webhook_url = next ? next : null;
+        }}
+      />
+      {#if webhookInvalid}
+        <span class="webhook-error" role="alert">{t("autonomous.settings.webhook.invalid")}</span>
+      {/if}
+    </div>
+  </div>
+
   {#if factualStatus}
     <div class="status-line tabular" role="status">{factualStatus}</div>
   {/if}
@@ -256,6 +350,48 @@
     color: var(--text-primary);
     font-weight: 600;
     box-shadow: var(--shadow-sm);
+  }
+
+  .reachability-group {
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-md);
+    background: var(--bg-surface-2);
+    display: flex;
+    flex-direction: column;
+  }
+
+  .static-row {
+    cursor: default;
+  }
+
+  .notif-status-text {
+    font-size: 11.5px;
+    color: var(--text-muted);
+  }
+
+  .notif-status-text.is-granted {
+    color: var(--status-success);
+  }
+
+  .notif-status-text.is-warn {
+    color: var(--status-warn);
+  }
+
+  .webhook-field {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 12px 14px;
+    border-top: 1px solid var(--border-subtle);
+  }
+
+  .webhook-field input[aria-invalid="true"] {
+    border-color: var(--status-danger);
+  }
+
+  .webhook-error {
+    font-size: 11.5px;
+    color: var(--status-danger);
   }
 
   .status-line {

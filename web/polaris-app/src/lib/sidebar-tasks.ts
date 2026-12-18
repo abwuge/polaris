@@ -1,5 +1,10 @@
 import { DEFAULT_SETTINGS, type TaskRow, type TaskStatus } from "./protocol/generated";
-import { t } from "./i18n";
+import { t, tDynamic } from "./i18n";
+
+const AUTONOMOUS_ONBOARDING_MARKER = "[AUTONOMOUS_ONBOARDING]";
+const AUTONOMOUS_CYCLE_MARKER = "[AUTONOMOUS_CYCLE]";
+const LEGACY_ONBOARDING_NOTE_PREFIX = "The user started this alignment conversation with:\n> ";
+const LEGACY_ONBOARDING_NOTE_SUFFIX = "\n\nRespond directly and naturally";
 
 export interface SidebarTaskEntry {
   task: TaskRow;
@@ -48,8 +53,34 @@ function statusFocusRank(status: TaskStatus): number {
   return 3;
 }
 
+export function sanitizeTaskGoal(goal: string | null | undefined): string {
+  const raw = goal ?? "";
+  const trimmed = raw.trimStart();
+  if (trimmed.startsWith(AUTONOMOUS_ONBOARDING_MARKER)) {
+    const start = raw.indexOf(LEGACY_ONBOARDING_NOTE_PREFIX);
+    if (start < 0) return "";
+    const rest = raw.slice(start + LEGACY_ONBOARDING_NOTE_PREFIX.length);
+    const end = rest.indexOf(LEGACY_ONBOARDING_NOTE_SUFFIX);
+    return (end >= 0 ? rest.slice(0, end) : rest).trim();
+  }
+  if (trimmed.startsWith(AUTONOMOUS_CYCLE_MARKER)) {
+    return "";
+  }
+  return raw;
+}
+
 export function taskDisplayTitle(task: TaskRow): string {
-  return task.title || task.goal_text || t("app.imageConversation");
+  if (task.title?.trim()) return tDynamic(task.title.trim());
+  const rawGoal = (task.goal_text ?? "").trimStart();
+  if (rawGoal.startsWith(AUTONOMOUS_ONBOARDING_MARKER)) {
+    return t("autonomous.onboarding.title");
+  }
+  if (rawGoal.startsWith(AUTONOMOUS_CYCLE_MARKER)) {
+    return t("autonomous.cycle.title");
+  }
+  const visibleGoal = sanitizeTaskGoal(task.goal_text);
+  if (visibleGoal) return visibleGoal;
+  return task.autonomous ? t("autonomous.title") : t("app.imageConversation");
 }
 
 export function isTempWorkspace(path: string): boolean {
@@ -114,10 +145,13 @@ function compareTimeDesc(a: SidebarTaskEntry, b: SidebarTaskEntry): number {
 
 function matchesQuery(entry: SidebarTaskEntry, query: string): boolean {
   const parts = [
-    entry.task.title ?? "",
-    entry.task.goal_text,
+    taskDisplayTitle(entry.task),
+    sanitizeTaskGoal(entry.task.goal_text),
     entry.task.workspace,
-    ...entry.children.flatMap((child) => [child.title ?? "", child.goal_text]),
+    ...entry.children.flatMap((child) => [
+      taskDisplayTitle(child),
+      sanitizeTaskGoal(child.goal_text),
+    ]),
   ];
   return parts.join(" ").toLowerCase().includes(query);
 }

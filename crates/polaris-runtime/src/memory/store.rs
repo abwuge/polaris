@@ -40,7 +40,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_reflection_context(task_id TEXT PRIMARY KEY REFERENCES memory_reflection_pages(task_id) ON DELETE CASCADE, capacity_key TEXT NOT NULL, page_bytes INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_claim_witnesses(memory_id TEXT NOT NULL,source_id TEXT NOT NULL,start_char INTEGER NOT NULL,end_char INTEGER NOT NULL,PRIMARY KEY(memory_id,source_id,start_char,end_char))",
             "CREATE TABLE IF NOT EXISTS memory_reflection_progress(task_id TEXT PRIMARY KEY, through_row INTEGER NOT NULL)",
-            "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER)",
+            "CREATE TABLE IF NOT EXISTS memory_reflection_requests(seq INTEGER PRIMARY KEY, job_id TEXT NOT NULL, reserved_tokens INTEGER NOT NULL, input_tokens INTEGER, output_tokens INTEGER, cached_tokens INTEGER, model TEXT, reasoning_effort TEXT, page_bytes INTEGER, session_reused INTEGER NOT NULL DEFAULT 0, started_at INTEGER, first_progress_ms INTEGER, first_text_ms INTEGER, last_progress_ms INTEGER, tool_rounds INTEGER NOT NULL DEFAULT 0, finished_ms INTEGER, duration_ms INTEGER, outcome TEXT)",
             "CREATE TABLE IF NOT EXISTS memory_live_reflections(job_id TEXT PRIMARY KEY REFERENCES memory_jobs(id) ON DELETE CASCADE, body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_reflection_consumed(source_id TEXT PRIMARY KEY, task_id TEXT NOT NULL)",
             "CREATE INDEX IF NOT EXISTS memory_jobs_task_status ON memory_jobs(task_id,status)",
@@ -63,6 +63,35 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_confirmations(memory_id TEXT NOT NULL, usage_id TEXT NOT NULL, version INTEGER NOT NULL, task_id TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(memory_id,usage_id))",
             "CREATE TABLE IF NOT EXISTS memory_feedback(usage_id TEXT NOT NULL,memory_id TEXT NOT NULL,kind TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(usage_id,memory_id))",
         ] { sqlx::query(sql).execute(&self.pool).await?; }
+        let existing_cols: std::collections::HashSet<String> =
+            sqlx::query("PRAGMA table_info(memory_reflection_requests)")
+                .fetch_all(&self.pool)
+                .await?
+                .into_iter()
+                .map(|row| row.get::<String, _>("name"))
+                .collect();
+        for (column, definition) in [
+            ("model", "TEXT"),
+            ("reasoning_effort", "TEXT"),
+            ("page_bytes", "INTEGER"),
+            ("session_reused", "INTEGER NOT NULL DEFAULT 0"),
+            ("started_at", "INTEGER"),
+            ("first_progress_ms", "INTEGER"),
+            ("first_text_ms", "INTEGER"),
+            ("last_progress_ms", "INTEGER"),
+            ("tool_rounds", "INTEGER NOT NULL DEFAULT 0"),
+            ("finished_ms", "INTEGER"),
+            ("duration_ms", "INTEGER"),
+            ("outcome", "TEXT"),
+        ] {
+            if !existing_cols.contains(column) {
+                sqlx::query(&format!(
+                    "ALTER TABLE memory_reflection_requests ADD COLUMN {column} {definition}"
+                ))
+                .execute(&self.pool)
+                .await?;
+            }
+        }
         Ok(())
     }
 
@@ -755,7 +784,18 @@ impl Store {
                 SUM(r.input_tokens) AS input_tokens,
                 SUM(r.output_tokens) AS output_tokens,
                 SUM(r.cached_tokens) AS cached_tokens,
-                COALESCE(SUM(CASE WHEN r.input_tokens IS NULL THEN r.reserved_tokens END),0) AS unconfirmed_tokens
+                COALESCE(SUM(CASE WHEN r.input_tokens IS NULL THEN r.reserved_tokens END),0) AS unconfirmed_tokens,
+                COUNT(r.seq) AS req_count,
+                COALESCE(SUM(CASE WHEN r.outcome='timeout' THEN 1 ELSE 0 END),0) AS timeout_count,
+                COALESCE(SUM(COALESCE(r.session_reused,0)),0) AS reused_count,
+                COALESCE(SUM(COALESCE(r.tool_rounds,0)),0) AS tool_rounds_sum,
+                (SELECT lr.model FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_model,
+                (SELECT lr.reasoning_effort FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_effort,
+                (SELECT lr.first_progress_ms FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_first_progress_ms,
+                (SELECT lr.first_text_ms FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_first_text_ms,
+                (SELECT lr.finished_ms FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_finished_ms,
+                (SELECT lr.duration_ms FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_duration_ms,
+                (SELECT lr.outcome FROM memory_reflection_requests lr WHERE lr.job_id=j.id ORDER BY lr.seq DESC LIMIT 1) AS last_outcome
              FROM (SELECT rowid,* FROM memory_jobs ORDER BY rowid DESC LIMIT ?) j
              LEFT JOIN memory_reflection_requests r ON j.id=r.job_id
              GROUP BY j.rowid ORDER BY j.rowid DESC",
@@ -764,6 +804,24 @@ impl Store {
             .await?
             .iter()
             .map(|r| {
+                let req_count = r.get::<i64, _>("req_count") as u32;
+                let opt_u32 = |col: &str| {
+                    r.get::<Option<i64>, _>(col)
+                        .map(|n| n.clamp(0, i64::from(u32::MAX)) as u32)
+                };
+                let metrics = (req_count > 0).then(|| ReflectionMetrics {
+                    requests: req_count,
+                    timeouts: r.get::<i64, _>("timeout_count") as u32,
+                    reused_sessions: r.get::<i64, _>("reused_count") as u32,
+                    tool_rounds: r.get::<i64, _>("tool_rounds_sum") as u32,
+                    last_model: r.get("last_model"),
+                    last_effort: r.get("last_effort"),
+                    last_first_progress_ms: opt_u32("last_first_progress_ms"),
+                    last_first_text_ms: opt_u32("last_first_text_ms"),
+                    last_finished_ms: opt_u32("last_finished_ms"),
+                    last_duration_ms: opt_u32("last_duration_ms"),
+                    last_outcome: r.get("last_outcome"),
+                });
                 Ok(MemoryJob {
                     id: r.get("id"),
                     task_id: Some(TaskId(
@@ -778,6 +836,7 @@ impl Store {
                     output_tokens: r.get::<Option<i64>, _>("output_tokens").map(|n| n as u32),
                     cached_input_tokens: r.get::<Option<i64>, _>("cached_tokens").map(|n| n as u32),
                     unconfirmed_tokens: r.get::<i64, _>("unconfirmed_tokens") as u32,
+                    metrics,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -798,6 +857,7 @@ impl Store {
                     output_tokens: None,
                     cached_input_tokens: None,
                     unconfirmed_tokens: 0,
+                    metrics: None,
                 },
             );
         }

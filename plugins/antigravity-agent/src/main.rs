@@ -12,6 +12,7 @@ use anyhow::{bail, ensure, Context, Result};
 use polaris_core::ProviderProfile;
 use polaris_plugin_sdk::{
     agent::{AgentAssignment, AgentInput},
+    llm::models::AccountLoginMode,
     plugin_io,
 };
 use serde_json::{from_value, json, Value};
@@ -22,10 +23,32 @@ use account::Registration;
 use config::Config;
 use session::{Origin, Session};
 
+enum PendingLogin {
+    Reused(String),
+    Completed,
+    Cli(Arc<cli::PendingCliLogin>),
+}
+
+struct ActiveLogin {
+    attempt: Uuid,
+    kind: PendingLogin,
+}
+
+async fn cancel_active_login(active: Option<ActiveLogin>) {
+    if let Some(ActiveLogin {
+        kind: PendingLogin::Cli(cli_login),
+        ..
+    }) = active
+    {
+        cli_login.cancel().await;
+    }
+}
+
 struct State {
     config: Arc<Config>,
     data_dir: PathBuf,
     registration: Registration,
+    pending_login: Option<ActiveLogin>,
     sessions: HashMap<Uuid, Session>,
     active_keys: HashMap<String, Uuid>,
     key_locks: HashMap<String, Arc<Mutex<()>>>,
@@ -58,6 +81,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(Mutex::new(State {
         config: Arc::new(Config::defaults()?),
         registration: Registration::load(data.clone())?,
+        pending_login: None,
         data_dir: data,
         sessions: HashMap::new(),
         active_keys: HashMap::new(),
@@ -80,19 +104,147 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             state.lock().await.config = Arc::new(config);
             Value::Null
         }
-        "begin_login" => {
-            let id = state.lock().await.registration.begin(from_value(data)?)?;
-            json!([id, ""])
+        "begin_login" | "begin_login_mode" => {
+            let (provider_id, mode): (Option<String>, Option<AccountLoginMode>) =
+                if method == "begin_login_mode" {
+                    let (id, mode): (Option<String>, AccountLoginMode) = from_value(data)?;
+                    (id, Some(mode))
+                } else {
+                    (from_value(data)?, None)
+                };
+            let (attempt, config, previous) = {
+                let mut state = state.lock().await;
+                let attempt = if mode.is_some() {
+                    state.registration.begin_with_mode(provider_id, true)?
+                } else {
+                    state.registration.begin(provider_id)?
+                };
+                let config = state.config.clone();
+                let previous = state.pending_login.take();
+                (attempt, config, previous)
+            };
+            cancel_active_login(previous).await;
+
+            let started = match cli::start_login(&config, mode).await {
+                Ok(started) => started,
+                Err(err) => {
+                    state.lock().await.registration.cancel_attempt(attempt);
+                    return Err(err);
+                }
+            };
+
+            let (url, needs_code, detected_email, kind) = match started {
+                cli::LoginStart::Reused(email) => (
+                    String::new(),
+                    false,
+                    Some(email.clone()),
+                    PendingLogin::Reused(email),
+                ),
+                cli::LoginStart::Completed => {
+                    (String::new(), false, None, PendingLogin::Completed)
+                }
+                cli::LoginStart::Pending(cli_login) => {
+                    let url = cli_login.url().to_owned();
+                    let needs_code = cli_login.needs_code();
+                    (url, needs_code, None, PendingLogin::Cli(Arc::new(cli_login)))
+                }
+            };
+
+            let active = ActiveLogin { attempt, kind };
+            let stale_login = {
+                let mut state = state.lock().await;
+                if state.registration.check_attempt(attempt).is_ok() {
+                    state.pending_login = Some(active);
+                    None
+                } else {
+                    Some(active)
+                }
+            };
+            if let Some(stale) = stale_login {
+                cancel_active_login(Some(stale)).await;
+                bail!("此登录请求已失效，请重新连接");
+            }
+            json!([attempt, url, needs_code, detected_email])
+        }
+        "submit_login_code" => {
+            let (attempt, code): (Uuid, String) = from_value(data)?;
+            let cli_login = {
+                let state = state.lock().await;
+                state.registration.check_attempt(attempt)?;
+                match &state.pending_login {
+                    Some(ActiveLogin {
+                        attempt: current,
+                        kind: PendingLogin::Cli(cli_login),
+                    }) if *current == attempt => cli_login.clone(),
+                    _ => bail!("当前登录方式不需要输入授权码"),
+                }
+            };
+            ensure!(cli_login.needs_code(), "当前登录方式不需要输入授权码");
+            cli_login.submit_code(&code).await?;
+            Value::Null
+        }
+        "cancel_login" => {
+            let attempt: Uuid = from_value(data)?;
+            let cancelled = {
+                let mut state = state.lock().await;
+                state.registration.cancel_attempt(attempt);
+                match state.pending_login.as_ref() {
+                    Some(active) if active.attempt == attempt => state.pending_login.take(),
+                    _ => None,
+                }
+            };
+            cancel_active_login(cancelled).await;
+            Value::Null
         }
         "finish_login" => {
-            let id = from_value(data)?;
-            let config = {
+            let id: Uuid = from_value(data)?;
+            let (config, pending) = {
                 let state = state.lock().await;
                 state.registration.check_attempt(id)?;
-                state.config.clone()
+                let pending = match &state.pending_login {
+                    Some(ActiveLogin {
+                        attempt,
+                        kind: PendingLogin::Reused(email),
+                    }) if *attempt == id => PendingLogin::Reused(email.clone()),
+                    Some(ActiveLogin {
+                        attempt,
+                        kind: PendingLogin::Completed,
+                    }) if *attempt == id => PendingLogin::Completed,
+                    Some(ActiveLogin {
+                        attempt,
+                        kind: PendingLogin::Cli(cli_login),
+                    }) if *attempt == id => PendingLogin::Cli(cli_login.clone()),
+                    _ => bail!("此登录请求已失效，请重新连接"),
+                };
+                (state.config.clone(), pending)
             };
-            let (email, models) = Registration::connect(&config).await?;
-            json!(state.lock().await.registration.finish(id, email, models)?)
+
+            let outcome = async {
+                let email = match pending {
+                    PendingLogin::Reused(email) => email,
+                    PendingLogin::Completed => cli::signed_in_email(&config).await?,
+                    PendingLogin::Cli(cli_login) => cli_login.wait(&config).await?,
+                };
+                Registration::complete_connect(email, &config).await
+            }
+            .await;
+
+            let mut state = state.lock().await;
+            if state
+                .pending_login
+                .as_ref()
+                .is_some_and(|active| active.attempt == id)
+            {
+                state.pending_login = None;
+            }
+            let (email, models) = match outcome {
+                Ok(result) => result,
+                Err(err) => {
+                    state.registration.cancel_attempt(id);
+                    return Err(err);
+                }
+            };
+            json!(state.registration.finish(id, email, models)?)
         }
         "ready" | "account" => {
             let id = if method == "ready" {
@@ -124,26 +276,34 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
                 let state = state.lock().await;
                 (state.registration.email(&id)?, state.config.clone())
             };
-            cli::verify(&email, &config).await?;
             let result = if method == "models" {
+                cli::verify(&email, &config).await?;
                 json!(acp::models(&config).await?)
             } else {
-                cli::usage(&config).await?
+                let (_, usage) = tokio::try_join!(
+                    cli::verify(&email, &config),
+                    cli::usage(&config),
+                )?;
+                usage
             };
             state.lock().await.registration.email(&id)?;
             result
         }
         "sign_out" | "forget" => {
             let id = from_value::<String>(data)?;
-            let sessions = {
+            let (sessions, cancelled_login) = {
                 let mut state = state.lock().await;
                 if state.registration.disconnect(&id, method == "forget")? {
                     state.active_keys.clear();
-                    std::mem::take(&mut state.sessions)
+                    (
+                        std::mem::take(&mut state.sessions),
+                        state.pending_login.take(),
+                    )
                 } else {
-                    HashMap::new()
+                    (HashMap::new(), None)
                 }
             };
+            cancel_active_login(cancelled_login).await;
             futures_util::future::join_all(sessions.into_values().map(Session::close)).await;
             // Disconnecting Polaris must never revoke a shared agy login.
             if method == "forget" {

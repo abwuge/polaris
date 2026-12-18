@@ -18,6 +18,89 @@ use crate::Store;
 
 const TELEMETRY_RETENTION_DAYS: i64 = 60;
 
+pub const AUTONOMOUS_KIND_ONBOARDING: &str = "onboarding";
+pub const AUTONOMOUS_KIND_CYCLE: &str = "cycle";
+pub const AUTONOMOUS_ONBOARDING_MARKER: &str = "[AUTONOMOUS_ONBOARDING]";
+pub const AUTONOMOUS_CYCLE_MARKER: &str = "[AUTONOMOUS_CYCLE]";
+pub const DEFAULT_ONBOARDING_TITLE: &str = "Align autonomous preferences";
+pub const DEFAULT_CYCLE_TITLE: &str = "Autonomous assistance cycle";
+
+#[derive(Debug, Clone, Default)]
+pub struct AutonomousTaskOptions<'a> {
+    pub kind: Option<&'a str>,
+    pub initial_title: Option<&'a str>,
+    pub display_goal: Option<&'a str>,
+}
+
+pub fn detect_autonomous_kind(
+    autonomous: bool,
+    autonomous_kind: Option<&str>,
+    raw_goal: &str,
+) -> Option<&'static str> {
+    match autonomous_kind.map(str::trim) {
+        Some(AUTONOMOUS_KIND_ONBOARDING) => return Some(AUTONOMOUS_KIND_ONBOARDING),
+        Some(AUTONOMOUS_KIND_CYCLE) => return Some(AUTONOMOUS_KIND_CYCLE),
+        _ => {}
+    }
+    let trimmed = raw_goal.trim_start();
+    if trimmed.starts_with(AUTONOMOUS_ONBOARDING_MARKER) {
+        return Some(AUTONOMOUS_KIND_ONBOARDING);
+    }
+    if trimmed.starts_with(AUTONOMOUS_CYCLE_MARKER) {
+        return Some(AUTONOMOUS_KIND_CYCLE);
+    }
+    let _ = autonomous;
+    None
+}
+
+fn extract_legacy_onboarding_user_note(raw_goal: &str) -> String {
+    const PREFIX: &str = "The user started this alignment conversation with:\n> ";
+    const SUFFIX: &str = "\n\nRespond directly and naturally";
+    let Some(start) = raw_goal.find(PREFIX) else {
+        return String::new();
+    };
+    let rest = &raw_goal[start + PREFIX.len()..];
+    let body = match rest.find(SUFFIX) {
+        Some(end) => &rest[..end],
+        None => rest,
+    };
+    body.trim().to_owned()
+}
+
+pub fn user_visible_goal_text(
+    autonomous: bool,
+    autonomous_kind: Option<&str>,
+    display_goal: Option<&str>,
+    raw_goal: &str,
+) -> String {
+    if let Some(display) = display_goal {
+        return display.to_owned();
+    }
+    match detect_autonomous_kind(autonomous, autonomous_kind, raw_goal) {
+        Some(AUTONOMOUS_KIND_ONBOARDING) => extract_legacy_onboarding_user_note(raw_goal),
+        Some(AUTONOMOUS_KIND_CYCLE) => String::new(),
+        _ => raw_goal.to_owned(),
+    }
+}
+
+pub fn fallback_autonomous_title(
+    autonomous: bool,
+    autonomous_kind: Option<&str>,
+    raw_goal: &str,
+) -> Option<String> {
+    match detect_autonomous_kind(autonomous, autonomous_kind, raw_goal) {
+        Some(AUTONOMOUS_KIND_ONBOARDING) => Some(DEFAULT_ONBOARDING_TITLE.to_owned()),
+        Some(AUTONOMOUS_KIND_CYCLE) => raw_goal
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("- Summary:"))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(80).collect::<String>())
+            .or_else(|| Some(DEFAULT_CYCLE_TITLE.to_owned())),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AutonomousSettingsPatch {
     pub enabled: Option<bool>,
@@ -194,6 +277,24 @@ impl Store {
         });
         if !has_autonomous {
             sqlx::query("ALTER TABLE tasks ADD COLUMN autonomous INTEGER NOT NULL DEFAULT 0")
+                .execute(&self.pool)
+                .await?;
+        }
+        let has_autonomous_kind = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "autonomous_kind")
+        });
+        if !has_autonomous_kind {
+            sqlx::query("ALTER TABLE tasks ADD COLUMN autonomous_kind TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        let has_display_goal = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "display_goal")
+        });
+        if !has_display_goal {
+            sqlx::query("ALTER TABLE tasks ADD COLUMN display_goal TEXT")
                 .execute(&self.pool)
                 .await?;
         }
@@ -747,6 +848,27 @@ impl Store {
         Ok(rows.into_iter().collect())
     }
 
+    pub async fn task_autonomous_display(
+        &self,
+        task_id: TaskId,
+    ) -> Result<(bool, Option<String>, Option<String>)> {
+        let row = sqlx::query(
+            "SELECT COALESCE(autonomous, 0) AS autonomous, autonomous_kind, display_goal
+             FROM tasks WHERE id = ?",
+        )
+        .bind(task_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok((false, None, None));
+        };
+        Ok((
+            row.try_get::<i64, _>("autonomous")? != 0,
+            row.try_get("autonomous_kind")?,
+            row.try_get("display_goal")?,
+        ))
+    }
+
     /// Find the most recent autonomous onboarding task, if any.
     pub async fn latest_onboarding_task_id(&self) -> Result<Option<TaskId>> {
         let item_task: Option<String> = sqlx::query_scalar(
@@ -764,7 +886,8 @@ impl Store {
         let task_id: Option<String> = sqlx::query_scalar(
             "SELECT t.id FROM tasks t
              JOIN goals g ON g.id = t.goal_id
-             WHERE t.autonomous = 1 AND g.text LIKE '%[AUTONOMOUS_ONBOARDING]%'
+             WHERE t.autonomous_kind = 'onboarding'
+                OR (t.autonomous = 1 AND g.text LIKE '%[AUTONOMOUS_ONBOARDING]%')
              ORDER BY t.updated_at DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
@@ -1232,5 +1355,150 @@ mod tests {
         let dormant = known.iter().find(|w| w.workspace == old_ws).unwrap();
         assert_eq!(dormant.open_todos, 1);
         assert_eq!(dormant.total_tasks, 1);
+    }
+
+    #[tokio::test]
+    async fn autonomous_display_separation_and_legacy_fallback_hide_internal_prompts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("polaris.db")).await.unwrap();
+        let ws = dir.path().to_string_lossy().into_owned();
+
+        // 1. Structured onboarding task without user initial message.
+        let req_proactive = TaskId::new();
+        let onboard_proactive = store
+            .create_submitted_autonomous_task_with_options(
+                req_proactive,
+                "digest-onboard-proactive",
+                "[AUTONOMOUS_ONBOARDING]\nInternal prompt".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    initial_title: Some(DEFAULT_ONBOARDING_TITLE),
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 2. Structured onboarding task with user initial message.
+        let onboard_with_note = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-onboard-note",
+                "[AUTONOMOUS_ONBOARDING]\nInternal prompt\n\nThe user started this alignment conversation with:\n> 帮我先出预览\n\nRespond directly and naturally".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    initial_title: Some(DEFAULT_ONBOARDING_TITLE),
+                    display_goal: Some("帮我先出预览"),
+                },
+            )
+            .await
+            .unwrap();
+
+        // 3. Legacy onboarding task (autonomous = 1, autonomous_kind = NULL, display_goal = NULL, title = NULL).
+        let legacy_onboard = store
+            .create_submitted_autonomous_task_with_digest(
+                TaskId::new(),
+                "digest-legacy-onboard",
+                "[AUTONOMOUS_ONBOARDING]\nLegacy internal prompt".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // 4. Legacy cycle task without title extracts summary fallback and hides dossier.
+        let legacy_cycle = store
+            .create_submitted_autonomous_task_with_digest(
+                TaskId::new(),
+                "digest-legacy-cycle",
+                "[AUTONOMOUS_CYCLE]\nPrimary selected opportunity:\n- Summary: Open todo: Fix quota refresh\n".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Verify raw goals remain intact for LLM execution while summaries stay clean for UI.
+        assert!(store
+            .get_goal(store.get_task(onboard_proactive).await.unwrap().0.goal_id)
+            .await
+            .unwrap()
+            .text
+            .starts_with(AUTONOMOUS_ONBOARDING_MARKER));
+
+        let summaries = store.list_task_summaries().await.unwrap();
+        let row_proactive = summaries.iter().find(|t| t.id == onboard_proactive).unwrap();
+        assert_eq!(row_proactive.title.as_deref(), Some(DEFAULT_ONBOARDING_TITLE));
+        assert_eq!(row_proactive.goal_text, "");
+
+        let row_note = summaries.iter().find(|t| t.id == onboard_with_note).unwrap();
+        assert_eq!(row_note.title.as_deref(), Some(DEFAULT_ONBOARDING_TITLE));
+        assert_eq!(row_note.goal_text, "帮我先出预览");
+
+        let row_legacy_onboard = summaries.iter().find(|t| t.id == legacy_onboard).unwrap();
+        assert_eq!(row_legacy_onboard.title.as_deref(), Some(DEFAULT_ONBOARDING_TITLE));
+        assert_eq!(row_legacy_onboard.goal_text, "");
+
+        let row_legacy_cycle = summaries.iter().find(|t| t.id == legacy_cycle).unwrap();
+        assert_eq!(
+            row_legacy_cycle.title.as_deref(),
+            Some("Open todo: Fix quota refresh")
+        );
+        assert_eq!(row_legacy_cycle.goal_text, "");
+
+        // Replay must not overwrite an updated title.
+        sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
+            .bind("自定义引导标题")
+            .bind(onboard_proactive.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let replayed = store
+            .create_submitted_autonomous_task_with_options(
+                req_proactive,
+                "digest-onboard-proactive",
+                "[AUTONOMOUS_ONBOARDING]\nInternal prompt".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    initial_title: Some(DEFAULT_ONBOARDING_TITLE),
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(replayed, onboard_proactive);
+        assert_eq!(
+            store.task_title(onboard_proactive).await.unwrap().as_deref(),
+            Some("自定义引导标题")
+        );
+
+        // Structured autonomous_kind is discovered by latest_onboarding_task_id.
+        assert!(store.latest_onboarding_task_id().await.unwrap().is_some());
     }
 }

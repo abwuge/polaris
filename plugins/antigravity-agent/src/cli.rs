@@ -3,12 +3,20 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Stdio,
+    sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
+use polaris_plugin_sdk::llm::models::AccountLoginMode;
 use serde_json::{json, Value};
 use tempfile::TempDir;
-use tokio::{process::Command, time::timeout};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, Command},
+    sync::{oneshot, watch, Mutex},
+    time::timeout,
+};
 
 use crate::Config;
 
@@ -120,24 +128,237 @@ fn google_email(status: &str) -> Result<String> {
     Ok(email.to_owned())
 }
 
-pub async fn login(config: &Config) -> Result<String> {
-    if let Some(email) = identity(config).await? {
-        return Ok(email);
+pub enum LoginStart {
+    Reused(String),
+    Completed,
+    Pending(PendingCliLogin),
+}
+
+pub struct PendingCliLogin {
+    url: String,
+    needs_code: bool,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    cancel_tx: StdMutex<Option<oneshot::Sender<()>>>,
+    done_rx: Mutex<Option<oneshot::Receiver<Result<()>>>>,
+    exited: watch::Receiver<bool>,
+}
+
+impl Drop for PendingCliLogin {
+    fn drop(&mut self) {
+        if let Ok(mut tx) = self.cancel_tx.lock() {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+}
+
+impl PendingCliLogin {
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn needs_code(&self) -> bool {
+        self.needs_code
+    }
+
+    pub async fn submit_code(&self, code: &str) -> Result<()> {
+        let code = validate_login_code(code)?;
+        let mut stdin = {
+            let mut guard = self.stdin.lock().await;
+            guard.take().context("当前登录会话已提交授权码或已结束")?
+        };
+        timeout(Duration::from_secs(5), async {
+            stdin.write_all(format!("{code}\n").as_bytes()).await?;
+            stdin.flush().await
+        })
+        .await
+        .context("提交授权码超时")?
+        .context("向登录进程写入授权码失败，登录可能已结束")?;
+        drop(stdin);
+        Ok(())
+    }
+
+    pub async fn cancel(&self) {
+        if let Ok(mut tx) = self.cancel_tx.lock() {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+        let _ = self.stdin.lock().await.take();
+        let mut exited = self.exited.clone();
+        let _ = timeout(Duration::from_secs(3), exited.wait_for(|done| *done)).await;
+    }
+
+    pub async fn wait(&self, config: &Config) -> Result<String> {
+        let done_rx = {
+            let mut guard = self.done_rx.lock().await;
+            guard.take().context("此登录请求已在等待中或已结束")?
+        };
+        match timeout(config.login, done_rx).await {
+            Ok(Ok(Ok(()))) => signed_in_email(config).await,
+            Ok(Ok(Err(err))) => Err(err),
+            Ok(Err(_)) => bail!("Google 登录进程意外终止，请重试"),
+            Err(_) => {
+                self.cancel().await;
+                bail!("Google 登录超时，请重新连接")
+            }
+        }
+    }
+}
+
+fn validate_login_code(raw: &str) -> Result<&str> {
+    let code = raw.trim();
+    ensure!(!code.is_empty(), "授权码不能为空");
+    ensure!(!code.chars().any(char::is_control), "授权码不能包含换行或控制字符");
+    Ok(code)
+}
+
+fn extract_https_url(text: &str, allow_unterminated: bool) -> Option<String> {
+    let start = text.find("https://")?;
+    let rest = &text[start..];
+    let end = rest.find(|c: char| c.is_whitespace() || c.is_control());
+    let raw = match end {
+        Some(idx) => &rest[..idx],
+        None if allow_unterminated => rest,
+        None => return None,
+    };
+    let trimmed = raw.trim_end_matches(|c: char| matches!(c, ')' | ']' | '>' | '"' | '\'' | '.' | ','));
+    (trimmed.len() > "https://".len()).then(|| trimmed.to_owned())
+}
+
+pub async fn signed_in_email(config: &Config) -> Result<String> {
+    identity(config).await?.context(LOGIN)
+}
+
+pub async fn start_login(config: &Config, mode: Option<AccountLoginMode>) -> Result<LoginStart> {
+    if mode.is_none() {
+        if let Some(email) = identity(config).await? {
+            return Ok(LoginStart::Reused(email));
+        }
     }
     let cwd = private_dir()?;
-    let status = timeout(
-        config.login,
-        command()?
-            .current_dir(cwd.path())
-            .arg("login")
-            .stdout(Stdio::null())
-            .status(),
-    )
-    .await
-    .context("Google 登录超时，请重新连接")?
-    .context(INSTALL)?;
-    ensure!(status.success(), LOGIN);
-    identity(config).await?.context(LOGIN)
+    let mut cmd = command()?;
+    cmd.current_dir(cwd.path()).arg("login");
+    if mode == Some(AccountLoginMode::Code) {
+        cmd.arg("--no-browser");
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().context(INSTALL)?;
+    let stdin = child.stdin.take();
+    let mut stdout = child.stdout.take().context("无法读取 agy login 输出")?;
+    let stderr = child.stderr.take();
+    let stderr_task = tokio::spawn(async move {
+        if let Some(mut stderr) = stderr {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = stderr.read(&mut sink).await {
+                if n == 0 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let probe_window = config.status.max(Duration::from_secs(6));
+    let deadline = tokio::time::Instant::now() + probe_window;
+    let mut captured = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut eof = false;
+    loop {
+        let text = String::from_utf8_lossy(&captured);
+        let url = extract_https_url(&text, eof);
+        let saw_code_prompt = text.contains("Paste the authorization code");
+        let saw_waiting = text.contains("Waiting for sign-in");
+        if url.is_some() && (saw_code_prompt || saw_waiting) {
+            break;
+        }
+        if eof || captured.len() >= 64 * 1024 {
+            break;
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        match timeout(remaining, stdout.read(&mut chunk)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => eof = true,
+            Ok(Ok(n)) => captured.extend_from_slice(&chunk[..n]),
+            Err(_) => break,
+        }
+    }
+
+    let text = String::from_utf8_lossy(&captured);
+    let url = extract_https_url(&text, true);
+    let needs_code =
+        mode == Some(AccountLoginMode::Code) || text.contains("Paste the authorization code");
+
+    let exited_status = if eof && url.is_none() {
+        match timeout(Duration::from_secs(2), child.wait()).await {
+            Ok(res) => Some(res.context(INSTALL)?),
+            Err(_) => None,
+        }
+    } else {
+        child.try_wait().context(INSTALL)?
+    };
+
+    if let Some(status) = exited_status {
+        stderr_task.abort();
+        if status.success() {
+            return Ok(LoginStart::Completed);
+        }
+        bail!(
+            "Google 登录进程启动失败（退出码 {:?}），请检查本机 agy login",
+            status.code()
+        );
+    }
+
+    let stdout_task = tokio::spawn(async move {
+        let mut sink = [0u8; 4096];
+        while let Ok(n) = stdout.read(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+
+    let (cancel_tx, cancel_rx) = oneshot::channel();
+    let (done_tx, done_rx) = oneshot::channel();
+    let (exited_tx, exited_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _cwd = cwd;
+        let outcome = tokio::select! {
+            biased;
+            _ = cancel_rx => {
+                let _ = child.start_kill();
+                let _ = timeout(Duration::from_secs(2), child.wait()).await;
+                Err(anyhow::anyhow!("登录已取消"))
+            }
+            res = child.wait() => {
+                match res {
+                    Ok(status) if status.success() => Ok(()),
+                    Ok(status) => Err(anyhow::anyhow!(
+                        "Google 登录失败（agy login 退出码 {:?}），请检查授权码或重试",
+                        status.code()
+                    )),
+                    Err(err) => Err(err).context(INSTALL),
+                }
+            }
+        };
+        stdout_task.abort();
+        stderr_task.abort();
+        let _ = exited_tx.send(true);
+        let _ = done_tx.send(outcome);
+    });
+
+    Ok(LoginStart::Pending(PendingCliLogin {
+        url: url.unwrap_or_default(),
+        needs_code,
+        stdin: Arc::new(Mutex::new(stdin)),
+        cancel_tx: StdMutex::new(Some(cancel_tx)),
+        done_rx: Mutex::new(Some(done_rx)),
+        exited: exited_rx,
+    }))
 }
 
 pub async fn verify(expected: &str, config: &Config) -> Result<()> {
@@ -168,6 +389,32 @@ pub async fn usage(config: &Config) -> Result<Value> {
     quota(&serde_json::from_slice(&output.stdout)?)
 }
 
+fn group_models(group: &Value) -> Vec<String> {
+    if let Some(items) = group.get("models").and_then(Value::as_array) {
+        let parsed: Vec<String> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    let Some(description) = group.get("description").and_then(Value::as_str) else {
+        return Vec::new();
+    };
+    let Some(list) = description.trim().strip_prefix("Models within this group:") else {
+        return Vec::new();
+    };
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
 fn quota(reply: &Value) -> Result<Value> {
     let groups = reply
         .pointer("/command/data/groups")
@@ -184,17 +431,36 @@ fn quota(reply: &Value) -> Result<Value> {
             Some(other) => other,
             None => continue,
         };
-        let entries: Vec<_> = buckets.iter().filter_map(|bucket| {
-            let title = match bucket["window"].as_str() {
-                Some("weekly") => "每周",
-                Some("5h") => "5 小时",
-                _ => bucket["name"].as_str()?,
-            };
-            let fraction = bucket["remaining_fraction"].as_f64().filter(|v| (0.0..=1.0).contains(v));
-            Some(json!({"name":title, "remaining_fraction":fraction, "reset_time":bucket["reset_time"].as_str()}))
-        }).collect();
+        let mut keyed_entries: Vec<(u8, Value)> = buckets
+            .iter()
+            .filter_map(|bucket| {
+                let (priority, title) = match bucket["window"].as_str() {
+                    Some("5h") => (0, "5 小时"),
+                    Some("weekly") => (1, "每周"),
+                    _ => (2, bucket["name"].as_str()?),
+                };
+                let fraction = bucket["remaining_fraction"]
+                    .as_f64()
+                    .filter(|v| (0.0..=1.0).contains(v));
+                Some((
+                    priority,
+                    json!({
+                        "name": title,
+                        "remaining_fraction": fraction,
+                        "reset_time": bucket["reset_time"].as_str(),
+                    }),
+                ))
+            })
+            .collect();
+        keyed_entries.sort_by_key(|(priority, _)| *priority);
+        let entries: Vec<Value> = keyed_entries.into_iter().map(|(_, entry)| entry).collect();
         if !entries.is_empty() {
-            result.push(json!({"name":name, "buckets":entries}));
+            let models = group_models(group);
+            let mut item = json!({"name": name, "buckets": entries});
+            if !models.is_empty() {
+                item["models"] = json!(models);
+            }
+            result.push(item);
         }
     }
     ensure!(!result.is_empty(), "Antigravity 暂无可用的额度信息");
@@ -283,5 +549,80 @@ mod tests {
             ]}])
         );
         assert!(quota(&json!({})).is_err());
+    }
+
+    #[test]
+    fn parses_models_from_description_and_orders_5h_before_weekly() {
+        let value = quota(&json!({
+            "command": {
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "description": "Models within this group: Gemini 3 Pro, Gemini 3 Flash",
+                            "buckets": [
+                                {"name": "Burst", "remaining_fraction": 0.8},
+                                {"window": "weekly", "remaining_fraction": 0.9, "reset_time": "2026-12-23T00:00:00Z"},
+                                {"name": "Monthly", "remaining_fraction": 0.6},
+                                {"window": "5h", "remaining_fraction": 0.5, "reset_time": "2026-12-16T07:00:00Z"}
+                            ]
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "models": ["Claude Sonnet 4", "GPT-5"],
+                            "buckets": [
+                                {"window": "weekly", "remaining_fraction": 0.75},
+                                {"window": "5h", "remaining_fraction": 0.25}
+                            ]
+                        }
+                    ]
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            value,
+            json!([
+                {
+                    "name": "Gemini",
+                    "models": ["Gemini 3 Pro", "Gemini 3 Flash"],
+                    "buckets": [
+                        {"name": "5 小时", "remaining_fraction": 0.5, "reset_time": "2026-12-16T07:00:00Z"},
+                        {"name": "每周", "remaining_fraction": 0.9, "reset_time": "2026-12-23T00:00:00Z"},
+                        {"name": "Burst", "remaining_fraction": 0.8, "reset_time": null},
+                        {"name": "Monthly", "remaining_fraction": 0.6, "reset_time": null}
+                    ]
+                },
+                {
+                    "name": "Claude 和 GPT",
+                    "models": ["Claude Sonnet 4", "GPT-5"],
+                    "buckets": [
+                        {"name": "5 小时", "remaining_fraction": 0.25, "reset_time": null},
+                        {"name": "每周", "remaining_fraction": 0.75, "reset_time": null}
+                    ]
+                }
+            ])
+        );
+    }
+
+    #[test]
+    fn extracts_oauth_url_and_validates_authorization_code() {
+        let output = "Open this URL:\nhttps://accounts.google.com/o/oauth2/auth?client_id=abc&state=123\nPaste the authorization code (or full callback URL) and press Enter: ";
+        assert_eq!(
+            extract_https_url(output, false).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?client_id=abc&state=123")
+        );
+        assert_eq!(
+            extract_https_url("https://accounts.google.com/o/oauth2/auth?a=1", false),
+            None
+        );
+        assert_eq!(
+            extract_https_url("https://accounts.google.com/o/oauth2/auth?a=1", true).as_deref(),
+            Some("https://accounts.google.com/o/oauth2/auth?a=1")
+        );
+        assert_eq!(validate_login_code("  valid-code  ").unwrap(), "valid-code");
+        assert!(validate_login_code("   \t  ").is_err());
+        assert!(validate_login_code("line1\nline2").is_err());
+        assert!(validate_login_code("line1\rline2").is_err());
     }
 }

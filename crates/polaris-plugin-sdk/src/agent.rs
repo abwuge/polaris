@@ -53,6 +53,9 @@ pub enum AgentInput {
 #[serde(rename_all = "snake_case")]
 pub enum AgentEvent {
     Text(String),
+    /// Non-text activity (such as model thinking or tool-call progress)
+    /// proving the remote session is actively advancing.
+    Progress,
     /// Only an actual call to the scoped tool service can emit this event.
     Tool(FunctionCall),
     /// One prompt completed. A follow-up can continue this assignment.

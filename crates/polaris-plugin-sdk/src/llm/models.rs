@@ -14,8 +14,18 @@ pub struct ModelBinding {
     pub single_dispatch: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountLoginMode {
+    Browser,
+    Code,
+}
+
 pub struct AccountLogin {
     pub url: String,
+    pub needs_code: bool,
+    pub detected_email: Option<String>,
+    pub attempt_id: Option<String>,
     pub finish: futures_util::future::BoxFuture<'static, Result<ConnectedAccount>>,
 }
 
@@ -53,6 +63,19 @@ pub trait ModelProvider: Send + Sync {
     }
     async fn begin(&self, _id: Option<String>) -> Result<AccountLogin> {
         anyhow::bail!("此连接方式不支持账号登录")
+    }
+    async fn begin_with_mode(
+        &self,
+        id: Option<String>,
+        _mode: Option<AccountLoginMode>,
+    ) -> Result<AccountLogin> {
+        self.begin(id).await
+    }
+    async fn submit_login_code(&self, _attempt: &str, _code: &str) -> Result<()> {
+        anyhow::bail!("此连接方式不支持提交授权码")
+    }
+    async fn cancel_login(&self, _attempt: &str) -> Result<()> {
+        Ok(())
     }
     async fn sign_out(&self, _id: &str) -> Result<bool> {
         anyhow::bail!("此连接方式未使用账号登录")

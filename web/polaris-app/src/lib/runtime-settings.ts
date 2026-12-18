@@ -48,9 +48,23 @@ export function validReflectionTimeout(seconds: number) {
   return Number.isSafeInteger(seconds) && seconds > 0;
 }
 
+export function invalidWebhookUrl(raw: string | null | undefined): boolean {
+  if (raw == null) return false;
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  if (trimmed.length > 2048 || /\s/.test(trimmed)) return true;
+  try {
+    const parsed = new URL(trimmed);
+    return (parsed.protocol !== "http:" && parsed.protocol !== "https:") || !parsed.hostname;
+  } catch {
+    return true;
+  }
+}
+
 // The same draft is shared across settings tabs, including collapsed groups.
-export function invalidSection({ tuning, files, memory }: AppSettings) {
+export function invalidSection({ tuning, files, memory, autonomous }: AppSettings) {
   if (!validReflectionTimeout(memory.reflection_timeout_secs)) return "memory";
+  if (invalidWebhookUrl(autonomous.notification_webhook_url)) return "autonomous";
   if (fileFields.some(({ key }) => !inRange(files[key], fileRange(files, key)))) return "execution";
   if (TUNING_GROUPS.some(({ fields }) => fields.some((field) => !inRange(tuning[field.key], field)))) {
     return "runtime";

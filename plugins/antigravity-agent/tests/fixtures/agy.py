@@ -24,9 +24,28 @@ if args == ['login', '--status']:
 if args == ['login']:
     account.write_text('fixture@example.invalid')
     sys.exit()
+if args == ['login', '--no-browser']:
+    print('Open this URL in your browser:', flush=True)
+    print('https://accounts.google.com/o/oauth2/auth?client_id=fixture&response_type=code&scope=openid+email', flush=True)
+    print('Paste the authorization code (or full callback URL) and press Enter: ', end='', flush=True)
+    code = sys.stdin.readline()
+    if not code:
+        sys.exit('Error: cancelled')
+    code = code.strip()
+    if not code or code == 'bad':
+        sys.exit('Error: invalid authorization code')
+    account.write_text('switched@example.invalid')
+    sys.exit()
 if args == ['usage', '--json']:
     print(json.dumps({'command': {'data': {'groups': [
-        {'name': 'Fleet', 'buckets': [{'window': '5h', 'remaining_fraction': 0.7}]}
+        {
+            'name': 'Gemini Models',
+            'description': 'Models within this group: Gemini 3 Pro, Gemini 3 Flash',
+            'buckets': [
+                {'window': 'weekly', 'remaining_fraction': 0.9, 'reset_time': '2026-12-23T00:00:00Z'},
+                {'window': '5h', 'remaining_fraction': 0.7, 'reset_time': '2026-12-16T07:00:00Z'},
+            ],
+        }
     ]}}}))
     sys.exit()
 

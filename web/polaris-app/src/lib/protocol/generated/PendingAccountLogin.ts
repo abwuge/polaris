@@ -2,6 +2,14 @@
 
 export type PendingAccountLogin = { protocol: string,
 /**
- * None when the plugin handles sign-in on the server machine.
+ * Authorization URL to open or copy in a browser.
  */
-url: string | null, };
+url: string | null,
+/**
+ * True when the login flow expects an authorization code or callback URL.
+ */
+needs_code?: boolean,
+/**
+ * Local account identity already detected on the server, if any.
+ */
+detected_email?: string, };

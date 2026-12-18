@@ -377,6 +377,8 @@ impl<'a> Client<'a> {
         let mut usage: Option<TokenUsage> = None;
         let mut warning = String::new();
         let mut progress = Instant::now();
+        let mut last_progress_emit = Instant::now();
+        let progress_interval = std::time::Duration::from_secs(2);
         loop {
             let frame = tokio::select! {
                 biased;
@@ -385,6 +387,7 @@ impl<'a> Client<'a> {
                     let id = self.prompt(text, images).await?;
                     prompts.insert(id);
                     progress = Instant::now();
+                    last_progress_emit = Instant::now();
                     continue;
                 }
                 _ = sleep_until(progress + self.config.idle), if !prompts.is_empty() => {
@@ -405,6 +408,7 @@ impl<'a> Client<'a> {
                 match update["sessionUpdate"].as_str() {
                     Some("agent_message_chunk") => {
                         progress = Instant::now();
+                        last_progress_emit = Instant::now();
                         if let Some(text) = update["content"]["text"].as_str() {
                             // agy may place a provider diagnostic (including
                             // raw request details) in a normal text event.
@@ -422,9 +426,14 @@ impl<'a> Client<'a> {
                         // A pre-tool warning cannot become the final answer.
                         warning.clear();
                         progress = Instant::now();
+                        last_progress_emit = Instant::now();
                     }
                     Some("agent_thought_chunk" | "tool_call_update") => {
                         progress = Instant::now();
+                        if last_progress_emit.elapsed() >= progress_interval {
+                            last_progress_emit = Instant::now();
+                            events.send(AgentEvent::Progress).await?;
+                        }
                     }
                     Some("config_option_update") => check_binding(update, &assignment.model)?,
                     _ => {}

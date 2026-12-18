@@ -28,7 +28,9 @@ use uuid::Uuid;
 use crate::app::AppState;
 use crate::maintenance::Phase;
 
-const AGENT_USAGE_TIMEOUT: Duration = Duration::from_secs(2);
+const AGENT_USAGE_TIMEOUT: Duration = Duration::from_secs(12);
+const AGENT_USAGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const AGENT_USAGE_STALE_FALLBACK_TTL: Duration = Duration::from_secs(15 * 60);
 const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(300);
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(300);
 
@@ -109,16 +111,32 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
 
         let (remaining_fraction, reset_time) = if plugin_kind == Some(PluginKind::Agent) {
             if let Some(plugins) = &state.plugins {
-                match tokio::time::timeout(AGENT_USAGE_TIMEOUT, plugins.agent_usage(&profile)).await
+                match tokio::time::timeout(
+                    AGENT_USAGE_TIMEOUT,
+                    plugins.agent_usage_cached(&profile, AGENT_USAGE_CACHE_TTL),
+                )
+                .await
                 {
                     Ok(Ok(groups)) => summarize_usage_groups(&groups),
                     Ok(Err(err)) => {
-                        debug!(provider = %profile.id, %err, "agent_usage unavailable; using fallback");
-                        (None, None)
+                        debug!(provider = %profile.id, %err, "agent_usage unavailable; checking stale cache");
+                        match plugins
+                            .cached_agent_usage(&profile, AGENT_USAGE_STALE_FALLBACK_TTL)
+                            .await
+                        {
+                            Some(groups) => summarize_usage_groups(&groups),
+                            None => (None, None),
+                        }
                     }
                     Err(_) => {
-                        debug!(provider = %profile.id, "agent_usage timed out; using fallback");
-                        (None, None)
+                        debug!(provider = %profile.id, "agent_usage timed out; checking stale cache");
+                        match plugins
+                            .cached_agent_usage(&profile, AGENT_USAGE_STALE_FALLBACK_TTL)
+                            .await
+                        {
+                            Some(groups) => summarize_usage_groups(&groups),
+                            None => (None, None),
+                        }
                     }
                 }
             } else {
@@ -314,13 +332,19 @@ pub async fn start_autonomous_onboarding(
         &initial_message,
     ))?;
 
-    crate::ws::start_autonomous_task(
+    let display_goal = user_note.unwrap_or("");
+    crate::ws::start_autonomous_task_with_options(
         state,
         (TaskId(request_id), &signature),
         goal,
         resolved_workspace,
         true,
         false,
+        polaris_runtime::autonomous::AutonomousTaskOptions {
+            kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_ONBOARDING),
+            initial_title: Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE),
+            display_goal: Some(display_goal),
+        },
     )
     .await
 }
@@ -469,13 +493,18 @@ pub async fn act_on_autonomous_item(
                             "{instruction}\n\n预览摘要：\n{}",
                             item.summary
                         );
-                        let tid = crate::ws::start_autonomous_task(
+                        let tid = crate::ws::start_autonomous_task_with_options(
                             state,
                             (TaskId(req), &sig),
                             goal,
                             PathBuf::from(ws),
                             true,
                             false,
+                            polaris_runtime::autonomous::AutonomousTaskOptions {
+                                kind: None,
+                                initial_title: Some(item.title.as_str()),
+                                display_goal: None,
+                            },
                         )
                         .await?;
                         started_task = Some(tid);
@@ -792,13 +821,18 @@ impl AutonomousService {
                     &selected.workspace,
                     &selected.category,
                 ))?;
-                match crate::ws::start_autonomous_task(
+                match crate::ws::start_autonomous_task_with_options(
                     &self.state,
                     (TaskId(request_id), &signature),
                     dossier,
                     PathBuf::from(&selected.workspace),
                     true,
                     false,
+                    polaris_runtime::autonomous::AutonomousTaskOptions {
+                        kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
+                        initial_title: None,
+                        display_goal: Some(""),
+                    },
                 )
                 .await
                 {
@@ -901,6 +935,10 @@ pub fn spawn_autonomous_watcher(state: AppState) -> JoinHandle<()> {
             }
 
             if let Ok(unread_items) = state.store.list_unread_autonomous_items().await {
+                let webhook_url = last_settings
+                    .as_ref()
+                    .and_then(|s| s.notification_webhook_url.clone())
+                    .filter(|u| !u.trim().is_empty());
                 let current_ids: HashSet<Uuid> = unread_items.iter().map(|i| i.id).collect();
                 for item in unread_items {
                     if alerted_ids.insert(item.id) {
@@ -916,6 +954,9 @@ pub fn spawn_autonomous_watcher(state: AppState) -> JoinHandle<()> {
                                 "task_id": item.task_id,
                             }),
                         });
+                        if let Some(url) = webhook_url.clone() {
+                            crate::autonomous_notify::spawn_webhook_delivery(url, item);
+                        }
                     }
                 }
                 alerted_ids.retain(|id| current_ids.contains(id));

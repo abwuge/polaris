@@ -32,6 +32,7 @@ export function respond(command: Command, seq: number): ServerEvent {
       }],
     };
     case 'list_provider_models': return { type: 'provider_models', provider_id: command.provider_id, models: [] };
+    case 'get_agent_usage': return { type: 'agent_usage', provider_id: command.provider_id, groups: [] };
     case 'subscribe_task': return {
       type: 'task_snapshot', title: null, task_id: command.task_id, recent_events: [], models: [], agents: [], messages: [],
       use_memory: true, initial_images: [], can_resume: false, decisions: [], status: 'running', goal_text: runningTask,

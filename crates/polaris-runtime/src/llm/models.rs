@@ -29,6 +29,51 @@ fn resolve_effort(
         .unwrap_or_else(|| levels[levels.len() / 2].clone())
 }
 
+/// Background reflection is structured JSON extraction and should not inherit
+/// an expensive `high` interactive effort unless explicitly configured or pinned.
+fn resolve_reflection_effort(
+    option: Option<&ModelOption>,
+    choice: Option<&ReasoningEffort>,
+    inherited: Option<&ReasoningEffort>,
+) -> ReasoningEffort {
+    let levels: Vec<_> = option
+        .and_then(|m| m.reasoning_efforts.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| ReasoningEffort::new(v).ok())
+        .collect();
+    if let Some(explicit) = choice {
+        if levels.is_empty() || levels.contains(explicit) {
+            return explicit.clone();
+        }
+    }
+    if !levels.is_empty() {
+        if let Some(low) = levels
+            .iter()
+            .find(|level| level.as_str().eq_ignore_ascii_case("low"))
+        {
+            return low.clone();
+        }
+        return levels[0].clone();
+    }
+    let is_heavy = |effort: &ReasoningEffort| {
+        matches!(
+            effort.as_str().to_ascii_lowercase().as_str(),
+            "high" | "xhigh" | "max" | "deep"
+        )
+    };
+    let advertised = option
+        .and_then(|m| m.default_reasoning_effort.as_ref())
+        .and_then(|value| ReasoningEffort::new(value).ok())
+        .filter(|effort| !is_heavy(effort));
+    let safe_inherited = inherited.filter(|effort| !is_heavy(effort)).cloned();
+    [advertised, safe_inherited, Some(ReasoningEffort::default())]
+        .into_iter()
+        .flatten()
+        .next()
+        .unwrap_or_default()
+}
+
 struct Catalog {
     fetched: Instant,
     options: Result<Arc<Vec<ModelOption>>, String>,
@@ -262,38 +307,223 @@ impl Models {
         self.build_role(&profile, role, Some(inherited)).await
     }
 
+    async fn build_reflection_role(
+        &self,
+        provider: &ProviderProfile,
+        role: &RoleSettings,
+        inherited: Option<&ReasoningEffort>,
+    ) -> Result<RoleClient> {
+        let id = if role.model_override.is_empty() {
+            &provider.default_model
+        } else {
+            &role.model_override
+        };
+        anyhow::ensure!(!id.is_empty(), "请为 {} 选择模型", provider.name);
+        let options = tokio::time::timeout(self.discovery_timeout(), self.catalog(provider))
+            .await
+            .ok()
+            .and_then(Result::ok);
+        let option = options
+            .as_ref()
+            .and_then(|items| items.iter().find(|item| item.id == *id));
+        let effort = resolve_reflection_effort(option, role.reasoning_effort.as_ref(), inherited);
+        if role
+            .reasoning_effort
+            .as_ref()
+            .is_some_and(|requested| requested != &effort)
+            && self.provider(&provider.protocol)?.agent_only()
+        {
+            anyhow::bail!("{} 已不提供指定的思考强度，请重新选择", id);
+        }
+        let client = self.provider(&provider.protocol)?.client(provider).await?;
+        Ok(RoleClient {
+            client,
+            model: ModelId::new(id).with_effort(effort),
+        })
+    }
+
     pub async fn reflection(
         &self,
         task: polaris_core::TaskId,
         settings: &polaris_core::MemorySettings,
     ) -> Result<RoleClient> {
         if let Some(plan) = self.store.task_model_plan(task).await? {
-            let role = if !plan.reflection.profile_id.is_empty() {
-                &plan.reflection
-            } else if !settings.reflection.profile_id.is_empty() {
-                &settings.reflection
+            if plan.all_roles == Some(true) {
+                let role = if !plan.reflection.profile_id.is_empty() {
+                    &plan.reflection
+                } else {
+                    &plan.assistant
+                };
+                return self.binding_with_effort(role, &plan.reasoning_effort).await;
+            }
+            if !settings.reflection.profile_id.is_empty()
+                || !settings.reflection.model_override.is_empty()
+            {
+                return self.maintenance_model(settings).await;
+            }
+            let mut role = if !plan.reflection.profile_id.is_empty() {
+                plan.reflection.clone()
             } else {
-                &plan.assistant
+                plan.assistant.clone()
             };
-            return self.binding_with_effort(role, &plan.reasoning_effort).await;
+            if role.reasoning_effort.is_none() {
+                role.reasoning_effort = settings.reflection.reasoning_effort.clone();
+            }
+            let profile = self.profile(&role.profile_id).await?;
+            return self
+                .build_reflection_role(&profile, &role, Some(&plan.reasoning_effort))
+                .await;
         }
         self.maintenance_model(settings).await
     }
 
-    pub async fn maintenance_model(&self, settings: &polaris_core::MemorySettings) -> Result<RoleClient> {
+    pub async fn maintenance_model(
+        &self,
+        settings: &polaris_core::MemorySettings,
+    ) -> Result<RoleClient> {
         if !settings.reflection.profile_id.is_empty() {
             let profile = self.profile(&settings.reflection.profile_id).await?;
-            return self.build_role(&profile, &settings.reflection, None).await;
+            return self
+                .build_reflection_role(&profile, &settings.reflection, None)
+                .await;
         }
         let app = self.store.load_app_settings().await?;
         let primary = self.primary(&app).await?;
-        self.role(&settings.reflection, &primary).await
+        self.build_reflection_role(&primary, &settings.reflection, None)
+            .await
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reflection_effort_decouples_from_inherited_high_unless_explicit() {
+        let neon = ModelOption {
+            id: "gemini-4-neon".into(),
+            name: "Neon".into(),
+            capabilities: None,
+            cost_hint: None,
+            limits: None,
+            reasoning_efforts: Some(vec!["minimal".into(), "low".into(), "medium".into(), "high".into()]),
+            default_reasoning_effort: Some("high".into()),
+        };
+        let high = ReasoningEffort::new("high").unwrap();
+        let medium = ReasoningEffort::new("medium").unwrap();
+        assert_eq!(resolve_reflection_effort(Some(&neon), None, Some(&high)).as_str(), "low");
+        assert_eq!(resolve_reflection_effort(Some(&neon), Some(&medium), Some(&high)).as_str(), "medium");
+        assert_eq!(resolve_reflection_effort(Some(&neon), Some(&high), Some(&high)).as_str(), "high");
+
+        let custom = ModelOption {
+            reasoning_efforts: Some(vec!["light".into(), "normal".into(), "deep".into()]),
+            default_reasoning_effort: Some("deep".into()),
+            ..neon.clone()
+        };
+        let deep = ReasoningEffort::new("deep").unwrap();
+        assert_eq!(resolve_reflection_effort(Some(&custom), None, Some(&deep)).as_str(), "light");
+        assert_eq!(resolve_reflection_effort(None, None, Some(&high)).as_str(), "medium");
+    }
+
+    #[tokio::test]
+    async fn reflection_defaults_to_low_effort_and_honors_global_override_on_backlogged_tasks() {
+        struct NeonProvider;
+        #[async_trait::async_trait]
+        impl ModelProvider for NeonProvider {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["antigravity"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn crate::llm::LlmClient>> {
+                struct Dummy;
+                #[async_trait::async_trait]
+                impl crate::llm::LlmClient for Dummy {
+                    async fn complete(
+                        &self,
+                        _: crate::llm::LlmRequest,
+                    ) -> std::result::Result<crate::llm::LlmResponse, crate::llm::LlmError> {
+                        unreachable!()
+                    }
+                }
+                Ok(Arc::new(Dummy))
+            }
+            async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
+                Ok(vec![
+                    ModelOption {
+                        id: "gemini-4-neon".into(),
+                        name: "Neon".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("high".into()),
+                    },
+                    ModelOption {
+                        id: "gemini-4-hydrogen".into(),
+                        name: "Hydrogen".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("medium".into()),
+                    },
+                ])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let profile = ProviderProfile {
+            id: "agy".into(),
+            name: "Antigravity".into(),
+            protocol: "antigravity".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "gemini-4-neon".into(),
+        };
+        store.put_provider(&profile).await.unwrap();
+        let goal = polaris_core::Goal {
+            id: polaris_core::GoalId::new(),
+            text: "backlog".into(),
+        };
+        let task = polaris_core::TaskId::new();
+        store.put_goal(&goal).await.unwrap();
+        store
+            .put_task(
+                &polaris_core::TaskState {
+                    id: task,
+                    goal_id: goal.id,
+                    status: polaris_core::TaskStatus::Succeeded,
+                },
+                "work",
+            )
+            .await
+            .unwrap();
+        let mut plan = ModelPlan::default();
+        plan.assistant = RoleSettings {
+            profile_id: "agy".into(),
+            model_override: "gemini-4-neon".into(),
+            reasoning_effort: None,
+        };
+        plan.reflection = plan.assistant.clone();
+        plan.reasoning_effort = ReasoningEffort::new("high").unwrap();
+        store.save_task_model_plan(task, &plan).await.unwrap();
+
+        let models = Models::new(store.clone(), vec![Arc::new(NeonProvider)]);
+        let mut mem = polaris_core::MemorySettings::default();
+        let resolved = models.reflection(task, &mem).await.unwrap();
+        assert_eq!(resolved.model.id, "gemini-4-neon");
+        assert_eq!(resolved.model.effort.as_str(), "low");
+
+        // Explicit global settings override applies immediately to already-backlogged tasks.
+        mem.reflection = RoleSettings {
+            profile_id: "agy".into(),
+            model_override: "gemini-4-hydrogen".into(),
+            reasoning_effort: Some(ReasoningEffort::new("medium").unwrap()),
+        };
+        let overridden = models.reflection(task, &mem).await.unwrap();
+        assert_eq!(overridden.model.id, "gemini-4-hydrogen");
+        assert_eq!(overridden.model.effort.as_str(), "medium");
+    }
 
     #[test]
     fn effort_precedence_respects_provider_levels_and_the_parent() {

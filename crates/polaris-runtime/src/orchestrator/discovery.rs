@@ -201,7 +201,7 @@ impl RunContext {
             let mut events = seed.session.poll().await.map_err(provider)?.into_iter();
             while let Some(event) = events.next() {
                 match event {
-                    AgentEvent::Text(_) => {}
+                    AgentEvent::Text(_) | AgentEvent::Progress => {}
                     AgentEvent::Failed(reason) => return Err(RoleError::new(reason).into()),
                     AgentEvent::Finished { usage } => {
                         let usage = usage.unwrap_or_default();

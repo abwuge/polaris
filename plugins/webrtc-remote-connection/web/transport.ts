@@ -29,20 +29,126 @@ type PartialChunks = {
 const DC_CHUNK_CHARS = 4096;
 const DC_MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
 const DC_MAX_PARTIALS = 32;
+const DISCONNECT_GRACE_MS = 4000;
 
 class DataChannelWire extends EventTarget {
   #chunkSeq = 1;
   #partials = new Map<number, PartialChunks>();
+  #closed = false;
+  #disconnectTimer = 0;
+  #listeners = new AbortController();
 
   constructor(private channel: RTCDataChannel, private peer: RTCPeerConnection) {
     super();
-    channel.addEventListener("message", (event) => {
-      if (typeof event.data !== "string") return;
-      const text = this.#reassemble(event.data);
-      if (text !== null) this.dispatchEvent(new MessageEvent("message", { data: text }));
-    });
-    channel.addEventListener("close", () => this.dispatchEvent(new Event("close")));
-    channel.addEventListener("error", () => this.dispatchEvent(new Event("error")));
+    const signal = this.#listeners.signal;
+    channel.addEventListener(
+      "message",
+      (event) => {
+        if (typeof event.data !== "string") return;
+        const text = this.#reassemble(event.data);
+        if (text !== null) this.dispatchEvent(new MessageEvent("message", { data: text }));
+      },
+      { signal },
+    );
+    channel.addEventListener("close", () => this.#emitClose(), { signal });
+    channel.addEventListener(
+      "error",
+      () => {
+        if (this.#closed) return;
+        this.dispatchEvent(new Event("error"));
+        this.#emitClose();
+      },
+      { signal },
+    );
+
+    const onPeerState = () => this.#handlePeerState();
+    peer.addEventListener("connectionstatechange", onPeerState, { signal });
+    peer.addEventListener("iceconnectionstatechange", onPeerState, { signal });
+
+    if (typeof document !== "undefined") {
+      document.addEventListener(
+        "visibilitychange",
+        () => {
+          if (document.visibilityState === "visible") {
+            this.#checkForegroundHealth();
+          }
+        },
+        { signal },
+      );
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", () => this.#checkForegroundHealth(), { signal });
+    }
+  }
+
+  #clearDisconnectTimer(): void {
+    if (this.#disconnectTimer) {
+      globalThis.clearTimeout(this.#disconnectTimer);
+      this.#disconnectTimer = 0;
+    }
+  }
+
+  #isPeerFailed(): boolean {
+    const conn = this.peer.connectionState;
+    const ice = this.peer.iceConnectionState;
+    return conn === "failed" || conn === "closed" || ice === "failed" || ice === "closed";
+  }
+
+  #isPeerDisconnected(): boolean {
+    return (
+      this.peer.connectionState === "disconnected" ||
+      this.peer.iceConnectionState === "disconnected"
+    );
+  }
+
+  #handlePeerState(): void {
+    if (this.#closed) return;
+    if (this.#isPeerFailed() || this.channel.readyState === "closed") {
+      this.#emitClose();
+      return;
+    }
+    if (this.#isPeerDisconnected()) {
+      if (!this.#disconnectTimer) {
+        this.#disconnectTimer = globalThis.setTimeout(() => {
+          this.#disconnectTimer = 0;
+          if (
+            !this.#closed &&
+            (this.channel.readyState !== "open" ||
+              this.#isPeerFailed() ||
+              this.#isPeerDisconnected())
+          ) {
+            this.#emitClose();
+          }
+        }, DISCONNECT_GRACE_MS);
+      }
+    } else {
+      this.#clearDisconnectTimer();
+    }
+  }
+
+  #checkForegroundHealth(): void {
+    if (this.#closed) return;
+    if (
+      this.channel.readyState !== "open" ||
+      this.#isPeerFailed() ||
+      this.#isPeerDisconnected()
+    ) {
+      this.#emitClose();
+    }
+  }
+
+  #emitClose(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    this.#clearDisconnectTimer();
+    this.#listeners.abort();
+    this.#partials.clear();
+    try {
+      this.peer.close();
+    } catch {
+      // Ignore already-closed peer connections.
+    }
+    this.dispatchEvent(new Event("close"));
   }
 
   send(text: string): void {
@@ -64,8 +170,15 @@ class DataChannelWire extends EventTarget {
   }
 
   close(): void {
+    this.#closed = true;
+    this.#clearDisconnectTimer();
+    this.#listeners.abort();
     this.#partials.clear();
-    this.peer.close();
+    try {
+      this.peer.close();
+    } catch {
+      // Ignore already-closed peer connections.
+    }
   }
 
   #reassemble(text: string): string | null {

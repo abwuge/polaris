@@ -66,6 +66,9 @@
   $effect(() => {
     rail.querySelector(`[data-settings-tab="${effectiveTab}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
     pane.scrollTop = 0;
+    if (effectiveTab === "models" && session.connected) {
+      session.refreshAllAgentUsage();
+    }
   });
 
   async function reviewInvalid() {
@@ -485,7 +488,7 @@
                           {#if bucket}
                             {@const remaining = bucket.remaining_fraction}
                             {@const tone = quotaTone(remaining)}
-                            {@const countdown = formatResetCountdown(bucket.reset_time)}
+                            {@const countdown = formatResetCountdown(bucket.reset_time, session.usageNow)}
                             <div
                               class="quota-inline-item"
                               title={countdown
@@ -643,7 +646,7 @@
                 </div>
               </details>
             {:else if effectiveTab === "autonomous"}
-              <AutonomousSettings bind:config={draft.autonomous} snapshot={session.autonomous} />
+              <AutonomousSettings bind:config={draft.autonomous} snapshot={session.autonomous} {session} />
             {:else if effectiveTab === "runtime"}
               <RuntimeSettings {session} bind:settings={draft} />
             {:else}
