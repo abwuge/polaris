@@ -1,3 +1,4 @@
+import { untrack } from "svelte";
 import { SvelteMap, SvelteSet } from "svelte/reactivity";
 import {
   AGENT_USAGE_POLL_MS,
@@ -617,7 +618,7 @@ export class Session {
       this.#refreshState();
       if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
       if (this.miniChat && this.miniChat.taskId !== this.selected) {
-        void this.request({ type: "subscribe_task", task_id: this.miniChat.taskId }).catch(() => {});
+        this.#subscribeMiniChat(this.miniChat);
       }
       for (const work of this.#unconfirmedWork) void this.#transmitWork(client, work);
       return true;
@@ -1254,25 +1255,38 @@ export class Session {
       this.#suppressTaskStartedNav = Math.max(0, this.#suppressTaskStartedNav - 1);
     }
   }
+  #subscribeMiniChat(state: MiniChatState): void {
+    void this.request({ type: "subscribe_task", task_id: state.taskId })
+      .then((event) => {
+        if (this.miniChat === state && event.type !== "task_snapshot") {
+          state.loading = false;
+        }
+      })
+      .catch((error) => {
+        if (this.miniChat === state) {
+          state.loading = false;
+          state.error = connectionDetailLabel(error instanceof Error ? error.message : String(error));
+        }
+      });
+  }
   openMiniChat(taskId: string): void {
-    if (this.miniChat?.taskId === taskId) return;
-    if (this.miniChat) this.closeMiniChat();
-    const state = new MiniChatState(taskId);
-    this.miniChat = state;
-    void this.request({ type: "subscribe_task", task_id: taskId }).catch((error) => {
-      if (this.miniChat === state) {
-        state.loading = false;
-        state.error = connectionDetailLabel(error instanceof Error ? error.message : String(error));
-      }
+    untrack(() => {
+      if (this.miniChat?.taskId === taskId) return;
+      if (this.miniChat) this.closeMiniChat();
+      const state = new MiniChatState(taskId);
+      this.miniChat = state;
+      this.#subscribeMiniChat(state);
     });
   }
   closeMiniChat(taskId?: string, unsubscribe = true): void {
-    const current = this.miniChat;
-    if (!current || (taskId && current.taskId !== taskId)) return;
-    this.miniChat = null;
-    if (unsubscribe && this.selected !== current.taskId && this.connected) {
-      this.send({ type: "unsubscribe_task", task_id: current.taskId });
-    }
+    untrack(() => {
+      const current = this.miniChat;
+      if (!current || (taskId && current.taskId !== taskId)) return;
+      this.miniChat = null;
+      if (unsubscribe && this.selected !== current.taskId && this.connected) {
+        this.send({ type: "unsubscribe_task", task_id: current.taskId });
+      }
+    });
   }
   async sendMiniChatMessage(taskId: string, content: string): Promise<boolean> {
     const trimmed = content.trim();
@@ -1563,6 +1577,9 @@ export class Session {
         if (event.type === "refresh_state") {
           this.#refreshState();
           if (this.selected) this.#subscribeTask(this.selected);
+          if (this.miniChat && this.miniChat.taskId !== this.selected) {
+            this.#subscribeMiniChat(this.miniChat);
+          }
         }
         this.updating = event.updating;
         if (event.updating) this.#rejectUnconfirmedWork(new Error(t("session.error.updatingUnconfirmed")));

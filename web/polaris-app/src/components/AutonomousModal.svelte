@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     ArrowUp,
     ArrowUpRight,
@@ -125,14 +125,15 @@
     overrideTaskId = null;
     inputText = "";
     busy = false;
+    handedOff = false;
   });
 
   $effect(() => {
     if (!isChatMode || !activeTaskId) return;
     const taskId = activeTaskId;
-    session.openMiniChat(taskId);
+    untrack(() => session.openMiniChat(taskId));
     return () => {
-      if (!handedOff) session.closeMiniChat(taskId);
+      if (!handedOff) untrack(() => session.closeMiniChat(taskId));
     };
   });
 
