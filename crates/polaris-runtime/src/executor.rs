@@ -327,6 +327,7 @@ pub struct Executor {
     last_run_streams: Option<(String, String)>,
     last_edit_diff: Option<String>,
     last_tool: Option<polaris_core::ToolStep>,
+    last_published_autonomous_title: Option<String>,
     pub(crate) model_limits: Option<polaris_core::ModelLimits>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
 }
@@ -365,6 +366,8 @@ struct ExecutorState {
     pending_intervention: Option<String>,
     followup: Option<String>,
     title_requested: bool,
+    #[serde(default)]
+    title_deferred: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     current_phase: Option<String>,
     #[serde(default)]
@@ -459,7 +462,7 @@ impl Executor {
                 goal_text, dod, workspace,
                 batches: 0, files_from: 0,
                 assignment_need: None, assignment_private:false, observed_context: None,
-                initialized: false, title_requested: false,
+                initialized: false, title_requested: false, title_deferred: false,
                 pending_input: Vec::new(), inflight: None, pending_call: None, followup: None, task_title: None,
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
@@ -489,6 +492,7 @@ impl Executor {
             last_run_streams: None,
             last_edit_diff: None,
             last_tool: None,
+            last_published_autonomous_title: None,
             model_limits: None,
         }
     }
@@ -546,10 +550,34 @@ impl Executor {
             ));
         }
         self.state.title_requested = true;
+        self.state.title_deferred = false;
+    }
+
+    pub(crate) fn request_deferred_task_title(&mut self) {
+        let limit = self.state.prompt.title_chars;
+        if has_functions(self.client.as_ref()) {
+            self.append_context(format!(
+                "This is an autonomous cycle. Do not set task_title before inspecting the workspace and deciding what this cycle will actually work on; any task_title sent before your first workspace observation is ignored. Once your actual focus or outcome is clear — and again if your focus changes, or at latest on autonomous_publish_item or done — include task_title on your normal function call to accurately summarize what this cycle actually did. Use the user's language and at most {limit} characters of one-line plain text. Never add metadata to an ordinary answer."
+            ));
+        } else {
+            self.append_context(format!(
+                "This is an autonomous cycle. Do not set \"task_title\" before inspecting the workspace and deciding what this cycle will actually work on; any \"task_title\" sent before your first workspace observation is ignored. Once your actual focus or outcome is clear — and again if your focus changes, or at latest on autonomous_publish_item or done — include it as the optional top-level JSON string field \"task_title\" alongside your normal step to accurately summarize what this cycle actually did. Use the user's language and at most {limit} characters of one-line plain text."
+            ));
+        }
+        self.state.title_requested = true;
+        self.state.title_deferred = true;
+    }
+
+    pub(crate) fn has_deferred_title_request(&self) -> bool {
+        self.state.title_requested && self.state.title_deferred
     }
 
     pub(crate) fn take_task_title(&mut self) -> Option<String> {
         self.state.task_title.take()
+    }
+
+    pub(crate) fn take_published_autonomous_title(&mut self) -> Option<String> {
+        self.last_published_autonomous_title.take()
     }
 
     pub(crate) fn with_durable_context(mut self, store: Arc<crate::Store>, task: polaris_core::TaskId, agent: polaris_core::AgentId) -> Self {
@@ -651,6 +679,8 @@ impl Executor {
     pub(crate) async fn start_assignment(&mut self) -> crate::store::Result<()> {
         self.state.frontier = Default::default();
         self.state.current_phase = None;
+        self.state.title_requested = false;
+        self.state.title_deferred = false;
         self.baseline = None;
         if let Some((store, task, agent)) = &self.durable {
             store.delete_context_state(*task, *agent, "workspace-baseline").await?;
@@ -665,6 +695,7 @@ impl Executor {
     pub(crate) fn continue_from_state(&mut self, instruction: String) {
         self.state.frontier = Default::default();
         self.state.current_phase = None;
+        self.state.title_deferred = false;
         self.state.active_assignment = Some((self.history.len(), instruction.clone()));
         self.append_context(instruction);
     }
@@ -1069,7 +1100,7 @@ impl Executor {
                                 }
                             }
                         }
-                        tokio::time::sleep(delay).await;
+                        tokio::time::sleep(wait.delay).await;
                         continue;
                     }
                     Err(error) => return Err(error.into()),
@@ -1128,7 +1159,17 @@ impl Executor {
             };
             match decision {
                 Ok((step, title)) => {
-                    if std::mem::take(&mut self.state.title_requested) {
+                    if self.state.title_deferred {
+                        if !waiting
+                            && self.state.title_requested
+                            && (!self.history.is_empty()
+                                || step_allows_initial_deferred_title(&step))
+                        {
+                            if let Some(candidate) = title {
+                                self.state.task_title = Some(candidate);
+                            }
+                        }
+                    } else if std::mem::take(&mut self.state.title_requested) {
                         self.state.task_title = title;
                     }
                     if let ModelDecision::Plan(plan) = &step {
@@ -1251,6 +1292,17 @@ impl Executor {
             evidence_id: None,
             activity_id: None,
         });
+        if self.verified_native_mutation() {
+            if let Some(ExecutorStep::Conversation {
+                action: ConversationAction::AutonomousPublishItem { title, .. },
+                ..
+            }) = self.history.last().map(|entry| &entry.step)
+            {
+                if let Some(label) = normalize_fallback_title(title, self.state.prompt.title_chars) {
+                    self.last_published_autonomous_title = Some(label);
+                }
+            }
+        }
         self.observe_frontier(&telemetry_line);
         Ok(telemetry_line)
     }
@@ -2204,6 +2256,46 @@ fn plain_label(value: &str, limit: usize) -> Option<String> {
     let redacted = crate::util::scrub(label);
     let trimmed = redacted.trim();
     (!trimmed.is_empty() && trimmed.chars().count() <= limit).then(|| trimmed.to_owned())
+}
+
+fn step_allows_initial_deferred_title(decision: &ModelDecision) -> bool {
+    match decision {
+        ModelDecision::Reply(_) => true,
+        ModelDecision::Plan(plan) => plan.steps.iter().any(|step| {
+            matches!(
+                step,
+                ExecutorStep::Done { .. }
+                    | ExecutorStep::Deliver { .. }
+                    | ExecutorStep::Reply { .. }
+                    | ExecutorStep::Blocked { .. }
+                    | ExecutorStep::Conversation {
+                        action: ConversationAction::AutonomousPublishItem { .. },
+                        ..
+                    }
+            )
+        }),
+    }
+}
+
+fn normalize_fallback_title(value: &str, limit: usize) -> Option<String> {
+    if limit == 0 {
+        return None;
+    }
+    let redacted = crate::util::scrub(value);
+    let collapsed: String = redacted
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+                ' '
+            } else {
+                c
+            }
+        })
+        .collect();
+    let normalized = collapsed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let clipped: String = normalized.chars().take(limit).collect();
+    let trimmed = clipped.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 fn non_empty_string(text: &str) -> Option<String> {
@@ -3178,6 +3270,98 @@ mod tests {
         assert!(!serde_json::to_string(&next).unwrap().contains("## Goal"));
         assert!(prefix.iter().any(|i|i["content"].as_str().is_some_and(|s|s.contains("Original request"))));
         assert!(next.last().unwrap()["content"].as_str().unwrap().contains("Initial title"));
+    }
+
+    #[tokio::test]
+    async fn deferred_autonomous_title_ignores_pre_inspection_guess_and_tracks_pivots() {
+        let workspace = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![
+            response(
+                r#"{"step":"inspect","path":".","intent":"inspect repo","task_title":"排查会话框下移问题"}"#,
+                11,
+            ),
+            response(
+                r#"{"step":"inspect","path":".","intent":"inspect crates","task_title":"排查完成任务通知"}"#,
+                11,
+            ),
+            response(
+                r#"{"step":"done","summary":"completed","task_title":"实现完成任务通知与可选提示音"}"#,
+                11,
+            ),
+            response(
+                r#"{"step":"inspect","path":".","intent":"followup inspect","task_title":"跟进优化通知设置"}"#,
+                11,
+            ),
+            response(
+                r#"{"step":"done","summary":"followup done","task_title":"不应覆盖的标题"}"#,
+                11,
+            ),
+        ]);
+        let mut executor = Executor::new(
+            client.clone(),
+            ModelId::from("test"),
+            workspace.path().into(),
+            "[AUTONOMOUS_CYCLE]\nPrimary selected opportunity:\n- Summary: Open todo: 会话框下移".into(),
+            Vec::new(),
+        );
+        executor.request_deferred_task_title();
+        assert!(executor.has_deferred_title_request());
+
+        // Step 1: exploratory action before any workspace observation must ignore premature title guess.
+        executor.step().await.unwrap();
+        assert_eq!(executor.take_task_title(), None);
+
+        // Step 2: after observing workspace, model's chosen title is accepted.
+        executor.step().await.unwrap();
+        assert_eq!(executor.take_task_title().as_deref(), Some("排查完成任务通知"));
+
+        // Step 3: pivoting or refining on completion updates the title cleanly.
+        executor.step().await.unwrap();
+        assert_eq!(
+            executor.take_task_title().as_deref(),
+            Some("实现完成任务通知与可选提示音")
+        );
+
+        // Prompt-cache key and prefix stay stable across the autonomous cycle.
+        {
+            let requests = client.requests.lock().unwrap();
+            assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
+            assert_eq!(requests[1].prompt_cache_key, requests[2].prompt_cache_key);
+            assert!(serde_json::to_string(&requests[0].response_input())
+                .unwrap()
+                .contains("Do not set"));
+        }
+
+        // Subsequent user follow-up resets deferred mode back to standard one-shot title behavior.
+        executor.start_assignment().await.unwrap();
+        assert!(!executor.has_deferred_title_request());
+        executor.request_task_title(true, Some("实现完成任务通知与可选提示音"));
+        executor.step().await.unwrap();
+        assert_eq!(executor.take_task_title().as_deref(), Some("跟进优化通知设置"));
+        executor.step().await.unwrap();
+        assert_eq!(executor.take_task_title(), None);
+    }
+
+    #[tokio::test]
+    async fn deferred_autonomous_title_accepts_first_step_terminal_title() {
+        let workspace = tempfile::tempdir().unwrap();
+        let client = Scripted::new(vec![response(
+            r#"{"step":"done","summary":"nothing to do","task_title":"工作区巡检：近期候选已落地"}"#,
+            11,
+        )]);
+        let mut executor = Executor::new(
+            client,
+            ModelId::from("test"),
+            workspace.path().into(),
+            "[AUTONOMOUS_CYCLE]\nPrimary selected opportunity:\n- Summary: Open todo: 会话框下移".into(),
+            Vec::new(),
+        );
+        executor.request_deferred_task_title();
+        executor.step().await.unwrap();
+        assert_eq!(
+            executor.take_task_title().as_deref(),
+            Some("工作区巡检：近期候选已落地")
+        );
     }
 
     #[test]

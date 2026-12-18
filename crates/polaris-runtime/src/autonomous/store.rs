@@ -113,13 +113,7 @@ pub fn fallback_autonomous_title(
 ) -> Option<String> {
     match detect_autonomous_kind(autonomous, autonomous_kind, raw_goal) {
         Some(AUTONOMOUS_KIND_ONBOARDING) => Some(DEFAULT_ONBOARDING_TITLE.to_owned()),
-        Some(AUTONOMOUS_KIND_CYCLE) => raw_goal
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("- Summary:"))
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| s.chars().take(80).collect::<String>())
-            .or_else(|| Some(DEFAULT_CYCLE_TITLE.to_owned())),
+        Some(AUTONOMOUS_KIND_CYCLE) => Some(DEFAULT_CYCLE_TITLE.to_owned()),
         _ => None,
     }
 }
@@ -1700,7 +1694,7 @@ mod tests {
             .await
             .unwrap();
 
-        // 4. Legacy cycle task without title extracts summary fallback and hides dossier.
+        // 4. Legacy cycle task without title uses neutral cycle title instead of scraping candidate summary.
         let legacy_cycle = store
             .create_submitted_autonomous_task_with_digest(
                 TaskId::new(),
@@ -1738,10 +1732,7 @@ mod tests {
         assert_eq!(row_legacy_onboard.goal_text, "");
 
         let row_legacy_cycle = summaries.iter().find(|t| t.id == legacy_cycle).unwrap();
-        assert_eq!(
-            row_legacy_cycle.title.as_deref(),
-            Some("Open todo: Fix quota refresh")
-        );
+        assert_eq!(row_legacy_cycle.title.as_deref(), Some(DEFAULT_CYCLE_TITLE));
         assert_eq!(row_legacy_cycle.goal_text, "");
 
         // Replay must not overwrite an updated title.

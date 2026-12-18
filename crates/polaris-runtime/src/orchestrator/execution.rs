@@ -506,6 +506,19 @@ impl RunContext {
         }
         tracing::info!(task_id=%self.task, agent_id=%node.id, has_saved, same_assignment,
             "opened durable role execution context");
+        let is_autonomous_cycle = if is_root {
+            self.runner
+                .store
+                .task_autonomous_display(self.task)
+                .await
+                .ok()
+                .is_some_and(|(autonomous, kind, _)| {
+                    crate::autonomous::detect_autonomous_kind(autonomous, kind.as_deref(), goal)
+                        == Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE)
+                })
+        } else {
+            false
+        };
         let mut title = if node.id == self.root {
             self.runner.store.task_title(self.task).await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not read task title");
@@ -514,8 +527,16 @@ impl RunContext {
         } else {
             None
         };
-        if request_title && (followup.is_some() || title.is_none()) {
-            executor.request_task_title(followup.is_some(), title.as_deref());
+        if request_title {
+            if followup.is_some() {
+                executor.request_task_title(true, title.as_deref());
+            } else if is_autonomous_cycle {
+                if !same_assignment || !executor.has_deferred_title_request() {
+                    executor.request_deferred_task_title();
+                }
+            } else if title.is_none() {
+                executor.request_task_title(false, None);
+            }
         }
         let conversations = crate::conversations::ConversationAccess {
             store: &self.runner.store,
@@ -603,7 +624,14 @@ impl RunContext {
                         node, &mut executor, plan, &mut control, &conversations,
                         stop, user_seq, TokenUsage::default(), false,
                     )).await?;
-                    if let Some(candidate) = executor.take_task_title() {
+                    let explicit_title = executor.take_task_title();
+                    let published_title = executor.take_published_autonomous_title();
+                    let title_candidate = explicit_title.or_else(|| {
+                        (is_autonomous_cycle && followup.is_none() && title.is_none())
+                            .then_some(published_title)
+                            .flatten()
+                    });
+                    if let Some(candidate) = title_candidate {
                         if title.as_ref() != Some(&candidate) {
                             match self.emit(node.id, EventKind::TaskTitleChanged { title: candidate.clone() }, None).await {
                                 Ok(_) => title = Some(candidate),

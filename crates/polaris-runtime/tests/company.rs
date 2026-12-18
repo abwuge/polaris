@@ -3997,3 +3997,157 @@ async fn ordinary_read_reconsiders_planned_batch_effect_before_it_runs() {
         assert_eq!(work.path().join("recomputed").exists(), !positive);
     }
 }
+
+#[tokio::test]
+async fn autonomous_cycle_defers_title_until_post_inspection_and_falls_back_to_published_card() {
+    // Case 1: Step-1 premature guess is ignored; publishing a Launchpad card without task_title
+    // adopts the card title, and a later explicit task_title on done refines it.
+    {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let root = Script::new(vec![
+            json!({
+                "step": "inspect",
+                "path": ".",
+                "intent": "inspect workspace",
+                "task_title": "排查追问打字时会话框下移问题"
+            }),
+            json!({
+                "step": "conversation",
+                "action": "autonomous_publish_item",
+                "kind": "preview",
+                "title": "方案预览：增加完成任务通知与提示音",
+                "summary": "提供 A/B 两种通知方案预览。",
+                "intent": "publish preview card"
+            }),
+            json!({
+                "step": "done",
+                "summary": "已发布完成任务通知预览卡。",
+                "task_title": "完成任务通知与可选提示音方案预览"
+            }),
+        ]);
+        let (runner, store) = setup(
+            &work,
+            &db,
+            root,
+            Script::new(vec![]),
+            Script::new(vec![]),
+            Arc::new(Quality),
+        )
+        .await;
+        let ws = work.path().canonicalize().unwrap().display().to_string();
+        let task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-cycle-publish",
+                "[AUTONOMOUS_CYCLE]\nPrimary selected opportunity:\n- Summary: Open todo: BUG: 追问任务消息时，每次打字，会话框都会下移到初始位置\n".into(),
+                &ws,
+                false,
+                false,
+                TaskStatus::Pending,
+                polaris_runtime::store::InitialImages::Pasted(&[]),
+                None,
+                polaris_runtime::autonomous::AutonomousTaskOptions {
+                    kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Before running, list_task_summaries uses neutral cycle title rather than scraping candidate summary.
+        let before = store.list_task_summaries().await.unwrap();
+        let row_before = before.iter().find(|t| t.id == task).unwrap();
+        assert_eq!(
+            row_before.title.as_deref(),
+            Some(polaris_runtime::autonomous::DEFAULT_CYCLE_TITLE)
+        );
+
+        let report = runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+
+        let title_events: Vec<String> = store
+            .recent_events(task, 64)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::TaskTitleChanged { title } => Some(title),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            title_events,
+            vec![
+                "方案预览：增加完成任务通知与提示音".to_string(),
+                "完成任务通知与可选提示音方案预览".to_string(),
+            ],
+            "premature Step-1 guess must never be emitted; published card title and final done title must be recorded"
+        );
+        assert_eq!(
+            store.task_title(task).await.unwrap().as_deref(),
+            Some("完成任务通知与可选提示音方案预览")
+        );
+    }
+
+    // Case 2: Read-only patrol with premature Step-1 guess and no explicit post-inspection title
+    // leaves DB title unset and displays neutral DEFAULT_CYCLE_TITLE instead of candidate summary.
+    {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let root = Script::new(vec![
+            json!({
+                "step": "inspect",
+                "path": ".",
+                "intent": "inspect workspace",
+                "task_title": "排查追问打字时会话框下移问题"
+            }),
+            json!({
+                "step": "done",
+                "summary": "本轮巡检只读核查，无新增改动。"
+            }),
+        ]);
+        let (runner, store) = setup(
+            &work,
+            &db,
+            root,
+            Script::new(vec![]),
+            Script::new(vec![]),
+            Arc::new(Quality),
+        )
+        .await;
+        let ws = work.path().canonicalize().unwrap().display().to_string();
+        let task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-cycle-noop",
+                "[AUTONOMOUS_CYCLE]\nPrimary selected opportunity:\n- Summary: Open todo: BUG: 追问任务消息时，每次打字，会话框都会下移到初始位置\n".into(),
+                &ws,
+                false,
+                false,
+                TaskStatus::Pending,
+                polaris_runtime::store::InitialImages::Pasted(&[]),
+                None,
+                polaris_runtime::autonomous::AutonomousTaskOptions {
+                    kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+
+        let report = runner.run_prepared(task).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Succeeded);
+        assert_eq!(store.task_title(task).await.unwrap(), None);
+        let summaries = store.list_task_summaries().await.unwrap();
+        let row = summaries.iter().find(|t| t.id == task).unwrap();
+        assert_eq!(
+            row.title.as_deref(),
+            Some(polaris_runtime::autonomous::DEFAULT_CYCLE_TITLE)
+        );
+    }
+}
