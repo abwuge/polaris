@@ -1378,6 +1378,17 @@ const messages: Record<string, string> = {
   "autonomous.settings.telemetry.ac": "接通电源",
   "autonomous.settings.telemetry.load": "负载 {load}",
   "autonomous.settings.telemetry.idle": "空闲 {duration}",
+  "rich.diagramLoading": "正在渲染图表…",
+  "rich.diagramPreview": "图表预览",
+  "rich.viewSource": "查看源码",
+  "rich.showDiagram": "查看图表",
+  "rich.expandDiagram": "放大图表",
+  "rich.interactiveCard": "交互卡片",
+  "rich.cardLoading": "正在生成交互卡片…",
+  "rich.expandCard": "展开卡片",
+  "rich.collapseCard": "收起卡片",
+  "rich.expandCardModal": "放大查看",
+  "rich.useSelection": "填入回复",
 };
 
 const dynamicMessages: Record<string, string> = {

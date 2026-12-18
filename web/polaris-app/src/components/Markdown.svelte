@@ -2,24 +2,110 @@
   import DOMPurify from "dompurify";
   import { marked } from "marked";
   import { conversationTextParts, desktopConversationId, followConversationLink } from "../lib/conversation-link";
+  import { parseRichMarkdown } from "../lib/rich-markdown";
   import { openExternal } from "../lib/session.svelte";
   import { userMarkdownParts } from "../lib/user-markdown";
+  import InlineCardFrame from "./InlineCardFrame.svelte";
+  import MermaidDiagram from "./MermaidDiagram.svelte";
+  import SummaryCard from "./SummaryCard.svelte";
 
-  let { text, mode = "document" }: { text: string; mode?: "document" | "user" } = $props();
+  let {
+    text,
+    mode = "document",
+    rich = false,
+    onSelectChoice,
+  }: {
+    text: string;
+    mode?: "document" | "user";
+    rich?: boolean;
+    onSelectChoice?: (choice: string, detail?: string) => void;
+  } = $props();
 
-  const html = $derived(mode === "document" ? renderMarkdown(text) : "");
+  const BASE_ALLOWED_TAGS = [
+    "p", "br", "strong", "em", "del", "code", "pre", "ul", "ol", "li",
+    "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "table", "thead",
+    "tbody", "tr", "th", "td", "a",
+  ];
+  const RICH_ALLOWED_TAGS = [...BASE_ALLOWED_TAGS, "details", "summary"];
+  const BASE_ALLOWED_ATTR = ["href", "title", "start"];
+  const RICH_ALLOWED_ATTR = [...BASE_ALLOWED_ATTR, "open"];
+
+  const CALLOUT_LABELS: Record<string, string> = {
+    summary: "Summary",
+    note: "Note",
+    tip: "Tip",
+    important: "Important",
+    warning: "Warning",
+    caution: "Caution",
+  };
+
+  const blocks = $derived(
+    mode === "document" && rich ? parseRichMarkdown(text) : [],
+  );
+  const plainHtml = $derived(
+    mode === "document" && !rich ? renderMarkdown(text, false) : "",
+  );
   const parts = $derived(mode === "user" ? userMarkdownParts(text, window.location) : []);
 
-  function renderMarkdown(text: string): string {
-    const content = DOMPurify.sanitize(marked.parse(text, { async: false }), {
-      ALLOWED_TAGS: ["p", "br", "strong", "em", "del", "code", "pre", "ul", "ol", "li",
-        "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "table", "thead",
-        "tbody", "tr", "th", "td", "a"],
-      ALLOWED_ATTR: ["href", "title", "start"],
+  function normalizeDetailsBlocks(source: string): string {
+    // Ensure a blank line after </summary> and before </details> so inner
+    // Markdown lists/tables render properly even when omitted by the author.
+    return source
+      .replace(/(<\/summary>)[ \t]*\n(?!\s*\n)/gi, "$1\n\n")
+      .replace(/([^\n])\n[ \t]*(<\/details>)/gi, "$1\n\n$2");
+  }
+
+  function enhanceCallouts(fragment: DocumentFragment): void {
+    for (const bq of fragment.querySelectorAll("blockquote")) {
+      const firstP = bq.firstElementChild;
+      if (!firstP || firstP.tagName !== "P") continue;
+      const firstNode = firstP.firstChild;
+      if (!firstNode || firstNode.nodeType !== Node.TEXT_NODE) continue;
+      const raw = firstNode.textContent ?? "";
+      const match = raw.match(/^\s*\[!(SUMMARY|NOTE|TIP|IMPORTANT|WARNING|CAUTION)\](?:[ \t]+([^\n]*))?(?:\n|$)/i);
+      if (!match) continue;
+
+      const kind = match[1].toLowerCase();
+      const customTitle = match[2]?.trim();
+      const rest = raw.slice(match[0].length);
+
+      bq.classList.add("callout", `callout-${kind}`);
+      bq.setAttribute("data-callout", kind);
+
+      const titleEl = document.createElement("div");
+      titleEl.className = "callout-title";
+      titleEl.textContent = customTitle || CALLOUT_LABELS[kind] || kind;
+
+      if (rest) {
+        firstNode.textContent = rest;
+        bq.insertBefore(titleEl, firstP);
+      } else {
+        firstNode.remove();
+        // Remove leading <br> left after [!TAG]\n
+        if (firstP.firstChild?.nodeName === "BR") {
+          firstP.firstChild.remove();
+        }
+        if (!firstP.textContent?.trim() && firstP.children.length === 0) {
+          firstP.replaceWith(titleEl);
+        } else {
+          bq.insertBefore(titleEl, firstP);
+        }
+      }
+    }
+  }
+
+  function renderMarkdown(raw: string, allowRich: boolean): string {
+    const input = allowRich ? normalizeDetailsBlocks(raw) : raw;
+    const content = DOMPurify.sanitize(marked.parse(input, { async: false }), {
+      ALLOWED_TAGS: allowRich ? RICH_ALLOWED_TAGS : BASE_ALLOWED_TAGS,
+      ALLOWED_ATTR: allowRich ? RICH_ALLOWED_ATTR : BASE_ALLOWED_ATTR,
       ALLOWED_URI_REGEXP: /^(?:https?:\/\/|polaris:\/\/conversation\/)/i,
       ALLOW_DATA_ATTR: false,
       RETURN_DOM_FRAGMENT: true,
     });
+    if (allowRich) {
+      enhanceCallouts(content);
+    }
     const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
     const plainText: Text[] = [];
     while (walker.nextNode()) {
@@ -27,9 +113,9 @@
       if (!node.parentElement?.closest("a, code, pre")) plainText.push(node);
     }
     for (const node of plainText) {
-      const parts = conversationTextParts(node.data, window.location);
-      if (parts.length === 1) continue;
-      node.replaceWith(...parts.map((part) => {
+      const segments = conversationTextParts(node.data, window.location);
+      if (segments.length === 1) continue;
+      node.replaceWith(...segments.map((part) => {
         if (!part.href) return document.createTextNode(part.text);
         const anchor = document.createElement("a");
         anchor.setAttribute("href", part.href);
@@ -91,8 +177,27 @@
       {/if}
     {/each}
   </p>
+{:else if rich}
+  <div class="markdown rich-markdown" use:interceptLinks>
+    {#each blocks as block, idx (`${block.type}:${idx}`)}
+      {#if block.type === "summary"}
+        <SummaryCard data={block.data} pending={block.pending} />
+      {:else if block.type === "mermaid"}
+        <MermaidDiagram code={block.code} pending={block.pending} />
+      {:else if block.type === "card"}
+        <InlineCardFrame
+          html={block.html}
+          title={block.title}
+          pending={block.pending}
+          {onSelectChoice}
+        />
+      {:else}
+        <div class="md-segment">{@html renderMarkdown(block.content, true)}</div>
+      {/if}
+    {/each}
+  </div>
 {:else}
-  <div class="markdown" use:interceptLinks>{@html html}</div>
+  <div class="markdown" use:interceptLinks>{@html plainHtml}</div>
 {/if}
 
 <style>
@@ -108,8 +213,10 @@
     color: var(--text-primary);
   }
 
-  .markdown > :global(:first-child) { margin-top: 0; }
-  .markdown > :global(:last-child) { margin-bottom: 0; }
+  .markdown > :global(:first-child),
+  .md-segment > :global(:first-child) { margin-top: 0; }
+  .markdown > :global(:last-child),
+  .md-segment > :global(:last-child) { margin-bottom: 0; }
   .markdown :global(p), .markdown :global(ul), .markdown :global(ol), .markdown :global(pre), .markdown :global(blockquote), .markdown :global(table) { margin: 0.75em 0; }
   .markdown :global(h1), .markdown :global(h2), .markdown :global(h3), .markdown :global(h4), .markdown :global(h5), .markdown :global(h6) { font-size: 1.15em; margin: 1em 0 0.4em; }
   .markdown :global(ul), .markdown :global(ol) { padding-inline-start: 1.6em; }
@@ -137,4 +244,116 @@
   .markdown :global(th), .markdown :global(td) { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
   .markdown :global(th) { background: var(--bg-surface-2); font-weight: 600; }
   .markdown :global(a) { color: var(--link-color); text-decoration: underline; text-underline-offset: 2px; }
+
+  /* Rich-only progressive disclosure blocks (human-facing assistant replies) */
+  .rich-markdown :global(details) {
+    margin: 0.75em 0;
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border);
+    overflow: hidden;
+  }
+
+  .rich-markdown :global(details > summary) {
+    position: relative;
+    padding: 8px 12px 8px 28px;
+    cursor: pointer;
+    font-size: 12.5px;
+    font-weight: 560;
+    color: var(--text-secondary);
+    list-style: none;
+    user-select: none;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+
+  .rich-markdown :global(details > summary::-webkit-details-marker) {
+    display: none;
+  }
+
+  .rich-markdown :global(details > summary::before) {
+    content: "";
+    position: absolute;
+    left: 12px;
+    top: 50%;
+    width: 6px;
+    height: 6px;
+    border-right: 1.6px solid currentColor;
+    border-bottom: 1.6px solid currentColor;
+    transform: translateY(-50%) rotate(-45deg);
+    transition: transform 0.14s ease;
+    opacity: 0.75;
+  }
+
+  .rich-markdown :global(details[open] > summary::before) {
+    transform: translateY(-65%) rotate(45deg);
+  }
+
+  .rich-markdown :global(details > summary:hover) {
+    color: var(--text-primary);
+    background: var(--msg-hover-bg);
+  }
+
+  .rich-markdown :global(details[open] > summary) {
+    color: var(--text-primary);
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .rich-markdown :global(details > :not(summary)) {
+    padding-inline: 13px;
+  }
+
+  .rich-markdown :global(details > :nth-child(2)) {
+    margin-top: 10px;
+  }
+
+  .rich-markdown :global(details > :last-child:not(summary)) {
+    margin-bottom: 10px;
+  }
+
+  /* Lightweight GitHub-style Callouts */
+  .rich-markdown :global(blockquote.callout) {
+    margin: 0.75em 0;
+    padding: 9px 13px;
+    border-left: 3px solid var(--status-info);
+    border-radius: 0 var(--radius-sm) var(--radius-sm) 0;
+    background: var(--status-info-soft);
+    color: var(--text-primary);
+  }
+
+  .rich-markdown :global(blockquote.callout-summary),
+  .rich-markdown :global(blockquote.callout-note) {
+    border-left-color: var(--status-info);
+    background: var(--status-info-soft);
+  }
+
+  .rich-markdown :global(blockquote.callout-tip) {
+    border-left-color: var(--status-success);
+    background: var(--status-success-soft);
+  }
+
+  .rich-markdown :global(blockquote.callout-important) {
+    border-left-color: var(--status-director);
+    background: var(--status-director-soft);
+  }
+
+  .rich-markdown :global(blockquote.callout-warning) {
+    border-left-color: var(--status-warn);
+    background: var(--status-warn-soft);
+  }
+
+  .rich-markdown :global(blockquote.callout-caution) {
+    border-left-color: var(--status-danger);
+    background: var(--status-danger-soft);
+  }
+
+  .rich-markdown :global(.callout-title) {
+    font-size: 12px;
+    font-weight: 650;
+    margin-bottom: 4px;
+    color: var(--text-primary);
+  }
+
+  .rich-markdown :global(blockquote.callout > p:last-child) {
+    margin-bottom: 0;
+  }
 </style>

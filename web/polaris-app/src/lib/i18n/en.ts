@@ -1378,6 +1378,17 @@ export const enMessages = {
   "autonomous.settings.telemetry.ac": "AC",
   "autonomous.settings.telemetry.load": "load {load}",
   "autonomous.settings.telemetry.idle": "idle {duration}",
+  "rich.diagramLoading": "Rendering diagram…",
+  "rich.diagramPreview": "Diagram",
+  "rich.viewSource": "View source",
+  "rich.showDiagram": "Show diagram",
+  "rich.expandDiagram": "Expand diagram",
+  "rich.interactiveCard": "Interactive card",
+  "rich.cardLoading": "Loading interactive card…",
+  "rich.expandCard": "Expand card",
+  "rich.collapseCard": "Collapse card",
+  "rich.expandCardModal": "Open larger view",
+  "rich.useSelection": "Use in reply",
 } as const;
 
 export type MessageKey = keyof typeof enMessages;

@@ -390,6 +390,13 @@
     composerRef?.focus();
   }
 
+  function handleCardChoice(choice: string, detail?: string): void {
+    const line = detail && detail !== choice ? `${choice} — ${detail}` : choice;
+    const existing = draft.text.trim();
+    draft.text = existing ? `${existing}\n${line}` : line;
+    composerRef?.focus();
+  }
+
   async function copyText(text: string): Promise<void> {
     closeMessageMenu();
     try {
@@ -613,6 +620,7 @@
             onresend={(msg, rec) => void resend(msg, rec)}
             onjumpQuote={jumpToQuote}
             {onselectAgent}
+            onSelectChoice={mode === "assistant" ? handleCardChoice : undefined}
           />
         {/if}
       {/each}
@@ -625,7 +633,7 @@
           </div>
           {#if generation.text}
             <div class="generation-text">
-              <Markdown text={generation.text} />
+              <Markdown text={generation.text} rich={mode === "assistant"} />
             </div>
           {/if}
           {#if generation.detail}
@@ -657,7 +665,11 @@
               </span>
             </div>
             <div class="msg-content delivery-box" data-quote-content>
-              <Markdown text={result} />
+              <Markdown
+                text={result}
+                rich={mode === "assistant"}
+                onSelectChoice={mode === "assistant" ? handleCardChoice : undefined}
+              />
             </div>
           </div>
         </article>

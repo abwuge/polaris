@@ -44,6 +44,7 @@
     onresend,
     onjumpQuote,
     onselectAgent,
+    onSelectChoice,
   }: {
     session: Session;
     message: ChatMessage;
@@ -67,9 +68,13 @@
     onresend: (message: ChatMessage, recipient: AgentId) => void;
     onjumpQuote: (source: ChatQuoteSource) => void;
     onselectAgent?: (id: AgentId) => void;
+    onSelectChoice?: (choice: string, detail?: string) => void;
   } = $props();
 
   const isUser = $derived(message.sender.type === "user");
+  const richHuman = $derived(
+    mode === "assistant" && !isUser && message.kind !== "handoff",
+  );
   const senderRole = $derived.by(() => {
     const sender = message.sender;
     if (sender.type === "role") {
@@ -299,7 +304,11 @@
                 <Markdown text={message.content} mode="user" />
               {/if}
             {:else}
-              <Markdown text={message.content} />
+              <Markdown
+                text={message.content}
+                rich={richHuman}
+                onSelectChoice={richHuman ? onSelectChoice : undefined}
+              />
             {/if}
             <ImagePreviews images={message.images ?? []} />
             {#each message.artifacts ?? [] as artifact (artifact.id)}

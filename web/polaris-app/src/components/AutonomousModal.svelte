@@ -345,6 +345,13 @@
     selectedChoice = null;
   }
 
+  function applyInlineChoice(choice: string, detail?: string): void {
+    const line = detail && detail !== choice ? `${choice} — ${detail}` : choice;
+    const existing = inputText.trim();
+    inputText = existing ? `${existing}\n${line}` : line;
+    void tick().then(() => chatInput?.focus());
+  }
+
   async function sendChat(textOverride?: string): Promise<void> {
     const text = (textOverride ?? inputText).trim();
     if (!text || busy || miniChat?.sending) return;
@@ -553,7 +560,7 @@
       <div class="mini-chat-body" bind:this={chatViewport}>
         {#if liveItem?.summary && visibleMessages.length === 0 && !liveGeneration?.text}
           <div class="chat-bubble is-assistant">
-            <Markdown text={liveItem.summary} />
+            <Markdown text={liveItem.summary} rich onSelectChoice={applyInlineChoice} />
           </div>
         {/if}
 
@@ -569,19 +576,24 @@
               class:is-user={msg.sender.type === "user"}
               class:is-assistant={msg.sender.type !== "user"}
             >
-              <Markdown text={msg.content} mode={msg.sender.type === "user" ? "user" : "document"} />
+              <Markdown
+                text={msg.content}
+                mode={msg.sender.type === "user" ? "user" : "document"}
+                rich={msg.sender.type !== "user"}
+                onSelectChoice={msg.sender.type !== "user" ? applyInlineChoice : undefined}
+              />
             </div>
           {/each}
 
           {#if fallbackAssistantResult}
             <div class="chat-bubble is-assistant">
-              <Markdown text={fallbackAssistantResult} />
+              <Markdown text={fallbackAssistantResult} rich onSelectChoice={applyInlineChoice} />
             </div>
           {/if}
 
           {#if liveGeneration?.text}
             <div class="chat-bubble is-assistant is-streaming">
-              <Markdown text={liveGeneration.text} />
+              <Markdown text={liveGeneration.text} rich />
             </div>
           {:else if isAssistantThinking}
             <div class="chat-status-row">
