@@ -12,6 +12,13 @@ import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
 import { reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
 import { RecentRunTracker } from "./recent-runs.svelte";
+import { taskDisplayTitle } from "./sidebar-tasks";
+import {
+  isTerminalTaskStatus,
+  shouldNotifyTaskCompletion,
+  TaskNotificationPrefs,
+  type TaskCompletionAlert,
+} from "./task-notifications.svelte";
 import { restoreTransportPlugins } from "./protocol/wire";
 import { clearPreviewPlugins, syncPreviewPlugins } from "./preview-plugins.svelte";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
@@ -354,6 +361,8 @@ export class Session {
   memory = $state<MemorySnapshot | null>(null);
   autonomous = $state<AutonomousSnapshot | null>(null);
   autonomousAlert = $state<AutonomousBannerAlert | null>(null);
+  taskCompletionAlert = $state<TaskCompletionAlert | null>(null);
+  readonly taskNotifications = new TaskNotificationPrefs();
   pendingAutonomousModalItemId = $state<string | null>(null);
   notificationStatus = $state<BrowserNotificationSupport>(readNotificationSupport());
   autonomousUnreadItems = $derived(
@@ -434,6 +443,8 @@ export class Session {
   #usageInflight = new Map<string, Promise<void>>();
   #usageClockTimer = 0;
   #usageTaskTimer = 0;
+  #taskAlertTimer = 0;
+  #taskAlertPaused = false;
   #usageVisibilityHandler: (() => void) | null = null;
   memoryHistoryRows = $state(0);
   memoryPageRows(): number {
@@ -634,6 +645,7 @@ export class Session {
   close(): void {
     this.generations.clear();
     this.recentRuns.clear();
+    this.dismissTaskCompletionAlert();
     this.#resuming = false;
     this.#rejectUnconfirmedWork();
     ++this.#generation;
@@ -1078,30 +1090,100 @@ export class Session {
       void this.connect(this.#lastProfile, { task: this.selected });
     }
   }
-  #showBrowserNotification(title: string, body: string, itemId?: string): void {
+  dismissTaskCompletionAlert(): void {
+    if (this.#taskAlertTimer) {
+      window.clearTimeout(this.#taskAlertTimer);
+      this.#taskAlertTimer = 0;
+    }
+    this.#taskAlertPaused = false;
+    this.taskCompletionAlert = null;
+  }
+  pauseTaskCompletionAlert(paused: boolean): void {
+    this.#taskAlertPaused = paused;
+    if (paused) {
+      if (this.#taskAlertTimer) {
+        window.clearTimeout(this.#taskAlertTimer);
+        this.#taskAlertTimer = 0;
+      }
+      return;
+    }
+    if (this.taskCompletionAlert) {
+      this.#scheduleTaskAlertDismiss(this.taskCompletionAlert.id, 3500);
+    }
+  }
+  #scheduleTaskAlertDismiss(alertId: string, delayMs = 8000): void {
+    if (this.#taskAlertTimer) {
+      window.clearTimeout(this.#taskAlertTimer);
+      this.#taskAlertTimer = 0;
+    }
+    if (this.#taskAlertPaused || typeof window === "undefined") return;
+    this.#taskAlertTimer = window.setTimeout(() => {
+      this.#taskAlertTimer = 0;
+      if (this.taskCompletionAlert?.id === alertId && !this.#taskAlertPaused) {
+        this.taskCompletionAlert = null;
+      }
+    }, delayMs);
+  }
+  openCompletedTask(taskId: string): void {
+    this.dismissTaskCompletionAlert();
+    if (!taskId) return;
+    this.archiveOpen = false;
+    this.view = "tasks";
+    this.openTask(taskId);
+  }
+  #showBrowserNotification(
+    title: string,
+    body: string,
+    target?: string | { itemId?: string; taskId?: string; bounceDock?: boolean },
+  ): void {
+    const resolved = typeof target === "string" ? { itemId: target } : (target ?? {});
+    const { itemId, taskId, bounceDock = false } = resolved;
     try {
+      if (typeof window !== "undefined" && typeof window.__POLARIS_DESKTOP_NOTIFY__ === "function") {
+        window.__POLARIS_DESKTOP_NOTIFY__({
+          title,
+          body,
+          taskId: taskId ?? null,
+          itemId: itemId ?? null,
+          bounceDock,
+        });
+        return;
+      }
       if (this.refreshNotificationStatus() !== "granted") {
         return;
       }
-      const tag = itemId ? `polaris-autonomous-${itemId}` : "polaris-autonomous";
+      const tag = taskId
+        ? `polaris-task-${taskId}`
+        : itemId
+          ? `polaris-autonomous-${itemId}`
+          : "polaris-autonomous";
       const sw = typeof navigator !== "undefined" ? navigator.serviceWorker : undefined;
       if (sw && typeof sw.getRegistration === "function") {
         void sw.getRegistration().then((reg) => {
           if (reg?.active && typeof reg.showNotification === "function") {
-            return reg.showNotification(title, { body, tag, data: { itemId: itemId ?? null } });
+            return reg.showNotification(title, {
+              body,
+              tag,
+              data: { itemId: itemId ?? null, taskId: taskId ?? null },
+            });
           }
-          this.#showWindowNotification(title, body, tag, itemId);
+          this.#showWindowNotification(title, body, tag, { itemId, taskId });
         }).catch(() => {
-          this.#showWindowNotification(title, body, tag, itemId);
+          this.#showWindowNotification(title, body, tag, { itemId, taskId });
         });
         return;
       }
-      this.#showWindowNotification(title, body, tag, itemId);
+      this.#showWindowNotification(title, body, tag, { itemId, taskId });
     } catch {
       // Gracefully ignore unsupported browser or WebView notification APIs.
     }
   }
-  #showWindowNotification(title: string, body: string, tag: string, itemId?: string): void {
+  #showWindowNotification(
+    title: string,
+    body: string,
+    tag: string,
+    target: { itemId?: string; taskId?: string },
+  ): void {
     try {
       const notification = new Notification(title, { body, tag });
       notification.onclick = () => {
@@ -1110,11 +1192,59 @@ export class Session {
         } catch {
           // Ignore focus restrictions.
         }
-        this.openAutonomousItem(itemId);
+        if (target.taskId) {
+          this.openCompletedTask(target.taskId);
+        } else {
+          this.openAutonomousItem(target.itemId);
+        }
         notification.close();
       };
     } catch {
       // Ignore environments where direct Notification constructor is restricted.
+    }
+  }
+  #notifyTaskCompleted(alertId: string, payload: unknown): void {
+    const record = payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+    const rawStatus = typeof record?.status === "string" ? record.status : "";
+    if (!isTerminalTaskStatus(rawStatus)) return;
+    if (record?.is_autonomous === true) return;
+
+    const taskId = typeof record?.task_id === "string" ? record.task_id : "";
+    const row = taskId ? this.tasks.find((item) => item.id === taskId) : undefined;
+    const payloadTitle = typeof record?.title === "string" ? record.title.trim() : "";
+    const resolvedTitle =
+      payloadTitle ||
+      (row ? taskDisplayTitle(row) : "") ||
+      t("taskNotify.alert.untitled");
+
+    const windowActive =
+      typeof document === "undefined"
+        ? true
+        : !document.hidden && (typeof document.hasFocus !== "function" || document.hasFocus());
+    const viewingSameTask =
+      Boolean(taskId) && windowActive && this.view === "tasks" && this.selected === taskId;
+
+    if (!shouldNotifyTaskCompletion(this.taskNotifications, { viewingSameTask, windowActive })) {
+      return;
+    }
+
+    const id = alertId || `${taskId}:${rawStatus}:${Date.now()}`;
+    this.taskCompletionAlert = {
+      id,
+      taskId,
+      status: rawStatus,
+      title: resolvedTitle,
+    };
+    this.#scheduleTaskAlertDismiss(id);
+
+    this.taskNotifications.play(rawStatus === "succeeded" ? "succeeded" : "failed");
+
+    if (!windowActive || this.taskNotifications.policy === "always") {
+      const heading = t("session.notice.taskStatus", { status: taskStatusLabel(rawStatus) });
+      this.#showBrowserNotification(heading, resolvedTitle, {
+        taskId: taskId || undefined,
+        bounceDock: this.taskNotifications.dockBounce,
+      });
     }
   }
   #notifyAutonomousItemReady(payload: unknown): void {
@@ -1889,9 +2019,7 @@ export class Session {
         break;
       case "alert":
         if (event.kind === "task_completed") {
-          this.notice = t("session.notice.taskStatus", {
-            status: taskStatusLabel((event.payload as { status: string }).status),
-          });
+          this.#notifyTaskCompleted(event.alert_id, event.payload);
           this.#scheduleAgentUsageRefresh();
         } else if (event.kind === "autonomous_item_ready") {
           this.#notifyAutonomousItemReady(event.payload);

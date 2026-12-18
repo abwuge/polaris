@@ -199,7 +199,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "onboarding_dismissed": false,
     "launchpad_style": "orbit",
     "daily_token_budget": null,
-    "notification_webhook_url": null
+    "notification_webhook_url": null,
+    "task_completion_webhook": false
   },
   "default_max_revisions": null
 };

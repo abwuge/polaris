@@ -34,6 +34,7 @@
   import MemorySettings from "./MemorySettings.svelte";
   import ConnectionSettings from "./ConnectionSettings.svelte";
   import ContextSettings from "./ContextSettings.svelte";
+  import TaskNotificationSettings from "./TaskNotificationSettings.svelte";
   import OptionalNumber from "./OptionalNumber.svelte";
   import type { Theme, ThemeMode } from "../lib/theme.svelte";
   import { uiPreferences } from "../lib/ui-preferences.svelte";
@@ -601,6 +602,8 @@
                   />
                 </div>
               </section>
+
+              <TaskNotificationSettings {session} />
 
               <ContextSettings bind:config={draft.context} bind:files={draft.files} />
 

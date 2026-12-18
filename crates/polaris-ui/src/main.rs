@@ -18,6 +18,8 @@ use bootstrap::{ensure_server, ServerJson};
 mod conversation_link;
 #[cfg(target_os = "macos")]
 mod macos_document;
+#[cfg(any(target_os = "macos", test))]
+mod macos_notify;
 #[cfg(target_os = "macos")]
 mod macos_open_urls;
 
@@ -35,6 +37,10 @@ enum DesktopEvent {
     PickWorkspace(String),
     #[cfg(target_os = "macos")]
     WorkspacePicked(Option<String>),
+    #[cfg(target_os = "macos")]
+    Notify(macos_notify::DesktopNotificationPayload),
+    #[cfg(target_os = "macos")]
+    NotificationClicked(macos_notify::NotificationTarget),
 }
 
 fn main() -> Result<()> {
@@ -56,6 +62,8 @@ fn main() -> Result<()> {
     }
     #[cfg(target_os = "macos")]
     let event_proxy = event_loop.create_proxy();
+    #[cfg(target_os = "macos")]
+    macos_notify::install(event_proxy.clone());
     #[cfg(target_os = "macos")]
     let ipc_proxy = event_proxy.clone();
     let window = WindowBuilder::new()
@@ -94,6 +102,13 @@ fn main() -> Result<()> {
                 let _ = ipc_proxy.send_event(DesktopEvent::ConversationReady(
                     macos_document::current().generation,
                 ));
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(DesktopNotifyRequest { desktop_notify }) =
+                serde_json::from_str(request.body())
+            {
+                let _ = ipc_proxy.send_event(DesktopEvent::Notify(desktop_notify));
                 return;
             }
             if let Ok(url) = serde_json::from_str::<String>(request.body()) {
@@ -181,6 +196,27 @@ fn main() -> Result<()> {
                 let path = serde_json::to_string(&chosen).expect("serialize folder path");
                 let _ = webview.evaluate_script(&format!(
                     "window.dispatchEvent(new CustomEvent('polaris-workspace', {{detail: {path}}}));"
+                ));
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::Notify(payload)) => {
+                macos_notify::deliver(&payload);
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::NotificationClicked(target)) => {
+                window.set_minimized(false);
+                window.set_visible(true);
+                window.set_focus();
+                let detail = match target {
+                    macos_notify::NotificationTarget::Task(task_id) => {
+                        serde_json::json!({ "taskId": task_id })
+                    }
+                    macos_notify::NotificationTarget::AutonomousItem(item_id) => {
+                        serde_json::json!({ "itemId": item_id })
+                    }
+                };
+                let _ = webview.evaluate_script(&format!(
+                    "window.dispatchEvent(new CustomEvent('polaris-desktop-notification-click', {{detail: {detail}}}));"
                 ));
             }
             Event::NewEvents(StartCause::Init) => info!("desktop event loop started"),
@@ -334,6 +370,10 @@ fn desktop_profile_script(server: &ServerJson) -> String {
                 });
                 return pendingPick;
             };
+
+            window.__POLARIS_DESKTOP_NOTIFY__ = payload => {
+                window.ipc.postMessage(JSON.stringify({ desktopNotify: payload }));
+            };
         "#
     } else {
         ""
@@ -422,6 +462,13 @@ fn install_edit_menu() {
 #[derive(serde::Deserialize)]
 struct WorkspaceRequest {
     workspace: String,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct DesktopNotifyRequest {
+    desktop_notify: macos_notify::DesktopNotificationPayload,
 }
 
 #[cfg(target_os = "macos")]

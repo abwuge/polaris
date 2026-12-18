@@ -42,6 +42,10 @@ pub struct AutonomousSettings {
     /// Slack, Discord, DingTalk, WeCom, ntfy, or generic JSON webhook).
     #[serde(default)]
     pub notification_webhook_url: Option<String>,
+    /// When true and `notification_webhook_url` is set, also forward terminal non-autonomous
+    /// task completions (succeeded/failed/aborted/halted) to the configured webhook.
+    #[serde(default)]
+    pub task_completion_webhook: bool,
 }
 
 impl Default for AutonomousSettings {
@@ -53,6 +57,7 @@ impl Default for AutonomousSettings {
             launchpad_style: AutonomousLaunchpadStyle::Orbit,
             daily_token_budget: None,
             notification_webhook_url: None,
+            task_completion_webhook: false,
         }
     }
 }
@@ -237,6 +242,7 @@ mod tests {
         assert_eq!(settings.launchpad_style, AutonomousLaunchpadStyle::Orbit);
         assert_eq!(settings.daily_token_budget, None);
         assert_eq!(settings.notification_webhook_url, None);
+        assert!(!settings.task_completion_webhook);
     }
 
     #[test]

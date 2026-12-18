@@ -13,11 +13,20 @@ export interface ConnectionProfile {
   transport: string;
 }
 
+export interface DesktopNotificationPayload {
+  title: string;
+  body?: string;
+  taskId?: string | null;
+  itemId?: string | null;
+  bounceDock?: boolean;
+}
+
 declare global {
   interface Window {
     __POLARIS_BOOTSTRAP__?: unknown;
     __POLARIS_OPEN_EXTERNAL__?: (url: string) => void;
     __POLARIS_PICK_WORKSPACE__?: (current: string) => Promise<string | null>;
+    __POLARIS_DESKTOP_NOTIFY__?: (payload: DesktopNotificationPayload) => void;
   }
 }
 

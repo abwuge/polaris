@@ -481,6 +481,7 @@ mod tests {
                 launchpad_style: Default::default(),
                 daily_token_budget: None,
                 notification_webhook_url: None,
+                task_completion_webhook: false,
             },
             host: Some(HostTelemetrySample {
                 sampled_at: Utc::now(),

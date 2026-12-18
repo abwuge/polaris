@@ -1500,13 +1500,7 @@ async fn run_task_round(
     state.broadcast_global(ServerEvent::TasksChanged);
     if let Ok((row, _)) = state.store.get_task(task).await {
         state.store.publish_status(task, row.status);
-        if state.store.task_owner(task).await.is_ok_and(|owner| owner.is_none()) {
-            state.broadcast_global(ServerEvent::Alert {
-                alert_id: uuid::Uuid::new_v4(),
-                kind: AlertKind::TaskCompleted,
-                payload: serde_json::json!({"task_id":task,"status":row.status}),
-            });
-        }
+        emit_task_completion_notifications(state, task, row.status).await;
         // Failed/cancelled parents may not leave independent executions running.
         // A Pending round is a graceful-update handoff, not a cancellation.
         if matches!(row.status, TaskStatus::Aborted | TaskStatus::Failed) {
@@ -1525,6 +1519,91 @@ async fn run_task_round(
         && *state.pool.maintenance.admission().await == Phase::Open
     {
         schedule_queued_task(state.clone(), task);
+    }
+}
+
+fn is_terminal_task_status(status: TaskStatus) -> bool {
+    matches!(
+        status,
+        TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Aborted | TaskStatus::Halted
+    )
+}
+
+fn task_notification_title(meta: Option<&polaris_runtime::store::TaskNotificationMeta>) -> String {
+    let Some(meta) = meta else {
+        return String::new();
+    };
+    if let Some(title) = meta
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+    {
+        return title.chars().take(120).collect();
+    }
+    let goal = meta.goal_text.trim();
+    if goal.is_empty() || goal.starts_with("[AUTONOMOUS_") {
+        return String::new();
+    }
+    goal.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(120)
+        .collect()
+}
+
+async fn emit_task_completion_notifications(
+    state: &AppState,
+    task: TaskId,
+    status: TaskStatus,
+) {
+    if !is_terminal_task_status(status) {
+        return;
+    }
+    if !state
+        .store
+        .task_owner(task)
+        .await
+        .is_ok_and(|owner| owner.is_none())
+    {
+        return;
+    }
+    let meta = state.store.task_notification_meta(task).await.ok().flatten();
+    let is_autonomous = meta.as_ref().is_some_and(|meta| {
+        meta.autonomous || meta.goal_text.trim_start().starts_with("[AUTONOMOUS_")
+    });
+    let title = task_notification_title(meta.as_ref());
+    state.broadcast_global(ServerEvent::Alert {
+        alert_id: uuid::Uuid::new_v4(),
+        kind: AlertKind::TaskCompleted,
+        payload: serde_json::json!({
+            "task_id": task,
+            "status": status,
+            "title": title,
+            "is_autonomous": is_autonomous,
+        }),
+    });
+    if !is_autonomous {
+        if let Ok(settings) = state.store.load_app_settings().await {
+            if settings.autonomous.task_completion_webhook {
+                if let Some(url) = settings.autonomous.notification_webhook_url {
+                    let workspace = meta
+                        .as_ref()
+                        .map(|meta| meta.workspace.clone())
+                        .unwrap_or_default();
+                    crate::autonomous_notify::spawn_task_completion_webhook_delivery(
+                        url,
+                        crate::autonomous_notify::TaskCompletionNotice {
+                            task_id: task,
+                            status,
+                            title,
+                            workspace,
+                        },
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -4906,5 +4985,136 @@ mod memory_protocol_tests {
         watcher.abort();
         drop(tx);
         connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn task_completion_notifications_filter_pending_attach_metadata_and_deliver_webhook() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let mut global_rx = state.global_tx.subscribe();
+
+        // Start a local webhook receiver.
+        let received: Arc<tokio::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let sink = received.clone();
+        let app = axum::Router::new().route(
+            "/hook",
+            axum::routing::post(move |axum::Json(payload): axum::Json<serde_json::Value>| {
+                let sink = sink.clone();
+                async move {
+                    sink.lock().await.push(payload);
+                    axum::http::StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let webhook_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.autonomous.notification_webhook_url = Some(format!("http://{addr}/hook"));
+        settings.autonomous.task_completion_webhook = true;
+        store.save_app_settings(&settings).await.unwrap();
+
+        // 1. Normal task with explicit title.
+        let goal = Goal {
+            id: GoalId::new(),
+            text: "Implement full task completion notifications".into(),
+        };
+        let task = TaskState {
+            id: TaskId::new(),
+            goal_id: goal.id,
+            status: TaskStatus::Running,
+        };
+        let task_id = task.id;
+        store.put_goal(&goal).await.unwrap();
+        store.put_task(&task, "/repo/polaris").await.unwrap();
+        store
+            .append_event(&polaris_core::Event {
+                task_id,
+                seq: polaris_core::EventSeq(1),
+                timestamp: chrono::Utc::now(),
+                agent_id: None,
+                kind: polaris_core::EventKind::TaskTitleChanged {
+                    title: "Task completion alerts".into(),
+                },
+                executor_intent: None,
+            })
+            .await
+            .unwrap();
+
+        // Pending (graceful-update handoff) must NOT emit TaskCompleted or call webhook.
+        emit_task_completion_notifications(&state, task_id, TaskStatus::Pending).await;
+        assert!(global_rx.try_recv().is_err());
+
+        // Succeeded emits enriched payload and fires webhook.
+        emit_task_completion_notifications(&state, task_id, TaskStatus::Succeeded).await;
+        let event = global_rx.recv().await.unwrap();
+        match event {
+            ServerEvent::Alert {
+                kind: AlertKind::TaskCompleted,
+                payload,
+                ..
+            } => {
+                assert_eq!(payload["task_id"], task_id.to_string());
+                assert_eq!(payload["status"], "succeeded");
+                assert_eq!(payload["title"], "Task completion alerts");
+                assert_eq!(payload["is_autonomous"], false);
+            }
+            other => panic!("expected TaskCompleted alert, got {other:?}"),
+        }
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if !received.lock().await.is_empty() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let hooks = received.lock().await;
+            assert_eq!(hooks.len(), 1);
+            assert_eq!(hooks[0]["event"], "task_completed");
+            assert_eq!(hooks[0]["task_id"], task_id.to_string());
+            assert_eq!(hooks[0]["status"], "succeeded");
+            assert_eq!(hooks[0]["task_title"], "Task completion alerts");
+        }
+
+        // 2. Autonomous task emits is_autonomous=true and does NOT trigger task-completion webhook.
+        let auto_goal = Goal {
+            id: GoalId::new(),
+            text: "[AUTONOMOUS_CYCLE]\nInspect todos".into(),
+        };
+        let auto_task = TaskState {
+            id: TaskId::new(),
+            goal_id: auto_goal.id,
+            status: TaskStatus::Running,
+        };
+        let auto_id = auto_task.id;
+        store.put_goal(&auto_goal).await.unwrap();
+        store.put_task(&auto_task, "/repo/polaris").await.unwrap();
+        emit_task_completion_notifications(&state, auto_id, TaskStatus::Succeeded).await;
+        let auto_event = global_rx.recv().await.unwrap();
+        match auto_event {
+            ServerEvent::Alert {
+                kind: AlertKind::TaskCompleted,
+                payload,
+                ..
+            } => {
+                assert_eq!(payload["task_id"], auto_id.to_string());
+                assert_eq!(payload["is_autonomous"], true);
+            }
+            other => panic!("expected autonomous TaskCompleted alert, got {other:?}"),
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(received.lock().await.len(), 1);
+
+        webhook_server.abort();
     }
 }

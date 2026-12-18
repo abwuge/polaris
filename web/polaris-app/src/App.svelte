@@ -291,13 +291,28 @@
       session.handleForegroundResume();
     };
     const onServiceWorkerMessage = (event: MessageEvent) => {
-      const data = event.data as { type?: string; itemId?: string | null } | null;
-      if (data?.type === "polaris-open-autonomous-item") {
+      const data = event.data as {
+        type?: string;
+        itemId?: string | null;
+        taskId?: string | null;
+      } | null;
+      if (data?.type === "polaris-open-task" && data.taskId) {
+        selectTask(data.taskId);
+      } else if (data?.type === "polaris-open-autonomous-item") {
         session.openAutonomousItem(data.itemId ?? null);
+      }
+    };
+    const onDesktopNotificationClick = (event: Event) => {
+      const detail = (event as CustomEvent<{ taskId?: string; itemId?: string } | null>).detail;
+      if (detail?.taskId) {
+        selectTask(detail.taskId);
+      } else if (detail?.itemId) {
+        session.openAutonomousItem(detail.itemId);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("online", onOnline);
+    window.addEventListener("polaris-desktop-notification-click", onDesktopNotificationClick);
     document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("contextmenu", onContextMenu);
     document.addEventListener("pointerdown", closeOutsideMenu);
@@ -309,6 +324,7 @@
       window.removeEventListener("popstate", readConversationRoute);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("online", onOnline);
+      window.removeEventListener("polaris-desktop-notification-click", onDesktopNotificationClick);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("contextmenu", onContextMenu);
       document.removeEventListener("pointerdown", closeOutsideMenu);

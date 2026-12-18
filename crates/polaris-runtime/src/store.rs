@@ -132,6 +132,14 @@ pub struct TaskSummary {
     pub updated_at: DateTime<Utc>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskNotificationMeta {
+    pub title: Option<String>,
+    pub goal_text: String,
+    pub workspace: String,
+    pub autonomous: bool,
+}
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
@@ -1027,6 +1035,24 @@ impl Store {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(title.flatten())
+    }
+
+    pub async fn task_notification_meta(&self, id: TaskId) -> Result<Option<TaskNotificationMeta>> {
+        let row = sqlx::query(
+            "SELECT t.title, g.text AS goal_text, t.workspace, COALESCE(t.autonomous, 0) AS autonomous
+             FROM tasks t
+             JOIN goals g ON g.id = t.goal_id
+             WHERE t.id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(row.map(|row| TaskNotificationMeta {
+            title: row.get("title"),
+            goal_text: row.get("goal_text"),
+            workspace: row.get("workspace"),
+            autonomous: row.get::<i64, _>("autonomous") != 0,
+        }))
     }
 
     pub async fn list_task_summaries(&self) -> Result<Vec<TaskSummary>> {

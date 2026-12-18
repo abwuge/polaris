@@ -15,4 +15,9 @@ daily_token_budget: number | null,
  * Optional HTTP(S) webhook URL for offline mobile/chat notifications (e.g. Bark, Feishu,
  * Slack, Discord, DingTalk, WeCom, ntfy, or generic JSON webhook).
  */
-notification_webhook_url: string | null, };
+notification_webhook_url: string | null,
+/**
+ * When true and `notification_webhook_url` is set, also forward terminal non-autonomous
+ * task completions (succeeded/failed/aborted/halted) to the configured webhook.
+ */
+task_completion_webhook: boolean, };

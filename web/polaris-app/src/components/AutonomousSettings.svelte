@@ -258,6 +258,27 @@
         <span class="webhook-error" role="alert">{t("autonomous.settings.webhook.invalid")}</span>
       {/if}
     </div>
+
+    <label class="setting-row">
+      <span class="setting-info">
+        <span class="setting-title">
+          <strong>{t("autonomous.settings.webhook.taskCompletion")}</strong>
+          <InfoHint
+            text={t("autonomous.settings.webhook.taskCompletionHint")}
+            label={t("common.helpFor", { label: t("autonomous.settings.webhook.taskCompletion") })}
+          />
+        </span>
+      </span>
+      <span class="switch-row">
+        <input
+          type="checkbox"
+          role="switch"
+          aria-label={t("autonomous.settings.webhook.taskCompletion")}
+          disabled={!config.notification_webhook_url?.trim() || webhookInvalid}
+          bind:checked={config.task_completion_webhook}
+        />
+      </span>
+    </label>
   </div>
 
   {#if factualStatus}
