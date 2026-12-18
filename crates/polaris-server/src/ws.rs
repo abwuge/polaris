@@ -968,6 +968,9 @@ pub async fn handle_text_connection(
                             reply.send(ServerEvent::AutonomousItemUpdated {
                                 item: Box::new(item),
                             });
+                            if action == polaris_core::AutonomousFeedbackKind::Accept {
+                                state.broadcast_global(ServerEvent::TasksChanged);
+                            }
                             state.broadcast_global(ServerEvent::AutonomousChanged);
                         }
                     }
@@ -1103,6 +1106,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
             id: row.id,
             temporary: row.temporary,
             autonomous: row.autonomous,
+            autonomous_background: row.autonomous_background,
             archived_at: row.archived_at,
             unread: row.unread,
             owner: row.owner,

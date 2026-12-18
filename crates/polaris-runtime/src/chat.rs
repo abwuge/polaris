@@ -193,9 +193,14 @@ impl Store {
         }
         let reopened = matches!(message.sender, ChatSender::User | ChatSender::Conversation { .. })
             && Self::reopen_archive(&mut tx, message.task_id).await?;
+        let promoted = matches!(message.sender, ChatSender::User)
+            && Self::promote_autonomous_task_tx(&mut tx, message.task_id).await?;
         tx.commit().await?;
-        if reopened {
+        if reopened || promoted {
             self.notify_task_metadata();
+        }
+        if promoted {
+            self.notify_autonomous_changed();
         }
         self.publish_chat(message.task_id, vec![message.id]);
         if !message.deliveries.is_empty() {

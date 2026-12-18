@@ -156,6 +156,23 @@ function matchesQuery(entry: SidebarTaskEntry, query: string): boolean {
   return parts.join(" ").toLowerCase().includes(query);
 }
 
+export function isBackgroundAutonomousTask(task: TaskRow): boolean {
+  return Boolean(task.autonomous_background);
+}
+
+export function buildAutonomousHistoryTasks(tasks: TaskRow[]): TaskRow[] {
+  return tasks
+    .filter((task) => !task.owner && Boolean(task.autonomous_background || task.autonomous))
+    .sort((a, b) => {
+      const aRunning = isRunningStatus(a.status) ? 0 : 1;
+      const bRunning = isRunningStatus(b.status) ? 0 : 1;
+      if (aRunning !== bRunning) return aRunning - bRunning;
+      const timeDiff = parseTimestampMs(b.updated_at) - parseTimestampMs(a.updated_at);
+      if (timeDiff !== 0) return timeDiff;
+      return a.id.localeCompare(b.id);
+    });
+}
+
 export function buildSidebarTaskSections(
   tasks: TaskRow[],
   query: string,
@@ -168,6 +185,7 @@ export function buildSidebarTaskSections(
 
   for (const task of tasks) {
     if (!task.owner) {
+      if (isBackgroundAutonomousTask(task)) continue;
       if (Boolean(task.archived_at) === archived) roots.push(task);
       continue;
     }

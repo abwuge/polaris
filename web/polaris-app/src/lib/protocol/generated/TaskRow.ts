@@ -4,4 +4,9 @@ import type { TaskOwner } from "./TaskOwner";
 import type { TaskStatus } from "./TaskStatus";
 import type { UnreadOutcome } from "./UnreadOutcome";
 
-export type TaskRow = { id: TaskId, temporary: boolean, autonomous: boolean, archived_at: string | null, unread: UnreadOutcome | null, owner: TaskOwner | null, title: string | null, goal_text: string, status: TaskStatus, workspace: string, updated_at: string, };
+export type TaskRow = { id: TaskId, temporary: boolean, autonomous: boolean,
+/**
+ * True while this task is a background autonomous patrol run that has not
+ * been promoted into the user's primary task list via interaction.
+ */
+autonomous_background: boolean, archived_at: string | null, unread: UnreadOutcome | null, owner: TaskOwner | null, title: string | null, goal_text: string, status: TaskStatus, workspace: string, updated_at: string, };

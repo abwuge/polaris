@@ -10,7 +10,7 @@ use polaris_core::{
     AutonomousLaunchpadStyle, AutonomousSettings, HostTelemetrySample, ProjectTodo, TaskId,
 };
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Row, SqliteConnection};
 use uuid::Uuid;
 
 use crate::store::{Result, StoreError};
@@ -28,8 +28,31 @@ pub const DEFAULT_CYCLE_TITLE: &str = "Autonomous assistance cycle";
 #[derive(Debug, Clone, Default)]
 pub struct AutonomousTaskOptions<'a> {
     pub kind: Option<&'a str>,
+    pub category: Option<&'a str>,
     pub initial_title: Option<&'a str>,
     pub display_goal: Option<&'a str>,
+}
+
+/// Returns true while a task is an unpromoted background autonomous patrol cycle
+/// that should live in the Launchpad history drawer instead of the primary sidebar.
+pub fn is_background_autonomous(
+    autonomous: bool,
+    promoted: bool,
+    autonomous_kind: Option<&str>,
+    raw_goal: &str,
+) -> bool {
+    autonomous
+        && !promoted
+        && detect_autonomous_kind(autonomous, autonomous_kind, raw_goal)
+            == Some(AUTONOMOUS_KIND_CYCLE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AutonomousRunRecord {
+    pub workspace: String,
+    pub category: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
 }
 
 pub fn detect_autonomous_kind(
@@ -298,6 +321,26 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
         }
+        let has_autonomous_promoted = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "autonomous_promoted")
+        });
+        if !has_autonomous_promoted {
+            sqlx::query(
+                "ALTER TABLE tasks ADD COLUMN autonomous_promoted INTEGER NOT NULL DEFAULT 0",
+            )
+            .execute(&self.pool)
+            .await?;
+        }
+        let has_autonomous_category = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "autonomous_category")
+        });
+        if !has_autonomous_category {
+            sqlx::query("ALTER TABLE tasks ADD COLUMN autonomous_category TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
 
         let stmts = [
             "CREATE INDEX IF NOT EXISTS idx_tasks_autonomous ON tasks(autonomous, updated_at)",
@@ -343,8 +386,69 @@ impl Store {
         for stmt in stmts {
             sqlx::query(stmt).execute(&self.pool).await?;
         }
+        // Promote onboarding chats, user-accepted fallback tasks, and any patrol task
+        // where the user already replied so only untouched background cycles stay isolated.
+        sqlx::query(
+            "UPDATE tasks
+             SET autonomous_promoted = 1
+             WHERE autonomous = 1
+               AND COALESCE(autonomous_promoted, 0) = 0
+               AND (
+                   autonomous_kind = 'onboarding'
+                   OR (
+                       autonomous_kind IS NULL
+                       AND NOT EXISTS (
+                           SELECT 1 FROM goals g
+                           WHERE g.id = tasks.goal_id AND LTRIM(g.text) LIKE '[AUTONOMOUS_CYCLE]%'
+                       )
+                   )
+                   OR EXISTS (
+                       SELECT 1 FROM chat_messages m
+                       WHERE m.task_id = tasks.id AND m.sender_type = 'user'
+                   )
+               )",
+        )
+        .execute(&self.pool)
+        .await?;
+        // Background patrol cycles notify via Launchpad items rather than sidebar unread dots.
+        sqlx::query(
+            "DELETE FROM task_outcomes
+             WHERE read_at IS NULL
+               AND task_id IN (
+                   SELECT id FROM tasks
+                   WHERE autonomous = 1 AND COALESCE(autonomous_promoted, 0) = 0
+               )",
+        )
+        .execute(&self.pool)
+        .await?;
         self.reconcile_resolved_autonomous_items().await?;
         Ok(())
+    }
+
+    pub(crate) async fn promote_autonomous_task_tx(
+        conn: &mut SqliteConnection,
+        task_id: TaskId,
+    ) -> Result<bool> {
+        let result = sqlx::query(
+            "UPDATE tasks
+             SET autonomous_promoted = 1
+             WHERE id = ? AND autonomous = 1 AND COALESCE(autonomous_promoted, 0) = 0",
+        )
+        .bind(task_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    pub async fn promote_autonomous_task(&self, task_id: TaskId) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let promoted = Self::promote_autonomous_task_tx(&mut tx, task_id).await?;
+        tx.commit().await?;
+        if promoted {
+            self.notify_task_metadata();
+            self.notify_autonomous_changed();
+        }
+        Ok(promoted)
     }
 
     pub async fn set_task_autonomous(&self, task_id: TaskId, autonomous: bool) -> Result<()> {
@@ -786,6 +890,50 @@ impl Store {
         Ok(count.max(0) as u32)
     }
 
+    /// List recent autonomous patrol cycle runs (timestamped) for smooth decaying cadence
+    /// and per-workspace / per-category rotation.
+    pub async fn list_recent_autonomous_runs(
+        &self,
+        since_rfc3339: &str,
+        limit: usize,
+    ) -> Result<Vec<AutonomousRunRecord>> {
+        let rows = sqlx::query(
+            "SELECT workspace, autonomous_category, created_at, updated_at
+             FROM tasks
+             WHERE autonomous = 1
+               AND COALESCE(autonomous_kind, 'cycle') = 'cycle'
+               AND (created_at >= ? OR updated_at >= ?)
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT ?",
+        )
+        .bind(since_rfc3339)
+        .bind(since_rfc3339)
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let workspace: String = row.try_get("workspace")?;
+            let category: Option<String> = row.try_get("autonomous_category")?;
+            let created_raw: String = row.try_get("created_at")?;
+            let updated_raw: String = row.try_get("updated_at")?;
+            let created_at = DateTime::parse_from_rfc3339(&created_raw)
+                .map(|dt| dt.with_timezone(&Utc).timestamp())
+                .unwrap_or(0);
+            let updated_at = DateTime::parse_from_rfc3339(&updated_raw)
+                .map(|dt| dt.with_timezone(&Utc).timestamp())
+                .unwrap_or(created_at);
+            out.push(AutonomousRunRecord {
+                workspace,
+                category,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
     /// Query 24h/7d token usage and 24h rate-limit counts for a specific provider.
     pub async fn provider_usage_stats(&self, provider_id: &str) -> Result<ProviderUsageWindowStats> {
         let now = Utc::now();
@@ -1137,6 +1285,7 @@ impl Store {
              LEFT JOIN goals g ON g.id = t.goal_id
              LEFT JOIN task_archives a ON a.task_id = t.id
              WHERE t.status IN ('failed', 'aborted')
+               AND COALESCE(t.autonomous, 0) = 0
                AND COALESCE(a.temporary, 0) = 0
                AND t.updated_at >= ?
              ORDER BY t.updated_at DESC
@@ -1505,6 +1654,7 @@ mod tests {
                 None,
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    category: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
                 },
@@ -1526,6 +1676,7 @@ mod tests {
                 None,
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    category: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some("帮我先出预览"),
                 },
@@ -1613,6 +1764,7 @@ mod tests {
                 None,
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    category: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
                 },
@@ -1811,5 +1963,122 @@ mod tests {
         assert!(active_ids.contains(&item_newer.id));
         assert!(active_ids.contains(&item_untouched.id));
         assert!(active_ids.contains(&item_standalone.id));
+    }
+
+    #[tokio::test]
+    async fn background_autonomous_cycles_stay_isolated_until_promoted_and_never_self_breed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = Store::open(&db).await.unwrap();
+        let ws = dir.path().to_string_lossy().into_owned();
+
+        // 1. Patrol cycle task starts as autonomous_background = true.
+        let cycle_id = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-cycle-1",
+                "[AUTONOMOUS_CYCLE]\nPrimary selected opportunity:\n- Summary: Open todo: Audit cache\n"
+                    .into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        store
+            .put_agent(&polaris_core::AgentNode {
+                id: polaris_core::AgentId(Uuid::new_v4()),
+                task_id: cycle_id,
+                parent_id: None,
+                role: polaris_core::AgentRole::Assistant,
+                model_binding: None,
+                title: String::new(),
+                instruction: String::new(),
+                verification: None,
+                status: polaris_core::AgentStatus::Succeeded,
+                result: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // 2. Onboarding task is user-initiated, so autonomous_background = false.
+        let onboard_id = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-onboard-1",
+                "[AUTONOMOUS_ONBOARDING]\nInternal prompt".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_ONBOARDING),
+                    category: None,
+                    initial_title: Some(DEFAULT_ONBOARDING_TITLE),
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Finishing a background cycle must NOT create a sidebar unread outcome,
+        // and a failed autonomous cycle must NOT feed back into list_recent_failed_tasks.
+        store
+            .finish_task_and_pending_chat(cycle_id, TaskStatus::Failed)
+            .await
+            .unwrap();
+
+        let summaries = store.list_task_summaries().await.unwrap();
+        let cycle_row = summaries.iter().find(|t| t.id == cycle_id).unwrap();
+        assert!(cycle_row.autonomous);
+        assert!(cycle_row.autonomous_background);
+        assert!(cycle_row.unread.is_none());
+
+        let onboard_row = summaries.iter().find(|t| t.id == onboard_id).unwrap();
+        assert!(onboard_row.autonomous);
+        assert!(!onboard_row.autonomous_background);
+
+        let since = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        let failed = store.list_recent_failed_tasks(&since, 16).await.unwrap();
+        assert!(
+            failed.iter().all(|(id, _, _, _)| *id != cycle_id),
+            "failed autonomous cycle must not self-breed into FailedTask candidates"
+        );
+
+        let runs = store.list_recent_autonomous_runs(&since, 16).await.unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].workspace, ws);
+        assert_eq!(runs[0].category.as_deref(), Some("open_todo"));
+
+        // 3. Sending a user message automatically promotes the background cycle into main sidebar.
+        store
+            .submit_user_message(crate::chat::UserMessage {
+                task: cycle_id,
+                id: Uuid::new_v4(),
+                content: "继续细化这个方案".into(),
+                recipients: Vec::new(),
+                broadcast: false,
+                confirmation: None,
+                private: false,
+                quote: None,
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let promoted_summaries = store.list_task_summaries().await.unwrap();
+        let promoted_row = promoted_summaries.iter().find(|t| t.id == cycle_id).unwrap();
+        assert!(promoted_row.autonomous);
+        assert!(!promoted_row.autonomous_background);
     }
 }

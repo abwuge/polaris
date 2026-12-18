@@ -342,6 +342,7 @@ pub async fn start_autonomous_onboarding(
         false,
         polaris_runtime::autonomous::AutonomousTaskOptions {
             kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_ONBOARDING),
+            category: None,
             initial_title: Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE),
             display_goal: Some(display_goal),
         },
@@ -502,6 +503,7 @@ pub async fn act_on_autonomous_item(
                             false,
                             polaris_runtime::autonomous::AutonomousTaskOptions {
                                 kind: None,
+                                category: None,
                                 initial_title: Some(item.title.as_str()),
                                 display_goal: None,
                             },
@@ -535,6 +537,7 @@ pub async fn act_on_autonomous_item(
                 }
             }
             if let Some(tid) = started_task.or(item.task_id) {
+                let _ = state.store.promote_autonomous_task(tid).await;
                 let _ = state
                     .store
                     .resolve_active_autonomous_items_for_task(tid, AutonomousItemStatus::Accepted)
@@ -543,9 +546,9 @@ pub async fn act_on_autonomous_item(
             updated
         }
         AutonomousFeedbackKind::Reply => {
+            let reply_text = clean_note.ok_or_else(|| anyhow::anyhow!("回复内容不能为空"))?;
             if let Some(tid) = item.task_id {
                 if state.store.get_task(tid).await.is_ok() {
-                    let reply_text = clean_note.ok_or_else(|| anyhow::anyhow!("回复内容不能为空"))?;
                     let admission = state.pool.maintenance.admission().await;
                     ensure!(
                         *admission == Phase::Open,
@@ -844,7 +847,12 @@ impl AutonomousService {
         let today_autonomous_tokens = self.state.store.today_autonomous_tokens().await?;
         let active_workspaces = self.state.store.active_task_workspaces().await?;
         let active_autonomous_tasks = self.state.store.count_active_autonomous_tasks().await?;
-        let recent_autonomous_runs_24h = self.state.store.count_recent_autonomous_runs_24h().await?;
+        let since_24h = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let recent_autonomous_runs = self
+            .state
+            .store
+            .list_recent_autonomous_runs(&since_24h, 64)
+            .await?;
         let since_30d = (now - chrono::Duration::days(30)).timestamp();
         let recent_feedback = self
             .state
@@ -863,7 +871,7 @@ impl AutonomousService {
             active_autonomous_tasks,
             recent_feedback: recent_feedback.clone(),
             candidates,
-            recent_autonomous_runs_24h,
+            recent_autonomous_runs,
         };
 
         let decision = evaluate(&input);
@@ -899,6 +907,7 @@ impl AutonomousService {
                     false,
                     polaris_runtime::autonomous::AutonomousTaskOptions {
                         kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
+                        category: Some(selected.category.as_str()),
                         initial_title: None,
                         display_goal: Some(""),
                     },

@@ -172,3 +172,101 @@ test('unread results outrank newer running work and both survive a small recent 
   refresh!();
   await expect(rows).toHaveText(['Busy', 'Pending']);
 });
+
+test('isolates unpromoted autonomous patrol tasks out of sidebar into Launchpad history drawer until promoted', async ({ page }) => {
+  const stopped: string[] = [];
+  const deleted: string[] = [];
+  const opened: string[] = [];
+
+  const tasks: TaskRow[] = [
+    {
+      ...makeTask('user-main', 'User primary task', 'succeeded', '/workspace/main', 15),
+      autonomous: false,
+      autonomous_background: false,
+    },
+    {
+      ...makeTask('auto-bg-running', 'Patrol: inspect dormant repo', 'running', '/workspace/dormant', 1),
+      autonomous: true,
+      autonomous_background: true,
+    },
+    {
+      ...makeTask('auto-bg-done', 'Patrol: audit open todos', 'succeeded', '/workspace/main', 5),
+      autonomous: true,
+      autonomous_background: true,
+      unread: null,
+    },
+    {
+      ...makeTask('auto-promoted', 'Promoted preview implementation', 'succeeded', '/workspace/main', 10),
+      autonomous: true,
+      autonomous_background: false,
+    },
+  ];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks };
+      if (command.type === 'get_autonomous_snapshot') {
+        return {
+          type: 'autonomous_snapshot',
+          snapshot: {
+            settings: { ...fixtureSettings().autonomous, enabled: true, onboarding_dismissed: true },
+            items: [],
+            needs_onboarding: false,
+            onboarding_task_id: null,
+            host: null,
+            providers: [],
+            today_autonomous_tokens: 0,
+          },
+        };
+      }
+      if (command.type === 'stop_task') {
+        stopped.push(command.task_id);
+        return { type: 'ok', correlation: 0 };
+      }
+      if (command.type === 'delete_task') {
+        deleted.push(command.task_id);
+        return { type: 'ok', correlation: 0 };
+      }
+      if (command.type === 'subscribe_task') {
+        opened.push(command.task_id);
+      }
+    },
+  });
+
+  // Main sidebar only shows user tasks + promoted autonomous tasks (no unpromoted background patrols).
+  const recent = page.locator('[data-section="recent"]');
+  await expect(recent.locator('.task-item')).toHaveText([
+    'Promoted preview implementation',
+    'User primary task',
+  ]);
+  await expect(page.locator('[data-section="projects"] .project-group')).toHaveCount(1);
+  // Sidebar Tasks nav tab must not count background autonomous running tasks.
+  await expect(page.locator('nav.nav-tabs .nav-badge')).toHaveCount(0);
+
+  // Launchpad history drawer surfaces all autonomous patrol runs with running status & quick actions.
+  const trigger = page.locator('[data-autonomous-history-trigger]');
+  await expect(trigger).toBeVisible();
+  await expect(trigger).toContainText('3');
+  await trigger.click();
+
+  const drawer = page.locator('[data-autonomous-history-drawer]');
+  await expect(drawer).toBeVisible();
+  await expect(drawer).toContainText('1 running');
+  const historyRows = drawer.locator('[data-autonomous-history-row]');
+  await expect(historyRows).toHaveCount(3);
+  await expect(historyRows.nth(0)).toContainText('Patrol: inspect dormant repo');
+  await expect(historyRows.nth(1)).toContainText('Patrol: audit open todos');
+  await expect(historyRows.nth(2)).toContainText('Promoted preview implementation');
+  await expect(historyRows.nth(2)).toContainText('In tasks');
+
+  // Stop running patrol task and delete completed patrol task directly from the drawer.
+  await historyRows.nth(0).getByRole('button', { name: 'Stop patrol task' }).click();
+  await historyRows.nth(1).getByRole('button', { name: 'Delete patrol run' }).click();
+  expect(stopped).toEqual(['auto-bg-running']);
+  expect(deleted).toEqual(['auto-bg-done']);
+
+  // Clicking a history item opens the full task and closes the drawer.
+  await historyRows.nth(1).locator('.history-item').click();
+  await expect(drawer).toHaveCount(0);
+  await expect.poll(() => opened).toContain('auto-bg-done');
+});

@@ -49,6 +49,7 @@ impl Store {
             "INSERT INTO task_outcomes(task_id,revision,message_id)
              SELECT id,?,? FROM tasks t
              WHERE id=? AND status NOT IN ('pending','running')
+               AND NOT (COALESCE(t.autonomous, 0) = 1 AND COALESCE(t.autonomous_promoted, 0) = 0)
                AND (owner_task_id IS NULL OR EXISTS(
                    SELECT 1 FROM chat_messages m WHERE m.task_id=t.id AND m.sender_type='user'
                ))

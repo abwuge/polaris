@@ -19,7 +19,7 @@ use uuid::Uuid;
 
 use crate::adaptive::{independent_support, Opportunity, Signal};
 use crate::autonomous::sensors::is_critical_battery;
-use crate::autonomous::store::AutonomousFeedbackRecord;
+use crate::autonomous::store::{AutonomousFeedbackRecord, AutonomousRunRecord};
 use crate::store::Result;
 use crate::Store;
 
@@ -66,7 +66,7 @@ pub struct SchedulerInput {
     pub active_autonomous_tasks: u32,
     pub recent_feedback: Vec<AutonomousFeedbackRecord>,
     pub candidates: Vec<CandidateOpportunity>,
-    pub recent_autonomous_runs_24h: u32,
+    pub recent_autonomous_runs: Vec<AutonomousRunRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -116,9 +116,19 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
         return AutonomousDecision::skip("no_candidates");
     }
 
-    let mut scored: Vec<(CandidateOpportunity, f64, f64, f64)> = input
+    // Hard-avoid workspaces that currently have an active foreground task,
+    // while keeping unrelated workspaces eligible.
+    let eligible: Vec<&CandidateOpportunity> = input
         .candidates
         .iter()
+        .filter(|candidate| !input.active_workspaces.contains(&candidate.workspace))
+        .collect();
+    if eligible.is_empty() {
+        return AutonomousDecision::skip("active_workspace_busy");
+    }
+
+    let mut scored: Vec<(CandidateOpportunity, f64, f64, f64)> = eligible
+        .into_iter()
         .map(|candidate| {
             let (gain, cost) = score_candidate(input, candidate);
             let intensity = Opportunity { gain, cost }.intensity();
@@ -208,6 +218,24 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         ));
     }
 
+    // 2b. Sustained host idle bonus (when telemetry is opted in) so prolonged idle
+    // windows are steadily utilized instead of stalling after an initial burst.
+    if let Some(idle_secs) = input.host.as_ref().and_then(|h| h.user_idle_secs) {
+        if idle_secs >= 600 {
+            let frac = ((idle_secs - 600) as f64 / 3000.0).clamp(0.0, 1.0);
+            if frac > 0.0 {
+                gain_signals.push((
+                    "host_idle_surplus".into(),
+                    Signal {
+                        weight: 0.35 * frac,
+                        observed_at: input.now,
+                        half_life: Duration::from_secs(3600),
+                    },
+                ));
+            }
+        }
+    }
+
     // 3. Feedback calibration: positive boosts gain; negative adds decaying resistance (never permanent ban).
     for fb in &input.recent_feedback {
         let ws_match = fb.workspace.as_deref() == Some(candidate.workspace.as_str());
@@ -279,11 +307,6 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
     // 4. Mechanical & objective cost components.
     let mut cost = 0.65_f64;
 
-    // Same-workspace active task conflict cost (unrelated foreground tasks on OTHER workspaces do NOT block!).
-    if input.active_workspaces.contains(&candidate.workspace) {
-        cost += 2.50;
-    }
-
     // Pay-as-you-go caution (gentle cost nudge when no subscription/local provider is available; never a ban).
     if !input.providers.is_empty()
         && !input
@@ -312,9 +335,69 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         }
     }
 
-    // Cadence pacing to prevent runaway autonomous loops.
-    if input.recent_autonomous_runs_24h > 0 {
-        cost += (f64::from(input.recent_autonomous_runs_24h).min(12.0)) * 0.16;
+    // Smooth time-decaying cadence pacing:
+    // - Short-term anti-burst spacing prevents firing back-to-back every 5 minutes
+    //   when idle first starts, then decays smoothly (~30m half-life).
+    // - Gentle rolling fatigue (6h half-life, capped softly at 0.55) avoids a flat
+    //   24h brick wall that would stall prolonged idle sessions after a few runs.
+    // - Per-(workspace, category) and per-workspace recency signals naturally rotate
+    //   consecutive idle cycles across different opportunities.
+    if let Some(latest_run_at) = input
+        .recent_autonomous_runs
+        .iter()
+        .map(|run| run.updated_at.max(run.created_at))
+        .max()
+    {
+        cost_signals.push((
+            "cadence:burst".into(),
+            Signal {
+                weight: 1.90,
+                observed_at: latest_run_at,
+                half_life: Duration::from_secs(30 * 60),
+            },
+        ));
+    }
+
+    if !input.recent_autonomous_runs.is_empty() {
+        let rolling_fatigue: f64 = input
+            .recent_autonomous_runs
+            .iter()
+            .map(|run| {
+                let at = run.updated_at.max(run.created_at);
+                Signal {
+                    weight: 0.06,
+                    observed_at: at,
+                    half_life: Duration::from_secs(6 * 3600),
+                }
+                .at(input.now)
+            })
+            .sum::<f64>()
+            .min(0.55);
+        cost += rolling_fatigue;
+
+        for run in &input.recent_autonomous_runs {
+            let at = run.updated_at.max(run.created_at);
+            if run.workspace == candidate.workspace {
+                cost_signals.push((
+                    format!("recency:ws:{}", candidate.workspace),
+                    Signal {
+                        weight: 0.45,
+                        observed_at: at,
+                        half_life: Duration::from_secs(90 * 60),
+                    },
+                ));
+                if run.category.as_deref() == Some(candidate.category.as_str()) {
+                    cost_signals.push((
+                        format!("recency:ws_cat:{}:{}", candidate.workspace, candidate.category),
+                        Signal {
+                            weight: 1.35,
+                            observed_at: at,
+                            half_life: Duration::from_secs(4 * 3600),
+                        },
+                    ));
+                }
+            }
+        }
     }
 
     // Mild objective host resource pressure (only if telemetry is enabled & present; never requires AC power!).
@@ -521,7 +604,7 @@ mod tests {
                 summary: "Open todo: Fix flaky test".into(),
                 is_dormant: false,
             }],
-            recent_autonomous_runs_24h: 0,
+            recent_autonomous_runs: Vec::new(),
         }
     }
 
@@ -633,5 +716,76 @@ mod tests {
         assert!(sub_decision.intensity > payg_decision.intensity);
         // Pay-as-you-go is disciplined, not banned when evidence is strong.
         assert!(payg_decision.should_act);
+    }
+
+    #[test]
+    fn active_workspace_is_hard_avoided_even_with_strong_positive_feedback() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        for i in 1..=5 {
+            input.recent_feedback.push(AutonomousFeedbackRecord {
+                id: i,
+                item_id: Some(Uuid::new_v4()),
+                kind: AutonomousFeedbackKind::Accept,
+                category: "open_todo".into(),
+                workspace: Some("/repo/a".into()),
+                created_at: now - 600 * i,
+            });
+        }
+        input.active_workspaces.insert("/repo/a".into());
+        let decision = evaluate(&input);
+        assert!(!decision.should_act);
+        assert_eq!(decision.reason, "active_workspace_busy");
+    }
+
+    #[test]
+    fn decaying_cadence_prevents_immediate_burst_and_continues_over_long_idle() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        input.candidates.push(CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "Audit repo B".into(),
+                description: "Check tests".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/b".into(),
+            observed_at: now - 3600,
+            summary: "Open todo: Audit repo B".into(),
+            is_dormant: false,
+        });
+
+        // 5 minutes after a patrol run on /repo/a, anti-burst spacing prevents back-to-back spam.
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            workspace: "/repo/a".into(),
+            category: Some("open_todo".into()),
+            created_at: now - 600,
+            updated_at: now - 300,
+        });
+        let right_after = evaluate(&input);
+        assert!(!right_after.should_act);
+
+        // 45 minutes later, anti-burst has decayed and the scheduler rotates to /repo/b.
+        input.now = now + 45 * 60;
+        let after_spacing = evaluate(&input);
+        assert!(after_spacing.should_act);
+        assert_eq!(after_spacing.selected.as_ref().unwrap().workspace, "/repo/b");
+
+        // Even after 10 runs spread across the last 12 hours, a prolonged idle window
+        // continues steadily instead of hitting a flat 24h brick wall.
+        let long_idle_now = now + 12 * 3600;
+        let mut steady = base_input(long_idle_now);
+        steady.host.as_mut().unwrap().user_idle_secs = Some(3600);
+        steady.recent_autonomous_runs = (1..=10)
+            .map(|i| AutonomousRunRecord {
+                workspace: format!("/repo/ws-{i}"),
+                category: Some("project_scout".into()),
+                created_at: long_idle_now - i * 4200 - 300,
+                updated_at: long_idle_now - i * 4200,
+            })
+            .collect();
+        let steady_decision = evaluate(&steady);
+        assert!(steady_decision.should_act);
+        assert!(steady_decision.intensity > 0.0);
     }
 }

@@ -2,20 +2,30 @@
   import type { Snippet } from "svelte";
   import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
+    History,
     Layers,
     LoaderCircle,
     MessageCircle,
     Orbit,
     PanelBottom,
+    Square,
+    Trash2,
     X,
   } from "@lucide/svelte";
   import type {
     AutonomousItem,
     AutonomousLaunchpadStyle,
+    TaskRow,
   } from "../lib/protocol/generated";
-  import { t } from "../lib/i18n";
+  import { t, taskStatusLabel } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
-  import { workspaceShortName } from "../lib/sidebar-tasks";
+  import {
+    buildAutonomousHistoryTasks,
+    formatRelativeTime,
+    isRunningStatus,
+    taskDisplayTitle,
+    workspaceShortName,
+  } from "../lib/sidebar-tasks";
   import AutonomousModal, { type AutonomousModalTarget } from "./AutonomousModal.svelte";
 
   interface Rect {
@@ -59,6 +69,19 @@
   let dockExpanded = $state(false);
   let trayOpen = $state(false);
   let trayAnchorEl = $state<HTMLDivElement>();
+  let historyOpen = $state(false);
+  let historyAnchorEl = $state<HTMLDivElement>();
+  let historyBusyId = $state<string | null>(null);
+  let nowMs = $state(Date.now());
+
+  $effect(() => {
+    if (!historyOpen) return;
+    nowMs = Date.now();
+    const timer = window.setInterval(() => {
+      nowMs = Date.now();
+    }, 60_000);
+    return () => window.clearInterval(timer);
+  });
 
   let dragOffsets = $state<Record<string, { dx: number; dy: number }>>({});
   let draggingId = $state<string | null>(null);
@@ -102,6 +125,18 @@
   const showSwitcher = $derived(
     Boolean(session.autonomous?.settings.enabled || nonAskItems.length > 0),
   );
+
+  const historyTasks = $derived(buildAutonomousHistoryTasks(session.tasks));
+
+  const backgroundRunningCount = $derived(
+    historyTasks.filter((task) => task.autonomous_background && isRunningStatus(task.status)).length,
+  );
+
+  const showHistoryButton = $derived(
+    Boolean(session.autonomous?.settings.enabled || historyTasks.length > 0),
+  );
+
+  const showCorner = $derived(showSwitcher || showHistoryButton);
 
   const isNarrow = $derived(containerSize.w <= 820);
 
@@ -187,9 +222,9 @@
       h: safeRect.h + (narrow ? 20 : 28),
     };
     const switcherSafe: Rect = {
-      x: W - 134,
+      x: W - 216,
       y: H - 56,
-      w: 126,
+      w: 208,
       h: 48,
     };
 
@@ -520,16 +555,51 @@
     void session.setAutonomousLaunchpadStyle(style);
   }
 
+  function toggleTray(): void {
+    trayOpen = !trayOpen;
+    if (trayOpen) historyOpen = false;
+  }
+
+  function toggleHistory(): void {
+    historyOpen = !historyOpen;
+    if (historyOpen) trayOpen = false;
+  }
+
+  async function handleHistoryAction(task: TaskRow, event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    if (historyBusyId) return;
+    historyBusyId = task.id;
+    try {
+      if (isRunningStatus(task.status)) {
+        await session.perform(
+          () => session.request({ type: "stop_task", task_id: task.id }),
+          t("app.notice.stopRequested"),
+        );
+      } else {
+        await session.perform(
+          () => session.request({ type: "delete_task", task_id: task.id }),
+          t("app.notice.conversationRemoved"),
+        );
+      }
+    } finally {
+      historyBusyId = null;
+    }
+  }
+
   function handleWindowKeyDown(event: KeyboardEvent): void {
-    if (event.key === "Escape" && trayOpen && !modalTarget) {
-      trayOpen = false;
+    if (event.key === "Escape" && !modalTarget) {
+      if (trayOpen) trayOpen = false;
+      if (historyOpen) historyOpen = false;
     }
   }
 
   function handleWindowPointerDown(event: PointerEvent): void {
-    if (!trayOpen || !trayAnchorEl) return;
-    if (!trayAnchorEl.contains(event.target as Node)) {
+    const target = event.target as Node;
+    if (trayOpen && trayAnchorEl && !trayAnchorEl.contains(target)) {
       trayOpen = false;
+    }
+    if (historyOpen && historyAnchorEl && !historyAnchorEl.contains(target)) {
+      historyOpen = false;
     }
   }
 </script>
@@ -696,7 +766,7 @@
     {/if}
   </div>
 
-  {#if showSwitcher}
+  {#if showCorner}
     <div class="launchpad-corner">
       {#if layoutStyle === "tray" && nonAskItems.length > 0}
         <div class="tray-anchor" bind:this={trayAnchorEl}>
@@ -732,7 +802,7 @@
             aria-label={t("autonomous.tray.open", { count: nonAskItems.length })}
             title={t("autonomous.tray.open", { count: nonAskItems.length })}
             aria-expanded={trayOpen}
-            onclick={() => (trayOpen = !trayOpen)}
+            onclick={toggleTray}
           >
             <span class="tray-dots" aria-hidden="true">
               {#each nonAskItems.slice(0, 4) as item (item.id)}
@@ -744,6 +814,128 @@
         </div>
       {/if}
 
+      {#if showHistoryButton}
+        <div class="history-anchor" bind:this={historyAnchorEl}>
+          {#if historyOpen}
+            <div
+              class="history-drawer"
+              data-autonomous-history-drawer
+              role="dialog"
+              aria-label={t("autonomous.history.title")}
+            >
+              <header class="history-drawer-head">
+                <div class="history-drawer-title-group">
+                  <History size={13} />
+                  <span class="history-drawer-title">{t("autonomous.history.title")}</span>
+                  {#if backgroundRunningCount > 0}
+                    <span class="history-running-pill tabular">
+                      {t("autonomous.history.running", { count: backgroundRunningCount })}
+                    </span>
+                  {/if}
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn history-close-btn"
+                  aria-label={t("common.close")}
+                  title={t("common.close")}
+                  onclick={() => (historyOpen = false)}
+                >
+                  <X size={13} />
+                </button>
+              </header>
+
+              {#if historyTasks.length === 0}
+                <div class="history-empty">{t("autonomous.history.empty")}</div>
+              {:else}
+                <div class="history-list" role="list" aria-label={t("autonomous.history.title")}>
+                  {#each historyTasks as task (task.id)}
+                    {@const title = taskDisplayTitle(task)}
+                    {@const running = isRunningStatus(task.status)}
+                    {@const timeText = formatRelativeTime(task.updated_at, nowMs)}
+                    <div
+                      class="history-row"
+                      data-autonomous-history-row={task.id}
+                      role="listitem"
+                    >
+                      <button
+                        type="button"
+                        class="history-item"
+                        title={`${title}\n${taskStatusLabel(task.status)} · ${workspaceShortName(task.workspace)}`}
+                        onclick={() => {
+                          historyOpen = false;
+                          onOpen(task.id);
+                        }}
+                      >
+                        <span
+                          class="status-dot"
+                          class:running={running}
+                          class:succeeded={task.status === "succeeded"}
+                          class:failed={task.status === "failed"}
+                          class:halted={task.status === "halted"}
+                        ></span>
+                        <span class="history-item-copy">
+                          <span class="history-item-title">{title}</span>
+                          <span class="history-item-meta">
+                            <span>{workspaceShortName(task.workspace)}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>{taskStatusLabel(task.status)}</span>
+                            {#if timeText}
+                              <span aria-hidden="true">·</span>
+                              <span class="tabular">{timeText}</span>
+                            {/if}
+                            {#if !task.autonomous_background}
+                              <span class="history-promoted-pill">
+                                {t("autonomous.history.promoted")}
+                              </span>
+                            {/if}
+                          </span>
+                        </span>
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-btn history-row-action"
+                        class:danger={!running}
+                        disabled={historyBusyId === task.id}
+                        aria-label={running ? t("autonomous.history.stop") : t("autonomous.history.delete")}
+                        title={running ? t("autonomous.history.stop") : t("autonomous.history.delete")}
+                        onclick={(event) => void handleHistoryAction(task, event)}
+                      >
+                        {#if running}
+                          <Square size={11} />
+                        {:else}
+                          <Trash2 size={12} />
+                        {/if}
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+          {/if}
+
+          <button
+            type="button"
+            class="history-trigger"
+            class:open={historyOpen}
+            class:has-running={backgroundRunningCount > 0}
+            data-autonomous-history-trigger
+            aria-label={t("autonomous.history.open", { count: historyTasks.length })}
+            title={t("autonomous.history.open", { count: historyTasks.length })}
+            aria-expanded={historyOpen}
+            onclick={toggleHistory}
+          >
+            <History size={13} />
+            {#if backgroundRunningCount > 0}
+              <span class="status-dot running history-trigger-dot" aria-hidden="true"></span>
+            {/if}
+            {#if historyTasks.length > 0}
+              <span class="history-count tabular">{historyTasks.length}</span>
+            {/if}
+          </button>
+        </div>
+      {/if}
+
+      {#if showSwitcher}
       <div class="layout-switcher" role="group" aria-label={t("autonomous.layout.switcher")}>
         <button
           type="button"
@@ -779,6 +971,7 @@
           <Layers size={13} />
         </button>
       </div>
+      {/if}
     </div>
   {/if}
 </div>
@@ -1209,6 +1402,214 @@
     flex-shrink: 0;
   }
 
+  .history-anchor {
+    position: relative;
+  }
+
+  .history-trigger {
+    height: 30px;
+    padding: 0 10px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-glass);
+    border: 1px solid var(--border-subtle);
+    box-shadow: var(--shadow-sm);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    color: var(--text-secondary);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    opacity: 0.78;
+    transition: opacity 0.18s ease, border-color 0.18s ease, background 0.18s ease, color 0.18s ease;
+  }
+
+  .history-trigger:hover,
+  .history-trigger:focus-visible,
+  .history-trigger.open,
+  .history-trigger.has-running {
+    opacity: 1;
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .history-trigger.open {
+    border-color: var(--border-strong);
+    background: var(--bg-surface);
+  }
+
+  .history-trigger-dot {
+    width: 6px;
+    height: 6px;
+  }
+
+  .history-count {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .history-drawer {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 8px);
+    width: min(340px, 88vw);
+    max-height: min(380px, 56vh);
+    display: flex;
+    flex-direction: column;
+    border-radius: var(--radius-lg);
+    background: var(--bg-glass);
+    border: 1px solid var(--border);
+    box-shadow: var(--shadow-lg);
+    backdrop-filter: blur(18px);
+    -webkit-backdrop-filter: blur(18px);
+    overflow: hidden;
+    animation: speech-enter 0.14s ease-out;
+  }
+
+  .history-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 10px 8px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .history-drawer-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-primary);
+  }
+
+  .history-drawer-title {
+    font-size: 12.5px;
+    font-weight: 560;
+    white-space: nowrap;
+  }
+
+  .history-running-pill {
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    background: var(--status-running-soft);
+    color: var(--status-running);
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .history-close-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .history-empty {
+    padding: 18px 14px;
+    text-align: center;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .history-list {
+    overflow-y: auto;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .history-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    border-radius: var(--radius-sm);
+    transition: background 0.14s ease;
+  }
+
+  .history-row:hover {
+    background: var(--bg-surface-2);
+  }
+
+  .history-item {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    align-items: flex-start;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 7px 8px;
+    border: 0;
+    border-radius: var(--radius-sm);
+    background: transparent;
+    text-align: left;
+    color: var(--text-primary);
+  }
+
+  .history-item:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .history-item .status-dot {
+    margin-top: 5px;
+    flex-shrink: 0;
+  }
+
+  .history-item-copy {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+
+  .history-item-title {
+    font-size: 12.5px;
+    font-weight: 500;
+    line-height: 1.35;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .history-item-meta {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--text-muted);
+  }
+
+  .history-promoted-pill {
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 10px;
+    line-height: 1.5;
+  }
+
+  .history-row-action {
+    width: 24px;
+    height: 24px;
+    margin-right: 4px;
+    flex-shrink: 0;
+    opacity: 0;
+    transition: opacity 0.14s ease;
+  }
+
+  .history-row:hover .history-row-action,
+  .history-row:focus-within .history-row-action {
+    opacity: 1;
+  }
+
+  @media (hover: none) {
+    .history-row-action {
+      opacity: 1;
+    }
+  }
+
   .layout-switcher {
     display: inline-flex;
     align-items: center;
@@ -1311,7 +1712,8 @@
     .orbit-bubble,
     .hero-emblem.has-speech,
     .speech-bubble,
-    .tray-drawer {
+    .tray-drawer,
+    .history-drawer {
       animation: none;
     }
   }

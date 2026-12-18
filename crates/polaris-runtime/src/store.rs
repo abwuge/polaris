@@ -122,6 +122,7 @@ pub struct TaskSummary {
     pub id: TaskId,
     pub temporary: bool,
     pub autonomous: bool,
+    pub autonomous_background: bool,
     pub archived_at: Option<DateTime<Utc>>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<TaskOwner>,
@@ -790,12 +791,20 @@ impl Store {
                 .initial_title
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
+            let promoted = i32::from(opts.kind != Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE));
             sqlx::query(
                 "UPDATE tasks
-                 SET autonomous = 1, autonomous_kind = ?, display_goal = ?, title = COALESCE(?, title)
+                 SET autonomous = 1,
+                     autonomous_kind = ?,
+                     autonomous_promoted = ?,
+                     autonomous_category = ?,
+                     display_goal = ?,
+                     title = COALESCE(?, title)
                  WHERE id = ?",
             )
             .bind(opts.kind)
+            .bind(promoted)
+            .bind(opts.category)
             .bind(opts.display_goal)
             .bind(initial_title)
             .bind(task_id.to_string())
@@ -851,9 +860,13 @@ impl Store {
             .execute(&mut *tx)
             .await?;
         let reopened = Self::reopen_archive(&mut tx, task).await?;
+        let promoted = Self::promote_autonomous_task_tx(&mut tx, task).await?;
         tx.commit().await?;
-        if reopened {
+        if reopened || promoted {
             self.notify_task_metadata();
+        }
+        if promoted {
+            self.notify_autonomous_changed();
         }
         Ok(true)
     }
@@ -1060,6 +1073,7 @@ impl Store {
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
                     t.owner_task_id, t.owner_agent_id, t.title, t.updated_at,
                     COALESCE(t.autonomous, 0) AS autonomous,
+                    COALESCE(t.autonomous_promoted, 0) AS autonomous_promoted,
                     t.autonomous_kind, t.display_goal,
                     COALESCE(a.temporary,0) AS temporary, a.archived_at,
                     o.revision AS unread_revision, o.message_id AS unread_message_id
@@ -1084,11 +1098,18 @@ impl Store {
                 _ => None,
             };
             let autonomous = r.try_get::<i64, _>("autonomous")? != 0;
+            let autonomous_promoted = r.try_get::<i64, _>("autonomous_promoted")? != 0;
             let autonomous_kind: Option<String> = r.try_get("autonomous_kind")?;
             let display_goal: Option<String> = r.try_get("display_goal")?;
             let raw_goal = r
                 .try_get::<Option<String>, _>("goal_text")?
                 .unwrap_or_else(|| "(unknown goal)".to_string());
+            let autonomous_background = crate::autonomous::is_background_autonomous(
+                autonomous,
+                autonomous_promoted,
+                autonomous_kind.as_deref(),
+                &raw_goal,
+            );
             let visible_goal = crate::autonomous::user_visible_goal_text(
                 autonomous,
                 autonomous_kind.as_deref(),
@@ -1113,14 +1134,21 @@ impl Store {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 temporary: r.try_get("temporary")?,
                 autonomous,
+                autonomous_background,
                 archived_at: r.try_get("archived_at")?,
-                unread: match r.try_get::<Option<&str>, _>("unread_revision")? {
-                    Some(revision) => Some(polaris_core::UnreadOutcome {
-                        revision: parse_uuid(revision)?,
-                        message_id: r.try_get::<Option<&str>, _>("unread_message_id")?
-                            .map(parse_uuid).transpose()?,
-                    }),
-                    None => None,
+                unread: if autonomous_background {
+                    None
+                } else {
+                    match r.try_get::<Option<&str>, _>("unread_revision")? {
+                        Some(revision) => Some(polaris_core::UnreadOutcome {
+                            revision: parse_uuid(revision)?,
+                            message_id: r
+                                .try_get::<Option<&str>, _>("unread_message_id")?
+                                .map(parse_uuid)
+                                .transpose()?,
+                        }),
+                        None => None,
+                    }
                 },
                 owner,
                 title,

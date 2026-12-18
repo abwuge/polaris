@@ -255,6 +255,10 @@ pub struct TaskRow {
     pub temporary: bool,
     #[serde(default)]
     pub autonomous: bool,
+    /// True while this task is a background autonomous patrol run that has not
+    /// been promoted into the user's primary task list via interaction.
+    #[serde(default)]
+    pub autonomous_background: bool,
     pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<polaris_core::TaskOwner>,

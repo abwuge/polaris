@@ -172,7 +172,7 @@
   }
 
   const runningCount = $derived(
-    session.tasks.filter((t) => t.status === "running").length,
+    session.tasks.filter((t) => t.status === "running" && !t.autonomous_background).length,
   );
 
   const memoryNeedsAttention = $derived(
@@ -200,7 +200,9 @@
 
   const archiveFocused = $derived(!todosFocused && session.archiveOpen);
   const tasksFocused = $derived(!todosFocused && !session.archiveOpen);
-  const rootTasks = $derived(session.tasks.filter((task) => !task.owner && !task.archived_at));
+  const rootTasks = $derived(
+    session.tasks.filter((task) => !task.owner && !task.archived_at && !task.autonomous_background),
+  );
   const sidebarAgentQuotas = $derived(
     session.connected
       ? session.providers

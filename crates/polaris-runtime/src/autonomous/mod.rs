@@ -12,9 +12,10 @@ pub use scheduler::{
 };
 pub use sensors::{is_critical_battery, sample_host_telemetry, sample_host_telemetry_if_enabled};
 pub use store::{
-    detect_autonomous_kind, fallback_autonomous_title, user_visible_goal_text,
-    AutonomousFeedbackRecord, AutonomousSettingsPatch, AutonomousTaskOptions,
-    HostTelemetrySlotPattern, KnownWorkspace, ProviderUsageWindowStats, UncertainMemoryCandidate,
-    AUTONOMOUS_CYCLE_MARKER, AUTONOMOUS_KIND_CYCLE, AUTONOMOUS_KIND_ONBOARDING,
-    AUTONOMOUS_ONBOARDING_MARKER, DEFAULT_CYCLE_TITLE, DEFAULT_ONBOARDING_TITLE,
+    detect_autonomous_kind, fallback_autonomous_title, is_background_autonomous,
+    user_visible_goal_text, AutonomousFeedbackRecord, AutonomousRunRecord, AutonomousSettingsPatch,
+    AutonomousTaskOptions, HostTelemetrySlotPattern, KnownWorkspace, ProviderUsageWindowStats,
+    UncertainMemoryCandidate, AUTONOMOUS_CYCLE_MARKER, AUTONOMOUS_KIND_CYCLE,
+    AUTONOMOUS_KIND_ONBOARDING, AUTONOMOUS_ONBOARDING_MARKER, DEFAULT_CYCLE_TITLE,
+    DEFAULT_ONBOARDING_TITLE,
 };
