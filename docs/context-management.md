@@ -6,7 +6,7 @@ Default thresholds and timeouts referenced below are defined in [`crates/polaris
 
 ## Automatic Compaction
 
-Automatic compaction is enabled by default under **Settings → Context**. Execution history is strictly append-only during normal runs—it is not rewritten when tools finish, turns end, or tasks resume.
+Automatic compaction is enabled by default under **Settings → Execution & Context**. Execution history is strictly append-only during normal runs—it is not rewritten when tools finish, turns end, or tasks resume.
 
 - **Triggers**: When a connection publishes model context capacity, compaction triggers proactively once the last reported input + output tokens reach `compact_at_pct` (default `90%`). Without published capacity, compaction triggers on context-length overflow errors (such as OpenAI's [`context_length_exceeded`](https://developers.openai.com/api/docs/guides/agents-api/errors)). Advanced settings also allow setting a serialized UTF-8 byte trigger for the active window.
 - **OpenAI Responses remote compaction**: GPT models on Responses connections call `POST /responses/compact` with the exact committed provider replay (original messages, tool outputs, assistant outputs, encrypted reasoning items, model, and cache key—never reconstructed or reordered). The returned `output` replaces the active provider replay verbatim; any trailing pending tool call stays outside compaction and is re-attached afterward. If a gateway does not support `/responses/compact`, Polaris fails explicitly rather than silently switching strategies.
@@ -18,7 +18,7 @@ Automatic compaction is enabled by default under **Settings → Context**. Execu
 
 - **Transport**: OpenAI Responses nodes prefer WebSocket (`model_connect_secs = 15s`, `model_idle_secs = 300s`), falling back to HTTP SSE when upgrade is unsupported. When the native window and parameters match, WebSocket sends only incremental items plus the previous response ID, rebuilding from the persisted native replay if continuation fails.
 - **Tool execution**: Each node exposes role-scoped function definitions (at most one function call per round). Validated tool items can begin executing while streaming continues, returning results via `function_call_output` with the matching `call_id`. Live previews never enter chat history or expose raw reasoning / incomplete arguments.
-- **Retries**: Transient disconnects, idle timeouts, and recoverable upstream errors before call confirmation retry up to `max_retries` (default `10`), honoring `Retry-After` or exponential backoff from `retry_delay_ms` (`200ms`) with `retry_jitter_pct` (`10%`), falling back to HTTP on the final attempt. Auth errors, insufficient balance, and explicit incomplete responses do not retry.
+- **Retries & outage recovery**: Transient disconnects, idle timeouts, and recoverable upstream errors before call confirmation retry up to `max_retries` (default `10`), honoring `Retry-After` or exponential backoff from `retry_delay_ms` (`200ms`) with `retry_jitter_pct` (`10%`), falling back to HTTP on the final attempt. Connection outages use a bounded outage wait budget (up to 15 minutes) to probe until connectivity returns, and retry backoff yields immediately when a graceful server update begins draining. Auth errors, insufficient balance, and explicit incomplete responses do not retry.
 - **Repetition cutoff**: Sustained degenerate output aborts the stream immediately. Any already-confirmed or cleanly parsed valid call passes normal permission/argument validation and is preserved without automatic replay; otherwise Polaris issues a repair turn (up to `format_repairs = 2` per decision).
 
 ## Prompt Cache & Incremental History
@@ -34,7 +34,7 @@ When independent QA resumes on the same task and subject across turns, it scopes
 
 ## Finite Task Budgets & Reservation Ledger
 
-Task token, step, duration, and retry limits are unlimited by default (**Settings → Execution**). When a total task token budget is configured:
+Task token, step, duration, and retry limits are unlimited by default (**Settings → Execution & Context**). When a total task token budget is configured:
 
 - Every role (assistant, children, QA) reserves against one shared task ledger before sending a provider request, settling against provider-reported usage upon completion.
 - Interrupted or unconfirmed requests leave their reservations on the ledger (tracked separately from settled usage—never zeroed out or double-counted as billed cost).

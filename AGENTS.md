@@ -12,16 +12,21 @@ Users can participate throughout a task or leave the entire run to Polaris. Memo
 
 ## Build & Verification
 
-Requirements: Rust 1.88+ and Node.js.
+Requirements: Rust 1.88+, Node.js, and Python 3.11+ (for CI planner tests).
 
 ```sh
 ./scripts/build-web.sh
 cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+python3 scripts/check-repo-hygiene.py
 python3 scripts/check-plugin-boundaries.py
+python3 -m unittest discover -s scripts -p test_ci_plan.py
 for manifest in plugins/*/Cargo.toml; do
   cargo test --manifest-path "$manifest" --locked --all-features
+  cargo clippy --manifest-path "$manifest" --locked --all-targets --all-features -- -D warnings
 done
-npm run --prefix web/polaris-app check
+npm --prefix web/polaris-app run check
+npm --prefix web/polaris-app test
 ```
 
 Build desktop binaries and optional plugins:
@@ -33,6 +38,14 @@ cargo build --release --locked --bin polaris-ui --bin polaris-server
 ```
 
 > Always run `./scripts/build-web.sh` before building `polaris-ui` so `crates/polaris-web/web/` contains up-to-date assets.
+
+## Pull Requests & CI
+
+Pull requests are accepted against `main`.
+
+- **Full CI gate**: Every pull request runs repository hygiene, plugin boundary checks, Rust 1.88 MSRV check, core/desktop/plugin tests and strict `clippy -D warnings` across Linux, macOS, and Windows, plus frontend typechecking and Playwright layout tests. PRs do not deploy Cloudflare Pages or build release packages.
+- **Generated protocol bindings**: Whenever `polaris-protocol` or its Rust dependencies change wire types, run `cargo run --locked -p polaris-protocol --bin generate-ts` and commit the updated files under `web/polaris-app/src/lib/protocol/generated/`.
+- **Cross-platform tests**: Keep test shell commands portable across Unix `sh` and Windows `cmd.exe`, and isolate temporary Git repositories from host signing config (e.g., `git config commit.gpgsign false`).
 
 ## Frontend UI Conciseness
 

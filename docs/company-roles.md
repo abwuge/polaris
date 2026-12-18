@@ -48,18 +48,18 @@ All runtime defaults (such as `replace_kib`, `document_edit_bytes`, `child_idle_
 
 ## Supervision, Interruption & Updates
 
-- Waiting on children never reduces a parent's own tool or execution capability.
+- Waiting on children never reduces a parent's own tool or execution capability. Active agents expose typed wait reasons (`AgentWaitReason`) and targets so the UI distinguishes waiting on children, QA, peer tasks, or user replies.
 - The runtime notifies a parent once if a direct child fails unexpectedly while siblings run, or if a direct child has no activity for `child_idle_secs` (default `90s`). Supervision notices are evidence, not user instructions.
 - A finished child stays in a waiting state until its changes merge successfully. Canceling a task stops the entire subtree while retaining any published unmerged recovery copies.
 - When an external dependency or missing authorization blocks all remaining essential work, a role can pause cleanly via `blocked`; the user can resume the same task later.
-- Graceful server updates wait up to `update_drain_secs` (default `60s`) for active work, memory maintenance, and autonomous tasks to reach a safe handoff point; on timeout, the existing server stays active and reopens admission.
+- Closing the desktop window hides Polaris to the background (macOS menu bar / Windows system tray) while keeping `polaris-server` and running tasks alive. Graceful server updates wait up to `update_drain_secs` (default `60s`) for active work, memory maintenance, and autonomous tasks to reach a safe handoff point; on timeout, the existing server stays active and reopens admission.
 
 ## Configuration & Providers
 
 Configure connections in **Settings → Models & Accounts**. Built-in API connections ship with the core binary; optional subscription backends are installed as plugins via **Settings → Plugins**. Verified model capabilities and cost metadata live in [`crates/polaris-runtime/src/llm/models/catalog.json`](../crates/polaris-runtime/src/llm/models/catalog.json).
 
 - Credentials are stored in `~/.polaris/credentials/<provider-id>` (or `$POLARIS_HOME/credentials/`), with directory mode `0700` and file mode `0600`.
-- Task step, token, duration, and retry limits are unlimited by default and can be configured under **Settings → Execution**.
+- Task step, token, duration, and retry limits are unlimited by default and can be configured under **Settings → Execution & Context**.
 - Task pages default to the assistant's main conversation; see [Role Conversations](role-conversations.md) for group chat, DMs, and message routing, and [Autonomous Memory System](memory-system.md) for memory lifecycle and controls.
 - For ChatGPT subscription setup, see [Sign in with ChatGPT](chatgpt-sign-in.md).
 

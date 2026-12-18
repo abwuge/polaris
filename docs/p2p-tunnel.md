@@ -11,7 +11,7 @@ Direct mode intentionally configures no TURN relay—if ICE cannot establish a d
    ./scripts/build-plugins.sh webrtc-remote-connection
    ```
 2. On the host running `polaris-server`, install `target/plugins/webrtc-remote-connection.zip` in **Settings → Plugins** and configure the signaling URL (for example `wss://polaris.example.com/p2p`).
-3. On remote clients, install the same plugin ZIP under **Settings → Plugins**, then enter the signaling URL and the server's device token in **Settings → Connection**.
+3. On remote clients, install the same plugin ZIP under **Settings → Plugins**, then enter the signaling URL and the server's device token in **Settings → Connection & Appearance**.
 
 Data path:
 
