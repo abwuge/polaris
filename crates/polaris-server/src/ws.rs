@@ -3705,8 +3705,24 @@ mod memory_protocol_tests {
         }
     }
 
-    #[tokio::test]
-    async fn native_owned_task_runs_and_waits_without_becoming_user_work() {
+    #[test]
+    fn native_owned_task_runs_and_waits_without_becoming_user_work() {
+        std::thread::Builder::new()
+            .name("native_owned_task_test".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(|| {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(native_owned_task_runs_and_waits_without_becoming_user_work_inner());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    async fn native_owned_task_runs_and_waits_without_becoming_user_work_inner() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         #[derive(Clone)]
         struct OwnedModel {
