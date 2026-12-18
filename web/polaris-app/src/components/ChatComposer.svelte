@@ -119,8 +119,25 @@
 
   function autoResize(): void {
     if (!composer) return;
-    composer.style.height = "auto";
-    composer.style.height = `${Math.min(180, Math.max(42, composer.scrollHeight))}px`;
+    const box = composer.parentElement;
+    const prevMinHeight = box?.style.minHeight ?? "";
+    const prevBoxHeight = box?.getBoundingClientRect().height ?? 0;
+    const savedScrollTop = composer.scrollTop;
+    // Keep the outer composer box at its current height while collapsing the
+    // textarea to "auto" for measurement, so the sibling .chat-stream viewport
+    // never briefly expands and clamps its scrollTop back to the 1-line max.
+    if (box && prevBoxHeight > 0) {
+      box.style.minHeight = `${prevBoxHeight}px`;
+    }
+    try {
+      composer.style.height = "auto";
+      composer.style.height = `${Math.min(180, Math.max(42, composer.scrollHeight))}px`;
+      composer.scrollTop = savedScrollTop;
+    } finally {
+      if (box) {
+        box.style.minHeight = prevMinHeight;
+      }
+    }
   }
 
   $effect(() => {

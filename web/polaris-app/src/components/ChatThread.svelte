@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick } from "svelte";
+  import { tick, untrack } from "svelte";
   import {
     ArrowDown,
     AlertCircle,
@@ -157,6 +157,13 @@
     });
   });
 
+  function stickToBottom(): void {
+    void tick().then(() => {
+      if (viewport) viewport.scrollTop = viewport.scrollHeight;
+      if (detailViewport) detailViewport.scrollTop = detailViewport.scrollHeight;
+    });
+  }
+
   $effect(() => {
     initialMessage;
     initialImages;
@@ -168,11 +175,8 @@
     failedTask;
     failure;
     retryError;
-    if (following) {
-      void tick().then(() => {
-        if (viewport) viewport.scrollTop = viewport.scrollHeight;
-        if (detailViewport) detailViewport.scrollTop = detailViewport.scrollHeight;
-      });
+    if (untrack(() => following)) {
+      stickToBottom();
     }
   });
 
@@ -259,7 +263,10 @@
         target.clear();
       }
       if (session.selected === message.task_id) {
-        if (draft === target) follow = true;
+        if (draft === target) {
+          follow = true;
+          stickToBottom();
+        }
         if (!session.messages.some((m) => m.id === message.message_id)) {
           void session.refreshTaskChat(message.task_id);
         }
@@ -306,6 +313,7 @@
       resendAttempts[key] = { id, sent: true };
       if (session.selected === targetTaskId) {
         follow = true;
+        stickToBottom();
         if (!session.messages.some((m) => m.id === id)) {
           void session.refreshTaskChat(targetTaskId);
         }
