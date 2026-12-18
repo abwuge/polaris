@@ -519,8 +519,10 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
     ];
     let count = scripts.len();
     let client = Script::new(scripts);
-    let mut no_repairs = polaris_core::RuntimeTuning::default();
-    no_repairs.format_repairs = 0;
+    let no_repairs = polaris_core::RuntimeTuning {
+        format_repairs: 0,
+        ..Default::default()
+    };
     for _ in 0..count {
         let outputs = [("id".into(), "current")];
         let result = review(
@@ -644,8 +646,10 @@ async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict(
         open("invalid", &["wrong-type:attachment-sha"]),
         finish(),
     ]]);
-    let mut no_repairs = polaris_core::RuntimeTuning::default();
-    no_repairs.format_repairs = 0;
+    let no_repairs = polaris_core::RuntimeTuning {
+        format_repairs: 0,
+        ..Default::default()
+    };
     let failure = review(
         &*client,
         &ModelId::new("synthetic-reviewer"),

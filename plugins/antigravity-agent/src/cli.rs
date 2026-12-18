@@ -417,7 +417,7 @@ fn extract_https_url(text: &str, allow_unterminated: bool) -> Option<String> {
         None if allow_unterminated => rest,
         None => return None,
     };
-    let trimmed = raw.trim_end_matches(|c: char| matches!(c, ')' | ']' | '>' | '"' | '\'' | '.' | ','));
+    let trimmed = raw.trim_end_matches([')', ']', '>', '"', '\'', '.', ',']);
     (trimmed.len() > "https://".len()).then(|| trimmed.to_owned())
 }
 

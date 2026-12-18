@@ -92,7 +92,7 @@ pub struct TaskRoundState {
 /// Task notifications include committed changes and transient generation previews.
 #[derive(Clone, Debug)]
 pub enum TaskUpdate {
-    Event(Event),
+    Event(Box<Event>),
     Decision(Decision),
     Progress(TaskId, (u64, u64, u64, u8)),
     Generation {
@@ -1478,7 +1478,7 @@ impl Store {
                 .await?;
         }
         tx.commit().await?;
-        let _ = self.updates.send(TaskUpdate::Event(event.clone()));
+        let _ = self.updates.send(TaskUpdate::Event(Box::new(event.clone())));
         if title_updated {
             self.notify_task_metadata();
         }

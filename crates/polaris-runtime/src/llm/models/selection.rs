@@ -831,11 +831,13 @@ mod tests {
             .await
             .unwrap();
         store.set_memory_task_enabled(task, true).await.unwrap();
-        let mut plan = ModelPlan::default();
-        plan.reflection = RoleSettings {
-            profile_id: "agy".into(),
-            model_override: "gemini-4-neon".into(),
-            reasoning_effort: None,
+        let plan = ModelPlan {
+            reflection: RoleSettings {
+                profile_id: "agy".into(),
+                model_override: "gemini-4-neon".into(),
+                reasoning_effort: None,
+            },
+            ..ModelPlan::default()
         };
         store.save_task_model_plan(task, &plan).await.unwrap();
 

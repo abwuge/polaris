@@ -718,16 +718,28 @@ fn compact_snippet(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn build_autonomous_dossier(
-    selected: &CandidateOpportunity,
-    decision: &AutonomousDecision,
-    providers: &[ProviderUsageFact],
-    host: Option<&HostTelemetrySample>,
-    host_patterns: &str,
-    recent_feedback: &[polaris_runtime::autonomous::AutonomousFeedbackRecord],
-    active_items: &[ActiveAutonomousItemRecord],
-    recent_runs: &[AutonomousRunRecord],
-) -> String {
+struct AutonomousDossierInput<'a> {
+    selected: &'a CandidateOpportunity,
+    decision: &'a AutonomousDecision,
+    providers: &'a [ProviderUsageFact],
+    host: Option<&'a HostTelemetrySample>,
+    host_patterns: &'a str,
+    recent_feedback: &'a [polaris_runtime::autonomous::AutonomousFeedbackRecord],
+    active_items: &'a [ActiveAutonomousItemRecord],
+    recent_runs: &'a [AutonomousRunRecord],
+}
+
+fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
+    let AutonomousDossierInput {
+        selected,
+        decision,
+        providers,
+        host,
+        host_patterns,
+        recent_feedback,
+        active_items,
+        recent_runs,
+    } = input;
     let provider_block = format_provider_facts(providers);
     let host_block = match host {
         Some(sample) => format!(
@@ -997,16 +1009,16 @@ impl AutonomousService {
                 } else {
                     String::new()
                 };
-                let dossier = build_autonomous_dossier(
+                let dossier = build_autonomous_dossier(AutonomousDossierInput {
                     selected,
-                    &decision,
-                    &providers,
-                    host.as_ref(),
-                    &host_patterns,
-                    &recent_feedback,
-                    &active_items,
-                    &recent_autonomous_runs,
-                );
+                    decision: &decision,
+                    providers: &providers,
+                    host: host.as_ref(),
+                    host_patterns: &host_patterns,
+                    recent_feedback: &recent_feedback,
+                    active_items: &active_items,
+                    recent_runs: &recent_autonomous_runs,
+                });
                 let request_id = Uuid::new_v4();
                 let signature = serde_json::to_string(&(
                     "autonomous_cycle",
@@ -1230,6 +1242,7 @@ mod tests {
         run(&["init"]);
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
         std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-m", "initial"]);
@@ -1305,16 +1318,16 @@ mod tests {
             updated_at: 1_699_999_500,
         }];
 
-        let dossier = build_autonomous_dossier(
-            &selected,
-            &decision,
-            &[],
-            None,
-            "",
-            &[],
-            &active_items,
-            &recent_runs,
-        );
+        let dossier = build_autonomous_dossier(AutonomousDossierInput {
+            selected: &selected,
+            decision: &decision,
+            providers: &[],
+            host: None,
+            host_patterns: "",
+            recent_feedback: &[],
+            active_items: &active_items,
+            recent_runs: &recent_runs,
+        });
         assert!(dossier.contains(&format!("Opportunity key: open_todo:{todo_id}")));
         assert!(dossier.contains("等待状态方案预览"));
         assert!(dossier.contains("open_todo:wait-status"));

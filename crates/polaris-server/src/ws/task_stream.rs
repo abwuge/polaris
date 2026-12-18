@@ -166,7 +166,7 @@ pub(super) async fn stream_task_updates(
                     projection.progress.subtree_usage.observe(&event.kind);
                     Some(ServerEvent::TaskEvent {
                         task_id: task,
-                        event,
+                        event: *event,
                     })
                 }
                 TaskUpdate::Progress(_, (steps, tokens_used, wall_clock_secs, pct_used)) => {

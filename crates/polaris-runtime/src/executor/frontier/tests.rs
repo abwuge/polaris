@@ -46,7 +46,7 @@ impl Probe {
             call_id: "local-check".into(),
             name: "run".into(),
             arguments:
-                r#"{"command":"printf RECEIPT_ONLY","intent":"确认合并后的回归","required":true}"#
+                r#"{"command":"echo RECEIPT_ONLY","intent":"确认合并后的回归","required":true}"#
                     .into(),
         })
     }
@@ -113,7 +113,7 @@ impl AgentSession for Probe {
 
 fn run(intent: &str, code: i32, required: bool) -> ExecutorStep {
     ExecutorStep::Run {
-        command: format!("printf PRIVATE_RESULT; exit {code}"),
+        command: format!("echo PRIVATE_RESULT&& exit {code}"),
         intent: intent.into(),
         required,
     }

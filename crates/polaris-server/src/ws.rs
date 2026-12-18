@@ -4656,8 +4656,10 @@ mod memory_protocol_tests {
             default_model: "mock-model".into(),
         };
         store.put_provider(&profile).await.unwrap();
-        let mut settings = AppSettings::default();
-        settings.primary_provider = profile.id.clone();
+        let settings = AppSettings {
+            primary_provider: profile.id.clone(),
+            ..Default::default()
+        };
         store.save_app_settings(&settings).await.unwrap();
 
         let model = QuickModel::default();
@@ -5302,8 +5304,10 @@ mod memory_protocol_tests {
             default_model: "mock-model".into(),
         };
         store.put_provider(&profile).await.unwrap();
-        let mut settings = AppSettings::default();
-        settings.primary_provider = profile.id.clone();
+        let settings = AppSettings {
+            primary_provider: profile.id.clone(),
+            ..Default::default()
+        };
         store.save_app_settings(&settings).await.unwrap();
 
         let model = RecordingModel::default();

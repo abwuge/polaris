@@ -67,7 +67,7 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
       await page.locator('.sidebar').getByRole('button', { name: 'Settings', exact: true }).click();
       await expect(page.locator('.sidebar')).toBeHidden();
       const nav = page.getByRole('navigation', { name: 'Settings sections' });
-      await expect(nav.getByRole('button')).toHaveCount(6);
+      await expect(nav.getByRole('button')).toHaveCount(7);
       for (const control of await nav.getByRole('button').all()) await expectUnobstructed(control);
       await nav.getByRole('button', { name: 'Execution & Context' }).click();
       await expect(page.getByRole('button', { name: 'Save Settings' })).toHaveCount(0);

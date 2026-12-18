@@ -25,9 +25,11 @@ const MAX_WS_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 impl Client {
     /// Connect, perform Hello, return a Client ready to send/recv.
     pub async fn connect(opts: ConnectOptions) -> Result<Arc<Self>, ClientError> {
-        let mut ws_config = tungstenite::protocol::WebSocketConfig::default();
-        ws_config.max_frame_size = Some(MAX_WS_PAYLOAD_BYTES);
-        ws_config.max_message_size = Some(MAX_WS_PAYLOAD_BYTES);
+        let ws_config = tungstenite::protocol::WebSocketConfig {
+            max_frame_size: Some(MAX_WS_PAYLOAD_BYTES),
+            max_message_size: Some(MAX_WS_PAYLOAD_BYTES),
+            ..Default::default()
+        };
         let (ws, _resp) =
             tokio_tungstenite::connect_async_with_config(&opts.url, Some(ws_config), false)
                 .await

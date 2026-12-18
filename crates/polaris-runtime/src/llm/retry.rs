@@ -277,8 +277,7 @@ pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
 ) -> Result<T, LlmError> {
     let mut result = attempt().await;
     let mut budget = RetryBudget::new(tuning);
-    loop {
-        let Err(LlmError::Transient { kind, retry_after, detail }) = &result else { break };
+    while let Err(LlmError::Transient { kind, retry_after, detail }) = &result {
         // Active streams have no wall-clock deadline. Only transport inactivity
         // or a retryable provider error consumes an attempt.
         let Some(wait) = budget.next_wait(*kind, *retry_after, detail.as_deref()) else { break };
