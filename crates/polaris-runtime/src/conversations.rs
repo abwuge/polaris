@@ -520,6 +520,119 @@ fn fitting_prefix(text: &str, limit: usize, fits: impl Fn(&str) -> bool) -> &str
     crate::executor::truncate(text, lo)
 }
 
+const TRANSCRIPT_METADATA_TEXT_LIMIT: usize = 512;
+
+fn truncate_metadata_text(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let prefix = crate::executor::truncate(text, limit);
+    format!("{prefix}…")
+}
+
+/// Keep non-paginated transcript metadata bounded so `conversation_page` can
+/// always slice large payloads through `content` instead of failing on inline
+/// image base64, bulky `tool` payloads, quotes or delivery errors.
+fn compact_transcript_item(mut item: Value) -> Value {
+    let Some(obj) = item.as_object_mut() else {
+        return item;
+    };
+
+    if let Some(images) = obj.get_mut("images").and_then(Value::as_array_mut) {
+        for image in images {
+            if let Some(img) = image.as_object_mut() {
+                if let Some(data) = img
+                    .remove("data")
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                {
+                    let bytes = (data.trim_end_matches('=').len() * 3) / 4;
+                    img.entry("bytes").or_insert_with(|| json!(bytes));
+                }
+            }
+        }
+    }
+
+    let mut content = obj
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let mut content_changed = false;
+    let mut append_to_content = |label: Option<&str>, text: &str| {
+        if text.is_empty() || content.contains(text) {
+            return;
+        }
+        if !content.is_empty() {
+            content.push_str("\n\n");
+        }
+        if let Some(label) = label {
+            content.push_str(label);
+            content.push_str(":\n");
+        }
+        content.push_str(text);
+        content_changed = true;
+    };
+
+    if let Some(tool) = obj.get_mut("tool").and_then(Value::as_object_mut) {
+        for (field, label) in [
+            ("output", None),
+            ("stdout", Some("stdout")),
+            ("stderr", Some("stderr")),
+            ("diff", Some("diff")),
+            ("error", Some("error")),
+        ] {
+            if let Some(text) = tool
+                .remove(field)
+                .and_then(|v| v.as_str().map(str::to_owned))
+            {
+                append_to_content(label, &text);
+            }
+        }
+        if let Some(cmd) = tool
+            .get("command")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        {
+            if cmd.len() > TRANSCRIPT_METADATA_TEXT_LIMIT {
+                append_to_content(Some("command"), &cmd);
+                tool.insert(
+                    "command".into(),
+                    json!(truncate_metadata_text(&cmd, TRANSCRIPT_METADATA_TEXT_LIMIT)),
+                );
+            }
+        }
+    }
+
+    if content_changed {
+        obj.insert("content".into(), json!(content));
+    }
+
+    if let Some(quote) = obj.get_mut("quote").and_then(Value::as_object_mut) {
+        if let Some(text) = quote.get("text").and_then(Value::as_str) {
+            if text.len() > TRANSCRIPT_METADATA_TEXT_LIMIT {
+                let truncated = truncate_metadata_text(text, TRANSCRIPT_METADATA_TEXT_LIMIT);
+                quote.insert("text".into(), json!(truncated));
+            }
+        }
+    }
+
+    if let Some(deliveries) = obj.get_mut("deliveries").and_then(Value::as_array_mut) {
+        for delivery in deliveries {
+            if let Some(d) = delivery.as_object_mut() {
+                if let Some(err) = d.get("error").and_then(Value::as_str) {
+                    if err.len() > TRANSCRIPT_METADATA_TEXT_LIMIT {
+                        let truncated =
+                            truncate_metadata_text(err, TRANSCRIPT_METADATA_TEXT_LIMIT);
+                        d.insert("error".into(), json!(truncated));
+                    }
+                }
+            }
+        }
+    }
+
+    item
+}
+
 impl Store {
     pub(crate) async fn search_conversations(
         &self,
@@ -619,10 +732,26 @@ impl Store {
             "SELECT 0 AS seq, json_object('seq', 0, 'kind', 'original_request', 'content', g.text) AS message
              FROM goals g WHERE g.id=?1 AND ?2<=0
              UNION ALL
-             SELECT m.seq, json_set(m.body, '$.deliveries', (
-                 SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
-                 FROM chat_deliveries d WHERE d.message_id=m.id
-             ))
+             SELECT m.seq, CASE
+                 WHEN json_type(m.body, '$.images') = 'array' THEN json_set(
+                     m.body,
+                     '$.deliveries', (
+                         SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
+                         FROM chat_deliveries d WHERE d.message_id=m.id
+                     ),
+                     '$.images', (
+                         SELECT json_group_array(json_object(
+                             'mime', json_extract(j.value, '$.mime'),
+                             'bytes', (length(rtrim(coalesce(json_extract(j.value, '$.data'), ''), '=')) * 3) / 4
+                         ))
+                         FROM json_each(m.body, '$.images') j
+                     )
+                 )
+                 ELSE json_set(m.body, '$.deliveries', (
+                     SELECT json_group_array(json_object('role', json(d.role), 'status', d.status, 'error', d.error))
+                     FROM chat_deliveries d WHERE d.message_id=m.id
+                 ))
+             END
              FROM chat_messages m WHERE m.task_id=?3 AND m.seq>=?2 AND (?6 IS NULL OR m.seq<=?6)
                  AND (?4 OR m.kind!='tool')
                  AND (({PUBLIC_TRANSCRIPT}) OR (?5 IS NOT NULL AND (
@@ -640,7 +769,7 @@ impl Store {
             .fetch(&self.pool);
         let page = json!({"task_id":task,"status":state.status,"members":members,"messages":[],"next":null});
         self.conversation_page(page, cursor, room, rows, |row| {
-            Ok(serde_json::from_str(row.get("message"))?)
+            Ok(compact_transcript_item(serde_json::from_str(row.get("message"))?))
         }).await
     }
 
@@ -908,6 +1037,223 @@ mod tests {
             cursor = serde_json::from_value(Value::Object(next.clone())).unwrap();
         }
         assert_eq!(reassembled, content);
+    }
+
+    #[tokio::test]
+    async fn read_conversation_strips_inline_images_and_pages_bulky_metadata() {
+        use polaris_core::{
+            ChatMessage, ChatQuote, ChatQuoteSource, ChatSender, ImageAttachment, ImageMime,
+            ToolStep, ToolStepKind,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+        let reader = store.queue_task("reader".into(), "/repo", true).await.unwrap();
+        let reader_agent = store.agents(reader).await.unwrap()[0].id;
+        let target = store
+            .queue_task("引".repeat(10_000), "/repo", true)
+            .await
+            .unwrap();
+        let target_agent = store.agents(target).await.unwrap()[0].id;
+
+        // 1) Image-only follow-up with two large inline base64 screenshots (>16 KiB each).
+        let img1_data = "A".repeat(120_000); // 90_000 decoded bytes
+        let img2_data = format!("{}=", "B".repeat(120_003)); // 90_002 decoded bytes
+        let image_only = ChatMessage {
+            id: uuid::Uuid::new_v4(),
+            seq: 0,
+            task_id: target,
+            timestamp: chrono::Utc::now(),
+            sender: ChatSender::User,
+            recipients: vec![target_agent],
+            kind: ChatKind::Message,
+            content: String::new(),
+            tool: None,
+            reply_to: None,
+            quote: None,
+            private: false,
+            images: vec![
+                ImageAttachment { mime: ImageMime::Png, data: img1_data },
+                ImageAttachment { mime: ImageMime::Webp, data: img2_data },
+            ],
+            artifacts: vec![],
+            deliveries: vec![],
+        };
+        let image_only_id = image_only.id;
+        store.append_chat(image_only).await.unwrap();
+
+        // 2) Follow-up with an oversized quote (>16 KiB) and normal text.
+        let quoted_msg = ChatMessage {
+            id: uuid::Uuid::new_v4(),
+            seq: 0,
+            task_id: target,
+            timestamp: chrono::Utc::now(),
+            sender: ChatSender::User,
+            recipients: vec![target_agent],
+            kind: ChatKind::Message,
+            content: "已根据两张截图定位根因".into(),
+            tool: None,
+            reply_to: None,
+            quote: Some(ChatQuote {
+                source: ChatQuoteSource::Goal,
+                text: "引".repeat(10_000),
+            }),
+            private: false,
+            images: vec![],
+            artifacts: vec![],
+            deliveries: vec![],
+        };
+        let quoted_id = quoted_msg.id;
+        store.append_chat(quoted_msg).await.unwrap();
+
+        // 3) Tool step whose bulky output lives only in tool.output (like ConversationAction::Read).
+        let conv_output = format!("BEGIN-{}-END", "x".repeat(28_000));
+        let mut conv_tool_msg = store
+            .role_draft(
+                target,
+                target_agent,
+                vec![],
+                ChatKind::Tool,
+                "读取对话 target".into(),
+                None,
+            )
+            .await;
+        store
+            .attach_tool_step(
+                &mut conv_tool_msg,
+                ToolStep {
+                    kind: ToolStepKind::Conversation,
+                    intent: "读取历史记录".into(),
+                    phase: None,
+                    target: Some("对话 target".into()),
+                    command: None,
+                    exit_code: None,
+                    lines_changed: None,
+                    duration_ms: Some(12),
+                    required: false,
+                    stdout: None,
+                    stderr: None,
+                    output: Some(conv_output.clone()),
+                    diff: None,
+                    error: None,
+                },
+            )
+            .await;
+        let conv_tool_id = conv_tool_msg.id;
+        store.append_chat(conv_tool_msg).await.unwrap();
+
+        // 4) Run tool step where tool.stdout duplicates content; must not bloat metadata or duplicate body.
+        let run_stdout = "y".repeat(20_000);
+        let mut run_tool_msg = store
+            .role_draft(
+                target,
+                target_agent,
+                vec![],
+                ChatKind::Tool,
+                format!("$ echo test\nrun check\n\nexit=0 stdout={run_stdout} stderr="),
+                None,
+            )
+            .await;
+        store
+            .attach_tool_step(
+                &mut run_tool_msg,
+                ToolStep {
+                    kind: ToolStepKind::Run,
+                    intent: "run check".into(),
+                    phase: None,
+                    target: None,
+                    command: Some("echo test".into()),
+                    exit_code: Some(0),
+                    lines_changed: None,
+                    duration_ms: Some(5),
+                    required: false,
+                    stdout: Some(run_stdout.clone()),
+                    stderr: None,
+                    output: None,
+                    diff: None,
+                    error: None,
+                },
+            )
+            .await;
+        let run_tool_id = run_tool_msg.id;
+        store.append_chat(run_tool_msg).await.unwrap();
+
+        // Cross-task read uses default conversation_page_kib (16 KiB) when max_bytes is omitted.
+        let access = ConversationAccess {
+            store: &store,
+            current: reader,
+            agent: reader_agent,
+            dispatch: None,
+        };
+        let mut cursor = ConversationCursor::default();
+        let mut seen_image_only = None;
+        let mut seen_quoted = None;
+        let mut reassembled_conv_tool = String::new();
+        let mut reassembled_run_tool = String::new();
+        let mut pages = 0usize;
+
+        loop {
+            let page = access
+                .execute_with_room(
+                    &ConversationAction::Read {
+                        task_id: target,
+                        cursor,
+                        include_activity: true,
+                        view: ConversationView::Transcript,
+                    },
+                    usize::MAX,
+                )
+                .await
+                .unwrap();
+            pages += 1;
+            assert!(
+                page.to_string().len() <= 16 * 1024,
+                "page {pages} exceeded default 16 KiB cap"
+            );
+            for item in page["messages"].as_array().unwrap() {
+                let id = item["id"].as_str().unwrap_or_default();
+                if id == image_only_id.to_string() {
+                    seen_image_only = Some(item.clone());
+                } else if id == quoted_id.to_string() {
+                    seen_quoted = Some(item.clone());
+                } else if id == conv_tool_id.to_string() {
+                    assert!(item["tool"].get("output").is_none());
+                    reassembled_conv_tool.push_str(item["content"].as_str().unwrap());
+                } else if id == run_tool_id.to_string() {
+                    assert!(item["tool"].get("stdout").is_none());
+                    reassembled_run_tool.push_str(item["content"].as_str().unwrap());
+                }
+            }
+            let Some(next) = page["next"].as_object() else {
+                break;
+            };
+            cursor = serde_json::from_value(Value::Object(next.clone())).unwrap();
+        }
+
+        assert!(pages >= 3, "expected multi-page slicing across bulky tool payloads");
+        let img_msg = seen_image_only.expect("image-only message must be readable");
+        assert_eq!(img_msg["content"], "");
+        assert_eq!(
+            img_msg["images"],
+            json!([
+                {"mime": "png", "bytes": 90_000},
+                {"mime": "webp", "bytes": 90_002}
+            ])
+        );
+
+        let quote_msg = seen_quoted.expect("quoted message must be readable");
+        assert_eq!(quote_msg["content"], "已根据两张截图定位根因");
+        assert!(quote_msg["quote"]["text"].as_str().unwrap().len() <= TRANSCRIPT_METADATA_TEXT_LIMIT + 4);
+        assert!(quote_msg.get("images").is_none());
+
+        assert!(reassembled_conv_tool.starts_with("读取对话 target\n\nBEGIN-"));
+        assert!(reassembled_conv_tool.ends_with("-END"));
+        assert!(reassembled_conv_tool.contains(&conv_output));
+
+        assert_eq!(
+            reassembled_run_tool,
+            format!("$ echo test\nrun check\n\nexit=0 stdout={run_stdout} stderr=")
+        );
     }
 }
 
