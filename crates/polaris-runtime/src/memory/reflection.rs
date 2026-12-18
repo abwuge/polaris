@@ -1232,10 +1232,7 @@ impl MemoryService {
                     {
                         Ok(Ok(())) => Ok((Some(cached.key), cached.pages_used, cached.bytes_sent, cached.session)),
                         Ok(Err(err)) => Err(err),
-                        Err(_) => Err(LlmError::Transient {
-                            kind: crate::llm::TransientKind::Timeout,
-                            retry_after: None,
-                        }),
+                        Err(_) => Err(LlmError::transient(crate::llm::TransientKind::Timeout)),
                     }
                 } else {
                     let mut goal = if job.is_some() {
@@ -1265,10 +1262,7 @@ impl MemoryService {
                     {
                         Ok(Ok(session)) => Ok((session_key, 0u32, 0usize, session)),
                         Ok(Err(err)) => Err(err),
-                        Err(_) => Err(LlmError::Transient {
-                            kind: crate::llm::TransientKind::Timeout,
-                            retry_after: None,
-                        }),
+                        Err(_) => Err(LlmError::transient(crate::llm::TransientKind::Timeout)),
                     }
                 };
                 match active {
@@ -1300,10 +1294,7 @@ impl MemoryService {
                         Ok((response.text, response.usage))
                     }
                     Ok(Err(err)) => Err(err),
-                    Err(_) => Err(LlmError::Transient {
-                        kind: crate::llm::TransientKind::Timeout,
-                        retry_after: None,
-                    }),
+                    Err(_) => Err(LlmError::transient(crate::llm::TransientKind::Timeout)),
                 }
             };
 
@@ -1342,8 +1333,11 @@ impl MemoryService {
         };
         let answer = result.map(|(text, _)| text).map_err(|e| match e {
             LlmError::ContextLength => StoreError::Invalid(CONTEXT_REJECTED.into()),
-            LlmError::Transient { kind: crate::llm::TransientKind::Timeout, .. } =>
-                StoreError::Invalid(TIMED_OUT.into()),
+            LlmError::Transient {
+                kind: crate::llm::TransientKind::Timeout,
+                detail: None,
+                ..
+            } => StoreError::Invalid(TIMED_OUT.into()),
             other => StoreError::Invalid(format!("reflection provider failed: {other}")),
         });
         // Match the task ledger: a missing or output-only receipt does

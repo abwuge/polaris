@@ -76,7 +76,15 @@ impl Session {
             .await;
             drop(endpoint);
             if let Err(error) = result {
-                let _ = tx.send(AgentEvent::Failed(error.to_string())).await;
+                let event = match crate::cli::transient_failure(&error) {
+                    Some(transient) => AgentEvent::Transient {
+                        kind: transient.kind,
+                        message: transient.message.clone(),
+                        retry_after: transient.retry_after,
+                    },
+                    None => AgentEvent::Failed(error.to_string()),
+                };
+                let _ = tx.send(event).await;
             }
         });
         Ok(Self {

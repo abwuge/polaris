@@ -1,6 +1,6 @@
 //! A role assignment runs inside the provider's agent, with scoped host tools.
 //! An agent never receives a raw inference request or replay history.
-use crate::llm::{FunctionCall, ModelId, TokenUsage};
+use crate::llm::{FunctionCall, ModelId, TokenUsage, TransientKind};
 use anyhow::Result;
 use async_trait::async_trait;
 use polaris_core::ImageAttachment;
@@ -63,6 +63,14 @@ pub enum AgentEvent {
         usage: Option<TokenUsage>,
     },
     Failed(String),
+    /// A retryable transport, timeout, or rate-limit failure. The host may
+    /// back off and retry or resume the persisted native session.
+    Transient {
+        kind: TransientKind,
+        message: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after: Option<std::time::Duration>,
+    },
 }
 
 #[async_trait]

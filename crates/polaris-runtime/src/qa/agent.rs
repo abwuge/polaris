@@ -39,14 +39,15 @@ enum Answer {
     },
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn review(
     client: &dyn AgentClient,
     model: &ModelId,
-    submission: Message,
+    mut submission: impl FnMut(bool) -> Message,
     receipts: Receipts<'_>,
     frame: Option<Frame>,
     session: &mut Option<agent_evidence::Session>,
-    max_continuations: usize,
+    tuning: polaris_core::RuntimeTuning,
     preferred_language: Option<&str>,
 ) -> RoleResult<ReviewDecision> {
     if frame.as_ref().is_some_and(|f| f.task_tokens_left.is_some()) {
@@ -56,20 +57,53 @@ pub(super) async fn review(
             usage: TokenUsage::default(),
         });
     }
+    let max_continuations = tuning.format_repairs as usize;
     let workspace = frame.is_some();
     let originals = (workspace || !receipts.outputs.is_empty() || !receipts.checks.is_empty())
         .then_some(&receipts as &dyn agent_evidence::Evidence);
     let run_loop = async {
-        let mut next_input = submission;
+        let mut next_input = submission(session.is_none());
         let mut continuations = 0usize;
+        let mut retries = 0u32;
+        let random = std::hash::RandomState::new();
+        let mut backoff = crate::llm::retry::initial_backoff(tuning);
         let mut total_usage = TokenUsage::default();
         loop {
             let active = if let Some(active) = session.as_mut() {
-                if let Err(error) = active.follow_up(next_input).await {
-                    *session = None;
-                    return Err(RoleError::from_model(error, total_usage));
+                match active.follow_up(next_input.clone()).await {
+                    Ok(()) => active,
+                    Err(LlmError::Transient {
+                        kind,
+                        retry_after,
+                        detail,
+                    }) if retries < tuning.max_retries => {
+                        retries += 1;
+                        let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
+                            tuning,
+                            &random,
+                            retries,
+                            backoff,
+                            retry_after,
+                        );
+                        backoff = next_backoff;
+                        tracing::warn!(
+                            kind = %kind,
+                            detail = detail.as_deref().unwrap_or(""),
+                            retry = retries,
+                            max_retries = tuning.max_retries,
+                            delay_ms = delay.as_millis(),
+                            "retrying quality gate agent follow-up in a fresh session"
+                        );
+                        *session = None;
+                        next_input = submission(true);
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
+                    Err(error) => {
+                        *session = None;
+                        return Err(RoleError::from_model(error, total_usage));
+                    }
                 }
-                active
             } else {
                 let assignment = AgentAssignment {
                     model: model.clone(),
@@ -81,8 +115,8 @@ pub(super) async fn review(
                         "Only a verdict or run_check may be returned as text."
                     )
                     .into(),
-                    goal: next_input.content,
-                    images: next_input.images,
+                    goal: next_input.content.clone(),
+                    images: next_input.images.clone(),
                     tools: vec![],
                     fork_from: None,
                     session_key: None,
@@ -92,15 +126,70 @@ pub(super) async fn review(
                 // Register the read-only tool up front. Each turn authorizes only
                 // the receipts actually present in its current snapshot.
                 let started =
-                    agent_evidence::Session::start(client, assignment, originals.is_some())
+                    match agent_evidence::Session::start(client, assignment, originals.is_some())
                         .await
-                        .map_err(|error| RoleError::from_model(error, total_usage))?;
+                    {
+                        Ok(started) => started,
+                        Err(LlmError::Transient {
+                            kind,
+                            retry_after,
+                            detail,
+                        }) if retries < tuning.max_retries => {
+                            retries += 1;
+                            let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
+                                tuning,
+                                &random,
+                                retries,
+                                backoff,
+                                retry_after,
+                            );
+                            backoff = next_backoff;
+                            tracing::warn!(
+                                kind = %kind,
+                                detail = detail.as_deref().unwrap_or(""),
+                                retry = retries,
+                                max_retries = tuning.max_retries,
+                                delay_ms = delay.as_millis(),
+                                "retrying quality gate agent start"
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        Err(error) => return Err(RoleError::from_model(error, total_usage)),
+                    };
                 session.insert(started)
             };
             let text = match active.receive(originals).await {
                 Ok((text, usage)) => {
                     total_usage.add(usage);
                     text
+                }
+                Err(LlmError::Transient {
+                    kind,
+                    retry_after,
+                    detail,
+                }) if retries < tuning.max_retries => {
+                    retries += 1;
+                    let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
+                        tuning,
+                        &random,
+                        retries,
+                        backoff,
+                        retry_after,
+                    );
+                    backoff = next_backoff;
+                    tracing::warn!(
+                        kind = %kind,
+                        detail = detail.as_deref().unwrap_or(""),
+                        retry = retries,
+                        max_retries = tuning.max_retries,
+                        delay_ms = delay.as_millis(),
+                        "retrying quality gate agent turn after transient failure"
+                    );
+                    *session = None;
+                    next_input = submission(true);
+                    tokio::time::sleep(delay).await;
+                    continue;
                 }
                 Err(error @ LlmError::Incomplete { usage }) => {
                     if let Some(billed) = usage {

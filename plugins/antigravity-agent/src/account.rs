@@ -21,7 +21,18 @@ pub struct Account {
 
 impl Account {
     pub async fn status(&self, config: &Config) -> ProviderAccount {
-        let signed_in = self.connected && cli::verify(&self.email, config).await.is_ok();
+        let signed_in = if !self.connected {
+            false
+        } else {
+            match cli::verify(&self.email, config).await {
+                Ok(()) => true,
+                // A transient network/timeout probe failure does not indicate
+                // sign-out or account switching; keep the connected profile
+                // usable so tasks can retry instead of appearing logged out.
+                Err(err) if cli::transient_failure(&err).is_some() => true,
+                Err(_) => false,
+            }
+        };
         ProviderAccount {
             email: self.email.clone(),
             client_id: "agy".into(),

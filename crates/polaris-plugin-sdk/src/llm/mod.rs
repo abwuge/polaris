@@ -58,10 +58,12 @@ pub enum LlmError {
         #[serde(default)]
         embedding_tokens: u32,
     },
-    #[error("模型服务暂时不可用（{kind}）")]
+    #[error("{}", transient_message(*kind, detail.as_deref()))]
     Transient {
         kind: TransientKind,
         retry_after: Option<std::time::Duration>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     #[error("{0}")]
     Provider(String),
@@ -94,9 +96,40 @@ pub enum TransientKind {
     Upstream,
 }
 
+fn transient_message(kind: TransientKind, detail: Option<&str>) -> String {
+    match detail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(detail) => format!("模型服务暂时不可用（{kind}：{detail}）"),
+        None => format!("模型服务暂时不可用（{kind}）"),
+    }
+}
+
 impl LlmError {
     pub fn transient(kind: TransientKind) -> Self {
-        Self::Transient { kind, retry_after: None }
+        Self::Transient {
+            kind,
+            retry_after: None,
+            detail: None,
+        }
+    }
+
+    pub fn transient_detail(kind: TransientKind, detail: impl Into<String>) -> Self {
+        Self::Transient {
+            kind,
+            retry_after: None,
+            detail: Some(detail.into()),
+        }
+    }
+
+    pub fn transient_with_retry(
+        kind: TransientKind,
+        retry_after: Option<std::time::Duration>,
+        detail: Option<String>,
+    ) -> Self {
+        Self::Transient {
+            kind,
+            retry_after,
+            detail,
+        }
     }
 }
 

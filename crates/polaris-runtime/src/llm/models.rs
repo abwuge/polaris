@@ -82,6 +82,7 @@ struct Catalog {
 struct Inventory {
     signature: String,
     catalog: Arc<OnceCell<Catalog>>,
+    last_good: Option<Arc<Vec<ModelOption>>>,
 }
 
 pub struct Models {
@@ -180,26 +181,50 @@ impl Models {
     async fn catalog(&self, profile: &ProviderProfile) -> Result<Arc<Vec<ModelOption>>> {
         let signature = serde_json::to_string(profile)?;
         let ttl = self.catalog_ttl(profile);
-        let slot = {
+        let (slot, stale_fallback) = {
             let mut inventory = self.inventory.lock().unwrap();
             let entry = inventory.entry(profile.id.clone()).or_insert_with(|| Inventory {
                 signature: signature.clone(),
                 catalog: Arc::default(),
+                last_good: None,
             });
-            if entry.signature != signature
-                || entry.catalog.get().is_some_and(|c| c.options.is_err() || c.fetched.elapsed() >= ttl)
+            if entry.signature != signature {
+                entry.signature = signature.clone();
+                entry.catalog = Arc::default();
+                entry.last_good = None;
+            } else if entry
+                .catalog
+                .get()
+                .is_some_and(|c| c.options.is_err() || c.fetched.elapsed() >= ttl)
             {
-                entry.signature = signature;
                 entry.catalog = Arc::default();
             }
-            entry.catalog.clone()
+            (entry.catalog.clone(), entry.last_good.clone())
         };
         let plugin = self.provider(&profile.protocol)?;
         let catalog = slot.get_or_init(|| async {
             let options = plugin.models(profile).await.map(Arc::new).map_err(|e| e.to_string());
             Catalog { fetched: Instant::now(), options }
         }).await;
-        catalog.options.clone().map_err(anyhow::Error::msg)
+        match &catalog.options {
+            Ok(options) => {
+                let mut inventory = self.inventory.lock().unwrap();
+                if let Some(entry) = inventory
+                    .get_mut(&profile.id)
+                    .filter(|entry| entry.signature == signature && Arc::ptr_eq(&entry.catalog, &slot))
+                {
+                    entry.last_good = Some(options.clone());
+                }
+                Ok(options.clone())
+            }
+            Err(err) => {
+                if let Some(fallback) = stale_fallback {
+                    tracing::warn!(provider = %profile.id, error = %err, "model catalog refresh failed; reusing last known good inventory");
+                    return Ok(fallback);
+                }
+                Err(anyhow::Error::msg(err.clone()))
+            }
+        }
     }
 
     async fn discover(&self, max_tokens: Option<u64>) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
@@ -549,5 +574,72 @@ mod tests {
         assert_eq!(resolve_effort(Some(&entry), None, Some(&deep)), deep);
         assert_eq!(resolve_effort(None, Some(&unknown), None), unknown);
         assert_eq!(resolve_effort(None, None, None).as_str(), "medium");
+    }
+
+    #[tokio::test]
+    async fn catalog_reuses_last_good_inventory_when_refresh_fails_and_clears_on_invalidation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FlakyProvider {
+            fail: AtomicBool,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for FlakyProvider {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["antigravity"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn crate::llm::LlmClient>> {
+                unreachable!()
+            }
+            async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
+                if self.fail.load(Ordering::SeqCst) {
+                    anyhow::bail!("检查 Antigravity 登录状态超时");
+                }
+                Ok(vec![ModelOption {
+                    id: "gemini-4-neon".into(),
+                    name: "Neon".into(),
+                    capabilities: None,
+                    cost_hint: None,
+                    limits: None,
+                    reasoning_efforts: Some(vec!["low".into(), "high".into()]),
+                    default_reasoning_effort: Some("high".into()),
+                }])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("catalog.db")).await.unwrap());
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.tuning.catalog_ttl_secs = 0;
+        store.save_app_settings(&settings).await.unwrap();
+
+        let profile = ProviderProfile {
+            id: "agy".into(),
+            name: "Antigravity".into(),
+            protocol: "antigravity".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "gemini-4-neon".into(),
+        };
+        let provider = Arc::new(FlakyProvider {
+            fail: AtomicBool::new(false),
+        });
+        let models = Models::new(store, vec![provider.clone()]);
+
+        // First fetch succeeds and populates last_good.
+        let initial = models.model_options(&profile).await.unwrap();
+        assert_eq!(initial.len(), 1);
+        assert_eq!(initial[0].id, "gemini-4-neon");
+
+        // Subsequent TTL-expired refresh fails due to bad network -> falls back to last_good.
+        provider.fail.store(true, Ordering::SeqCst);
+        let fallback = models.model_options(&profile).await.unwrap();
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].id, "gemini-4-neon");
+
+        // Explicit invalidation clears last_good so refresh errors surface.
+        models.invalidate_provider(&profile.id);
+        let err = models.model_options(&profile).await.unwrap_err();
+        assert!(err.to_string().contains("检查 Antigravity 登录状态超时"));
     }
 }

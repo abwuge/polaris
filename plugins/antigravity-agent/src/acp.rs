@@ -18,7 +18,13 @@ use tokio::{
 };
 use tokio_util::codec::{FramedRead, LinesCodec};
 
-use crate::{cli, mcp::Server, session::Origin, store::SessionDir, Config};
+use crate::{
+    cli::{self, TransientFailure},
+    mcp::Server,
+    session::Origin,
+    store::SessionDir,
+    Config,
+};
 
 enum Launch {
     Fresh,
@@ -110,7 +116,10 @@ pub async fn run(
             biased;
             _ = &mut stop => return Ok(()),
             result = &mut serving => return result,
-            response = opening => response.context("启动 Antigravity 会话超时")??,
+            response = opening => match response {
+                Ok(result) => result?,
+                Err(_) => return Err(TransientFailure::timeout("启动 Antigravity 会话超时").into()),
+            },
         };
         tokio::select! {
             biased;
@@ -305,10 +314,10 @@ impl<'a> Client<'a> {
     async fn write(&mut self, frame: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&frame)?;
         bytes.push(b'\n');
-        timeout(self.config.write, self.stdin.write_all(&bytes))
-            .await
-            .context(LOST)?
-            .context(LOST)
+        match timeout(self.config.write, self.stdin.write_all(&bytes)).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(_)) | Err(_) => Err(TransientFailure::interrupted_stream(LOST).into()),
+        }
     }
 
     async fn send(&mut self, method: &str, params: Value) -> Result<u64> {
@@ -319,7 +328,10 @@ impl<'a> Client<'a> {
     }
 
     async fn read(&mut self) -> Result<Value> {
-        let line = self.stdout.next().await.context(LOST)?.context(LOST)?;
+        let line = match self.stdout.next().await {
+            Some(Ok(line)) => line,
+            Some(Err(_)) | None => return Err(TransientFailure::interrupted_stream(LOST).into()),
+        };
         serde_json::from_str(&line).context("agy 返回无效 ACP 数据")
     }
 
@@ -393,7 +405,13 @@ impl<'a> Client<'a> {
                 _ = sleep_until(progress + self.config.idle), if !prompts.is_empty() => {
                     // CLI quota retries can otherwise keep returning empty
                     // polls indefinitely. Host tools have their own deadlines.
-                    ensure!(server.awaiting_host(), "Antigravity {} 秒没有返回进度，请检查额度和网络连接", self.config.idle.as_secs());
+                    if !server.awaiting_host() {
+                        return Err(TransientFailure::timeout(format!(
+                            "Antigravity {} 秒没有返回进度，请检查额度和网络连接",
+                            self.config.idle.as_secs()
+                        ))
+                        .into());
+                    }
                     progress = Instant::now();
                     continue;
                 }
@@ -415,7 +433,7 @@ impl<'a> Client<'a> {
                             if !warning.is_empty() || text.trim_start().starts_with('⚠') {
                                 warning.push_str(text);
                                 if let Some(problem) = cli_warning(&warning) {
-                                    bail!(problem);
+                                    return Err(problem);
                                 }
                                 continue;
                             }
@@ -492,7 +510,7 @@ impl<'a> Client<'a> {
     }
 }
 
-fn cli_warning(text: &str) -> Option<&'static str> {
+fn cli_warning(text: &str) -> Option<anyhow::Error> {
     let message = text
         .trim_start()
         .strip_prefix('⚠')?
@@ -502,11 +520,17 @@ fn cli_warning(text: &str) -> Option<&'static str> {
     }
     Some(
         if message.contains("RESOURCE_EXHAUSTED") || message.contains("429") {
-            "Antigravity 暂时限流，请在“模型与账号”查看可用额度和恢复时间"
+            TransientFailure::rate_limited(
+                "Antigravity 暂时限流，请在“模型与账号”查看可用额度和恢复时间",
+            )
+            .into()
         } else if message.contains("UNAUTHENTICATED") || message.contains("401") {
-            "Antigravity 登录已失效，请重新连接 Google 账号"
+            anyhow::anyhow!("Antigravity 登录已失效，请重新连接 Google 账号")
         } else {
-            "Antigravity 未完成本轮任务，请检查额度、登录状态和网络连接"
+            TransientFailure::upstream(
+                "Antigravity 未完成本轮任务，请检查额度、登录状态和网络连接",
+            )
+            .into()
         },
     )
 }
@@ -589,10 +613,13 @@ fn check_error(frame: &Value, method: &str) -> Result<()> {
                 "session/prompt" => bail!("Antigravity 未接受本轮输入，请检查文字和附件"),
                 _ => bail!("Antigravity 未接受会话参数，请检查 agy 版本"),
             },
-            _ => bail!(
-                "Antigravity 请求失败（ACP {}），请检查登录、额度和网络",
-                error["code"].as_i64().unwrap_or_default()
-            ),
+            _ => {
+                return Err(TransientFailure::upstream(format!(
+                    "Antigravity 请求失败（ACP {}），请检查登录、额度和网络",
+                    error["code"].as_i64().unwrap_or_default()
+                ))
+                .into());
+            }
         }
     }
     Ok(())

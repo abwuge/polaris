@@ -898,6 +898,9 @@ impl Executor {
         let tuning = self.tuning();
         let mut format_repairs = 0;
         let mut recovered_callback = false;
+        let mut agent_retries = 0u32;
+        let agent_random = std::hash::RandomState::new();
+        let mut agent_backoff = crate::llm::retry::initial_backoff(tuning);
         let (step, changes) = loop {
             let tools;
             let response = {
@@ -1032,6 +1035,53 @@ impl Executor {
                         self.checkpoint(None::<&()>, None).await?;
                         return Err(LlmError::Provider(message).into());
                     }
+                    Err(LlmError::Transient {
+                        kind,
+                        retry_after,
+                        detail,
+                    }) if self.client.agent().is_some() && agent_retries < tuning.max_retries => {
+                        agent_retries += 1;
+                        let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
+                            tuning,
+                            &agent_random,
+                            agent_retries,
+                            agent_backoff,
+                            retry_after,
+                        );
+                        agent_backoff = next_backoff;
+                        let notice = crate::llm::retry::retry_notice(
+                            kind,
+                            detail.as_deref(),
+                            agent_retries,
+                            tuning.max_retries,
+                        );
+                        tracing::warn!(
+                            kind = %kind,
+                            detail = detail.as_deref().unwrap_or(""),
+                            retry = agent_retries,
+                            max_retries = tuning.max_retries,
+                            delay_ms = delay.as_millis(),
+                            resuming = self.state.agent_session.is_some(),
+                            "retrying agent turn after transient failure"
+                        );
+                        if let Some((store, task, agent)) = &self.durable {
+                            store.generation_progress(*task, *agent, notice, String::new(), None);
+                        }
+                        if let Some(failed) = self.assignment.take() {
+                            let failed_key = failed.session_key.clone();
+                            drop(failed);
+                            // If no response was ever committed for this key, forget the
+                            // aborted session dir and cursors so the next attempt starts
+                            // cleanly while preserving `self.pending_fork` and `inflight`.
+                            if self.state.agent_session.as_deref() != Some(failed_key.as_str()) {
+                                if let Some(client) = self.client.agent() {
+                                    let _ = client.forget(&failed_key).await;
+                                }
+                            }
+                        }
+                        tokio::time::sleep(delay).await;
+                        continue;
+                    }
                     Err(error) => return Err(error.into()),
                 }
             };
@@ -1107,9 +1157,23 @@ impl Executor {
                         }
                     }
                     if let (Some(assignment), [call]) = (&mut self.assignment, response.tool_calls.as_slice()) {
-                        if let Some(usage) = assignment.acknowledge_boundary(call).await? {
-                            self.state.pending_call = None;
-                            self.pending_usage.add(usage);
+                        match assignment.acknowledge_boundary(call).await {
+                            Ok(Some(usage)) => {
+                                self.state.pending_call = None;
+                                self.pending_usage.add(usage);
+                            }
+                            Ok(None) => {}
+                            Err(LlmError::Transient { kind, detail, .. }) => {
+                                tracing::warn!(
+                                    kind = %kind,
+                                    detail = detail.as_deref().unwrap_or(""),
+                                    tool = %call.name,
+                                    "transient failure while draining boundary acknowledgement; keeping validated step and dropping live session"
+                                );
+                                self.assignment = None;
+                                self.state.pending_call = None;
+                            }
+                            Err(error) => return Err(error.into()),
                         }
                     }
                     let changes = reflection

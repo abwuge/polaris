@@ -3,7 +3,7 @@
 //! synthesized from the operation log.
 use super::*;
 use crate::executor::SharedReads;
-use crate::llm::{durable::SharedWindow, FunctionCall};
+use crate::llm::{durable::SharedWindow, FunctionCall, LlmError};
 use polaris_plugin_sdk::agent::{AgentClient, AgentEvent, AgentInput, SharedSession};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -182,42 +182,146 @@ impl RunContext {
         scout: &mut Executor,
         question: &str,
     ) -> Result<Option<Seed>> {
-        self.check_request_admission()?;
-        let request = scout.discovery_request(question);
-        let tools = request.tools.clone();
-        // Use the selected provider directly: branch guidance, memory,
-        // private messages and goals enter only after the split.
-        let Some(seed) = client.start_shared(request).await.map_err(provider)? else {
-            return Ok(None);
-        };
-        self.role_event(
-            node,
-            scout.model(),
-            RoleStatus::Running,
-            "正在收集并行任务的共同材料".into(),
-            TokenUsage::default(),
-        )
-        .await?;
-        let mut queries = Queries::default();
+        let tuning = self.runner.store.tuning();
+        let random = std::hash::RandomState::new();
+        let mut backoff = crate::llm::retry::initial_backoff(tuning);
+        let mut retries = 0u32;
         loop {
-            self.check_budget().await?;
-            let mut events = seed.session.poll().await.map_err(provider)?.into_iter();
-            while let Some(event) = events.next() {
-                match event {
-                    AgentEvent::Text(_) | AgentEvent::Progress => {}
-                    AgentEvent::Failed(reason) => return Err(RoleError::new(reason).into()),
-                    AgentEvent::Finished { usage } => {
-                        let usage = usage.unwrap_or_default();
-                        self.charge(usage, 1).await?;
-                        let (ready, label) = queries.outcome(events.len() == 0);
-                        self.role_event(node, scout.model(), RoleStatus::Completed, label, usage).await?;
-                        return Ok(ready.then(|| Seed::Provider(Arc::new(seed))));
+            self.check_request_admission()?;
+            let request = scout.discovery_request(question);
+            let tools = request.tools.clone();
+            // Use the selected provider directly: branch guidance, memory,
+            // private messages and goals enter only after the split.
+            let seed = match client.start_shared(request).await {
+                Ok(Some(seed)) => seed,
+                Ok(None) => return Ok(None),
+                Err(error) => {
+                    let llm_err = crate::llm::agent_evidence::provider_error(error);
+                    if let LlmError::Transient { kind, retry_after, detail } = llm_err {
+                        if retries < tuning.max_retries {
+                            retries += 1;
+                            let (delay, next) = crate::llm::retry::next_backoff_delay(
+                                tuning,
+                                &random,
+                                retries,
+                                backoff,
+                                retry_after,
+                            );
+                            backoff = next;
+                            tracing::warn!(
+                                kind = %kind,
+                                detail = detail.as_deref().unwrap_or(""),
+                                retry = retries,
+                                delay_ms = delay.as_millis(),
+                                "retrying shared discovery start after transient failure"
+                            );
+                            tokio::time::sleep(delay).await;
+                            continue;
+                        }
+                        return Err(RoleError::new(LlmError::transient_with_retry(kind, retry_after, detail).to_string()).into());
                     }
-                    AgentEvent::Tool(call) => {
-                        let reply = self.observe_shared(node, scout, &mut queries, call, &tools).await?;
-                        seed.session.input(reply).await.map_err(provider)?;
+                    return Err(RoleError::new(llm_err.to_string()).into());
+                }
+            };
+            self.role_event(
+                node,
+                scout.model(),
+                RoleStatus::Running,
+                "正在收集并行任务的共同材料".into(),
+                TokenUsage::default(),
+            )
+            .await?;
+            let mut queries = Queries::default();
+            let mut retry_delay = None;
+            loop {
+                self.check_budget().await?;
+                let polled = match seed.session.poll().await {
+                    Ok(events) => events,
+                    Err(error) => {
+                        let llm_err = crate::llm::agent_evidence::provider_error(error);
+                        if let LlmError::Transient { kind, retry_after, detail } = llm_err {
+                            if queries.observed == 0 && retries < tuning.max_retries {
+                                retries += 1;
+                                let (delay, next) = crate::llm::retry::next_backoff_delay(
+                                    tuning,
+                                    &random,
+                                    retries,
+                                    backoff,
+                                    retry_after,
+                                );
+                                backoff = next;
+                                tracing::warn!(
+                                    kind = %kind,
+                                    detail = detail.as_deref().unwrap_or(""),
+                                    retry = retries,
+                                    delay_ms = delay.as_millis(),
+                                    "retrying shared discovery after transient poll error"
+                                );
+                                retry_delay = Some(delay);
+                                break;
+                            }
+                            return Err(RoleError::new(LlmError::transient_with_retry(kind, retry_after, detail).to_string()).into());
+                        }
+                        return Err(RoleError::new(llm_err.to_string()).into());
+                    }
+                };
+                let mut events = polled.into_iter();
+                while let Some(event) = events.next() {
+                    match event {
+                        AgentEvent::Text(_) | AgentEvent::Progress => {}
+                        AgentEvent::Failed(reason) => return Err(RoleError::new(reason).into()),
+                        AgentEvent::Transient {
+                            kind,
+                            message,
+                            retry_after,
+                        } => {
+                            if queries.observed == 0 && retries < tuning.max_retries {
+                                retries += 1;
+                                let (delay, next) = crate::llm::retry::next_backoff_delay(
+                                    tuning,
+                                    &random,
+                                    retries,
+                                    backoff,
+                                    retry_after,
+                                );
+                                backoff = next;
+                                tracing::warn!(
+                                    kind = %kind,
+                                    detail = %message,
+                                    retry = retries,
+                                    delay_ms = delay.as_millis(),
+                                    "retrying shared discovery after transient failure"
+                                );
+                                retry_delay = Some(delay);
+                                break;
+                            }
+                            return Err(RoleError::new(
+                                LlmError::transient_with_retry(kind, retry_after, Some(message))
+                                    .to_string(),
+                            )
+                            .into());
+                        }
+                        AgentEvent::Finished { usage } => {
+                            let usage = usage.unwrap_or_default();
+                            self.charge(usage, 1).await?;
+                            let (ready, label) = queries.outcome(events.len() == 0);
+                            self.role_event(node, scout.model(), RoleStatus::Completed, label, usage).await?;
+                            return Ok(ready.then(|| Seed::Provider(Arc::new(seed))));
+                        }
+                        AgentEvent::Tool(call) => {
+                            let reply = self.observe_shared(node, scout, &mut queries, call, &tools).await?;
+                            seed.session.input(reply).await.map_err(provider)?;
+                        }
                     }
                 }
+                if retry_delay.is_some() {
+                    break;
+                }
+            }
+            if let Some(delay) = retry_delay {
+                drop(seed);
+                tokio::time::sleep(delay).await;
+                continue;
             }
         }
     }

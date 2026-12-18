@@ -1,4 +1,4 @@
-use super::LlmError;
+use super::{LlmError, TransientKind};
 #[cfg(test)]
 use super::{CompactResponse, LlmClient, LlmRequest, LlmResponse};
 #[cfg(test)]
@@ -64,6 +64,40 @@ impl LlmClient for Client {
     }
 }
 
+pub(crate) fn initial_backoff(tuning: RuntimeTuning) -> Duration {
+    let cap = Duration::from_secs(tuning.retry_cap_secs.into());
+    Duration::from_millis(tuning.retry_delay_ms.into()).min(cap)
+}
+
+pub(crate) fn next_backoff_delay(
+    tuning: RuntimeTuning,
+    random: &RandomState,
+    retry: u32,
+    backoff: Duration,
+    retry_after: Option<Duration>,
+) -> (Duration, Duration) {
+    let cap = Duration::from_secs(tuning.retry_cap_secs.into());
+    let jitter = u64::from(tuning.retry_jitter_pct);
+    let delay = retry_after.unwrap_or_else(|| {
+        let percent = 100 - jitter + random.hash_one(retry) % (jitter * 2 + 1);
+        (backoff * (percent as u32) / 100).min(cap)
+    });
+    let next = (backoff * 2).min(cap);
+    (delay, next)
+}
+
+pub(crate) fn retry_notice(
+    kind: TransientKind,
+    detail: Option<&str>,
+    retry: u32,
+    max_retries: u32,
+) -> String {
+    match detail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(detail) => format!("{kind}（{detail}），正在重试 {retry}/{max_retries}"),
+        None => format!("{kind}，正在重试 {retry}/{max_retries}"),
+    }
+}
+
 pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
     tuning: RuntimeTuning,
     scope: Option<(TaskId, AgentId)>,
@@ -72,19 +106,26 @@ pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
     let mut result = attempt().await;
     let random = RandomState::new();
     let max_retries = tuning.max_retries;
-    let cap = Duration::from_secs(tuning.retry_cap_secs.into());
-    let jitter = u64::from(tuning.retry_jitter_pct);
-    let mut backoff = Duration::from_millis(tuning.retry_delay_ms.into()).min(cap);
+    let mut backoff = initial_backoff(tuning);
     for retry in 1..=max_retries {
-        let Err(LlmError::Transient { kind, retry_after }) = &result else { break };
+        let Err(LlmError::Transient { kind, retry_after, detail }) = &result else { break };
         // Active streams have no wall-clock deadline. Only transport inactivity
         // or a retryable provider error consumes an attempt.
-        let delay = retry_after.unwrap_or_else(|| {
-            let percent = 100 - jitter + random.hash_one(retry) % (jitter * 2 + 1);
-            (backoff * (percent as u32) / 100).min(cap)
-        });
-        tracing::warn!(?scope, kind = %kind, retry, delay_ms = delay.as_millis(), "retrying model request");
-        super::stream_event(super::StreamEvent::Retry(format!("{kind}，正在重试 {retry}/{max_retries}")));
+        let (delay, next) = next_backoff_delay(tuning, &random, retry, backoff, *retry_after);
+        tracing::warn!(
+            ?scope,
+            kind = %kind,
+            detail = detail.as_deref().unwrap_or(""),
+            retry,
+            delay_ms = delay.as_millis(),
+            "retrying model request"
+        );
+        super::stream_event(super::StreamEvent::Retry(retry_notice(
+            *kind,
+            detail.as_deref(),
+            retry,
+            max_retries,
+        )));
         tokio::time::sleep(delay).await;
         // Keep the fallback inside the same retry budget.
         result = if retry == max_retries {
@@ -92,7 +133,7 @@ pub(crate) async fn retry<T, F: Future<Output = Result<T, LlmError>>>(
         } else {
             attempt().await
         };
-        backoff = (backoff * 2).min(cap);
+        backoff = next;
     }
     result
 }
@@ -179,7 +220,7 @@ mod tests {
             async move {
                 assert_eq!(super::super::HTTP_FALLBACK.try_with(|_| ()).is_ok(), call == 11);
                 Err(LlmError::Transient { kind: TransientKind::Http(429),
-                    retry_after: Some(Duration::from_secs(3)) })
+                    retry_after: Some(Duration::from_secs(3)), detail: None })
             }
         }).await;
         assert!(matches!(result, Err(LlmError::Transient { .. })));
@@ -219,6 +260,7 @@ mod tests {
                     return Err(LlmError::Transient {
                         kind: TransientKind::Timeout,
                         retry_after: Some(Duration::from_secs(2)),
+                        detail: None,
                     });
                 }
                 Ok(CompactResponse {

@@ -143,7 +143,9 @@ impl Worker {
                 return events;
             }
             assert!(
-                events.iter().all(|e| e.get("failed").is_none()),
+                events
+                    .iter()
+                    .all(|e| e.get("failed").is_none() && e.get("transient").is_none()),
                 "{events:?}"
             );
         }
@@ -257,9 +259,13 @@ async fn idle_deadline_uses_the_configured_value_and_reports_it() {
     config["settings"]["acp-idle-seconds"] = json!("1");
     worker.call("configure", config).await;
     let id = worker.start("", "hold").await;
-    let events = worker.until(&id, "failed").await;
+    let events = worker.until(&id, "transient").await;
     assert_eq!(events[0]["text"], "ready");
-    assert!(events[1]["failed"].as_str().unwrap().contains("1 秒"));
+    assert_eq!(events[1]["transient"]["kind"], "Timeout");
+    assert!(events[1]["transient"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("1 秒"));
     worker.close(id).await;
 }
 
@@ -356,9 +362,10 @@ async fn an_unverified_selection_never_sends_the_prompt() {
 async fn a_cli_warning_cannot_succeed() {
     let mut worker = Worker::connect().await;
     let session = worker.start("", "warning").await;
-    let events = worker.until(&session, "failed").await;
+    let events = worker.until(&session, "transient").await;
     assert_eq!(events.len(), 1);
-    let message = events[0]["failed"].as_str().unwrap();
+    assert_eq!(events[0]["transient"]["kind"], json!({"Http": 429}));
+    let message = events[0]["transient"]["message"].as_str().unwrap();
     assert!(message.contains("限流"));
     assert!(!message.contains("private-diagnostic"));
     worker.close(session).await;
@@ -718,4 +725,64 @@ async fn agent_usage_parses_models_and_orders_5h_before_weekly() {
     assert_eq!(quota[0]["buckets"][0]["remaining_fraction"], 0.7);
     assert_eq!(quota[0]["buckets"][1]["name"], "每周");
     assert_eq!(quota[0]["buckets"][1]["remaining_fraction"], 0.9);
+}
+
+#[tokio::test]
+async fn login_status_timeout_emits_transient_coalesces_probes_and_keeps_account_ready() {
+    let mut worker = Worker::connect().await;
+    let mut config = configuration();
+    config["settings"]["cli-status-seconds"] = json!("1");
+    worker.call("configure", config).await;
+
+    let calls_file = worker.home.path().join("status_calls");
+    let delay_file = worker.home.path().join("status_delay");
+    let net_err_file = worker.home.path().join("status_network_error");
+    let _ = fs::remove_file(&calls_file);
+
+    // 1. Concurrent probes during a slow network coalesce into a single CLI invocation.
+    fs::write(&delay_file, "0.4").unwrap();
+    let req_ready = worker.send("ready", worker.profile.clone()).await;
+    let req_account = worker.send("account", worker.profile["id"].clone()).await;
+    let mut replies = std::collections::HashMap::new();
+    for _ in 0..2 {
+        let (id, res) = worker.recv().await;
+        replies.insert(id, res.unwrap());
+    }
+    assert_eq!(replies[&req_ready], json!(true));
+    assert_eq!(replies[&req_account]["authorized"], json!(true));
+    let probe_count = fs::read_to_string(&calls_file).unwrap().lines().count();
+    assert_eq!(
+        probe_count, 1,
+        "concurrent ready + account should share one in-flight agy login --status probe"
+    );
+
+    // 2. When status check times out, sessions emit Transient (not Failed) and
+    //    the already-connected account stays ready/authorized instead of flipping logged out.
+    fs::write(&delay_file, "2.5").unwrap();
+    let id = worker.start("", "should-retry").await;
+    let events = worker.until(&id, "transient").await;
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["transient"]["kind"], "Timeout");
+    assert_eq!(
+        events[0]["transient"]["message"],
+        "检查 Antigravity 登录状态超时"
+    );
+    worker.close(id).await;
+    assert_eq!(worker.call("ready", worker.profile.clone()).await, true);
+
+    // 3. Network error stderr from `agy login --status` also classifies as Transient::Connection.
+    fs::remove_file(&delay_file).unwrap();
+    fs::write(&net_err_file, "Error: fetch failed: ECONNRESET").unwrap();
+    let id = worker.start("", "should-retry").await;
+    let events = worker.until(&id, "transient").await;
+    assert_eq!(events[0]["transient"]["kind"], "Connection");
+    worker.close(id).await;
+    assert_eq!(worker.call("ready", worker.profile.clone()).await, true);
+
+    // 4. Mid-turn disconnect emits InterruptedStream transient event.
+    fs::remove_file(&net_err_file).unwrap();
+    let id = worker.start("", "disconnect").await;
+    let events = worker.until(&id, "transient").await;
+    assert_eq!(events[0]["transient"]["kind"], "InterruptedStream");
+    worker.close(id).await;
 }

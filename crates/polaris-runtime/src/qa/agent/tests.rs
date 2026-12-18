@@ -519,12 +519,14 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
     ];
     let count = scripts.len();
     let client = Script::new(scripts);
+    let mut no_repairs = polaris_core::RuntimeTuning::default();
+    no_repairs.format_repairs = 0;
     for _ in 0..count {
         let outputs = [("id".into(), "current")];
         let result = review(
             &*client,
             &ModelId::new("reviewer"),
-            Message {
+            |_| Message {
                 role: crate::llm::Role::User,
                 content: "review".into(),
                 images: vec![],
@@ -535,7 +537,7 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
             },
             Some(Frame::default()),
             &mut None,
-            0,
+            no_repairs,
             None,
         )
         .await;
@@ -564,7 +566,7 @@ async fn mixed_native_evidence_denial_recovers_in_one_session_without_consuming_
     let (result, usage) = review(
         &*client,
         &ModelId::new("synthetic-reviewer"),
-        Message {
+        |_| Message {
             role: crate::llm::Role::User,
             content: "Synthetic assignment lists evidence_id values listed-first and listed-next."
                 .into(),
@@ -576,7 +578,7 @@ async fn mixed_native_evidence_denial_recovers_in_one_session_without_consuming_
         },
         Some(Frame::default()),
         &mut None,
-        2,
+        polaris_core::RuntimeTuning::default(),
         None,
     )
     .await
@@ -642,10 +644,12 @@ async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict(
         open("invalid", &["wrong-type:attachment-sha"]),
         finish(),
     ]]);
+    let mut no_repairs = polaris_core::RuntimeTuning::default();
+    no_repairs.format_repairs = 0;
     let failure = review(
         &*client,
         &ModelId::new("synthetic-reviewer"),
-        Message {
+        |_| Message {
             role: crate::llm::Role::User,
             content: "No independently opened receipts yet.".into(),
             images: vec![],
@@ -656,7 +660,7 @@ async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict(
         },
         Some(Frame::default()),
         &mut None,
-        0,
+        no_repairs,
         None,
     )
     .await
@@ -687,7 +691,7 @@ async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
     let (result, usage) = review(
         &*client,
         &ModelId::new("synthetic-reviewer"),
-        Message {
+        |_| Message {
             role: crate::llm::Role::User,
             content: "Only one receipt is listed.".into(),
             images: vec![],
@@ -698,7 +702,7 @@ async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
         },
         Some(Frame::default()),
         &mut None,
-        2,
+        polaris_core::RuntimeTuning::default(),
         None,
     )
     .await
@@ -803,7 +807,7 @@ async fn agent_continues_in_same_session_when_first_turn_has_no_clear_decision()
         let (decision, usage) = review(
             &*client,
             &ModelId::new("reviewer"),
-            Message {
+            |_| Message {
                 role: crate::llm::Role::User,
                 content: "review".into(),
                 images: vec![],
@@ -814,7 +818,7 @@ async fn agent_continues_in_same_session_when_first_turn_has_no_clear_decision()
             },
             frame,
             &mut session,
-            2,
+            polaris_core::RuntimeTuning::default(),
             None,
         )
         .await
@@ -850,7 +854,7 @@ async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fat
     let err = review(
         &*client,
         &ModelId::new("reviewer"),
-        Message {
+        |_| Message {
             role: crate::llm::Role::User,
             content: "review".into(),
             images: vec![],
@@ -861,7 +865,7 @@ async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fat
         },
         Some(Frame::default()),
         &mut session,
-        2,
+        polaris_core::RuntimeTuning::default(),
         None,
     )
     .await
@@ -887,7 +891,7 @@ async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fat
         let err = review(
             &*client,
             &ModelId::new("reviewer"),
-            Message {
+            |_| Message {
                 role: crate::llm::Role::User,
                 content: "review".into(),
                 images: vec![],
@@ -898,7 +902,7 @@ async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fat
             },
             Some(Frame::default()),
             &mut session,
-            2,
+            polaris_core::RuntimeTuning::default(),
             None,
         )
         .await
@@ -1110,4 +1114,44 @@ async fn chinese_task_propagates_preferred_language_to_delegated_child_and_quali
         repair_msg.contains("中文 (Chinese)"),
         "repair prompt should name preferred language: {repair_msg}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_error_retries_qa_agent_and_succeeds() {
+    use polaris_plugin_sdk::llm::TransientKind;
+
+    let client = Script::new(vec![
+        vec![AgentEvent::Transient {
+            kind: TransientKind::Timeout,
+            message: "检查 Antigravity 登录状态超时".into(),
+            retry_after: Some(std::time::Duration::from_millis(10)),
+        }],
+        vec![
+            Text(r#"{"passed":true,"reason":"verified after retry"}"#.into()),
+            finish(),
+        ],
+    ]);
+    let mut session = None;
+    let (decision, usage) = review(
+        &*client,
+        &ModelId::new("reviewer"),
+        |_| Message {
+            role: crate::llm::Role::User,
+            content: "review".into(),
+            images: vec![],
+        },
+        Receipts {
+            outputs: &[],
+            checks: &[],
+        },
+        Some(Frame::default()),
+        &mut session,
+        polaris_core::RuntimeTuning::default(),
+        None,
+    )
+    .await
+    .expect("transient QA error should recover automatically");
+    assert!(matches!(decision, ReviewDecision::Verdict(v) if v.passed && v.reason == "verified after retry"));
+    assert_eq!(usage.total(), 43);
+    assert_eq!(client.assignments.lock().unwrap().len(), 2);
 }

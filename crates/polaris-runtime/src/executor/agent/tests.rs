@@ -597,3 +597,242 @@ async fn expired_tool_callback_recovery_is_bounded() {
     );
     assert_eq!(client.assignments.lock().unwrap().len(), 1);
 }
+
+struct TransientClient {
+    assignments: std::sync::Mutex<Vec<AgentAssignment>>,
+    forgotten: std::sync::Mutex<Vec<String>>,
+    sessions: std::sync::Mutex<VecDeque<(Vec<AgentEvent>, Option<String>)>>,
+}
+
+impl TransientClient {
+    fn new(sessions: Vec<(Vec<AgentEvent>, Option<String>)>) -> Arc<Self> {
+        Arc::new(Self {
+            assignments: std::sync::Mutex::new(Vec::new()),
+            forgotten: std::sync::Mutex::new(Vec::new()),
+            sessions: std::sync::Mutex::new(sessions.into()),
+        })
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::llm::LlmClient for TransientClient {
+    fn agent(&self) -> Option<&dyn polaris_plugin_sdk::agent::AgentClient> {
+        Some(self)
+    }
+
+    async fn complete(
+        &self,
+        _: crate::llm::LlmRequest,
+    ) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+        panic!("an agent cannot supply raw inference")
+    }
+}
+
+#[async_trait::async_trait]
+impl polaris_plugin_sdk::agent::AgentClient for TransientClient {
+    async fn start(&self, assignment: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+        self.assignments.lock().unwrap().push(assignment);
+        let (events, fail_input) = self
+            .sessions
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected session start");
+        Ok(Box::new(TransientSession {
+            events: std::sync::Mutex::new(events.into()),
+            fail_input: std::sync::Mutex::new(fail_input),
+        }))
+    }
+
+    async fn forget(&self, session_key: &str) -> anyhow::Result<()> {
+        self.forgotten.lock().unwrap().push(session_key.to_owned());
+        Ok(())
+    }
+}
+
+struct TransientSession {
+    events: std::sync::Mutex<VecDeque<AgentEvent>>,
+    fail_input: std::sync::Mutex<Option<String>>,
+}
+
+#[async_trait::async_trait]
+impl AgentSession for TransientSession {
+    async fn input(&self, _input: AgentInput) -> anyhow::Result<()> {
+        if let Some(reason) = self.fail_input.lock().unwrap().take() {
+            anyhow::bail!(reason);
+        }
+        Ok(())
+    }
+
+    async fn poll(&self) -> anyhow::Result<Vec<AgentEvent>> {
+        let event = self
+            .events
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected poll");
+        Ok(vec![event])
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_login_timeout_retries_fresh_session_and_forgets_aborted_key() {
+    use polaris_plugin_sdk::llm::TransientKind;
+
+    let work = tempfile::tempdir().unwrap();
+    let client = TransientClient::new(vec![
+        (
+            vec![AgentEvent::Transient {
+                kind: TransientKind::Timeout,
+                message: "检查 Antigravity 登录状态超时".into(),
+                retry_after: Some(std::time::Duration::from_millis(10)),
+            }],
+            None,
+        ),
+        (
+            vec![AgentEvent::Transient {
+                kind: TransientKind::Connection,
+                message: "检查 Antigravity 登录状态时网络异常，请检查网络连接".into(),
+                retry_after: Some(std::time::Duration::from_millis(10)),
+            }],
+            None,
+        ),
+        (
+            vec![AgentEvent::Text("recovered after outage".into()), finish()],
+            None,
+        ),
+    ]);
+
+    let mut executor = Executor::new(
+        client.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "complete task".into(),
+        vec![],
+    );
+    let event = executor.step().await.unwrap();
+    assert!(matches!(event.kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(
+        executor.terminal_summary().as_deref(),
+        Some("recovered after outage")
+    );
+
+    let assignments = client.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 3);
+    assert!(assignments.iter().all(|a| !a.resume));
+    let forgotten = client.forgotten.lock().unwrap();
+    assert_eq!(forgotten.len(), 2);
+    assert_eq!(
+        Some(forgotten[0].as_str()),
+        assignments[0].session_key.as_deref()
+    );
+    assert_eq!(
+        Some(forgotten[1].as_str()),
+        assignments[1].session_key.as_deref()
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_mid_turn_failure_and_closed_input_resume_persisted_session_without_reexecuting_tool() {
+    use polaris_plugin_sdk::llm::TransientKind;
+
+    let work = tempfile::tempdir().unwrap();
+    let client = TransientClient::new(vec![
+        // Session 1: calls edit tool, then dies while host runs the tool;
+        // input() returns "Antigravity 会话已关闭", while poll() still holds the Transient event.
+        (
+            vec![
+                tool(
+                    "write-1",
+                    "edit",
+                    json!({"file":"out.txt","contents":"exact-once","intent":"write output"}),
+                ),
+                AgentEvent::Transient {
+                    kind: TransientKind::InterruptedStream,
+                    message: "Antigravity 会话中断，请检查 agy 登录和网络连接".into(),
+                    retry_after: Some(std::time::Duration::from_millis(10)),
+                },
+            ],
+            Some("Antigravity 会话已关闭".into()),
+        ),
+        // Session 2 (resume attempt 1): hits login status timeout during resume startup.
+        (
+            vec![AgentEvent::Transient {
+                kind: TransientKind::Timeout,
+                message: "检查 Antigravity 登录状态超时".into(),
+                retry_after: Some(std::time::Duration::from_millis(10)),
+            }],
+            None,
+        ),
+        // Session 3 (resume attempt 2): succeeds with the saved tool observation!
+        (
+            vec![AgentEvent::Text("completed after resume".into()), finish()],
+            None,
+        ),
+    ]);
+
+    let mut executor = Executor::new(
+        client.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "write file".into(),
+        vec![],
+    );
+    let first = executor.step().await.unwrap();
+    assert!(matches!(first.kind, EventKind::ToolCall(ref call) if call.tool == "edit" && call.error.is_none()));
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("out.txt")).unwrap(),
+        "exact-once"
+    );
+
+    let second = executor.step().await.unwrap();
+    assert!(matches!(second.kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(
+        executor.terminal_summary().as_deref(),
+        Some("completed after resume")
+    );
+
+    let assignments = client.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 3);
+    assert!(!assignments[0].resume);
+    assert!(assignments[1].resume);
+    assert!(assignments[2].resume);
+    assert_eq!(assignments[1].session_key, assignments[0].session_key);
+    assert_eq!(assignments[2].session_key, assignments[0].session_key);
+    assert!(assignments[2]
+        .goal
+        .contains("Last tool observation from the previous session:"));
+    assert!(assignments[2].goal.contains("out.txt"));
+    // Committed session key must NEVER be forgotten on mid-turn transient failure.
+    assert!(client.forgotten.lock().unwrap().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn transient_failure_during_boundary_acknowledgement_preserves_validated_step() {
+    use polaris_plugin_sdk::llm::TransientKind;
+
+    let work = tempfile::tempdir().unwrap();
+    let client = TransientClient::new(vec![(
+        vec![
+            tool("finish-1", "done", json!({"summary":"all good"})),
+            AgentEvent::Transient {
+                kind: TransientKind::InterruptedStream,
+                message: "Antigravity 会话中断，请检查 agy 登录和网络连接".into(),
+                retry_after: None,
+            },
+        ],
+        None,
+    )]);
+
+    let mut executor = Executor::new(
+        client.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "finish task".into(),
+        vec![],
+    );
+    let event = executor.step().await.unwrap();
+    assert!(matches!(event.kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(executor.terminal_summary().as_deref(), Some("all good"));
+    assert_eq!(client.assignments.lock().unwrap().len(), 1);
+}

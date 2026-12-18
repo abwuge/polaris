@@ -17,7 +17,7 @@ pub(super) struct Assignment {
 }
 
 fn provider(error: anyhow::Error) -> LlmError {
-    LlmError::Provider(error.to_string())
+    crate::llm::agent_evidence::provider_error(error)
 }
 
 impl Assignment {
@@ -29,6 +29,15 @@ impl Assignment {
         let event = self.queued.pop_front().expect("polled at least one event");
         match event {
             AgentEvent::Failed(error) => Err(LlmError::Provider(error)),
+            AgentEvent::Transient {
+                kind,
+                message,
+                retry_after,
+            } => Err(LlmError::transient_with_retry(
+                kind,
+                retry_after,
+                Some(message),
+            )),
             AgentEvent::Tool(ref call)
                 if call.call_id.trim().is_empty() || !self.seen.insert(call.call_id.clone()) =>
             {
@@ -43,8 +52,60 @@ impl Assignment {
         }
     }
 
-    async fn input(&self, input: AgentInput) -> AgentResult<()> {
-        self.session.input(input).await.map_err(provider)
+    async fn input(&mut self, input: AgentInput) -> AgentResult<()> {
+        match self.session.input(input).await {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let error = provider(err);
+                // If the remote agent process exited due to a network error
+                // while the host was executing a tool or between turns, drain
+                // queued events so the real Transient/Failed cause is surfaced
+                // instead of a generic "session closed" error.
+                if matches!(&error, LlmError::Provider(msg) if msg == "Antigravity 会话已关闭") {
+                    for event in self.queued.drain(..) {
+                        match event {
+                            AgentEvent::Transient {
+                                kind,
+                                message,
+                                retry_after,
+                            } => {
+                                return Err(LlmError::transient_with_retry(
+                                    kind,
+                                    retry_after,
+                                    Some(message),
+                                ));
+                            }
+                            AgentEvent::Failed(reason) => {
+                                return Err(LlmError::Provider(reason));
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Ok(events) = self.session.poll().await {
+                        for event in events {
+                            match event {
+                                AgentEvent::Transient {
+                                    kind,
+                                    message,
+                                    retry_after,
+                                } => {
+                                    return Err(LlmError::transient_with_retry(
+                                        kind,
+                                        retry_after,
+                                        Some(message),
+                                    ));
+                                }
+                                AgentEvent::Failed(reason) => {
+                                    return Err(LlmError::Provider(reason));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Err(error)
+            }
+        }
     }
 
     /// Release an MCP request before waiting on a long-lived child. A later
@@ -80,7 +141,7 @@ impl Assignment {
                     })
                     .await?;
                 }
-                AgentEvent::Failed(_) => unreachable!(),
+                AgentEvent::Failed(_) | AgentEvent::Transient { .. } => unreachable!(),
             }
         }
     }
@@ -112,7 +173,7 @@ impl Assignment {
                         usage: usage.unwrap_or_default(),
                     });
                 }
-                AgentEvent::Failed(_) => unreachable!(),
+                AgentEvent::Failed(_) | AgentEvent::Transient { .. } => unreachable!(),
             }
         }
     }

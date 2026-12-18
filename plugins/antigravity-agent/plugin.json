@@ -17,7 +17,7 @@
       "id": "cli-status-seconds",
       "label": "CLI sign-in check (s)",
       "placeholder": "",
-      "default": "4",
+      "default": "15",
       "range": [1, 86400]
     },
     {
@@ -38,7 +38,7 @@
       "id": "acp-open-seconds",
       "label": "ACP startup and model list (s)",
       "placeholder": "",
-      "default": "45",
+      "default": "60",
       "range": [1, 86400]
     },
     {

@@ -23,6 +23,8 @@ pub(super) async fn reply(
     instructions: &str,
     messages: Vec<Message>,
     frame: Frame,
+    tuning: polaris_core::RuntimeTuning,
+    scope: Option<(polaris_core::TaskId, polaris_core::AgentId)>,
 ) -> RoleResult<ChatReply> {
     if frame.task_tokens_left.is_some() {
         return Err(RoleError {
@@ -57,7 +59,12 @@ pub(super) async fn reply(
         resume: false,
     };
     let (text, usage) = FRAME
-        .scope(frame, agent_evidence::run(agent, assignment, None))
+        .scope(
+            frame,
+            crate::llm::retry::retry(tuning, scope, || {
+                agent_evidence::run(agent, assignment.clone(), None)
+            }),
+        )
         .await
         .map_err(|err| RoleError::from_model(err, TokenUsage::default()))?;
     let reply = serde_json::from_str::<Reply>(agent_evidence::json_body(&text)).map_err(|err| {

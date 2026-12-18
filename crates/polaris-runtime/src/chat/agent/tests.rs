@@ -252,3 +252,45 @@ async fn qa_chat_reads_only_its_latest_recorded_verdict_in_a_new_session() {
     assert!(!calls[0].goal.contains("existing check details"));
     assert!(!calls[1].goal.contains("latest_recorded_quality_review"));
 }
+
+#[tokio::test]
+async fn chat_agent_retries_transient_login_timeout_automatically() {
+    use polaris_plugin_sdk::{agent::AgentEvent, llm::TransientKind};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("chat-retry.db")).await.unwrap());
+    let task = store
+        .queue_task("project".into(), dir.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+    store
+        .send_user_message(
+            task,
+            Uuid::new_v4(),
+            "status?".into(),
+            vec![root.id],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let script = Script::new(vec![
+        vec![AgentEvent::Transient {
+            kind: TransientKind::Timeout,
+            message: "检查 Antigravity 登录状态超时".into(),
+            retry_after: Some(std::time::Duration::from_millis(10)),
+        }],
+        vec![
+            Text(json!({"reply":"all good after retry", "handoffs":[]}).to_string()),
+            finish(),
+        ],
+    ]);
+    let client: Arc<dyn LlmClient> = script.clone();
+    let (replied, _) = respond_pending(&store, task, root.id, &client, &ModelId::new("agent"))
+        .await
+        .expect("chat agent should automatically retry transient login timeout");
+    assert!(replied);
+    assert_eq!(script.assignments.lock().unwrap().len(), 2);
+}

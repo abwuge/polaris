@@ -44,6 +44,7 @@ pub fn http(status: u16, body: &str, retry_after: Option<Duration>) -> Option<Ll
     Some(LlmError::Transient {
         kind: TransientKind::Http(status),
         retry_after,
+        detail: None,
     })
 }
 
@@ -168,7 +169,7 @@ mod tests {
         let hint = Some(Duration::from_secs(4));
         assert!(
             matches!(http(429, r#"{"error":{"code":"rate_limit_exceeded"}}"#, hint),
-            Some(LlmError::Transient { kind: TransientKind::Http(429), retry_after }) if retry_after == hint)
+            Some(LlmError::Transient { kind: TransientKind::Http(429), retry_after, .. }) if retry_after == hint)
         );
         for (status, body) in [
             (401, "bad key"),

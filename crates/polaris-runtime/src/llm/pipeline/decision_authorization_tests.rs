@@ -248,6 +248,7 @@ impl LlmClient for Capture {
                 return Err(LlmError::Transient {
                     kind: TransientKind::Connection,
                     retry_after: Some(std::time::Duration::ZERO),
+                    detail: None,
                 });
             }
         }

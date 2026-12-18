@@ -17,6 +17,16 @@ for key in ('GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_GEMINI_BASE_URL',
 
 args = sys.argv[1:]
 if args == ['login', '--status']:
+    count_file = home / 'status_calls'
+    with count_file.open('a') as out:
+        out.write('1\n')
+    delay_file = home / 'status_delay'
+    if delay_file.exists():
+        import time
+        time.sleep(float(delay_file.read_text().strip()))
+    net_err_file = home / 'status_network_error'
+    if net_err_file.exists():
+        sys.exit(net_err_file.read_text().strip())
     if not account.exists():
         sys.exit("Error: not signed in; run 'agy login' to sign in")
     print(f'Signed in as {account.read_text()} (Google OAuth).')
@@ -283,6 +293,8 @@ for line in sys.stdin:
                 conn.close()
             pending = frame['id']
             continue
+        if goal == 'disconnect':
+            sys.exit(1)
         if goal == 'warning':
             update('agent_message_chunk', '\n⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED, Details: private-diagnostic\n')
             send(id=frame['id'], result={'stopReason': 'end_turn'})

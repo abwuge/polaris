@@ -1119,9 +1119,11 @@ async fn build_provider_list(state: &AppState) -> anyhow::Result<Vec<ProviderLis
         let Ok(plugin) = state.models.provider(&profile.protocol) else {
             continue;
         };
-        let account = plugin.account(&profile.id).await?;
+        let (account, ready) = tokio::try_join!(
+            plugin.account(&profile.id),
+            plugin.ready(&profile),
+        )?;
         let has_key = plugin.has_api_key(&profile)?;
-        let ready = plugin.ready(&profile).await?;
         result.push(ProviderListItem {
             profile,
             has_key,
@@ -2912,6 +2914,7 @@ mod memory_protocol_tests {
                     3..=13 => return Err(LlmError::Transient {
                         kind: polaris_runtime::llm::TransientKind::Http(429),
                         retry_after: Some(Duration::from_millis(1)),
+                        detail: None,
                     }),
                     14 if cfg!(windows) => r#"{"step":"run","required":true,"command":"fc /b out.txt \"expected file.txt\" >nul","intent":"check existing output"}"#,
                     14 => r#"{"step":"run","required":true,"command":"cmp -s out.txt 'expected file.txt'","intent":"check existing output"}"#,

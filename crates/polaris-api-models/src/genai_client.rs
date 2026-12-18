@@ -607,7 +607,7 @@ mod tests {
             },
         });
         assert!(matches!(error, LlmError::Transient {
-            kind: TransientKind::Http(429), retry_after: Some(d),
+            kind: TransientKind::Http(429), retry_after: Some(d), ..
         } if d == Duration::from_secs(7)));
 
         let error = super::provider_error(Error::WebStream {

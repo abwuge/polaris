@@ -262,12 +262,39 @@ impl QualityGate {
                 parse_response::<ReviewDecision>(response)
             } else if let Some(reviewer) = reviewer {
                 Ok(agent::review(
-                    reviewer, model, submission(), receipts,
+                    reviewer,
+                    model,
+                    |fresh_session| {
+                        let outputs_for_turn: Vec<_> = if fresh_session {
+                            outputs.iter().collect()
+                        } else {
+                            new_outputs.clone()
+                        };
+                        history.submission(
+                            &evidence,
+                            &checks,
+                            &missing_checks,
+                            &outputs_for_turn,
+                            accepted,
+                            SubmissionOptions {
+                                tuning: &tuning,
+                                review_reasons,
+                                preferred_language,
+                                by_reference,
+                                workspace: execution.is_some(),
+                                unconfirmed,
+                                fresh_session,
+                                known_checks: (!fresh_session).then_some(&known_checks),
+                            },
+                        )
+                    },
+                    receipts,
                     execution.as_ref().map(|context| context.frame(dod, spent)),
                     &mut agent_session,
-                    tuning.format_repairs as usize,
+                    tuning,
                     preferred_language,
-                ).await?)
+                )
+                .await?)
             } else {
                 let submission = if let Some(prompt) = &repair {
                     Message { role: Role::User, images: vec![], content: prompt.clone() }

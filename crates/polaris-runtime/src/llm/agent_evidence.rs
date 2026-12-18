@@ -80,8 +80,16 @@ pub(crate) async fn run(
         .await
 }
 
+pub(crate) fn provider_error(error: anyhow::Error) -> LlmError {
+    let message = error.to_string();
+    if matches!(message.as_str(), "插件请求超时" | "插件请求排队超时") {
+        return LlmError::transient_detail(TransientKind::Timeout, message);
+    }
+    LlmError::Provider(message)
+}
+
 fn provider(error: anyhow::Error) -> LlmError {
-    LlmError::Provider(error.to_string())
+    provider_error(error)
 }
 
 /// An assignment may span several prompts. Tool permissions and the set of
@@ -172,18 +180,12 @@ impl Session {
                 let deadline = idle_at.min(hard_at);
                 let remaining = deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
-                    return Err(LlmError::Transient {
-                        kind: TransientKind::Timeout,
-                        retry_after: None,
-                    });
+                    return Err(LlmError::transient(TransientKind::Timeout));
                 }
                 match tokio::time::timeout(remaining, self.inner.poll()).await {
                     Ok(result) => result.map_err(provider)?,
                     Err(_) => {
-                        return Err(LlmError::Transient {
-                            kind: TransientKind::Timeout,
-                            retry_after: None,
-                        });
+                        return Err(LlmError::transient(TransientKind::Timeout));
                     }
                 }
             } else {
@@ -261,6 +263,17 @@ impl Session {
                         text.clear();
                     }
                     AgentEvent::Failed(error) => return Err(LlmError::Provider(error)),
+                    AgentEvent::Transient {
+                        kind,
+                        message,
+                        retry_after,
+                    } => {
+                        return Err(LlmError::transient_with_retry(
+                            kind,
+                            retry_after,
+                            Some(message),
+                        ));
+                    }
                     AgentEvent::Finished { usage } => {
                         telemetry.note_finished(started);
                         if text.trim().is_empty() || batch.next().is_some() {

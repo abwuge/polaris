@@ -1,14 +1,14 @@
 //! Only agy handles Google sign-in. No OAuth material crosses this boundary.
 use std::{
-    env, fs,
+    env, fmt, fs,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use polaris_plugin_sdk::llm::models::AccountLoginMode;
+use polaris_plugin_sdk::llm::{models::AccountLoginMode, TransientKind};
 use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio::{
@@ -22,6 +22,58 @@ use crate::Config;
 
 const INSTALL: &str = "请在运行 Polaris 服务的电脑上安装或更新 Antigravity CLI（agy）";
 const LOGIN: &str = "请在运行 Polaris 服务的电脑上通过 agy 登录 Google 账号后重新连接";
+
+/// A retryable transport, timeout, or upstream error emitted by the plugin.
+#[derive(Debug, Clone)]
+pub struct TransientFailure {
+    pub kind: TransientKind,
+    pub message: String,
+    pub retry_after: Option<Duration>,
+}
+
+impl TransientFailure {
+    pub fn new(kind: TransientKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            retry_after: None,
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(TransientKind::Timeout, message)
+    }
+
+    pub fn connection(message: impl Into<String>) -> Self {
+        Self::new(TransientKind::Connection, message)
+    }
+
+    pub fn interrupted_stream(message: impl Into<String>) -> Self {
+        Self::new(TransientKind::InterruptedStream, message)
+    }
+
+    pub fn rate_limited(message: impl Into<String>) -> Self {
+        Self::new(TransientKind::Http(429), message)
+    }
+
+    pub fn upstream(message: impl Into<String>) -> Self {
+        Self::new(TransientKind::Upstream, message)
+    }
+}
+
+impl fmt::Display for TransientFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransientFailure {}
+
+pub fn transient_failure(error: &anyhow::Error) -> Option<&TransientFailure> {
+    error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TransientFailure>())
+}
 
 fn private_dir() -> Result<TempDir> {
     let mut builder = tempfile::Builder::new();
@@ -93,29 +145,156 @@ fn command() -> Result<Command> {
     Ok(cli)
 }
 
-async fn identity(config: &Config) -> Result<Option<String>> {
-    let cwd = private_dir()?;
-    let output = timeout(
-        config.status,
-        command()?
-            .current_dir(cwd.path())
+#[derive(Clone)]
+enum ProbeOutcome {
+    Ok(Option<String>),
+    Transient(TransientFailure),
+    Permanent(String),
+}
+
+impl ProbeOutcome {
+    fn into_result(self) -> Result<Option<String>> {
+        match self {
+            Self::Ok(email) => Ok(email),
+            Self::Transient(err) => Err(err.into()),
+            Self::Permanent(msg) => bail!(msg),
+        }
+    }
+}
+
+struct InFlightProbe {
+    timeout: Duration,
+    rx: watch::Receiver<Option<ProbeOutcome>>,
+}
+
+static IDENTITY_PROBE: OnceLock<StdMutex<Option<Arc<InFlightProbe>>>> = OnceLock::new();
+
+struct ProbeSlotGuard(Arc<InFlightProbe>);
+
+impl Drop for ProbeSlotGuard {
+    fn drop(&mut self) {
+        let slot = IDENTITY_PROBE.get_or_init(|| StdMutex::new(None));
+        if let Ok(mut guard) = slot.lock() {
+            if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &self.0)) {
+                *guard = None;
+            }
+        }
+    }
+}
+
+fn looks_like_network_error(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    [
+        "timeout",
+        "timed out",
+        "deadline exceeded",
+        "econn",
+        "enotfound",
+        "eai_again",
+        "etimedout",
+        "ehostunreach",
+        "enetunreach",
+        "fetch failed",
+        "network",
+        "socket",
+        "tls",
+        "dns",
+        "proxy",
+        "connection",
+        "unreachable",
+        "offline",
+        "unavailable",
+        "reset by peer",
+        "broken pipe",
+        "502",
+        "503",
+        "504",
+        "429",
+        "resource_exhausted",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+}
+
+async fn run_identity_probe(status_timeout: Duration) -> ProbeOutcome {
+    let cwd = match private_dir() {
+        Ok(dir) => dir,
+        Err(err) => return ProbeOutcome::Permanent(err.to_string()),
+    };
+    let mut cmd = match command() {
+        Ok(cmd) => cmd,
+        Err(err) => return ProbeOutcome::Permanent(err.to_string()),
+    };
+    let output = match timeout(
+        status_timeout,
+        cmd.current_dir(cwd.path())
             .args(["login", "--status"])
             .stderr(Stdio::piped())
             .output(),
     )
     .await
-    .context("检查 Antigravity 登录状态超时")?
-    .context(INSTALL)?;
-    if output.status.code() == Some(1)
-        && String::from_utf8_lossy(&output.stderr).contains("not signed in")
     {
-        return Ok(None);
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => return ProbeOutcome::Permanent(INSTALL.into()),
+        Err(_) => {
+            return ProbeOutcome::Transient(TransientFailure::timeout(
+                "检查 Antigravity 登录状态超时",
+            ))
+        }
+    };
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() == Some(1) && stderr.contains("not signed in") {
+        return ProbeOutcome::Ok(None);
     }
-    ensure!(
-        output.status.success(),
-        "无法检查 Google 登录状态，请在服务端运行 agy login --status"
-    );
-    google_email(&String::from_utf8_lossy(&output.stdout)).map(Some)
+    if !output.status.success() {
+        if looks_like_network_error(&stderr) {
+            return ProbeOutcome::Transient(TransientFailure::connection(
+                "检查 Antigravity 登录状态时网络异常，请检查网络连接",
+            ));
+        }
+        return ProbeOutcome::Permanent(
+            "无法检查 Google 登录状态，请在服务端运行 agy login --status".into(),
+        );
+    }
+    match google_email(&String::from_utf8_lossy(&output.stdout)) {
+        Ok(email) => ProbeOutcome::Ok(Some(email)),
+        Err(err) => ProbeOutcome::Permanent(err.to_string()),
+    }
+}
+
+async fn identity(config: &Config) -> Result<Option<String>> {
+    let slot = IDENTITY_PROBE.get_or_init(|| StdMutex::new(None));
+    let (mut rx, owner) = {
+        let mut guard = slot.lock().unwrap();
+        if let Some(existing) = guard.as_ref().filter(|probe| probe.timeout == config.status) {
+            (existing.rx.clone(), None)
+        } else {
+            let (tx, rx) = watch::channel(None);
+            let probe = Arc::new(InFlightProbe {
+                timeout: config.status,
+                rx: rx.clone(),
+            });
+            *guard = Some(probe.clone());
+            (rx, Some((probe, tx)))
+        }
+    };
+    if let Some((probe, tx)) = owner {
+        let status_timeout = config.status;
+        // Run in a detached task so cancelling one caller never breaks peers
+        // sharing the same in-flight probe. Clear the slot before waking
+        // waiters so any subsequent sequential check observes fresh state.
+        tokio::spawn(async move {
+            let guard = ProbeSlotGuard(probe);
+            let outcome = run_identity_probe(status_timeout).await;
+            drop(guard);
+            let _ = tx.send(Some(outcome));
+        });
+    }
+    let _ = rx.wait_for(|v| v.is_some()).await;
+    let outcome = rx.borrow().clone().unwrap_or_else(|| {
+        ProbeOutcome::Transient(TransientFailure::timeout("检查 Antigravity 登录状态超时"))
+    });
+    outcome.into_result()
 }
 
 fn google_email(status: &str) -> Result<String> {

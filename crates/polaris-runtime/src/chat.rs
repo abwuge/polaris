@@ -1878,7 +1878,16 @@ pub async fn respond_pending_with_context(
             continue;
         }
         if let Some(agent) = agent {
-            break agent::reply(agent, model, CHAT_SYSTEM, request.messages, frame).await;
+            break agent::reply(
+                agent,
+                model,
+                CHAT_SYSTEM,
+                request.messages,
+                frame,
+                settings.tuning,
+                Some((task, role)),
+            )
+            .await;
         }
         let next=ReplyTimeline{goal:goal_message.content.clone(),seen};
         let call=crate::acquisition::FRAME.scope(frame,crate::llm::durable::complete_window(
