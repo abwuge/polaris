@@ -68,6 +68,9 @@ enum ServerCommand {
         /// Replacement polaris-server executable. Defaults to this executable.
         #[arg(long)]
         binary: Option<PathBuf>,
+        /// Replace only polaris-server without restarting the desktop UI shell.
+        #[arg(long, default_value_t = false)]
+        server_only: bool,
     },
 }
 
@@ -91,9 +94,48 @@ impl ServerJson {
     }
 }
 
+fn default_restart_ui() -> bool {
+    true
+}
+
 #[derive(Deserialize, Serialize)]
 struct UpdateRequest {
     binary: PathBuf,
+    #[serde(default = "default_restart_ui")]
+    restart_ui: bool,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+struct DesktopJson {
+    pid: u32,
+    port: u16,
+    token: String,
+    app_path: PathBuf,
+    ui_binary: PathBuf,
+}
+
+#[derive(Debug, Deserialize)]
+struct DesktopRestartResponse {
+    #[serde(default = "default_restart_ui")]
+    was_visible: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
+struct UpdateHandoff {
+    bind: String,
+    server_binary: PathBuf,
+    previous_server_pid: u32,
+    previous_ui_pid: u32,
+    #[serde(default = "default_restart_ui")]
+    restore_visible: bool,
+    created_at_unix: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DesktopLaunchTarget {
+    #[cfg(target_os = "macos")]
+    MacAppBundle(PathBuf),
+    Executable(PathBuf),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -112,6 +154,7 @@ struct UpdateControl {
 
 struct PendingUpdate {
     binary: PathBuf,
+    restart_ui: bool,
     admitted_at: Instant,
 }
 
@@ -127,11 +170,14 @@ fn main() -> Result<()> {
         Some(ServerCommand::Status) => return status_command(&home),
         Some(ServerCommand::Stop) => return stop_command(&home),
         Some(ServerCommand::Restart) => return restart_command(&home, &args),
-        Some(ServerCommand::Update { binary }) => {
+        Some(ServerCommand::Update {
+            binary,
+            server_only,
+        }) => {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(update_command(&home, binary.as_deref()));
+                .block_on(update_command(&home, binary.as_deref(), !*server_only));
         }
         None => {}
     }
@@ -357,8 +403,13 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let update_shutdown = async {
-                while let Some(PendingUpdate { binary, admitted_at }) = requested.recv().await {
-                    info!(binary = %binary.display(), "draining for server update");
+                while let Some(PendingUpdate {
+                    binary,
+                    restart_ui,
+                    admitted_at,
+                }) = requested.recv().await
+                {
+                    info!(binary = %binary.display(), restart_ui, "draining for server update");
                     let background_stop_at = Instant::now();
                     memory_stop.send_replace(true);
                     autonomous_stop.send_replace(true);
@@ -412,28 +463,72 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
                     }
                     let spawn_started = Instant::now();
                     let mut admission = gate.admission().await;
-                    match canonical_executable(&binary).and_then(|path| {
+                    let validated = canonical_executable(&binary).and_then(|path| {
                         anyhow::ensure!(
                             path.as_os_str() == binary.as_os_str(),
                             "replacement path changed during drain"
                         );
-                        spawn_server(
-                            &path,
-                            &replacement_home,
-                            &local.to_string(),
-                            false,
-                            true,
-                        )
-                    }) {
-                        Ok(child) => {
-                            gate.seal(admission);
-                            info!(
-                                pid = child.id(),
-                                spawn_ms = spawn_started.elapsed().as_millis() as u64,
-                                elapsed_ms = admitted_at.elapsed().as_millis() as u64,
-                                "replacement spawned; shutting down"
-                            );
-                            return;
+                        Ok(path)
+                    });
+                    match validated {
+                        Ok(path) => {
+                            if restart_ui {
+                                let control_timeout =
+                                    Duration::from_secs(store.tuning().control_timeout_secs.into());
+                                if let Some(target) = try_desktop_coordinated_handoff(
+                                    &replacement_home,
+                                    &path,
+                                    local,
+                                    control_timeout,
+                                )
+                                .await
+                                {
+                                    gate.seal(admission);
+                                    info!(
+                                        target = %target.display(),
+                                        spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                        elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                        "desktop graceful restart launched; shutting down"
+                                    );
+                                    return;
+                                }
+                            }
+                            match spawn_server(
+                                &path,
+                                &replacement_home,
+                                &local.to_string(),
+                                false,
+                                true,
+                            ) {
+                                Ok(child) => {
+                                    gate.seal(admission);
+                                    info!(
+                                        pid = child.id(),
+                                        spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                        elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                        "replacement spawned; shutting down"
+                                    );
+                                    return;
+                                }
+                                Err(error) => {
+                                    tracing::error!(
+                                        %error,
+                                        spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                        elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                        "server update failed; resuming service"
+                                    );
+                                    memory_stop.send_replace(false);
+                                    memory_job = memory.start_until(memory_stop.subscribe());
+                                    autonomous_stop.send_replace(false);
+                                    autonomous_job = autonomous.start_until(autonomous_stop.subscribe());
+                                    gate.set_draining(&mut admission, false);
+                                    let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
+                                    drop(admission);
+                                    if let Err(error) = restore_queued_work(&state).await {
+                                        tracing::error!(%error, "could not restore queued work");
+                                    }
+                                }
+                            }
                         }
                         Err(error) => {
                             tracing::error!(
@@ -528,6 +623,7 @@ async fn request_update(
         .requests
         .send(PendingUpdate {
             binary: request.binary,
+            restart_ui: request.restart_ui,
             admitted_at: Instant::now(),
         })
         .is_err()
@@ -539,12 +635,16 @@ async fn request_update(
     Ok(StatusCode::ACCEPTED)
 }
 
-async fn update_command(home: &Path, binary: Option<&Path>) -> Result<()> {
+async fn update_command(home: &Path, binary: Option<&Path>, restart_ui: bool) -> Result<()> {
     let info = read_server_json(home)?.context("polaris-server is not running")?;
-    request_replacement(info, binary).await
+    request_replacement(info, binary, restart_ui).await
 }
 
-async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<()> {
+async fn request_replacement(
+    info: ServerJson,
+    binary: Option<&Path>,
+    restart_ui: bool,
+) -> Result<()> {
     let timeout = info.control_timeout();
     let endpoint = info.update;
     validate_token(&endpoint.token).context("invalid local update token")?;
@@ -560,7 +660,7 @@ async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<
     let response = client
         .post(format!("http://127.0.0.1:{}/update", endpoint.port))
         .bearer_auth(endpoint.token)
-        .json(&UpdateRequest { binary })
+        .json(&UpdateRequest { binary, restart_ui })
         .send()
         .await
         .context("contacting the local server for update")?;
@@ -571,6 +671,256 @@ async fn request_replacement(info: ServerJson, binary: Option<&Path>) -> Result<
     );
     println!("polaris-server: update accepted; check status and the server log for the outcome");
     Ok(())
+}
+
+impl DesktopLaunchTarget {
+    fn display(&self) -> std::path::Display<'_> {
+        match self {
+            #[cfg(target_os = "macos")]
+            DesktopLaunchTarget::MacAppBundle(path) => path.display(),
+            DesktopLaunchTarget::Executable(path) => path.display(),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_app_bundle_for_binary(binary: &Path) -> Option<PathBuf> {
+    let macos_dir = binary.parent()?;
+    if macos_dir.file_name()?.to_str()? != "MacOS" {
+        return None;
+    }
+    let contents_dir = macos_dir.parent()?;
+    if contents_dir.file_name()?.to_str()? != "Contents" {
+        return None;
+    }
+    let app_dir = contents_dir.parent()?;
+    if app_dir.extension()?.to_str()? == "app" && app_dir.is_dir() {
+        Some(app_dir.to_path_buf())
+    } else {
+        None
+    }
+}
+
+fn ui_bin_name() -> &'static str {
+    if cfg!(windows) {
+        "polaris-ui.exe"
+    } else {
+        "polaris-ui"
+    }
+}
+
+fn resolve_desktop_launch_target(
+    server_binary: &Path,
+    desktop: &DesktopJson,
+) -> Option<DesktopLaunchTarget> {
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(bundle) = macos_app_bundle_for_binary(server_binary) {
+            return Some(DesktopLaunchTarget::MacAppBundle(bundle));
+        }
+        if desktop.app_path.extension().and_then(|e| e.to_str()) == Some("app")
+            && desktop.app_path.is_dir()
+        {
+            return Some(DesktopLaunchTarget::MacAppBundle(desktop.app_path.clone()));
+        }
+    }
+    if let Some(sibling) = server_binary.parent().map(|dir| dir.join(ui_bin_name())) {
+        if let Ok(path) = canonical_executable(&sibling) {
+            return Some(DesktopLaunchTarget::Executable(path));
+        }
+    }
+    if let Ok(path) = canonical_executable(&desktop.ui_binary) {
+        return Some(DesktopLaunchTarget::Executable(path));
+    }
+    None
+}
+
+fn read_desktop_json(home: &Path) -> Result<Option<DesktopJson>> {
+    let path = paths::desktop_json_path(home);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let parsed =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    Ok(Some(parsed))
+}
+
+fn write_update_handoff(home: &Path, handoff: &UpdateHandoff) -> Result<()> {
+    let path = paths::update_handoff_path(home);
+    let tmp_path = home.join(format!("update-handoff.json.tmp.{}", std::process::id()));
+    let text = serde_json::to_string_pretty(handoff)?;
+    write_private_text_file(&tmp_path, &text)?;
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(())
+}
+
+async fn wait_for_pid_exit(pid: u32, max_wait: Duration) -> bool {
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if !pid_alive(pid) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    !pid_alive(pid)
+}
+
+fn launch_desktop_target(target: &DesktopLaunchTarget, home: &Path) -> Result<()> {
+    match target {
+        #[cfg(target_os = "macos")]
+        DesktopLaunchTarget::MacAppBundle(app_path) => {
+            let status = ProcessCommand::new("open")
+                .arg("-n")
+                .arg("-a")
+                .arg(app_path)
+                .env("POLARIS_HOME", home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .with_context(|| format!("launching {}", app_path.display()))?;
+            anyhow::ensure!(
+                status.success(),
+                "open -n -a {} exited with {status}",
+                app_path.display()
+            );
+            Ok(())
+        }
+        DesktopLaunchTarget::Executable(exe) => {
+            let mut cmd = ProcessCommand::new(exe);
+            cmd.env("POLARIS_HOME", home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                const DETACHED_PROCESS: u32 = 0x0000_0008;
+                const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+                cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+            }
+            cmd.spawn()
+                .with_context(|| format!("spawning {}", exe.display()))?;
+            Ok(())
+        }
+    }
+}
+
+async fn try_desktop_coordinated_handoff(
+    home: &Path,
+    server_binary: &Path,
+    local: SocketAddr,
+    control_timeout: Duration,
+) -> Option<DesktopLaunchTarget> {
+    let desktop = match read_desktop_json(home) {
+        Ok(Some(info)) => info,
+        Ok(None) => return None,
+        Err(error) => {
+            tracing::warn!(%error, "ignoring unreadable desktop.json during update");
+            return None;
+        }
+    };
+    if !pid_alive(desktop.pid) {
+        let _ = std::fs::remove_file(paths::desktop_json_path(home));
+        return None;
+    }
+    if let Err(error) = validate_token(&desktop.token) {
+        tracing::warn!(%error, "ignoring invalid desktop.json token during update");
+        return None;
+    }
+    let Some(target) = resolve_desktop_launch_target(server_binary, &desktop) else {
+        tracing::warn!(
+            server = %server_binary.display(),
+            ui = %desktop.ui_binary.display(),
+            "could not resolve desktop app launch target; falling back to server-only update"
+        );
+        return None;
+    };
+
+    let client = match reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(control_timeout.min(Duration::from_secs(5)))
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            tracing::warn!(%error, "could not build HTTP client for desktop handoff");
+            return None;
+        }
+    };
+
+    let response = match client
+        .post(format!("http://127.0.0.1:{}/graceful-restart", desktop.port))
+        .bearer_auth(&desktop.token)
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp,
+        Ok(resp) => {
+            tracing::warn!(
+                status = %resp.status(),
+                pid = desktop.pid,
+                "desktop UI rejected graceful-restart; falling back to server-only update"
+            );
+            return None;
+        }
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                pid = desktop.pid,
+                "could not contact desktop UI for graceful-restart; falling back to server-only update"
+            );
+            return None;
+        }
+    };
+
+    let restore_visible = response
+        .json::<DesktopRestartResponse>()
+        .await
+        .map(|r| r.was_visible)
+        .unwrap_or(true);
+
+    let handoff = UpdateHandoff {
+        bind: local.to_string(),
+        server_binary: server_binary.to_path_buf(),
+        previous_server_pid: std::process::id(),
+        previous_ui_pid: desktop.pid,
+        restore_visible,
+        created_at_unix: chrono::Utc::now().timestamp(),
+    };
+    if let Err(error) = write_update_handoff(home, &handoff) {
+        tracing::error!(%error, "failed to write update-handoff.json; falling back to server-only update");
+        return None;
+    }
+
+    let exited = wait_for_pid_exit(desktop.pid, Duration::from_millis(1500)).await;
+    info!(
+        old_ui_pid = desktop.pid,
+        old_ui_exited = exited,
+        restore_visible,
+        target = %target.display(),
+        "launching replacement desktop app"
+    );
+
+    if let Err(error) = launch_desktop_target(&target, home) {
+        tracing::error!(
+            %error,
+            target = %target.display(),
+            "failed to launch replacement desktop app; falling back to server-only update"
+        );
+        let _ = std::fs::remove_file(paths::update_handoff_path(home));
+        return None;
+    }
+
+    Some(target)
 }
 
 fn canonical_executable(path: &Path) -> Result<PathBuf> {
@@ -654,7 +1004,7 @@ fn restart_command(home: &Path, args: &Args) -> Result<()> {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?
-                .block_on(request_replacement(info, None));
+                .block_on(request_replacement(info, None, true));
         }
         Some(info) => SocketAddr::new(info.bound_ip, info.port).to_string(),
         None => args.bind.clone(),
@@ -982,12 +1332,179 @@ mod tests {
             headers,
             Json(UpdateRequest {
                 binary: std::env::current_exe()?.canonicalize()?,
+                restart_ui: true,
             }),
         )
         .await;
         assert!(matches!(result, Err((StatusCode::SERVICE_UNAVAILABLE, _))));
         assert_eq!(*gate.admission().await, Phase::Open);
         assert!(!*gate.closing().borrow());
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn resolves_macos_app_bundle_from_server_binary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let app = dir.path().join("Polaris.app");
+        let macos = app.join("Contents/MacOS");
+        std::fs::create_dir_all(&macos)?;
+        let server_bin = macos.join("polaris-server");
+        let ui_bin = macos.join("polaris-ui");
+        std::fs::write(&server_bin, b"#!/bin/sh\n")?;
+        std::fs::write(&ui_bin, b"#!/bin/sh\n")?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&server_bin, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::set_permissions(&ui_bin, std::fs::Permissions::from_mode(0o755))?;
+
+        let desktop = DesktopJson {
+            pid: std::process::id(),
+            port: 12345,
+            token: generate_token(),
+            app_path: PathBuf::from("/nonexistent/Old.app"),
+            ui_binary: PathBuf::from("/nonexistent/polaris-ui"),
+        };
+        let target = resolve_desktop_launch_target(&server_bin, &desktop);
+        assert_eq!(target, Some(DesktopLaunchTarget::MacAppBundle(app)));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn desktop_coordinated_handoff_writes_handoff_and_launches_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_path_buf();
+        let marker = home.join("launched.txt");
+        let server_bin = home.join("polaris-server");
+        let ui_bin = home.join(ui_bin_name());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::write(&server_bin, "#!/bin/sh\nexit 0\n")?;
+            std::fs::write(
+                &ui_bin,
+                format!(
+                    "#!/bin/sh\nprintf '%s' \"$POLARIS_HOME\" > \"{}\"\n",
+                    marker.display()
+                ),
+            )?;
+            std::fs::set_permissions(&server_bin, std::fs::Permissions::from_mode(0o755))?;
+            std::fs::set_permissions(&ui_bin, std::fs::Permissions::from_mode(0o755))?;
+        }
+
+        let token = generate_token();
+        let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+        let port = listener.local_addr()?.port();
+        let expected_auth = format!("Bearer {token}");
+        let got_restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let got_restart_server = got_restart.clone();
+        let mock_ui = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/graceful-restart",
+                post(move |headers: HeaderMap| {
+                    let expected = expected_auth.clone();
+                    let flag = got_restart_server.clone();
+                    async move {
+                        let auth = headers
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        if auth == expected {
+                            flag.store(true, std::sync::atomic::Ordering::Release);
+                            (StatusCode::OK, Json(json!({ "was_visible": false })))
+                        } else {
+                            (StatusCode::UNAUTHORIZED, Json(json!({})))
+                        }
+                    }
+                }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        // Spawn a short-lived dummy process so wait_for_pid_exit observes a real PID exit.
+        #[cfg(unix)]
+        let mut dummy = ProcessCommand::new("sh")
+            .args(["-c", "sleep 0.05"])
+            .spawn()?;
+        let desktop = DesktopJson {
+            pid: dummy.id(),
+            port,
+            token,
+            app_path: ui_bin.clone(),
+            ui_binary: ui_bin.clone(),
+        };
+        write_private_text_file(
+            &paths::desktop_json_path(&home),
+            &serde_json::to_string_pretty(&desktop)?,
+        )?;
+
+        let local: SocketAddr = "127.0.0.1:49999".parse()?;
+        let target = try_desktop_coordinated_handoff(
+            &home,
+            &server_bin.canonicalize()?,
+            local,
+            Duration::from_secs(5),
+        )
+        .await;
+        let _ = dummy.wait();
+        mock_ui.abort();
+
+        assert!(got_restart.load(std::sync::atomic::Ordering::Acquire));
+        assert_eq!(
+            target,
+            Some(DesktopLaunchTarget::Executable(ui_bin.canonicalize()?))
+        );
+        let handoff: UpdateHandoff =
+            serde_json::from_str(&std::fs::read_to_string(paths::update_handoff_path(&home))?)?;
+        assert_eq!(handoff.bind, "127.0.0.1:49999");
+        assert_eq!(handoff.server_binary, server_bin.canonicalize()?);
+        assert!(!handoff.restore_visible);
+
+        // Wait briefly for the spawned replacement UI script to write the marker.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !marker.exists() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&marker)?, home.display().to_string());
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn desktop_coordinated_handoff_falls_back_when_desktop_is_stale() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().to_path_buf();
+        let server_bin = std::env::current_exe()?.canonicalize()?;
+        // Use a child process that has already exited so pid_alive is guaranteed false.
+        #[cfg(unix)]
+        let dead_pid = {
+            let mut child = ProcessCommand::new("sh").args(["-c", "exit 0"]).spawn()?;
+            let id = child.id();
+            let _ = child.wait();
+            id
+        };
+        let desktop = DesktopJson {
+            pid: dead_pid,
+            port: 1,
+            token: generate_token(),
+            app_path: server_bin.clone(),
+            ui_binary: server_bin.clone(),
+        };
+        write_private_text_file(
+            &paths::desktop_json_path(&home),
+            &serde_json::to_string_pretty(&desktop)?,
+        )?;
+        let result = try_desktop_coordinated_handoff(
+            &home,
+            &server_bin,
+            "127.0.0.1:49998".parse()?,
+            Duration::from_secs(2),
+        )
+        .await;
+        assert!(result.is_none());
+        assert!(!paths::desktop_json_path(&home).exists());
+        assert!(!paths::update_handoff_path(&home).exists());
         Ok(())
     }
 

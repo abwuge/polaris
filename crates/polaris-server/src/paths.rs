@@ -14,6 +14,14 @@ pub fn server_json_path(home: &Path) -> PathBuf {
     home.join("server.json")
 }
 
+pub fn desktop_json_path(home: &Path) -> PathBuf {
+    home.join("desktop.json")
+}
+
+pub fn update_handoff_path(home: &Path) -> PathBuf {
+    home.join("update-handoff.json")
+}
+
 pub fn server_lock_path(home: &Path) -> PathBuf {
     home.join("server.lock")
 }

@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{ensure, Context, Result};
 
+const HANDOFF_MAX_AGE_SECS: i64 = 120;
+
 #[derive(serde::Deserialize)]
 pub(super) struct ServerJson {
     host: IpAddr,
@@ -24,19 +26,136 @@ impl ServerJson {
     }
 }
 
-pub(super) fn ensure_server() -> Result<ServerJson> {
+pub(super) struct ServerSession {
+    pub(super) home: PathBuf,
+    pub(super) server: ServerJson,
+    pub(super) manages_server: bool,
+    pub(super) restore_visible: bool,
+}
+
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+struct UpdateHandoff {
+    bind: String,
+    server_binary: PathBuf,
+    #[allow(dead_code)]
+    previous_server_pid: u32,
+    #[allow(dead_code)]
+    previous_ui_pid: u32,
+    #[serde(default = "default_true")]
+    restore_visible: bool,
+    created_at_unix: i64,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub(super) fn ensure_server() -> Result<ServerSession> {
     let home = polaris_home();
     std::fs::create_dir_all(&home)?;
     let path = home.join("server.json");
+
+    if let Some(handoff) = take_update_handoff(&home)? {
+        let exe = resolve_handoff_binary(&handoff)?;
+        let primary = spawn_server_with(&exe, &home, &handoff.bind, true)
+            .and_then(|child| await_startup(child, &path));
+        let (server, manages_server) = match primary {
+            Ok(result) => result,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    bind = %handoff.bind,
+                    "handoff bind failed; falling back to ephemeral local port"
+                );
+                await_startup(spawn_server_with(&exe, &home, "127.0.0.1:0", true)?, &path)?
+            }
+        };
+        return Ok(ServerSession {
+            home,
+            server,
+            manages_server,
+            restore_visible: handoff.restore_visible,
+        });
+    }
+
     if let Ok(server) = read_server_json(&path) {
         if server_reachable(&server).unwrap_or(false) {
-            return Ok(server);
+            return Ok(ServerSession {
+                home,
+                server,
+                manages_server: false,
+                restore_visible: true,
+            });
         }
     }
-    await_startup(spawn_server(&home)?, &path)
+    let exe = locate_server_binary()?;
+    let (server, manages_server) =
+        await_startup(spawn_server_with(&exe, &home, "127.0.0.1:0", false)?, &path)?;
+    Ok(ServerSession {
+        home,
+        server,
+        manages_server,
+        restore_visible: true,
+    })
 }
 
-fn await_startup(mut child: Child, path: &Path) -> Result<ServerJson> {
+fn take_update_handoff(home: &Path) -> Result<Option<UpdateHandoff>> {
+    let path = home.join("update-handoff.json");
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = match std::fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(_) => return Ok(None),
+    };
+    let _ = std::fs::remove_file(&path);
+    let Ok(handoff) = serde_json::from_str::<UpdateHandoff>(&raw) else {
+        tracing::warn!("ignoring unreadable update-handoff.json");
+        return Ok(None);
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now.saturating_sub(handoff.created_at_unix) > HANDOFF_MAX_AGE_SECS {
+        tracing::warn!(
+            age_secs = now.saturating_sub(handoff.created_at_unix),
+            "ignoring stale update-handoff.json"
+        );
+        return Ok(None);
+    }
+    Ok(Some(handoff))
+}
+
+fn resolve_handoff_binary(handoff: &UpdateHandoff) -> Result<PathBuf> {
+    if handoff.server_binary.is_file() {
+        return Ok(handoff.server_binary.clone());
+    }
+    locate_server_binary()
+}
+
+pub(super) fn stop_managed_server(home: &Path) {
+    let path = home.join("server.json");
+    let Ok(server) = read_server_json(&path) else {
+        return;
+    };
+    if !pid_alive(server.pid) {
+        return;
+    }
+    if let Err(error) = terminate_pid(server.pid) {
+        tracing::warn!(pid = server.pid, %error, "failed to stop managed polaris-server on quit");
+        return;
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if !pid_alive(server.pid) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn await_startup(mut child: Child, path: &Path) -> Result<(ServerJson, bool)> {
     let pipe = child.stdout.take().context("missing server readiness pipe")?;
     let mut line = String::new();
     if BufReader::new(pipe).read_line(&mut line)? == 0 {
@@ -52,7 +171,8 @@ fn await_startup(mut child: Child, path: &Path) -> Result<ServerJson> {
         ),
         "server readiness signal did not match server.json"
     );
-    if child.id() != server.pid {
+    let launched_owner = child.id() == server.pid;
+    if !launched_owner {
         // Another launcher got the lock first. Our short-lived child only
         // relayed its endpoint, so reap it and verify that server's identity.
         ensure!(
@@ -60,7 +180,7 @@ fn await_startup(mut child: Child, path: &Path) -> Result<ServerJson> {
             "existing polaris-server did not answer its identity probe"
         );
     }
-    Ok(server)
+    Ok((server, launched_owner))
 }
 
 fn server_reachable(server: &ServerJson) -> Result<bool> {
@@ -107,25 +227,29 @@ fn polaris_home() -> PathBuf {
     PathBuf::from(".polaris")
 }
 
-fn spawn_server(home: &Path) -> Result<Child> {
-    let exe = locate_server_binary()?;
+fn spawn_server_with(exe: &Path, home: &Path, bind: &str, wait_for_lock: bool) -> Result<Child> {
     let logs = home.join("logs");
     let log = std::fs::create_dir_all(&logs)
-        .and_then(|()| std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(logs.join("server.log")))
+        .and_then(|()| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(logs.join("server.log"))
+        })
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
-    let mut cmd = std::process::Command::new(&exe);
+    let mut cmd = std::process::Command::new(exe);
     cmd.arg("--bind")
-        .arg("127.0.0.1:0")
+        .arg(bind)
         .arg("--data-dir")
         .arg(home)
         .arg("--print-endpoint")
         .stdout(Stdio::piped())
         .stderr(log)
         .stdin(Stdio::null());
+    if wait_for_lock {
+        cmd.arg("--wait-for-server-lock");
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -137,6 +261,46 @@ fn spawn_server(home: &Path) -> Result<Child> {
     }
     cmd.spawn()
         .with_context(|| format!("spawning {}", exe.display()))
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(pid: u32) -> bool {
+    std::process::Command::new("tasklist")
+        .args(["/FI", &format!("PID eq {pid}")])
+        .output()
+        .map(|out| String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()))
+        .unwrap_or(false)
+}
+
+#[cfg(unix)]
+fn terminate_pid(pid: u32) -> Result<()> {
+    let status = std::process::Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status()?;
+    ensure!(status.success(), "kill -TERM exited with {status}");
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn terminate_pid(pid: u32) -> Result<()> {
+    let status = std::process::Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T"])
+        .status()?;
+    ensure!(status.success(), "taskkill exited with {status}");
+    Ok(())
 }
 
 // LaunchServices does not inherit tool paths from the user's login shell.
@@ -264,5 +428,38 @@ mod tests {
             panic!("child failed without an endpoint")
         };
         assert!(error.to_string().contains("exited before startup"));
+    }
+
+    #[test]
+    fn take_update_handoff_consumes_fresh_and_ignores_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let handoff_path = dir.path().join("update-handoff.json");
+
+        let fresh = UpdateHandoff {
+            bind: "127.0.0.1:51234".into(),
+            server_binary: PathBuf::from("/Applications/Polaris.app/Contents/MacOS/polaris-server"),
+            previous_server_pid: 100,
+            previous_ui_pid: 99,
+            restore_visible: false,
+            created_at_unix: now,
+        };
+        std::fs::write(&handoff_path, serde_json::to_string(&fresh).unwrap()).unwrap();
+        let got = take_update_handoff(dir.path()).unwrap().unwrap();
+        assert_eq!(got.bind, "127.0.0.1:51234");
+        assert!(!got.restore_visible);
+        assert!(!handoff_path.exists());
+        assert!(take_update_handoff(dir.path()).unwrap().is_none());
+
+        let stale = UpdateHandoff {
+            created_at_unix: now - HANDOFF_MAX_AGE_SECS - 10,
+            ..fresh
+        };
+        std::fs::write(&handoff_path, serde_json::to_string(&stale).unwrap()).unwrap();
+        assert!(take_update_handoff(dir.path()).unwrap().is_none());
+        assert!(!handoff_path.exists());
     }
 }

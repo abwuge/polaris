@@ -1,5 +1,7 @@
 use std::borrow::Cow;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use tao::dpi::LogicalSize;
@@ -12,7 +14,9 @@ use wry::http::{header, Request, Response, StatusCode};
 use wry::WebViewBuilder;
 
 mod bootstrap;
-use bootstrap::{ensure_server, ServerJson};
+mod desktop_control;
+use bootstrap::{ensure_server, stop_managed_server, ServerJson};
+use desktop_control::DesktopControlGuard;
 
 #[cfg(any(target_os = "macos", test))]
 mod conversation_link;
@@ -22,11 +26,18 @@ mod macos_document;
 mod macos_notify;
 #[cfg(target_os = "macos")]
 mod macos_open_urls;
+#[cfg(target_os = "macos")]
+mod macos_status_bar;
+#[cfg(target_os = "windows")]
+mod windows_tray;
 
 static WEB_ASSETS: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/../polaris-web/web");
 
 enum DesktopEvent {
+    ShowWindow,
+    QuitApp,
+    GracefulRestartExit,
     #[cfg(target_os = "macos")]
     ConversationReady(u64),
     #[cfg(target_os = "macos")]
@@ -51,23 +62,49 @@ fn main() -> Result<()> {
         .with_target(false)
         .init();
 
-    let server = ensure_server()?;
-    let profile = desktop_profile_script(&server);
+    let session = ensure_server()?;
+    let profile = desktop_profile_script(&session.server);
+    let home = session.home;
+    let manages_server = session.manages_server;
+    let initial_visible = session.restore_visible;
 
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
+    let event_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
     {
         macos_open_urls::install();
         install_edit_menu();
     }
     #[cfg(target_os = "macos")]
-    let event_proxy = event_loop.create_proxy();
-    #[cfg(target_os = "macos")]
     macos_notify::install(event_proxy.clone());
+    #[cfg(target_os = "macos")]
+    let status_bar = macos_status_bar::MacStatusBar::install(event_proxy.clone(), initial_visible);
+    #[cfg(target_os = "windows")]
+    let windows_tray = windows_tray::WindowsTray::install(event_proxy.clone());
+
+    let window_visible = Arc::new(AtomicBool::new(initial_visible));
+    let exiting_for_restart = Arc::new(AtomicBool::new(false));
+    let restart_proxy = event_proxy.clone();
+    let desktop_control = match DesktopControlGuard::start(
+        &home,
+        window_visible.clone(),
+        exiting_for_restart.clone(),
+        move || {
+            let _ = restart_proxy.send_event(DesktopEvent::GracefulRestartExit);
+        },
+    ) {
+        Ok(guard) => Some(guard),
+        Err(error) => {
+            tracing::warn!(%error, "could not start desktop control endpoint");
+            None
+        }
+    };
+
     #[cfg(target_os = "macos")]
     let ipc_proxy = event_proxy.clone();
     let window = WindowBuilder::new()
         .with_title("Polaris")
+        .with_visible(initial_visible)
         .with_inner_size(LogicalSize::new(1280.0, 860.0))
         .with_min_inner_size(LogicalSize::new(960.0, 640.0))
         .build(&event_loop)
@@ -157,16 +194,51 @@ fn main() -> Result<()> {
         macos_document::install(&webview);
         ConversationDelivery::default()
     };
+    let show_window = |window: &tao::window::Window, visible_flag: &AtomicBool| {
+        window.set_minimized(false);
+        window.set_visible(true);
+        window.set_focus();
+        visible_flag.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        macos_status_bar::activate_app();
+    };
+
     event_loop.run(move |event, _, control_flow| {
-        let _keep_alive = (&window, &webview);
-        *control_flow = ControlFlow::Wait;
+        let _keep_alive = (&window, &webview, &desktop_control);
+        #[cfg(target_os = "macos")]
+        let _keep_status = &status_bar;
+        #[cfg(target_os = "windows")]
+        let _keep_tray = &windows_tray;
+        if !matches!(*control_flow, ControlFlow::ExitWithCode(_)) {
+            *control_flow = ControlFlow::Wait;
+        }
         match event {
+            Event::Reopen { .. } | Event::UserEvent(DesktopEvent::ShowWindow) => {
+                show_window(&window, &window_visible);
+                #[cfg(target_os = "macos")]
+                status_bar.set_window_visible(true);
+            }
+            Event::UserEvent(DesktopEvent::QuitApp) => {
+                info!("explicit desktop quit requested");
+                exiting_for_restart.store(false, Ordering::Release);
+                *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(DesktopEvent::GracefulRestartExit) => {
+                info!("exiting desktop shell for coordinated graceful restart");
+                exiting_for_restart.store(true, Ordering::Release);
+                window.set_visible(false);
+                window_visible.store(false, Ordering::Release);
+                *control_flow = ControlFlow::Exit;
+            }
             #[cfg(target_os = "macos")]
             Event::Opened { urls } => {
-                if let Some(uuid) = urls.iter().rev().find_map(|url| conversation_link::parse(url.as_str())) {
-                    window.set_minimized(false);
-                    window.set_visible(true);
-                    window.set_focus();
+                if let Some(uuid) = urls
+                    .iter()
+                    .rev()
+                    .find_map(|url| conversation_link::parse(url.as_str()))
+                {
+                    show_window(&window, &window_visible);
+                    status_bar.set_window_visible(true);
                     conversations.sequence += 1;
                     conversations.pending = Some(uuid);
                     conversations.flush(&webview, &event_proxy);
@@ -184,7 +256,10 @@ fn main() -> Result<()> {
                 conversations.flush(&webview, &event_proxy);
             }
             #[cfg(target_os = "macos")]
-            Event::UserEvent(DesktopEvent::ConversationDelivered { generation, sequence }) => {
+            Event::UserEvent(DesktopEvent::ConversationDelivered {
+                generation,
+                sequence,
+            }) => {
                 conversations.confirm(macos_document::current(), generation, sequence);
             }
             #[cfg(target_os = "macos")]
@@ -204,9 +279,8 @@ fn main() -> Result<()> {
             }
             #[cfg(target_os = "macos")]
             Event::UserEvent(DesktopEvent::NotificationClicked(target)) => {
-                window.set_minimized(false);
-                window.set_visible(true);
-                window.set_focus();
+                show_window(&window, &window_visible);
+                status_bar.set_window_visible(true);
                 let detail = match target {
                     macos_notify::NotificationTarget::Task(task_id) => {
                         serde_json::json!({ "taskId": task_id })
@@ -224,14 +298,43 @@ fn main() -> Result<()> {
                 event: WindowEvent::CloseRequested,
                 ..
             } => {
-                info!("desktop window close requested");
-                *control_flow = ControlFlow::Exit;
+                #[cfg(any(target_os = "macos", target_os = "windows"))]
+                {
+                    info!("desktop window hidden to background");
+                    window.set_visible(false);
+                    window_visible.store(false, Ordering::Release);
+                    #[cfg(target_os = "macos")]
+                    status_bar.set_window_visible(false);
+                }
+                #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                {
+                    info!("desktop window close requested");
+                    *control_flow = ControlFlow::Exit;
+                }
             }
             Event::WindowEvent {
                 event: WindowEvent::Destroyed,
                 ..
             } => info!("desktop window destroyed"),
-            Event::LoopDestroyed => info!("desktop event loop destroyed"),
+            Event::LoopDestroyed => {
+                info!(
+                    exiting_for_restart = exiting_for_restart.load(Ordering::Acquire),
+                    manages_server,
+                    "desktop event loop destroyed"
+                );
+                if let Some(guard) = desktop_control.as_ref() {
+                    guard.cleanup();
+                }
+                #[cfg(target_os = "macos")]
+                status_bar.remove();
+                #[cfg(target_os = "windows")]
+                if let Some(tray) = windows_tray.as_ref() {
+                    tray.remove();
+                }
+                if manages_server && !exiting_for_restart.load(Ordering::Acquire) {
+                    stop_managed_server(&home);
+                }
+            }
             _ => {}
         }
     });
@@ -455,6 +558,21 @@ fn install_edit_menu() {
     }
     edit_item.setSubmenu(Some(&edit));
     main.addItem(&edit_item);
+
+    let window_item = NSMenuItem::new(main_thread);
+    let window_menu =
+        NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Window"));
+    let close_item = unsafe {
+        window_menu.addItemWithTitle_action_keyEquivalent(
+            &NSString::from_str("Close Window"),
+            Some(sel!(performClose:)),
+            &NSString::from_str("w"),
+        )
+    };
+    close_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+    window_item.setSubmenu(Some(&window_menu));
+    main.addItem(&window_item);
+
     app.setMainMenu(Some(&main));
 }
 

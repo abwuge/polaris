@@ -3066,8 +3066,11 @@ dependencies = [
  "serde",
  "serde_json",
  "tao",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "windows-sys 0.52.0",
  "wry",
 ]
 
