@@ -182,7 +182,10 @@ test('runtime reconnects retain the last settings through failed handshakes', as
   await page.getByRole('searchbox', { name: 'Search by name or key' }).fill('reconnect_attempts');
   await expect(page.locator('#runtime-reconnect_attempts')).toHaveValue('2');
   await disconnect();
+  // 1 initial + 2 fast retries (25ms, 50ms) = 3 attempts quickly.
   await expect.poll(() => attempts, { timeout: 2_500 }).toBe(3);
+  // After fast retries are exhausted, transitions to low-frequency background polling (20s),
+  // so advancing 30s triggers 1 background probe instead of stopping forever or spinning rapidly.
   await page.clock.fastForward(30_000);
-  expect(attempts).toBe(3);
+  await expect.poll(() => attempts, { timeout: 2_500 }).toBe(4);
 });

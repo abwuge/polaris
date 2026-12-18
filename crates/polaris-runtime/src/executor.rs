@@ -898,9 +898,7 @@ impl Executor {
         let tuning = self.tuning();
         let mut format_repairs = 0;
         let mut recovered_callback = false;
-        let mut agent_retries = 0u32;
-        let agent_random = std::hash::RandomState::new();
-        let mut agent_backoff = crate::llm::retry::initial_backoff(tuning);
+        let mut agent_retry_budget = crate::llm::retry::RetryBudget::new(tuning);
         let (step, changes) = loop {
             let tools;
             let response = {
@@ -1039,33 +1037,25 @@ impl Executor {
                         kind,
                         retry_after,
                         detail,
-                    }) if self.client.agent().is_some() && agent_retries < tuning.max_retries => {
-                        agent_retries += 1;
-                        let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
-                            tuning,
-                            &agent_random,
-                            agent_retries,
-                            agent_backoff,
-                            retry_after,
-                        );
-                        agent_backoff = next_backoff;
-                        let notice = crate::llm::retry::retry_notice(
+                    }) if self.client.agent().is_some() => {
+                        let Some(wait) = agent_retry_budget.next_wait(
                             kind,
+                            retry_after,
                             detail.as_deref(),
-                            agent_retries,
-                            tuning.max_retries,
-                        );
+                        ) else {
+                            return Err(LlmError::transient_with_retry(kind, retry_after, detail).into());
+                        };
                         tracing::warn!(
                             kind = %kind,
                             detail = detail.as_deref().unwrap_or(""),
-                            retry = agent_retries,
-                            max_retries = tuning.max_retries,
-                            delay_ms = delay.as_millis(),
+                            retry = wait.attempt,
+                            outage_probe = wait.outage_probe,
+                            delay_ms = wait.delay.as_millis(),
                             resuming = self.state.agent_session.is_some(),
                             "retrying agent turn after transient failure"
                         );
                         if let Some((store, task, agent)) = &self.durable {
-                            store.generation_progress(*task, *agent, notice, String::new(), None);
+                            store.generation_progress(*task, *agent, wait.notice, String::new(), None);
                         }
                         if let Some(failed) = self.assignment.take() {
                             let failed_key = failed.session_key.clone();

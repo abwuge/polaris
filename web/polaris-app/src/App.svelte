@@ -21,6 +21,7 @@
     Link,
     Square,
     Trash2,
+    WifiOff,
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import { compactPercent, primaryBucket, quotaTone } from "./lib/agent-usage";
@@ -41,6 +42,43 @@
   let pendingConversation = $state<string | null>(null);
   let routedConversation = false;
   let taskQuery = $state("");
+  let reconnectNowMs = $state(Date.now());
+  const showReconnectBanner = $derived(
+    session.hasConnectedOnce && !session.connected && session.connection !== "idle",
+  );
+  const reconnectCountdownSecs = $derived(
+    session.reconnectNextAt === null
+      ? 0
+      : Math.max(1, Math.ceil((session.reconnectNextAt - reconnectNowMs) / 1000)),
+  );
+  const reconnectBannerText = $derived.by(() => {
+    if (session.connection === "connecting") {
+      return session.reconnectAttempt > 0
+        ? t("connection.banner.reconnecting", { attempt: session.reconnectAttempt })
+        : t("connection.banner.reconnectingSimple");
+    }
+    if (session.reconnectPhase === "fast") {
+      return t("connection.banner.fastRetry", {
+        seconds: reconnectCountdownSecs,
+        attempt: session.reconnectAttempt,
+      });
+    }
+    if (session.reconnectPhase === "background") {
+      return t("connection.banner.backgroundRetry", {
+        seconds: reconnectCountdownSecs,
+      });
+    }
+    return t("connection.banner.manual");
+  });
+
+  $effect(() => {
+    if (session.reconnectNextAt === null) return;
+    reconnectNowMs = Date.now();
+    const timer = window.setInterval(() => {
+      reconnectNowMs = Date.now();
+    }, 500);
+    return () => window.clearInterval(timer);
+  });
   let mobileNavOpen = $state(false);
   let taskMenu = $state<{ task: TaskRow; x: number; y: number } | null>(null);
   let menuElement = $state<HTMLDivElement>();
@@ -641,6 +679,43 @@
       </button>
     </header>
 
+    {#if showReconnectBanner}
+      <div
+        class="connection-banner"
+        class:manual={session.reconnectPhase === "manual"}
+        role="status"
+        aria-live="polite"
+        data-connection-banner
+      >
+        <div class="connection-banner-main">
+          <span class="connection-banner-icon" aria-hidden="true">
+            <WifiOff size={14} />
+          </span>
+          <span class="connection-banner-text">{reconnectBannerText}</span>
+        </div>
+        <div class="connection-banner-actions">
+          {#if session.reconnectPhase === "manual"}
+            <button
+              type="button"
+              class="sm ghost"
+              onclick={() => openSettings("connection")}
+            >
+              {t("connection.banner.settings")}
+            </button>
+          {/if}
+          <button
+            type="button"
+            class="sm primary"
+            disabled={session.connection === "connecting"}
+            onclick={() => session.reconnectNow()}
+          >
+            <RotateCcw size={12} />
+            <span>{t("connection.banner.reconnectNow")}</span>
+          </button>
+        </div>
+      </div>
+    {/if}
+
     {#if session.error || session.notice}
       <div class="toast-stack" aria-live="polite">
         {#if session.error}
@@ -919,4 +994,58 @@
   .delete-dialog form { display: grid; gap: 12px; }
   .delete-title { overflow-wrap: anywhere; }
   .delete-actions { justify-content: flex-end; }
+
+  .connection-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 16px;
+    background: var(--status-warn-soft);
+    border-bottom: 1px solid color-mix(in srgb, var(--status-warn) 34%, var(--border));
+    color: var(--text-primary);
+    font-size: 12.5px;
+    flex-shrink: 0;
+  }
+
+  .connection-banner.manual {
+    background: var(--status-danger-soft);
+    border-bottom-color: color-mix(in srgb, var(--status-danger) 36%, var(--border));
+  }
+
+  .connection-banner-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .connection-banner-icon {
+    display: inline-flex;
+    color: var(--status-warn);
+    flex-shrink: 0;
+  }
+
+  .connection-banner.manual .connection-banner-icon {
+    color: var(--status-danger);
+  }
+
+  .connection-banner-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .connection-banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 640px) {
+    .connection-banner {
+      flex-wrap: wrap;
+      padding: 8px 12px;
+    }
+  }
 </style>

@@ -8,6 +8,8 @@ import { t } from "../i18n";
 export interface ConnectOptions extends WireOptions {
   clientKind: "desktop_native" | "web" | "cli";
   transport: string;
+  heartbeatIntervalMs?: number;
+  heartbeatTimeoutMs?: number;
   onEvent?: (event: ServerEvent) => void;
   onClose?: (reason: string) => void;
 }
@@ -21,6 +23,8 @@ type PendingRequest = {
 export class ConnectionLost extends Error {}
 
 const defaultTuning = () => DEFAULT_SETTINGS.tuning;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 20_000;
+const DEFAULT_HEARTBEAT_TIMEOUT_MS = 5_000;
 
 export class PolarisClient {
   #seq = 0;
@@ -29,6 +33,10 @@ export class PolarisClient {
   #onEvent?: (event: ServerEvent) => void;
   #pending = new Map<number, PendingRequest>();
   #closed = false;
+  #lastActivityAt = Date.now();
+  #heartbeatTimer = 0;
+  #probeInflight: Promise<boolean> | null = null;
+  #notifyClose: ((reason: string) => void) | null = null;
 
   constructor(wire: TextWire, onEvent?: (event: ServerEvent) => void, tuning = defaultTuning) {
     this.#tuning = tuning;
@@ -56,6 +64,10 @@ export class PolarisClient {
           hello.type === "hello_rejected" ? hello.reason : t("session.error.invalidAuth"),
         );
       }
+      client.#startHeartbeat(
+        options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
+        options.heartbeatTimeoutMs ?? DEFAULT_HEARTBEAT_TIMEOUT_MS,
+      );
       return client;
     } catch (error) {
       client.close();
@@ -76,7 +88,10 @@ export class PolarisClient {
   }
 
   request(command: Command): Promise<ServerEvent> {
-    const timeoutMs = requestTimeoutMs(command.type, this.#tuning());
+    return this.#requestWithTimeout(command, requestTimeoutMs(command.type, this.#tuning()));
+  }
+
+  #requestWithTimeout(command: Command, timeoutMs: number): Promise<ServerEvent> {
     const seq = this.send(command);
     return new Promise((resolve, reject) => {
       const timer = window.setTimeout(() => {
@@ -87,9 +102,55 @@ export class PolarisClient {
     });
   }
 
+  /**
+   * Actively probe the live connection with a short-timeout Ping.
+   * If the socket is a half-open zombie (e.g. after laptop sleep or Wi-Fi drop),
+   * close it immediately so the reconnect state machine takes over.
+   */
+  probeHealth(timeoutMs = 3_500): Promise<boolean> {
+    if (this.#closed) return Promise.resolve(false);
+    if (this.#probeInflight) return this.#probeInflight;
+    const probe = (async () => {
+      try {
+        await this.#requestWithTimeout({ type: "ping" }, timeoutMs);
+        return !this.#closed;
+      } catch {
+        this.#notifyClose?.("heartbeat timeout");
+        return false;
+      } finally {
+        this.#probeInflight = null;
+      }
+    })();
+    this.#probeInflight = probe;
+    return probe;
+  }
+
+  #startHeartbeat(intervalMs: number, timeoutMs: number): void {
+    if (intervalMs <= 0 || this.#closed) return;
+    this.#stopHeartbeat();
+    this.#heartbeatTimer = window.setInterval(() => {
+      if (this.#closed) {
+        this.#stopHeartbeat();
+        return;
+      }
+      if (Date.now() - this.#lastActivityAt >= intervalMs) {
+        void this.probeHealth(timeoutMs);
+      }
+    }, intervalMs);
+  }
+
+  #stopHeartbeat(): void {
+    if (this.#heartbeatTimer) {
+      window.clearInterval(this.#heartbeatTimer);
+      this.#heartbeatTimer = 0;
+    }
+  }
+
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    this.#stopHeartbeat();
+    this.#notifyClose = null;
     for (const pending of this.#pending.values()) {
       window.clearTimeout(pending.timer);
       pending.reject(new ConnectionLost("connection closed"));
@@ -102,6 +163,8 @@ export class PolarisClient {
     const notifyClose = (reason: string) => {
       if (this.#closed) return;
       this.#closed = true;
+      this.#stopHeartbeat();
+      this.#notifyClose = null;
       for (const pending of this.#pending.values()) {
         window.clearTimeout(pending.timer);
         pending.reject(new ConnectionLost("connection closed"));
@@ -110,11 +173,13 @@ export class PolarisClient {
       this.#wire.close();
       onClose?.(reason);
     };
+    this.#notifyClose = notifyClose;
 
     const handleMessage = (event: MessageEvent) => {
       if (typeof event.data !== "string") {
         return;
       }
+      this.#lastActivityAt = Date.now();
       let frame: Frame<ServerEvent>;
       try {
         frame = JSON.parse(event.data) as Frame<ServerEvent>;

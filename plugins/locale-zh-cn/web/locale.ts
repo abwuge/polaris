@@ -802,6 +802,14 @@ const messages: Record<string, string> = {
   "connection.notice.connected": "已连接到工作环境",
   "connection.error.connectFailed": "连接工作环境失败",
   "connection.error.urlRequired": "请输入连接地址",
+  "connection.notice.reconnected": "已重新连接到工作环境",
+  "connection.banner.reconnecting": "正在重新连接…（第 {attempt} 次）",
+  "connection.banner.reconnectingSimple": "正在重新连接工作环境…",
+  "connection.banner.fastRetry": "连接已断开，{seconds} 秒后进行第 {attempt} 次重连（页面内容已保留）",
+  "connection.banner.backgroundRetry": "网络已断开，正在后台等待恢复（{seconds} 秒后探测，页面内容已保留）",
+  "connection.banner.manual": "连接已断开，当前已关闭自动重连。",
+  "connection.banner.reconnectNow": "立即重连",
+  "connection.banner.settings": "连接设置",
 
   // ---- Context & Memory Settings ----
   "context.title": "上下文压缩",

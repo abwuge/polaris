@@ -9,7 +9,7 @@ import { rootAssistant } from "./chat";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
-import { reconnectDelayMs } from "./runtime-settings";
+import { backgroundReconnectDelayMs, reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
 import { RecentRunTracker } from "./recent-runs.svelte";
 import { taskDisplayTitle } from "./sidebar-tasks";
@@ -242,6 +242,10 @@ export class Session {
   connection = $state<"idle" | "connecting" | "connected" | "failed">("idle");
   connectionName = $state("");
   connectionProfileId = $state("");
+  reconnectPhase = $state<"idle" | "fast" | "background" | "manual">("idle");
+  reconnectAttempt = $state(0);
+  reconnectNextAt = $state<number | null>(null);
+  hasConnectedOnce = $state(false);
   detail = $state("");
   error = $state("");
   notice = $state("");
@@ -552,27 +556,64 @@ export class Session {
     if (this.profiles[0]) await this.connect(this.profiles[0]);
   }
   #scheduleReconnect(profile: ConnectionProfile, generation: number, resume: { task: string | null }): void {
-    const delay = reconnectDelayMs(this.#reconnectAttempts, this.#clientTuning);
-    if (delay === null) {
-      this.#resuming = false;
-      this.#rejectUnconfirmedWork();
-      return;
+    const fastDelay = reconnectDelayMs(this.#reconnectAttempts, this.#clientTuning);
+    let delay: number;
+    if (fastDelay !== null) {
+      delay = fastDelay;
+      this.reconnectPhase = "fast";
+    } else {
+      const bgDelay = backgroundReconnectDelayMs(this.#clientTuning);
+      if (bgDelay === null) {
+        this.reconnectPhase = "manual";
+        this.reconnectNextAt = null;
+        this.#resuming = false;
+        this.#rejectUnconfirmedWork();
+        this.error = t("session.error.disconnected");
+        return;
+      }
+      // Transitioning from fast retries to low-frequency background polling:
+      // surface any unconfirmed sends immediately while continuing to probe.
+      if (this.reconnectPhase !== "background") {
+        this.#rejectUnconfirmedWork();
+      }
+      delay = bgDelay;
+      this.reconnectPhase = "background";
     }
     this.#resuming = true;
     this.#reconnectAttempts++;
+    this.reconnectAttempt = this.#reconnectAttempts;
+    this.reconnectNextAt = Date.now() + delay;
     this.#reconnectTimer = window.setTimeout(() => {
       if (generation === this.#generation) void this.connect(profile, resume);
     }, delay);
   }
+  reconnectNow(): void {
+    if (!this.#lastProfile) return;
+    if (this.connected) {
+      void this.client?.probeHealth(3_500);
+      return;
+    }
+    this.#reconnectAttempts = 0;
+    this.reconnectAttempt = 0;
+    this.reconnectNextAt = null;
+    void this.connect(this.#lastProfile, { task: this.selected });
+  }
   async connect(profile: ConnectionProfile, resume?: { task: string | null }): Promise<boolean> {
     this.#lastProfile = profile;
+    const sameProfile = this.connectionProfileId === profile.id;
+    const preserveView = Boolean(resume && sameProfile && this.hasConnectedOnce);
     if (!resume) {
       this.#reconnectAttempts = 0;
+      this.reconnectAttempt = 0;
+      this.reconnectPhase = "idle";
+      this.reconnectNextAt = null;
       this.#resuming = false;
       this.#reconnectPendingCatchup = false;
       this.#rejectUnconfirmedWork();
+      if (!sameProfile) this.hasConnectedOnce = false;
     } else {
       this.#reconnectPendingCatchup = true;
+      this.reconnectNextAt = null;
     }
     const generation = ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
@@ -582,31 +623,33 @@ export class Session {
     this.client = null;
     // Retries keep the last working policy, but a new profile starts clean.
     this.#retryTuning = resume ? this.#clientTuning : DEFAULT_SETTINGS.tuning;
-    this.settings = null;
-    this.settingsError = "";
-    this.providers = [];
-    this.modelCatalogs = {};
-    this.agentUsage = {};
     this.#usageInflight.clear();
     this.#usageRevisions.clear();
     this.#stopUsageLifecycle();
-    this.enabledProtocols = [];
-    this.plugins = [];
-    clearPreviewPlugins();
-    this.pendingLogin = null;
-    this.#rows = [];
-    this.#ignored.clear();
-    this.todoList = null;
-    if (!resume) {
-      this.clearTask();
-      this.miniChat = null;
+    if (!preserveView) {
+      this.settings = null;
+      this.settingsError = "";
+      this.providers = [];
+      this.modelCatalogs = {};
+      this.agentUsage = {};
+      this.enabledProtocols = [];
+      this.plugins = [];
+      clearPreviewPlugins();
+      this.pendingLogin = null;
+      this.#rows = [];
+      this.#ignored.clear();
+      this.todoList = null;
+      if (!resume) {
+        this.clearTask();
+        this.miniChat = null;
+      }
+      this.memory = null;
+      this.autonomous = null;
     }
-    this.memory = null;
-    this.autonomous = null;
     this.connection = "connecting";
     this.updating = false;
     this.connectionName = profile.label;
-    if (this.connectionProfileId !== profile.id) {
+    if (!sameProfile) {
       this.taskDraft = newTaskDraft();
       this.focusTaskGoal = false;
       this.#taskViews.clear();
@@ -636,7 +679,9 @@ export class Session {
           this.client = null;
           this.connection = "failed";
           this.#stopUsageLifecycle();
-          this.error = t("session.error.disconnected");
+          if (this.#clientTuning.reconnect_attempts <= 0) {
+            this.error = t("session.error.disconnected");
+          }
           this.#scheduleReconnect(profile, generation, { task: this.selected });
         },
       }, () => this.#clientTuning);
@@ -645,10 +690,18 @@ export class Session {
         return false;
       }
       this.#reconnectAttempts = 0;
+      this.reconnectAttempt = 0;
+      this.reconnectPhase = "idle";
+      this.reconnectNextAt = null;
+      this.hasConnectedOnce = true;
       this.client = client;
       this.#resuming = false;
       this.connection = "connected";
       this.detail = "";
+      this.error = "";
+      if (preserveView) {
+        this.notice = t("connection.notice.reconnected");
+      }
       this.#startUsageLifecycle();
       this.#refreshState();
       if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
@@ -660,7 +713,9 @@ export class Session {
     } catch (error) {
       if (generation === this.#generation) {
         this.connection = "failed";
-        this.fail(error);
+        if (!preserveView) {
+          this.fail(error);
+        }
         if (resume) this.#scheduleReconnect(profile, generation, resume);
       }
       return false;
@@ -671,6 +726,9 @@ export class Session {
     this.recentRuns.clear();
     this.dismissTaskCompletionAlert();
     this.#resuming = false;
+    this.reconnectPhase = "idle";
+    this.reconnectAttempt = 0;
+    this.reconnectNextAt = null;
     this.#rejectUnconfirmedWork();
     ++this.#generation;
     window.clearTimeout(this.#reconnectTimer);
@@ -1111,13 +1169,18 @@ export class Session {
   }
   handleForegroundResume(): void {
     this.refreshNotificationStatus();
-    if (this.connected) {
-      this.#refreshCommand({ type: "get_autonomous_snapshot" });
-      this.#refreshCommand({ type: "list_tasks" });
+    if (this.connected && this.client) {
+      const client = this.client;
+      void client.probeHealth(3_500).then((healthy) => {
+        if (healthy && this.client === client) {
+          this.#refreshCommand({ type: "get_autonomous_snapshot" });
+          this.#refreshCommand({ type: "list_tasks" });
+        }
+      });
       return;
     }
     if (this.#lastProfile && this.connection !== "connecting") {
-      void this.connect(this.#lastProfile, { task: this.selected });
+      this.reconnectNow();
     }
   }
   dismissTaskCompletionAlert(): void {

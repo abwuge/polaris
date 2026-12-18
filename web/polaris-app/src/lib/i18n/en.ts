@@ -802,6 +802,14 @@ export const enMessages = {
   "connection.notice.connected": "Connected to workspace",
   "connection.error.connectFailed": "Failed to connect to workspace",
   "connection.error.urlRequired": "Please enter a server URL",
+  "connection.notice.reconnected": "Reconnected to workspace",
+  "connection.banner.reconnecting": "Reconnecting… (attempt {attempt})",
+  "connection.banner.reconnectingSimple": "Reconnecting to workspace…",
+  "connection.banner.fastRetry": "Connection lost. Retrying in {seconds}s (attempt {attempt}) · View preserved",
+  "connection.banner.backgroundRetry": "Network unavailable. Waiting to reconnect in {seconds}s · View preserved",
+  "connection.banner.manual": "Connection lost. Automatic reconnection is disabled.",
+  "connection.banner.reconnectNow": "Reconnect now",
+  "connection.banner.settings": "Connection settings",
 
   // ---- Context & Memory Settings ----
   "context.title": "Context Compaction",

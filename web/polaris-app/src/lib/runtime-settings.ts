@@ -27,6 +27,17 @@ export function reconnectDelayMs(attempt: number, tuning: RuntimeTuning): number
   return Math.min(tuning.reconnect_cap_ms, tuning.reconnect_delay_ms * 2 ** attempt);
 }
 
+/**
+ * After fast exponential retries are exhausted, keep probing in the background
+ * at a gentle cadence (unless automatic reconnection is explicitly disabled via
+ * `reconnect_attempts === 0`) so longer Wi-Fi drops or laptop sleep recover
+ * automatically without manual intervention.
+ */
+export function backgroundReconnectDelayMs(tuning: RuntimeTuning): number | null {
+  if (tuning.reconnect_attempts <= 0) return null;
+  return Math.max(tuning.reconnect_cap_ms, 20_000);
+}
+
 export const fileFields = [
   { key: "max_file_mib", label: "maxFileSize" },
   { key: "max_files", label: "maxFiles" },

@@ -64,9 +64,7 @@ pub(super) async fn review(
     let run_loop = async {
         let mut next_input = submission(session.is_none());
         let mut continuations = 0usize;
-        let mut retries = 0u32;
-        let random = std::hash::RandomState::new();
-        let mut backoff = crate::llm::retry::initial_backoff(tuning);
+        let mut retry_budget = crate::llm::retry::RetryBudget::new(tuning);
         let mut total_usage = TokenUsage::default();
         loop {
             let active = if let Some(active) = session.as_mut() {
@@ -76,27 +74,29 @@ pub(super) async fn review(
                         kind,
                         retry_after,
                         detail,
-                    }) if retries < tuning.max_retries => {
-                        retries += 1;
-                        let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
-                            tuning,
-                            &random,
-                            retries,
-                            backoff,
+                    }) => {
+                        let Some(wait) = retry_budget.next_wait(
+                            kind,
                             retry_after,
-                        );
-                        backoff = next_backoff;
+                            detail.as_deref(),
+                        ) else {
+                            *session = None;
+                            return Err(RoleError::from_model(
+                                LlmError::transient_with_retry(kind, retry_after, detail),
+                                total_usage,
+                            ));
+                        };
                         tracing::warn!(
                             kind = %kind,
                             detail = detail.as_deref().unwrap_or(""),
-                            retry = retries,
-                            max_retries = tuning.max_retries,
-                            delay_ms = delay.as_millis(),
+                            retry = wait.attempt,
+                            outage_probe = wait.outage_probe,
+                            delay_ms = wait.delay.as_millis(),
                             "retrying quality gate agent follow-up in a fresh session"
                         );
                         *session = None;
                         next_input = submission(true);
-                        tokio::time::sleep(delay).await;
+                        tokio::time::sleep(wait.delay).await;
                         continue;
                     }
                     Err(error) => {
@@ -134,25 +134,26 @@ pub(super) async fn review(
                             kind,
                             retry_after,
                             detail,
-                        }) if retries < tuning.max_retries => {
-                            retries += 1;
-                            let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
-                                tuning,
-                                &random,
-                                retries,
-                                backoff,
+                        }) => {
+                            let Some(wait) = retry_budget.next_wait(
+                                kind,
                                 retry_after,
-                            );
-                            backoff = next_backoff;
+                                detail.as_deref(),
+                            ) else {
+                                return Err(RoleError::from_model(
+                                    LlmError::transient_with_retry(kind, retry_after, detail),
+                                    total_usage,
+                                ));
+                            };
                             tracing::warn!(
                                 kind = %kind,
                                 detail = detail.as_deref().unwrap_or(""),
-                                retry = retries,
-                                max_retries = tuning.max_retries,
-                                delay_ms = delay.as_millis(),
+                                retry = wait.attempt,
+                                outage_probe = wait.outage_probe,
+                                delay_ms = wait.delay.as_millis(),
                                 "retrying quality gate agent start"
                             );
-                            tokio::time::sleep(delay).await;
+                            tokio::time::sleep(wait.delay).await;
                             continue;
                         }
                         Err(error) => return Err(RoleError::from_model(error, total_usage)),
@@ -168,27 +169,29 @@ pub(super) async fn review(
                     kind,
                     retry_after,
                     detail,
-                }) if retries < tuning.max_retries => {
-                    retries += 1;
-                    let (delay, next_backoff) = crate::llm::retry::next_backoff_delay(
-                        tuning,
-                        &random,
-                        retries,
-                        backoff,
+                }) => {
+                    let Some(wait) = retry_budget.next_wait(
+                        kind,
                         retry_after,
-                    );
-                    backoff = next_backoff;
+                        detail.as_deref(),
+                    ) else {
+                        *session = None;
+                        return Err(RoleError::from_model(
+                            LlmError::transient_with_retry(kind, retry_after, detail),
+                            total_usage,
+                        ));
+                    };
                     tracing::warn!(
                         kind = %kind,
                         detail = detail.as_deref().unwrap_or(""),
-                        retry = retries,
-                        max_retries = tuning.max_retries,
-                        delay_ms = delay.as_millis(),
+                        retry = wait.attempt,
+                        outage_probe = wait.outage_probe,
+                        delay_ms = wait.delay.as_millis(),
                         "retrying quality gate agent turn after transient failure"
                     );
                     *session = None;
                     next_input = submission(true);
-                    tokio::time::sleep(delay).await;
+                    tokio::time::sleep(wait.delay).await;
                     continue;
                 }
                 Err(error @ LlmError::Incomplete { usage }) => {
