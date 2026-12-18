@@ -29,7 +29,7 @@ impl Executor {
                 };
                 format!("Investigate the workspace question common to the parallel assignments. \
                     Use read and inspect up to the point where their paths diverge. \
-                    Leave branch-specific files to the individual workers. {finish} \
+                    Leave branch-specific files to the individual workers. Write tool intent in the user's language. {finish} \
                     These instructions end at the split; follow your next assignment and its tools.")
             },
             goal: question.into(),

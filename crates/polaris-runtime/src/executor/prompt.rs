@@ -140,7 +140,7 @@ impl Policy {
             text.push('\n');
             text.push_str(include_str!("../../../../prompts/conversations.md"));
             if controller {
-                text.push_str("\nUse delegate for ordinary parallel work. Pass selected public tool message UUIDs via activity_ids. Start an owned task only when an independent conversation is needed. Avoid workspace conflicts and never use user credentials to simulate submissions. Await actual results before delivery. A stop receipt only confirms the request.\n");
+                text.push_str("\nUse delegate for ordinary parallel work. Pass selected public tool message UUIDs via activity_ids. Start an owned task only when an independent conversation is needed, writing its goal in the user's language. Avoid workspace conflicts and never use user credentials to simulate submissions. Await actual results before delivery. A stop receipt only confirms the request.\n");
             }
         }
         if memory {

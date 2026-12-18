@@ -162,3 +162,24 @@ fn restored_context_cannot_grant_root_authority_to_a_technical_child() {
     assert!(!child.instructions().contains("project_rules"));
     assert!(child.instructions().contains("integration_checks"));
 }
+
+#[test]
+fn prompts_require_user_language_for_inter_role_communication_without_leaking_tools() {
+    let policy = Policy::default();
+    let root = policy.render("model", Format::Functions, AgentRole::Assistant, true, true);
+    let tech = policy.render("model", Format::Functions, AgentRole::TechDirector, true, true);
+    let worker = policy.render("model", Format::Functions, AgentRole::Executor, false, false);
+
+    for prompt in [&root, &tech, &worker] {
+        assert!(prompt.contains("Prefer the user's language for all natural-language communication across roles and tools"));
+    }
+    for controller in [&root, &tech] {
+        assert!(controller.contains("writing title, instruction and criteria in the user's language"));
+        assert!(controller.contains("delegate.shared_context in the user's language"));
+        assert!(controller.contains("Write replies, handoffs and blocked_reason in the user's language."));
+        assert!(controller.contains("writing its goal in the user's language"));
+    }
+    assert!(worker.contains("Return results and any file paths to the parent in the user's language."));
+    assert!(!worker.contains("delegate"));
+    assert!(!worker.contains("handoff"));
+}

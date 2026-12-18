@@ -88,7 +88,10 @@ impl Discovery {
             }
         };
         if let Phase::Pending(question) = &mut *phase {
-            let question = std::mem::take(question);
+            let mut question = std::mem::take(question);
+            if let Some(lang) = run.runner.store.preferred_user_language(run.task, &[]).await? {
+                question.push_str(&format!("\n\nPreferred user language: {lang}."));
+            }
             // If the leader is stopped mid-turn, a sibling can continue
             // independently without repeating the common phase.
             *phase = Phase::Independent;

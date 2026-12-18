@@ -47,6 +47,7 @@ pub(super) async fn review(
     frame: Option<Frame>,
     session: &mut Option<agent_evidence::Session>,
     max_continuations: usize,
+    preferred_language: Option<&str>,
 ) -> RoleResult<ReviewDecision> {
     if frame.as_ref().is_some_and(|f| f.task_tokens_left.is_some()) {
         return Err(RoleError {
@@ -115,7 +116,10 @@ pub(super) async fn review(
                         next_input = Message {
                             role: crate::llm::Role::User,
                             images: vec![],
-                            content: super::empty_response_repair_prompt(workspace),
+                            content: super::empty_response_repair_prompt(
+                                workspace,
+                                preferred_language,
+                            ),
                         };
                         continue;
                     }
@@ -137,7 +141,7 @@ pub(super) async fn review(
                     if run_check.command.trim().is_empty() || run_check.intent.trim().is_empty() {
                         (
                             "Review check needs a command and purpose".to_owned(),
-                            super::empty_check_repair_prompt(),
+                            super::empty_check_repair_prompt(preferred_language),
                         )
                     } else {
                         return Ok((ReviewDecision::Check { run_check }, total_usage));
@@ -145,7 +149,7 @@ pub(super) async fn review(
                 }
                 Ok(Answer::Check { .. }) => (
                     "本次质检没有可执行检查的工作区".to_owned(),
-                    super::no_workspace_repair_prompt(),
+                    super::no_workspace_repair_prompt(preferred_language),
                 ),
                 Ok(Answer::Verdict {
                     passed,
@@ -155,7 +159,7 @@ pub(super) async fn review(
                     if reason.trim().is_empty() {
                         (
                             "独立质检未说明验收依据".to_owned(),
-                            super::empty_reason_repair_prompt(),
+                            super::empty_reason_repair_prompt(preferred_language),
                         )
                     } else {
                         return Ok((
@@ -178,6 +182,7 @@ pub(super) async fn review(
                             workspace,
                             &err.to_string(),
                             text_open_evidence,
+                            preferred_language,
                         ),
                     )
                 }

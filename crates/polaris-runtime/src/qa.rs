@@ -33,6 +33,7 @@ pub(crate) struct ReviewContext<'a> {
     pub information_need: &'a str,
     pub review_reasons: &'a [String],
     pub accepted: Option<&'a polaris_core::ChatMessage>,
+    pub preferred_language: Option<&'a str>,
 }
 
 impl ReviewContext<'_> {
@@ -169,11 +170,12 @@ impl QualityGate {
         let boundary = accepted.map(|message|message.id);
         // An independent check adds a reason for review, not a new assignment.
         let review_reasons = execution.as_ref().map_or(&[][..], |context| context.review_reasons);
+        let preferred_language = execution.as_ref().and_then(|context| context.preferred_language);
         // Hash directly from borrowed inputs. A review can contain megabytes of
         // receipts, which do not need a second JSON tree and a temporary string.
         let scope = signature((
             task_id, evidence.subject, boundary, model, dod, evidence.goal, evidence.proposal,
-            evidence.workspace_changes, evidence.events, execution.as_ref().map(|context|
+            evidence.workspace_changes, evidence.events, preferred_language, execution.as_ref().map(|context|
                 (context.workspace.as_os_str().as_encoded_bytes(), context.information_need)),
         ));
         let evidence_signature = signature((
@@ -251,7 +253,7 @@ impl QualityGate {
             let from_history = recovered.is_some();
             let submission = || history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted,
                 SubmissionOptions {
-                    tuning: &tuning, review_reasons,
+                    tuning: &tuning, review_reasons, preferred_language,
                     by_reference, workspace: execution.is_some(), unconfirmed,
                     fresh_session: reviewer.is_some() && !continuing,
                     known_checks: continuing.then_some(&known_checks),
@@ -264,16 +266,20 @@ impl QualityGate {
                     execution.as_ref().map(|context| context.frame(dod, spent)),
                     &mut agent_session,
                     tuning.format_repairs as usize,
+                    preferred_language,
                 ).await?)
             } else {
                 let submission = if let Some(prompt) = &repair {
                     Message { role: Role::User, images: vec![], content: prompt.clone() }
                 } else if let Some(originals) = &requested {
-                    Message { role: Role::User, images: vec![],
-                        content: serde_json::json!({
-                            "opened_evidence": originals,
-                            "review": "Continue the same acceptance review using these requested original receipts."
-                        }).to_string() }
+                    let mut body = serde_json::json!({
+                        "opened_evidence": originals,
+                        "review": "Continue the same acceptance review using these requested original receipts."
+                    });
+                    if let Some(lang) = preferred_language {
+                        body["preferred_language"] = lang.into();
+                    }
+                    Message { role: Role::User, images: vec![], content: body.to_string() }
                 } else {
                     submission()
                 };
@@ -327,7 +333,7 @@ impl QualityGate {
                             reason = %error.message,
                             "quality gate response did not contain a clear decision; requesting continuation"
                         );
-                        repair = Some(decision_repair_prompt(execution.is_some(), &error.message, false));
+                        repair = Some(decision_repair_prompt(execution.is_some(), &error.message, false, preferred_language));
                         continue;
                     }
                     history.last_turn = None;
@@ -346,7 +352,7 @@ impl QualityGate {
                                 max = tuning.format_repairs,
                                 "quality gate verdict omitted reason; requesting continuation"
                             );
-                            repair = Some(empty_reason_repair_prompt());
+                            repair = Some(empty_reason_repair_prompt(preferred_language));
                             continue;
                         }
                         if reviewer.is_none() {
@@ -377,7 +383,7 @@ impl QualityGate {
                             max = tuning.format_repairs,
                             "quality gate requested run_check without workspace; requesting continuation"
                         );
-                        repair = Some(no_workspace_repair_prompt());
+                        repair = Some(no_workspace_repair_prompt(preferred_language));
                         continue;
                     }
                     if run_check.command.trim().is_empty() || run_check.intent.trim().is_empty() {
@@ -388,7 +394,7 @@ impl QualityGate {
                                 max = tuning.format_repairs,
                                 "quality gate requested empty run_check; requesting continuation"
                             );
-                            repair = Some(empty_check_repair_prompt());
+                            repair = Some(empty_check_repair_prompt(preferred_language));
                             continue;
                         }
                         return Err(RoleError { message: "Review check needs a command and purpose".into(),
@@ -420,7 +426,7 @@ impl QualityGate {
                                 max = tuning.format_repairs,
                                 "quality gate requested no new available evidence; requesting continuation"
                             );
-                            repair = Some(no_new_evidence_repair_prompt(execution.is_some()));
+                            repair = Some(no_new_evidence_repair_prompt(execution.is_some(), preferred_language));
                             continue;
                         }
                         if reviewer.is_none() {
@@ -474,6 +480,7 @@ impl Receipts<'_> {
 struct SubmissionOptions<'a> {
     tuning: &'a polaris_core::RuntimeTuning,
     review_reasons: &'a [String],
+    preferred_language: Option<&'a str>,
     by_reference: bool,
     workspace: bool,
     unconfirmed: bool,
@@ -594,6 +601,9 @@ impl ReviewHistory {
         if !options.review_reasons.is_empty() {
             update["review_reasons"] = serde_json::json!(options.review_reasons);
         }
+        if let Some(lang) = options.preferred_language {
+            update["preferred_language"] = lang.into();
+        }
         if options.known_checks.is_some() {
             update["review"] = "Continue the same review with updated check results. The proposal, criteria and workspace snapshot are unchanged.".into();
         } else {
@@ -652,10 +662,26 @@ fn require_review_reason(reason: &str, usage: TokenUsage) -> Result<(), RoleErro
     Ok(())
 }
 
+fn review_language_reminder(
+    preferred_language: Option<&str>,
+    include_check_intent: bool,
+) -> String {
+    let fields = if include_check_intent {
+        "`reason`, `criteria`, and `run_check.intent`"
+    } else {
+        "`reason` and `criteria`"
+    };
+    match preferred_language {
+        Some(lang) => format!(" Write {fields} in {lang}."),
+        None => format!(" Write {fields} in the user's language."),
+    }
+}
+
 pub(super) fn decision_repair_prompt(
     workspace: bool,
     detail: &str,
     text_open_evidence: bool,
+    preferred_language: Option<&str>,
 ) -> String {
     let schema = if workspace {
         r#"either {"passed":true|false,"criteria":["..."],"reason":"..."} or {"run_check":{"command":"...","intent":"..."}}"#
@@ -667,42 +693,60 @@ pub(super) fn decision_repair_prompt(
     } else {
         ""
     };
+    let lang = review_language_reminder(preferred_language, workspace);
     format!(
-        "Your previous response was not accepted as a clear review decision ({detail}). Continue this review and return ONLY one raw JSON object with no surrounding prose: {schema}.{open_hint}"
+        "Your previous response was not accepted as a clear review decision ({detail}). Continue this review and return ONLY one raw JSON object with no surrounding prose: {schema}.{open_hint}{lang}"
     )
 }
 
-pub(super) fn empty_response_repair_prompt(workspace: bool) -> String {
+pub(super) fn empty_response_repair_prompt(
+    workspace: bool,
+    preferred_language: Option<&str>,
+) -> String {
     let schema = if workspace {
         r#"{"passed":true|false,"criteria":["..."],"reason":"..."} or {"run_check":{"command":"...","intent":"..."}}"#
     } else {
         r#"{"passed":true|false,"criteria":["..."],"reason":"..."}"#
     };
+    let lang = review_language_reminder(preferred_language, workspace);
     format!(
-        "Your previous turn ended without a final review decision. Continue this review from the already inspected evidence and return ONLY one raw JSON object with no surrounding prose: {schema}."
+        "Your previous turn ended without a final review decision. Continue this review from the already inspected evidence and return ONLY one raw JSON object with no surrounding prose: {schema}.{lang}"
     )
 }
 
-pub(super) fn empty_reason_repair_prompt() -> String {
-    "Your previous verdict had an empty `reason`. Continue this review and return ONLY one complete JSON verdict object with a non-empty `reason` citing the specific supporting evidence or defect in the user's language.".into()
+pub(super) fn empty_reason_repair_prompt(preferred_language: Option<&str>) -> String {
+    let target = preferred_language.unwrap_or("the user's language");
+    format!(
+        "Your previous verdict had an empty `reason`. Continue this review and return ONLY one complete JSON verdict object with a non-empty `reason` citing the specific supporting evidence or defect in {target}."
+    )
 }
 
-pub(super) fn empty_check_repair_prompt() -> String {
-    "Your previous `run_check` was missing a non-empty `command` or `intent`. Return ONLY one raw JSON object: either a complete {\"run_check\":{\"command\":\"...\",\"intent\":\"...\"}} or a final verdict {\"passed\":true|false,\"criteria\":[\"...\"],\"reason\":\"...\"}.".into()
+pub(super) fn empty_check_repair_prompt(preferred_language: Option<&str>) -> String {
+    let lang = review_language_reminder(preferred_language, true);
+    format!(
+        "Your previous `run_check` was missing a non-empty `command` or `intent`. Return ONLY one raw JSON object: either a complete {{\"run_check\":{{\"command\":\"...\",\"intent\":\"...\"}}}} or a final verdict {{\"passed\":true|false,\"criteria\":[\"...\"],\"reason\":\"...\"}}.{lang}"
+    )
 }
 
-pub(super) fn no_workspace_repair_prompt() -> String {
-    "No workspace is available to execute `run_check` in this review. Continue using the available evidence and return ONLY one raw JSON verdict object: {\"passed\":true|false,\"criteria\":[\"...\"],\"reason\":\"...\"}.".into()
+pub(super) fn no_workspace_repair_prompt(preferred_language: Option<&str>) -> String {
+    let lang = review_language_reminder(preferred_language, false);
+    format!(
+        "No workspace is available to execute `run_check` in this review. Continue using the available evidence and return ONLY one raw JSON verdict object: {{\"passed\":true|false,\"criteria\":[\"...\"],\"reason\":\"...\"}}.{lang}"
+    )
 }
 
-fn no_new_evidence_repair_prompt(workspace: bool) -> String {
+fn no_new_evidence_repair_prompt(
+    workspace: bool,
+    preferred_language: Option<&str>,
+) -> String {
     let schema = if workspace {
         r#"{"passed":true|false,"criteria":["..."],"reason":"..."} or {"run_check":{"command":"...","intent":"..."}}"#
     } else {
         r#"{"passed":true|false,"criteria":["..."],"reason":"..."}"#
     };
+    let lang = review_language_reminder(preferred_language, workspace);
     format!(
-        "None of the requested `open_evidence` IDs were new available evidence IDs for this review. Either request only new listed IDs or continue using already available evidence and return ONLY one raw JSON object: {schema}."
+        "None of the requested `open_evidence` IDs were new available evidence IDs for this review. Either request only new listed IDs or continue using already available evidence and return ONLY one raw JSON object: {schema}.{lang}"
     )
 }
 

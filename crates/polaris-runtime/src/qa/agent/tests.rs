@@ -182,6 +182,7 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
             task_tokens_left: left,
             information_need: "review", review_reasons: &[],
             accepted: None,
+            preferred_language: None,
         })
     };
     let err = gate
@@ -315,6 +316,7 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
         }, &results, Some(ReviewContext {
             model: &model, workspace: dir.path(), task_tokens_left: None,
             information_need: "validate existing result", review_reasons: &[], accepted: None,
+            preferred_language: None,
         }), &mut pending).await.unwrap();
         if pass == 0 {
             assert!(matches!(step, ReviewStep::Check(_)));
@@ -377,6 +379,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
                     task_tokens_left: None,
                     information_need: "actual request", review_reasons: &[],
                     accepted: None,
+                    preferred_language: None,
                 }),
                 &mut pending,
             )
@@ -471,6 +474,7 @@ async fn agent_discards_pending_review_when_scope_or_receipts_change() {
                     task_tokens_left: None,
                     information_need: "request", review_reasons: &[],
                     accepted: None,
+                    preferred_language: None,
                 }),
                 &mut pending,
             )
@@ -532,6 +536,7 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
             Some(Frame::default()),
             &mut None,
             0,
+            None,
         )
         .await;
         assert!(result.is_err());
@@ -572,6 +577,7 @@ async fn mixed_native_evidence_denial_recovers_in_one_session_without_consuming_
         Some(Frame::default()),
         &mut None,
         2,
+        None,
     )
     .await
     .expect("an out-of-snapshot ID must not abort an otherwise valid review");
@@ -651,6 +657,7 @@ async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict(
         Some(Frame::default()),
         &mut None,
         0,
+        None,
     )
     .await
     .err()
@@ -692,6 +699,7 @@ async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
         Some(Frame::default()),
         &mut None,
         2,
+        None,
     )
     .await
     .expect("scope denials must not abort the native assignment before it corrects the lookup");
@@ -807,6 +815,7 @@ async fn agent_continues_in_same_session_when_first_turn_has_no_clear_decision()
             frame,
             &mut session,
             2,
+            None,
         )
         .await
         .unwrap_or_else(|e| panic!("{name} should recover via continuation: {e}"));
@@ -853,6 +862,7 @@ async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fat
         Some(Frame::default()),
         &mut session,
         2,
+        None,
     )
     .await
     .err()
@@ -889,6 +899,7 @@ async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fat
             Some(Frame::default()),
             &mut session,
             2,
+            None,
         )
         .await
         .err()
@@ -958,4 +969,145 @@ async fn orchestrator_succeeds_after_qa_agent_continues_from_unclear_decision() 
         replies.as_slice(),
         [AgentInput::Message { text, .. }] if text.contains("not accepted as a clear review decision")
     ));
+}
+
+#[tokio::test]
+async fn chinese_task_propagates_preferred_language_to_delegated_child_and_quality_gate() {
+    use crate::orchestrator::{Orchestrator, OrchestratorConfig, RoleClient, RoleClients};
+    use polaris_core::TaskStatus;
+    use serde_json::json;
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(db.path().join("review.db")).await.unwrap());
+    let assistant = Script::new(vec![vec![
+        Tool(FunctionCall {
+            name: "delegate".into(),
+            arguments: json!({
+                "tasks": [{
+                    "title": "Update module_a",
+                    "instruction": "Write module_a.txt with ok and return done.",
+                    "role": "executor",
+                    "dod": { "criteria": ["module_a.txt updated"], "checks": [] }
+                }],
+                "intent": "派发子任务更新模块 A"
+            })
+            .to_string(),
+            call_id: "del-1".into(),
+        }),
+        finish(),
+        Tool(FunctionCall {
+            name: "done".into(),
+            arguments: json!({ "summary": "已完成模块 A 更新。" }).to_string(),
+            call_id: "root-done".into(),
+        }),
+        finish(),
+    ]]);
+    let executor = Script::new(vec![vec![
+        Tool(FunctionCall {
+            name: "edit".into(),
+            arguments: json!({
+                "file": "module_a.txt",
+                "contents": "ok",
+                "intent": "写入 module_a.txt"
+            })
+            .to_string(),
+            call_id: "child-edit".into(),
+        }),
+        Tool(FunctionCall {
+            name: "done".into(),
+            arguments: json!({ "summary": "已写入 module_a.txt。" }).to_string(),
+            call_id: "child-done".into(),
+        }),
+        finish(),
+    ]]);
+    let check_cmd = if cfg!(windows) {
+        "type module_a.txt"
+    } else {
+        "cat module_a.txt"
+    };
+    let reviewer = Script::new(vec![
+        // Child review: requests a workspace check, emits empty reason once, then passes.
+        vec![
+            Text(
+                json!({"run_check":{"command":check_cmd,"intent":"核对 module_a.txt 内容"}})
+                    .to_string(),
+            ),
+            finish(),
+            Text(r#"{"passed":true,"reason":"   "}"#.into()),
+            finish(),
+            Text(r#"{"passed":true,"reason":"已核对 module_a.txt 内容为 ok"}"#.into()),
+            finish(),
+        ],
+        // Root review: passes directly.
+        vec![
+            Text(r#"{"passed":true,"reason":"子任务结果已合并并完成交付"}"#.into()),
+            finish(),
+        ],
+    ]);
+    let role = |client| RoleClient {
+        client,
+        model: ModelId::new("test-agent"),
+    };
+    let runner = Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().to_owned(),
+            budget: Default::default(),
+            context: Default::default(),
+            files: Default::default(),
+            preview_formats: vec![],
+            max_revisions: None,
+            roles: RoleClients::static_roles(
+                role(assistant),
+                role(executor.clone()),
+                role(Script::new(vec![])),
+                role(reviewer.clone()),
+            ),
+        },
+    );
+    let task = runner
+        .prepare("帮我更新 module_a.txt 并核验内容".into())
+        .await
+        .unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    // 1. Delegated child received the user's preferred language even though its assignment was English.
+    let child_assignments = executor.assignments.lock().unwrap();
+    assert_eq!(child_assignments.len(), 1);
+    assert!(
+        child_assignments[0]
+            .goal
+            .contains("Preferred user language: 中文 (Chinese)."),
+        "child goal missing preferred language: {}",
+        child_assignments[0].goal
+    );
+
+    // 2. Quality gate for both child and root received preferred_language in JSON and repair prompt.
+    let qa_assignments = reviewer.assignments.lock().unwrap();
+    assert_eq!(qa_assignments.len(), 2);
+    for (idx, assignment) in qa_assignments.iter().enumerate() {
+        assert!(assignment.instructions.contains("`preferred_language`"));
+        assert!(assignment.instructions.contains("`run_check.intent`"));
+        let payload: Value = serde_json::from_str(&assignment.goal).unwrap();
+        assert_eq!(
+            payload["preferred_language"], "中文 (Chinese)",
+            "qa assignment {idx} missing preferred_language"
+        );
+    }
+    let qa_replies = reviewer.replies.lock().unwrap();
+    assert_eq!(qa_replies.len(), 2);
+    let AgentInput::Message { text: after_check, .. } = &qa_replies[0] else {
+        panic!("expected post-check continuation message");
+    };
+    let after_check_json: Value = serde_json::from_str(after_check).unwrap();
+    assert_eq!(after_check_json["preferred_language"], "中文 (Chinese)");
+    let AgentInput::Message { text: repair_msg, .. } = &qa_replies[1] else {
+        panic!("expected empty-reason repair prompt");
+    };
+    assert!(
+        repair_msg.contains("中文 (Chinese)"),
+        "repair prompt should name preferred language: {repair_msg}"
+    );
 }

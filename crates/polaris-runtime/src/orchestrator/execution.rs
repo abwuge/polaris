@@ -447,6 +447,12 @@ impl RunContext {
         }
         if is_root && !has_saved {
             executor.append_context(format!("Current task_id: {}", self.task));
+        } else if !is_root && !has_saved {
+            if let Some(lang) = self.runner.store.preferred_user_language(self.task, &[]).await? {
+                executor.append_context(format!(
+                    "Preferred user language: {lang}. Use this language for all natural-language communication across roles and tools (preserving exact paths, symbols, commands and quotes)."
+                ));
+            }
         }
         if is_root {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
@@ -853,6 +859,17 @@ impl RunContext {
                         } else {
                             format!("Review actual completion of the assignment, including the current public addressed requests.\nAssigned goal: {assignment}\nPublic addressed guidance: {}", serde_json::to_string(&guidance).unwrap_or_default())
                         };
+                        let user_guidance: Vec<_> = guidance
+                            .iter()
+                            .rev()
+                            .filter(|m| m["sender"]["type"] == "user")
+                            .filter_map(|m| m["content"].as_str())
+                            .collect();
+                        let preferred_language = self
+                            .runner
+                            .store
+                            .preferred_user_language(self.task, &user_guidance)
+                            .await?;
                         review_reasons.sort();
                         review_reasons.dedup();
                         // Publish the assistant's already-outputted reply immediately so QA
@@ -940,7 +957,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     check_results,
-                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref()}),
+                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref(), preferred_language}),
                                     &mut live_review,
                                 ).await?;
                                 // The same reason also appears in completed role activity.
@@ -1296,7 +1313,20 @@ impl RunContext {
                 "result": child.result,
             })
         }).collect();
-        let (context, label, need) = match trigger {
+        let priority_user_texts = match trigger {
+            WaitingTrigger::Addressed(message)
+                if matches!(message.sender, polaris_core::ChatSender::User) =>
+            {
+                vec![message.content.as_str()]
+            }
+            _ => Vec::new(),
+        };
+        let preferred_language = self
+            .runner
+            .store
+            .preferred_user_language(self.task, &priority_user_texts)
+            .await?;
+        let (mut context, label, need) = match trigger {
             WaitingTrigger::Addressed(message) => (serde_json::json!({
                 "type": "reply_during_delegation",
                 "user_message": { "id": message.id, "sender": message.sender, "kind": message.kind },
@@ -1316,6 +1346,9 @@ impl RunContext {
                 "instruction":"Each listed child has had no execution activity for quiet_seconds. Check whether a handoff or intervention is useful. A quiet period alone does not establish failure. Record only the supervision decision, not a delivery. Use blocked_reason for a blocker needing user action. Let work continue without polling."
             }), "委派期间检查静默子任务", None),
         };
+        if let Some(lang) = preferred_language {
+            context["preferred_language"] = lang.into();
+        }
         let request = match trigger {
             WaitingTrigger::Addressed(_) => WaitingRequest::Addressed,
             WaitingTrigger::ChildFailed { .. } | WaitingTrigger::ChildQuiet(_) => WaitingRequest::Supervision,
