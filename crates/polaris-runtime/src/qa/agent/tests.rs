@@ -9,7 +9,7 @@ use crate::{
 };
 use polaris_core::{AgentId, TaskId, Verification};
 use polaris_plugin_sdk::agent::{
-    AgentEvent::{Failed, Text, Tool},
+    AgentEvent::{self, Failed, Text, Tool},
     AgentInput,
 };
 use serde_json::Value;
@@ -56,7 +56,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
             ),
             finish(),
         ],
-        vec![open("stale", &[&check_id]), finish()],
+        vec![open("stale", &[&check_id]), finish(), finish(), finish()],
     ]);
     let (_dir, gate, task) = gate(client.clone()).await;
     let subject = Some(AgentId::new());
@@ -123,10 +123,14 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     let [
         AgentInput::ToolResult { call_id, content, is_error: false },
         AgentInput::ToolResult { call_id: rejected, content: denial, is_error: true },
+        AgentInput::Message { text: first_retry, .. },
+        AgentInput::Message { text: second_retry, .. },
     ] = replies.as_slice()
     else {
-        panic!("expected the authorized response and a later scope denial");
+        panic!("expected the authorized response, scope denial, and bounded continuation prompts");
     };
+    assert!(first_retry.contains("ended without a final review decision"));
+    assert!(second_retry.contains("ended without a final review decision"));
     assert_eq!(rejected, "stale");
     assert!(denial.contains("evidence_not_in_scope") && !denial.contains(&check_id));
     assert_eq!(call_id, "read");
@@ -146,7 +150,14 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
             Text(r#"{"passed":false,"reason":"result still missing"}"#.into()),
             finish(),
         ],
-        vec![Text(check.into()), finish()],
+        vec![
+            Text(check.into()),
+            finish(),
+            Text(check.into()),
+            finish(),
+            Text(check.into()),
+            finish(),
+        ],
     ]);
     let (dir, gate, task) = gate(client.clone()).await;
     let subject = Some(AgentId::new());
@@ -520,6 +531,7 @@ async fn unfinished_ambiguous_or_unauthorized_review_never_passes() {
             },
             Some(Frame::default()),
             &mut None,
+            0,
         )
         .await;
         assert!(result.is_err());
@@ -559,6 +571,7 @@ async fn mixed_native_evidence_denial_recovers_in_one_session_without_consuming_
         },
         Some(Frame::default()),
         &mut None,
+        2,
     )
     .await
     .expect("an out-of-snapshot ID must not abort an otherwise valid review");
@@ -637,6 +650,7 @@ async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict(
         },
         Some(Frame::default()),
         &mut None,
+        0,
     )
     .await
     .err()
@@ -677,6 +691,7 @@ async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
         },
         Some(Frame::default()),
         &mut None,
+        2,
     )
     .await
     .expect("scope denials must not abort the native assignment before it corrects the lookup");
@@ -698,4 +713,249 @@ async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
     assert!(matches!(&replies[2],
         AgentInput::ToolResult { call_id, content, is_error: false }
         if call_id=="corrected" && content.contains("AUTHORIZED_ORIGINAL")));
+}
+
+#[tokio::test]
+async fn agent_continues_in_same_session_when_first_turn_has_no_clear_decision() {
+    let outputs = [("id".into(), "ORIGINAL-RECEIPT")];
+    let cases: Vec<(&str, Option<Frame>, Vec<AgentEvent>, &str)> = vec![
+        (
+            "prose_around_json",
+            Some(Frame::default()),
+            vec![
+                Text("核对完毕，结果如下：\n```json\n{\"passed\":true,\"reason\":\"ok\"}\n```".into()),
+                finish(),
+                Text(r#"{"passed":true,"reason":"核对通过"}"#.into()),
+                finish(),
+            ],
+            "not accepted as a clear review decision",
+        ),
+        (
+            "text_open_evidence_then_tool",
+            Some(Frame::default()),
+            vec![
+                Text(r#"{"open_evidence":["id"]}"#.into()),
+                finish(),
+                open("open-1", &["id"]),
+                Text(r#"{"passed":true,"reason":"Opened via tool and verified"}"#.into()),
+                finish(),
+            ],
+            "call the open_evidence tool",
+        ),
+        (
+            "empty_turn_after_tool",
+            Some(Frame::default()),
+            vec![
+                Text(r#"{"passed":true,"reason":"pre-tool text"}"#.into()),
+                open("bad", &["unknown"]),
+                finish(),
+                Text(r#"{"passed":true,"reason":"Final verdict after continuation"}"#.into()),
+                finish(),
+            ],
+            "ended without a final review decision",
+        ),
+        (
+            "empty_reason",
+            Some(Frame::default()),
+            vec![
+                Text(r#"{"passed":true,"reason":"   "}"#.into()),
+                finish(),
+                Text(r#"{"passed":true,"reason":"Verified specific output"}"#.into()),
+                finish(),
+            ],
+            "empty `reason`",
+        ),
+        (
+            "run_check_without_workspace",
+            None,
+            vec![
+                Text(r#"{"run_check":{"command":"cargo test","intent":"verify"}}"#.into()),
+                finish(),
+                Text(r#"{"passed":true,"reason":"Verified from receipts"}"#.into()),
+                finish(),
+            ],
+            "No workspace is available",
+        ),
+        (
+            "empty_run_check_fields",
+            Some(Frame::default()),
+            vec![
+                Text(r#"{"run_check":{"command":"  ","intent":""}}"#.into()),
+                finish(),
+                Text(r#"{"run_check":{"command":"cargo test","intent":"verify suite"}}"#.into()),
+                finish(),
+            ],
+            "missing a non-empty `command` or `intent`",
+        ),
+    ];
+
+    for (name, frame, script, expected_hint) in cases {
+        let client = Script::new(vec![script]);
+        let mut session = None;
+        let (decision, usage) = review(
+            &*client,
+            &ModelId::new("reviewer"),
+            Message {
+                role: crate::llm::Role::User,
+                content: "review".into(),
+                images: vec![],
+            },
+            Receipts {
+                outputs: &outputs,
+                checks: &[],
+            },
+            frame,
+            &mut session,
+            2,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{name} should recover via continuation: {e}"));
+        assert_eq!(client.assignments.lock().unwrap().len(), 1, "{name}: stays in one session");
+        assert!(session.is_some(), "{name}: live session retained");
+        assert_eq!(usage.total(), 86, "{name}: accumulates usage across both turns");
+        if name == "empty_run_check_fields" {
+            assert!(matches!(decision, ReviewDecision::Check { ref run_check } if run_check.command == "cargo test"));
+        } else {
+            assert!(matches!(decision, ReviewDecision::Verdict(ref v) if v.passed), "{name}");
+        }
+        let replies = client.replies.lock().unwrap();
+        assert!(
+            replies.iter().any(|r| matches!(r, AgentInput::Message { text, .. } if text.contains(expected_hint))),
+            "{name}: expected follow-up containing {expected_hint:?}, got {replies:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn agent_fails_closed_after_exhausting_continuations_and_never_retries_fatal_errors() {
+    // Exhausted unclear responses fail closed, accumulate all usage, and drop the session.
+    let client = Script::new(vec![vec![
+        Text("我先看了一下改动，整体不错。".into()),
+        finish(),
+        Text("好的，我再确认一下。".into()),
+        finish(),
+        Text("看起来没问题。".into()),
+        finish(),
+    ]]);
+    let mut session = None;
+    let err = review(
+        &*client,
+        &ModelId::new("reviewer"),
+        Message {
+            role: crate::llm::Role::User,
+            content: "review".into(),
+            images: vec![],
+        },
+        Receipts {
+            outputs: &[],
+            checks: &[],
+        },
+        Some(Frame::default()),
+        &mut session,
+        2,
+    )
+    .await
+    .err()
+    .expect("repeated unclear responses must still fail closed");
+    assert!(err.message.contains("质检代理未给出明确的验收决定"), "{}", err.message);
+    assert_eq!(err.usage.total(), 129);
+    assert!(session.is_none());
+    assert_eq!(client.assignments.lock().unwrap().len(), 1);
+    assert_eq!(client.replies.lock().unwrap().len(), 2);
+
+    // Provider failure and unauthorized tools abort immediately with zero continuation prompts.
+    for fatal in [
+        vec![Text("ok".into()), Failed("transport interrupted".into())],
+        vec![Tool(FunctionCall {
+            name: "run_check".into(),
+            arguments: "{}".into(),
+            call_id: "unauth".into(),
+        })],
+    ] {
+        let client = Script::new(vec![fatal]);
+        let mut session = None;
+        let err = review(
+            &*client,
+            &ModelId::new("reviewer"),
+            Message {
+                role: crate::llm::Role::User,
+                content: "review".into(),
+                images: vec![],
+            },
+            Receipts {
+                outputs: &[],
+                checks: &[],
+            },
+            Some(Frame::default()),
+            &mut session,
+            2,
+        )
+        .await
+        .err()
+        .expect("fatal agent error must abort immediately");
+        assert!(!err.message.is_empty());
+        assert!(session.is_none());
+        assert!(client.replies.lock().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn orchestrator_succeeds_after_qa_agent_continues_from_unclear_decision() {
+    use crate::orchestrator::{Orchestrator, OrchestratorConfig, RoleClient, RoleClients};
+    use polaris_core::TaskStatus;
+    use serde_json::json;
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(db.path().join("review.db")).await.unwrap());
+    let assistant = Script::new(vec![vec![
+        Tool(FunctionCall {
+            name: "edit".into(),
+            arguments: json!({
+                "file": "result.txt", "contents": "verified-content", "intent": "write result"
+            })
+            .to_string(),
+            call_id: "write".into(),
+        }),
+        Text("Result written".into()),
+        finish(),
+    ]]);
+    let reviewer = Script::new(vec![vec![
+        Text("我已核对 result.txt 的改动，确认符合要求。".into()),
+        finish(),
+        Text(r#"{"passed":true,"reason":"已核对 result.txt 写入回执，内容完整准确"}"#.into()),
+        finish(),
+    ]]);
+    let role = |client| RoleClient {
+        client,
+        model: ModelId::new("test-agent"),
+    };
+    let runner = Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().to_owned(),
+            budget: Default::default(),
+            context: Default::default(),
+            files: Default::default(),
+            preview_formats: vec![],
+            max_revisions: None,
+            roles: RoleClients::static_roles(
+                role(assistant),
+                role(Script::new(vec![])),
+                role(Script::new(vec![])),
+                role(reviewer.clone()),
+            ),
+        },
+    );
+    let task = runner.prepare("Write result.txt".into()).await.unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let verification = report.verification.unwrap();
+    assert!(verification.independent_reviewed && verification.passed);
+    assert_eq!(reviewer.assignments.lock().unwrap().len(), 1);
+    let replies = reviewer.replies.lock().unwrap();
+    assert!(matches!(
+        replies.as_slice(),
+        [AgentInput::Message { text, .. }] if text.contains("not accepted as a clear review decision")
+    ));
 }

@@ -46,6 +46,7 @@ pub(super) async fn review(
     receipts: Receipts<'_>,
     frame: Option<Frame>,
     session: &mut Option<agent_evidence::Session>,
+    max_continuations: usize,
 ) -> RoleResult<ReviewDecision> {
     if frame.as_ref().is_some_and(|f| f.task_tokens_left.is_some()) {
         return Err(RoleError {
@@ -57,65 +58,157 @@ pub(super) async fn review(
     let workspace = frame.is_some();
     let originals = (workspace || !receipts.outputs.is_empty() || !receipts.checks.is_empty())
         .then_some(&receipts as &dyn agent_evidence::Evidence);
-    let review = async {
-        let active = if let Some(active) = session {
-            active.follow_up(submission).await?;
-            active
-        } else {
-            let assignment = AgentAssignment {
-                model: model.clone(),
-                instructions: concat!(
-                    include_str!("../../../../prompts/qa.md"),
-                    "\nFor open_evidence, copy the exact evidence_id value listed for this delivery in ",
-                    "new_tool_output_excerpts or check_results. Never use event or message IDs, paths, or attachment hashes. ",
-                    "If evidence_not_in_scope is returned, correct the lookup with a listed ID or use available evidence. ",
-                    "Only a verdict or run_check may be returned as text."
-                ).into(),
-                goal: submission.content,
-                images: submission.images,
-                tools: vec![],
-                fork_from: None,
-                session_key: None,
-                resume: false,
+    let run_loop = async {
+        let mut next_input = submission;
+        let mut continuations = 0usize;
+        let mut total_usage = TokenUsage::default();
+        loop {
+            let active = if let Some(active) = session.as_mut() {
+                if let Err(error) = active.follow_up(next_input).await {
+                    *session = None;
+                    return Err(RoleError::from_model(error, total_usage));
+                }
+                active
+            } else {
+                let assignment = AgentAssignment {
+                    model: model.clone(),
+                    instructions: concat!(
+                        include_str!("../../../../prompts/qa.md"),
+                        "\nFor open_evidence, copy the exact evidence_id value listed for this delivery in ",
+                        "new_tool_output_excerpts or check_results. Never use event or message IDs, paths, or attachment hashes. ",
+                        "If evidence_not_in_scope is returned, correct the lookup with a listed ID or use available evidence. ",
+                        "Only a verdict or run_check may be returned as text."
+                    )
+                    .into(),
+                    goal: next_input.content,
+                    images: next_input.images,
+                    tools: vec![],
+                    fork_from: None,
+                    session_key: None,
+                    resume: false,
+                };
+                // The first check can produce this review's first original.
+                // Register the read-only tool up front. Each turn authorizes only
+                // the receipts actually present in its current snapshot.
+                let started =
+                    agent_evidence::Session::start(client, assignment, originals.is_some())
+                        .await
+                        .map_err(|error| RoleError::from_model(error, total_usage))?;
+                session.insert(started)
             };
-            // The first check can produce this review's first original.
-            // Register the read-only tool up front. Each turn authorizes only
-            // the receipts actually present in its current snapshot.
-            session.insert(
-                agent_evidence::Session::start(client, assignment, originals.is_some()).await?,
-            )
-        };
-        active.receive(originals).await
-    };
-    let (text, usage) = match frame {
-        Some(frame) => FRAME.scope(frame, review).await,
-        None => review.await,
-    }
-    .map_err(|error| RoleError::from_model(error, TokenUsage::default()))?;
-    let invalid = |message: String| RoleError {
-        message,
-        budget_blocked: false,
-        usage,
-    };
-    let answer = serde_json::from_str::<Answer>(agent_evidence::json_body(&text))
-        .map_err(|err| invalid(format!("质检代理未给出明确的验收决定。{err}")))?;
-    let decision = match answer {
-        Answer::Check { run_check } if workspace => ReviewDecision::Check { run_check },
-        Answer::Check { .. } => return Err(invalid("本次质检没有可执行检查的工作区".into())),
-        Answer::Verdict {
-            passed,
-            criteria,
-            reason,
-        } => {
-            super::require_review_reason(&reason, usage)?;
-            ReviewDecision::Verdict(ParsedOutcome {
-                criteria,
-                passed,
-                reason,
-            })
+            let text = match active.receive(originals).await {
+                Ok((text, usage)) => {
+                    total_usage.add(usage);
+                    text
+                }
+                Err(error @ LlmError::Incomplete { usage }) => {
+                    if let Some(billed) = usage {
+                        total_usage.add(billed);
+                    }
+                    if continuations < max_continuations {
+                        continuations += 1;
+                        tracing::warn!(
+                            attempt = continuations,
+                            max_continuations,
+                            "quality gate agent finished without final text; requesting continuation"
+                        );
+                        next_input = Message {
+                            role: crate::llm::Role::User,
+                            images: vec![],
+                            content: super::empty_response_repair_prompt(workspace),
+                        };
+                        continue;
+                    }
+                    *session = None;
+                    return Err(RoleError {
+                        message: error.to_string(),
+                        budget_blocked: false,
+                        usage: total_usage,
+                    });
+                }
+                Err(error) => {
+                    *session = None;
+                    return Err(RoleError::from_model(error, total_usage));
+                }
+            };
+            let body = agent_evidence::json_body(&text);
+            let (error_message, prompt) = match serde_json::from_str::<Answer>(body) {
+                Ok(Answer::Check { run_check }) if workspace => {
+                    if run_check.command.trim().is_empty() || run_check.intent.trim().is_empty() {
+                        (
+                            "Review check needs a command and purpose".to_owned(),
+                            super::empty_check_repair_prompt(),
+                        )
+                    } else {
+                        return Ok((ReviewDecision::Check { run_check }, total_usage));
+                    }
+                }
+                Ok(Answer::Check { .. }) => (
+                    "本次质检没有可执行检查的工作区".to_owned(),
+                    super::no_workspace_repair_prompt(),
+                ),
+                Ok(Answer::Verdict {
+                    passed,
+                    criteria,
+                    reason,
+                }) => {
+                    if reason.trim().is_empty() {
+                        (
+                            "独立质检未说明验收依据".to_owned(),
+                            super::empty_reason_repair_prompt(),
+                        )
+                    } else {
+                        return Ok((
+                            ReviewDecision::Verdict(ParsedOutcome {
+                                criteria,
+                                passed,
+                                reason,
+                            }),
+                            total_usage,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    let text_open_evidence = serde_json::from_str::<serde_json::Value>(body)
+                        .ok()
+                        .is_some_and(|v| v.get("open_evidence").is_some());
+                    (
+                        format!("质检代理未给出明确的验收决定。{err}"),
+                        super::decision_repair_prompt(
+                            workspace,
+                            &err.to_string(),
+                            text_open_evidence,
+                        ),
+                    )
+                }
+            };
+            if continuations < max_continuations {
+                continuations += 1;
+                tracing::warn!(
+                    attempt = continuations,
+                    max_continuations,
+                    reason = %error_message,
+                    "quality gate agent did not return a clear decision; requesting continuation"
+                );
+                next_input = Message {
+                    role: crate::llm::Role::User,
+                    images: vec![],
+                    content: prompt,
+                };
+                continue;
+            }
+            *session = None;
+            return Err(RoleError {
+                message: error_message,
+                budget_blocked: false,
+                usage: total_usage,
+            });
         }
     };
-    Ok((decision, usage))
+    match frame {
+        Some(frame) => FRAME.scope(frame, run_loop).await,
+        None => run_loop.await,
+    }
 }
 
 #[cfg(test)]

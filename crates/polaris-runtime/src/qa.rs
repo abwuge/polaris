@@ -244,6 +244,8 @@ impl QualityGate {
         let mut by_reference = new_bytes > initial_receipt_room;
         let mut opened = HashSet::new();
         let mut requested: Option<Vec<serde_json::Value>> = None;
+        let mut repair: Option<String> = None;
+        let mut continuations: u32 = 0;
         let mut unconfirmed = false;
         let parsed = loop {
             let from_history = recovered.is_some();
@@ -254,16 +256,19 @@ impl QualityGate {
                     fresh_session: reviewer.is_some() && !continuing,
                     known_checks: continuing.then_some(&known_checks),
                 });
-            let (decision, usage) = if let Some(response) = recovered.take() {
-                parse_response::<ReviewDecision>(response)?
+            let parsed_step = if let Some(response) = recovered.take() {
+                parse_response::<ReviewDecision>(response)
             } else if let Some(reviewer) = reviewer {
-                agent::review(
+                Ok(agent::review(
                     reviewer, model, submission(), receipts,
                     execution.as_ref().map(|context| context.frame(dod, spent)),
                     &mut agent_session,
-                ).await?
+                    tuning.format_repairs as usize,
+                ).await?)
             } else {
-                let submission = if let Some(originals) = &requested {
+                let submission = if let Some(prompt) = &repair {
+                    Message { role: Role::User, images: vec![], content: prompt.clone() }
+                } else if let Some(originals) = &requested {
                     Message { role: Role::User, images: vec![],
                         content: serde_json::json!({
                             "opened_evidence": originals,
@@ -276,7 +281,8 @@ impl QualityGate {
                 let turn_id=uuid::Uuid::new_v4();
                 let mut next=history.clone();
                 next.last_turn=Some((evidence_signature.clone(),turn_id));
-                if requested.is_some() {
+                if repair.is_some() {
+                } else if requested.is_some() {
                     next.evidence_ids.extend(opened.iter().cloned());
                 } else {
                     next.record_submission(task_id, &evidence, boundary, &outputs);
@@ -294,24 +300,61 @@ impl QualityGate {
                     Ok(response) => {
                         history=next;
                         requested = None;
-                        parse_response::<ReviewDecision>(response)?
+                        repair = None;
+                        parse_response::<ReviewDecision>(response)
                     }
                     // Only the as-yet unsent submission may be reduced to source
                     // references. Never throw away the accepted review timeline.
                     Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                         spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                        if remaining > 0 && requested.is_none() && !by_reference && !new_outputs.is_empty() {
+                        if remaining > 0 && requested.is_none() && repair.is_none() && !by_reference && !new_outputs.is_empty() {
                             by_reference = true; continue;
                         } else { return Err(RoleError::from_model(error, spent)); }
                     }
-                    Err(LlmError::ContextLength) if requested.is_none() && !by_reference && !new_outputs.is_empty() => {by_reference=true;continue;},
+                    Err(LlmError::ContextLength) if requested.is_none() && repair.is_none() && !by_reference && !new_outputs.is_empty() => {by_reference=true;continue;},
                     Err(error) => return Err(RoleError::from_model(error, spent)),
+                }
+            };
+            let (decision, usage) = match parsed_step {
+                Ok(parsed) => parsed,
+                Err(error) => {
+                    spent.add(error.usage);
+                    if continuations < tuning.format_repairs {
+                        continuations += 1;
+                        tracing::warn!(
+                            attempt = continuations,
+                            max = tuning.format_repairs,
+                            reason = %error.message,
+                            "quality gate response did not contain a clear decision; requesting continuation"
+                        );
+                        repair = Some(decision_repair_prompt(execution.is_some(), &error.message, false));
+                        continue;
+                    }
+                    history.last_turn = None;
+                    let _ = self.store.put_context_state(task_id, self.quality, &stream, &history).await;
+                    return Err(RoleError { message: error.message, usage: spent, budget_blocked: false });
                 }
             };
             spent.add(usage);
             match decision {
                 ReviewDecision::Verdict(verdict) => {
-                    require_review_reason(&verdict.reason, spent)?;
+                    if verdict.reason.trim().is_empty() {
+                        if reviewer.is_none() && continuations < tuning.format_repairs {
+                            continuations += 1;
+                            tracing::warn!(
+                                attempt = continuations,
+                                max = tuning.format_repairs,
+                                "quality gate verdict omitted reason; requesting continuation"
+                            );
+                            repair = Some(empty_reason_repair_prompt());
+                            continue;
+                        }
+                        if reviewer.is_none() {
+                            history.last_turn = None;
+                            let _ = self.store.put_context_state(task_id, self.quality, &stream, &history).await;
+                        }
+                        require_review_reason(&verdict.reason, spent)?;
+                    }
                     break verdict;
                 }
                 ReviewDecision::Check { run_check } => {
@@ -327,7 +370,27 @@ impl QualityGate {
                         unconfirmed = true;
                         continue;
                     }
+                    if execution.is_none() && reviewer.is_none() && continuations < tuning.format_repairs {
+                        continuations += 1;
+                        tracing::warn!(
+                            attempt = continuations,
+                            max = tuning.format_repairs,
+                            "quality gate requested run_check without workspace; requesting continuation"
+                        );
+                        repair = Some(no_workspace_repair_prompt());
+                        continue;
+                    }
                     if run_check.command.trim().is_empty() || run_check.intent.trim().is_empty() {
+                        if reviewer.is_none() && continuations < tuning.format_repairs {
+                            continuations += 1;
+                            tracing::warn!(
+                                attempt = continuations,
+                                max = tuning.format_repairs,
+                                "quality gate requested empty run_check; requesting continuation"
+                            );
+                            repair = Some(empty_check_repair_prompt());
+                            continue;
+                        }
                         return Err(RoleError { message: "Review check needs a command and purpose".into(),
                             usage: spent, budget_blocked: false });
                     }
@@ -350,6 +413,20 @@ impl QualityGate {
                         }
                     }
                     if next.is_empty() {
+                        if reviewer.is_none() && continuations < tuning.format_repairs {
+                            continuations += 1;
+                            tracing::warn!(
+                                attempt = continuations,
+                                max = tuning.format_repairs,
+                                "quality gate requested no new available evidence; requesting continuation"
+                            );
+                            repair = Some(no_new_evidence_repair_prompt(execution.is_some()));
+                            continue;
+                        }
+                        if reviewer.is_none() {
+                            history.last_turn = None;
+                            let _ = self.store.put_context_state(task_id, self.quality, &stream, &history).await;
+                        }
                         return Err(RoleError{message:"Independent review requested no new available evidence.".into(),usage:spent,budget_blocked:false});
                     }
                     requested=Some(next);
@@ -573,6 +650,60 @@ fn require_review_reason(reason: &str, usage: TokenUsage) -> Result<(), RoleErro
         });
     }
     Ok(())
+}
+
+pub(super) fn decision_repair_prompt(
+    workspace: bool,
+    detail: &str,
+    text_open_evidence: bool,
+) -> String {
+    let schema = if workspace {
+        r#"either {"passed":true|false,"criteria":["..."],"reason":"..."} or {"run_check":{"command":"...","intent":"..."}}"#
+    } else {
+        r#"{"passed":true|false,"criteria":["..."],"reason":"..."}"#
+    };
+    let open_hint = if text_open_evidence {
+        " Do not return {\"open_evidence\":...} as text; call the open_evidence tool if you need an original receipt, then return the final JSON decision."
+    } else {
+        ""
+    };
+    format!(
+        "Your previous response was not accepted as a clear review decision ({detail}). Continue this review and return ONLY one raw JSON object with no surrounding prose: {schema}.{open_hint}"
+    )
+}
+
+pub(super) fn empty_response_repair_prompt(workspace: bool) -> String {
+    let schema = if workspace {
+        r#"{"passed":true|false,"criteria":["..."],"reason":"..."} or {"run_check":{"command":"...","intent":"..."}}"#
+    } else {
+        r#"{"passed":true|false,"criteria":["..."],"reason":"..."}"#
+    };
+    format!(
+        "Your previous turn ended without a final review decision. Continue this review from the already inspected evidence and return ONLY one raw JSON object with no surrounding prose: {schema}."
+    )
+}
+
+pub(super) fn empty_reason_repair_prompt() -> String {
+    "Your previous verdict had an empty `reason`. Continue this review and return ONLY one complete JSON verdict object with a non-empty `reason` citing the specific supporting evidence or defect in the user's language.".into()
+}
+
+pub(super) fn empty_check_repair_prompt() -> String {
+    "Your previous `run_check` was missing a non-empty `command` or `intent`. Return ONLY one raw JSON object: either a complete {\"run_check\":{\"command\":\"...\",\"intent\":\"...\"}} or a final verdict {\"passed\":true|false,\"criteria\":[\"...\"],\"reason\":\"...\"}.".into()
+}
+
+pub(super) fn no_workspace_repair_prompt() -> String {
+    "No workspace is available to execute `run_check` in this review. Continue using the available evidence and return ONLY one raw JSON verdict object: {\"passed\":true|false,\"criteria\":[\"...\"],\"reason\":\"...\"}.".into()
+}
+
+fn no_new_evidence_repair_prompt(workspace: bool) -> String {
+    let schema = if workspace {
+        r#"{"passed":true|false,"criteria":["..."],"reason":"..."} or {"run_check":{"command":"...","intent":"..."}}"#
+    } else {
+        r#"{"passed":true|false,"criteria":["..."],"reason":"..."}"#
+    };
+    format!(
+        "None of the requested `open_evidence` IDs were new available evidence IDs for this review. Either request only new listed IDs or continue using already available evidence and return ONLY one raw JSON object: {schema}."
+    )
 }
 
 #[cfg(test)]
@@ -982,6 +1113,129 @@ mod tests {
         assert_eq!(updated.reason, "Checked both expected values");
         assert!(gate.evaluate(task, evidence(), &[]).await.unwrap().0.passed);
         assert_eq!(client.0.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    async fn api_review_continues_after_malformed_json_and_empty_reason() {
+        use std::sync::Mutex;
+        struct Scripted(Mutex<std::collections::VecDeque<String>>, Mutex<Vec<LlmRequest>>);
+        #[async_trait::async_trait]
+        impl LlmClient for Scripted {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                self.1.lock().unwrap().push(request);
+                let text = self.0.lock().unwrap().pop_front().expect("scripted reply");
+                Ok(LlmResponse {
+                    tool_calls: vec![],
+                    replay: None,
+                    text,
+                    usage: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 5,
+                        ..Default::default()
+                    },
+                })
+            }
+        }
+        let client = Arc::new(Scripted(
+            Mutex::new(
+                [
+                    "核对完成，看起来没有问题。".to_owned(),
+                    r#"{"passed":true,"reason":"   "}"#.to_owned(),
+                    r#"{"passed":true,"reason":"已核对实际修改与测试输出"}"#.to_owned(),
+                ]
+                .into(),
+            ),
+            Mutex::new(Vec::new()),
+        ));
+        let (_dir, gate, task) = gate(client.clone(), "review").await;
+        let dod = Verification::default();
+        let (outcome, usage) = gate
+            .evaluate(
+                task,
+                AcceptanceEvidence {
+                    subject: Some(AgentId::new()),
+                    goal: "Verify delivery",
+                    dod: &dod,
+                    proposal: "Done",
+                    workspace_changes: None,
+                    tool_output: &[],
+                    events: &[],
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert!(outcome.passed);
+        assert_eq!(outcome.reason, "已核对实际修改与测试输出");
+        assert_eq!(usage.total(), 45);
+        let requests = client.1.lock().unwrap();
+        assert_eq!(requests.len(), 3);
+        assert!(requests[1]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("not accepted as a clear review decision"));
+        assert!(requests[2]
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .contains("empty `reason`"));
+    }
+
+    #[tokio::test]
+    async fn api_review_exhausted_continuations_fail_closed_and_clear_bad_last_turn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        #[derive(Default)]
+        struct AlwaysProse(AtomicUsize);
+        #[async_trait::async_trait]
+        impl LlmClient for AlwaysProse {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                Ok(LlmResponse {
+                    tool_calls: vec![],
+                    replay: None,
+                    text: "我还在考虑怎么回复。".into(),
+                    usage: TokenUsage {
+                        input_tokens: 10,
+                        output_tokens: 2,
+                        ..Default::default()
+                    },
+                })
+            }
+        }
+        let client = Arc::new(AlwaysProse::default());
+        let (_dir, gate, task) = gate(client.clone(), "review").await;
+        let subject = AgentId::new();
+        let dod = Verification::default();
+        let err = gate
+            .evaluate(
+                task,
+                AcceptanceEvidence {
+                    subject: Some(subject),
+                    goal: "Verify delivery",
+                    dod: &dod,
+                    proposal: "Done",
+                    workspace_changes: None,
+                    tool_output: &[],
+                    events: &[],
+                },
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.message.contains("invalid role response"), "{}", err.message);
+        assert_eq!(client.0.load(Ordering::Relaxed), 3);
+        assert_eq!(err.usage.total(), 36);
+        let stream = format!("review:{subject}");
+        let state: ReviewHistory = gate
+            .store
+            .context_state(task, gate.quality, &stream)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(state.last_turn.is_none());
     }
 
 }
