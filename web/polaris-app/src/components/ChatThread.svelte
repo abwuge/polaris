@@ -586,6 +586,7 @@
             expansion={session.toolGroup(item.messages[0])}
             messages={item.messages}
             liveSummary={isTrailingLive ? liveAgentSummary : null}
+            recentRuns={session.recentRuns}
             oncontextmenu={openMessageMenu}
           />
         {:else}

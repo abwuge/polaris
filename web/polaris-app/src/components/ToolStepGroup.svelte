@@ -1,6 +1,7 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import type { ToolGroupState } from "../lib/session.svelte";
+  import type { AutoCollapsePauseReason, RecentRunTracker } from "../lib/recent-runs.svelte";
   import {
     ArrowRight,
     Check,
@@ -32,11 +33,13 @@
     expansion,
     messages,
     liveSummary = null,
+    recentRuns,
     oncontextmenu,
   }: {
     expansion: ToolGroupState;
     messages: ChatMessage[];
     liveSummary?: string | null;
+    recentRuns?: RecentRunTracker;
     oncontextmenu: (
       event: MouseEvent,
       opts: { id: string; text: string; source: ChatQuoteSource },
@@ -51,12 +54,82 @@
   const hasUnhealedError = $derived(chapters.some((chapter) => chapter.unhealed));
   const retryCount = $derived(views.filter((view) => view.failed).length);
 
+  function isAutoExpanded(id: string, chapterKey?: string): boolean {
+    if (!recentRuns?.has(id)) return false;
+    if (expansion.root === false) return false;
+    if (chapterKey !== undefined && expansion.chapters.get(chapterKey) === false) return false;
+    return true;
+  }
+
+  function isStepOpen(id: string, chapterKey?: string): boolean {
+    return expansion.steps.has(id) || isAutoExpanded(id, chapterKey);
+  }
+
+  function dismissAutoStep(id: string): void {
+    recentRuns?.dismiss(id);
+  }
+
+  function holdAutoCollapse(
+    node: HTMLElement,
+    params: { id: string; chapterKey?: string },
+  ) {
+    let current = params;
+    let pointer = false;
+    let focus = false;
+
+    const setPause = (reason: AutoCollapsePauseReason, paused: boolean) => {
+      const held = reason === "pointer" ? pointer : focus;
+      if (paused) {
+        if (held || !isAutoExpanded(current.id, current.chapterKey)) return;
+        if (reason === "pointer") pointer = true;
+        else focus = true;
+        recentRuns?.pause(current.id, reason);
+      } else if (held) {
+        if (reason === "pointer") pointer = false;
+        else focus = false;
+        recentRuns?.resume(current.id, reason);
+      }
+    };
+
+    const onEnter = () => setPause("pointer", true);
+    const onLeave = () => setPause("pointer", false);
+    const onFocusIn = () => setPause("focus", true);
+    const onFocusOut = (event: FocusEvent) => {
+      if (!(event.relatedTarget instanceof Node) || !node.contains(event.relatedTarget)) {
+        setPause("focus", false);
+      }
+    };
+
+    node.addEventListener("pointerenter", onEnter);
+    node.addEventListener("pointerleave", onLeave);
+    node.addEventListener("focusin", onFocusIn);
+    node.addEventListener("focusout", onFocusOut);
+
+    return {
+      update(next: { id: string; chapterKey?: string }) {
+        if (next.id !== current.id) {
+          setPause("pointer", false);
+          setPause("focus", false);
+        }
+        current = next;
+      },
+      destroy() {
+        node.removeEventListener("pointerenter", onEnter);
+        node.removeEventListener("pointerleave", onLeave);
+        node.removeEventListener("focusin", onFocusIn);
+        node.removeEventListener("focusout", onFocusOut);
+        setPause("pointer", false);
+        setPause("focus", false);
+      },
+    };
+  }
+
   const single = $derived(
     views.length === 1 && !phaseMode && !isRunning && expansion.root === undefined ? views[0] : null,
   );
   const rootOpen = $derived(
     expansion.root ?? (!single && (
-      isRunning || hasUnhealedError || views.some((step) => expansion.steps.has(step.message.id))
+      isRunning || hasUnhealedError || views.some((step) => isStepOpen(step.message.id))
     )),
   );
 
@@ -64,9 +137,34 @@
     return expansion.chapters.get(chapter.key) ?? (
       chapter.unhealed ||
       (isRunning && index === chapters.length - 1) ||
-      chapter.steps.some((step) => expansion.steps.has(step.message.id))
+      chapter.steps.some((step) => isStepOpen(step.message.id, chapter.key))
     );
   }
+
+  // Respect explicit user collapse: a run that finishes inside an already
+  // collapsed root or chapter must not queue a pending auto-expansion.
+  $effect(() => {
+    if (!recentRuns) return;
+    if (expansion.root === false) {
+      for (const step of views) {
+        if (recentRuns.has(step.message.id)) {
+          untrack(() => dismissAutoStep(step.message.id));
+        }
+      }
+      return;
+    }
+    if (phaseMode) {
+      for (const chapter of chapters) {
+        if (expansion.chapters.get(chapter.key) === false) {
+          for (const step of chapter.steps) {
+            if (recentRuns.has(step.message.id)) {
+              untrack(() => dismissAutoStep(step.message.id));
+            }
+          }
+        }
+      }
+    }
+  });
 
   // Keep a live or failed section open once the reader has seen it. An
   // explicit false remains authoritative when more tools or errors arrive.
@@ -87,17 +185,20 @@
 
   function toggleRoot(): void {
     const next = !rootOpen;
-    if (!next && uiPreferences.cascadeCollapse) {
-      for (const key of expansion.chapters.keys()) {
-        expansion.chapters.set(key, false);
-      }
-      if (phaseMode) {
-        for (const chapter of chapters) {
-          expansion.chapters.set(chapter.key, false);
+    if (!next) {
+      for (const step of views) dismissAutoStep(step.message.id);
+      if (uiPreferences.cascadeCollapse) {
+        for (const key of expansion.chapters.keys()) {
+          expansion.chapters.set(key, false);
         }
+        if (phaseMode) {
+          for (const chapter of chapters) {
+            expansion.chapters.set(chapter.key, false);
+          }
+        }
+        expansion.peek.clear();
+        expansion.steps.clear();
       }
-      expansion.peek.clear();
-      expansion.steps.clear();
     } else if (next && expansion.root === false && uiPreferences.cascadeCollapse && phaseMode) {
       for (const chapter of chapters) {
         if (!expansion.chapters.has(chapter.key)) {
@@ -114,10 +215,13 @@
     expansion.chapters.set(chapter.key, next);
     if (next) {
       expansion.peek.delete(chapter.key);
-    } else if (uiPreferences.cascadeCollapse) {
-      expansion.peek.delete(chapter.key);
-      for (const step of chapter.steps) {
-        expansion.steps.delete(step.message.id);
+    } else {
+      for (const step of chapter.steps) dismissAutoStep(step.message.id);
+      if (uiPreferences.cascadeCollapse) {
+        expansion.peek.delete(chapter.key);
+        for (const step of chapter.steps) {
+          expansion.steps.delete(step.message.id);
+        }
       }
     }
     expansion.save();
@@ -130,7 +234,12 @@
     expansion.save();
   }
 
-  function toggleStep(id: string): void {
+  function toggleStep(id: string, chapterKey?: string): void {
+    if (isAutoExpanded(id, chapterKey)) {
+      dismissAutoStep(id);
+      if (expansion.steps.delete(id)) expansion.save();
+      return;
+    }
     if (!expansion.steps.delete(id)) expansion.steps.add(id);
     expansion.save();
   }
@@ -194,8 +303,9 @@
   {/if}
 {/snippet}
 
-{#snippet railStepRow(step: ToolStepView, subRail: boolean)}
-  {@const expanded = expansion.steps.has(step.message.id)}
+{#snippet railStepRow(step: ToolStepView, subRail: boolean, chapterKey?: string)}
+  {@const autoExpanded = isAutoExpanded(step.message.id, chapterKey)}
+  {@const expanded = expansion.steps.has(step.message.id) || autoExpanded}
   {@const tone = stepTone(step)}
   <article
     class="msg is-tool rail-step"
@@ -208,12 +318,16 @@
       {@render toolIcon(step.kind, subRail ? 11 : 12)}
     </span>
 
-    <div class="rail-step-shell" class:is-open={expanded}>
+    <div
+      class="rail-step-shell"
+      class:is-open={expanded}
+      use:holdAutoCollapse={{ id: step.message.id, chapterKey }}
+    >
       <button
         type="button"
         class="rail-step-head"
         aria-expanded={expanded}
-        onclick={() => toggleStep(step.message.id)}
+        onclick={() => toggleStep(step.message.id, chapterKey)}
       >
         <span class="rail-step-left">
           <span class="rail-step-intent" data-quote-content>{step.intent}</span>
@@ -260,7 +374,7 @@
 
       {#if expanded}
         <div class="rail-step-body">
-          <ToolStepDetail {step} />
+          <ToolStepDetail {step} stickToBottom={autoExpanded} />
         </div>
       {/if}
     </div>
@@ -462,7 +576,7 @@
                           {/if}
                         </div>
                         {#each chapter.steps as step (step.message.id)}
-                          {@render railStepRow(step, true)}
+                          {@render railStepRow(step, true, chapter.key)}
                         {/each}
                         {#if isLiveChapter && liveSummary}
                           {@render liveStepRow(liveSummary, true)}

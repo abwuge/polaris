@@ -970,3 +970,233 @@ test('collapsing flat tool rail cascades to collapse step details by default', a
   await summaryBar.click();
   await expect(firstStep).toHaveAttribute('aria-expanded', 'false');
 });
+
+test('newly completed run commands stay expanded briefly before auto-collapsing and pause on hover', async ({ page }) => {
+  await page.clock.install();
+  let wsSocket: WebSocketRoute | undefined;
+  let serverSeq = 1100;
+  const historicalRun = toolMsg(1, {
+    kind: 'run',
+    intent: 'Historical check',
+    command: 'echo old',
+    exit_code: 0,
+    duration_ms: 40,
+    stdout: 'old output',
+  });
+  let messages: ChatMessage[] = [historicalRun];
+
+  await openFixtureApp(page, {
+    connect(socket) {
+      wsSocket = socket;
+    },
+    command(command) {
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: 'Delayed run auto-collapse',
+          task_id: taskId,
+          status: 'running',
+          goal_text: runningTask,
+          use_memory: true,
+          initial_images: [],
+          can_resume: false,
+          decisions: [],
+          models: [],
+          agents: [makeAssistant('running')],
+          messages,
+          recent_events: [roleActivityEvent(10, 'running', 'Running checks')],
+          progress: { ...emptyProgress, steps: messages.length },
+        };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: taskId, messages };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+
+  // Historical run from initial snapshot starts collapsed.
+  const historicalHead = page.locator(`#chat-message-${historicalRun.id} .rail-step-head`);
+  await expect(historicalHead).toHaveAttribute('aria-expanded', 'false');
+
+  // A live non-run step stays collapsed on arrival.
+  const liveRead = toolMsg(2, {
+    kind: 'read',
+    intent: 'Read test file',
+    target: 'src/app.ts',
+    duration_ms: 6,
+    output: 'export const ok = true;',
+  });
+  messages = [...messages, liveRead];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [liveRead],
+  });
+  await expect(page.locator(`#chat-message-${liveRead.id} .rail-step-head`)).toHaveAttribute('aria-expanded', 'false');
+
+  // A newly finished run command stays expanded for a few seconds, even if the task finishes right away,
+  // and scrolls long output to the bottom so the trailing summary remains visible.
+  const longOutput = Array.from({ length: 60 }, (_, idx) => `line ${idx + 1}`).join('\n');
+  const liveRun = toolMsg(3, {
+    kind: 'run',
+    intent: 'Run test suite',
+    command: 'npm test',
+    exit_code: 0,
+    required: true,
+    duration_ms: 320,
+    stdout: longOutput,
+  });
+  messages = [...messages, liveRun];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [liveRun],
+  });
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_status_changed',
+    task_id: taskId,
+    status: 'succeeded',
+  });
+
+  const liveRunRow = page.locator(`#chat-message-${liveRun.id}`);
+  const liveRunHead = liveRunRow.locator('.rail-step-head');
+  const liveRunOut = liveRunRow.locator('.stream-out');
+  await expect(liveRunHead).toHaveAttribute('aria-expanded', 'true');
+  await expect(liveRunOut).toContainText('line 60');
+
+  const scrollMetrics = await liveRunOut.evaluate((el) => ({
+    scrollTop: el.scrollTop,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+  }));
+  expect(scrollMetrics.scrollHeight).toBeGreaterThan(scrollMetrics.clientHeight);
+  expect(scrollMetrics.scrollTop).toBeGreaterThan(0);
+
+  // Still open midway through the grace period, then auto-collapses after the delay.
+  await page.clock.runFor(2500);
+  await expect(liveRunHead).toHaveAttribute('aria-expanded', 'true');
+  await page.clock.runFor(1600);
+  await expect(liveRunHead).toHaveAttribute('aria-expanded', 'false');
+
+  // Hovering pauses auto-collapse; leaving resumes after a short grace period.
+  const hoveredRun = toolMsg(4, {
+    kind: 'run',
+    intent: 'Run build check',
+    command: 'npm run build',
+    exit_code: 0,
+    duration_ms: 410,
+    stdout: 'build ok',
+  });
+  messages = [...messages, hoveredRun];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [hoveredRun],
+  });
+
+  const hoveredRow = page.locator(`#chat-message-${hoveredRun.id}`);
+  const hoveredHead = hoveredRow.locator('.rail-step-head');
+  await expect(hoveredHead).toHaveAttribute('aria-expanded', 'true');
+  await hoveredRow.locator('.rail-step-shell').hover();
+  await page.clock.runFor(6000);
+  await expect(hoveredHead).toHaveAttribute('aria-expanded', 'true');
+
+  await page.mouse.move(0, 0);
+  await page.clock.runFor(1000);
+  await expect(hoveredHead).toHaveAttribute('aria-expanded', 'true');
+  await page.clock.runFor(1000);
+  await expect(hoveredHead).toHaveAttribute('aria-expanded', 'false');
+
+  // Clicking an auto-expanded run collapses it immediately; clicking again keeps it open permanently.
+  const manualRun = toolMsg(5, {
+    kind: 'run',
+    intent: 'Run lint',
+    command: 'npm run lint',
+    exit_code: 0,
+    duration_ms: 120,
+    stdout: 'lint ok',
+  });
+  messages = [...messages, manualRun];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [manualRun],
+  });
+
+  const manualHead = page.locator(`#chat-message-${manualRun.id} .rail-step-head`);
+  await expect(manualHead).toHaveAttribute('aria-expanded', 'true');
+  await manualHead.click();
+  await expect(manualHead).toHaveAttribute('aria-expanded', 'false');
+
+  await manualHead.click();
+  await expect(manualHead).toHaveAttribute('aria-expanded', 'true');
+  await page.clock.runFor(8000);
+  await expect(manualHead).toHaveAttribute('aria-expanded', 'true');
+});
+
+test('a standalone newly finished run command auto-expands transiently without polluting sessionStorage', async ({ page }) => {
+  await page.clock.install();
+  let wsSocket: WebSocketRoute | undefined;
+  let serverSeq = 1200;
+  let messages: ChatMessage[] = [];
+
+  await openFixtureApp(page, {
+    connect(socket) {
+      wsSocket = socket;
+    },
+    command(command) {
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: 'Single run delayed collapse',
+          task_id: taskId,
+          status: 'running',
+          goal_text: runningTask,
+          use_memory: true,
+          initial_images: [],
+          can_resume: false,
+          decisions: [],
+          models: [],
+          agents: [makeAssistant('running')],
+          messages,
+          recent_events: [],
+          progress: { ...emptyProgress, steps: messages.length },
+        };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: taskId, messages };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+
+  const soleRun = toolMsg(1, {
+    kind: 'run',
+    intent: 'Check git status',
+    command: 'git status -sb',
+    exit_code: 0,
+    duration_ms: 35,
+    stdout: '## main',
+  });
+  messages = [soleRun];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [soleRun],
+  });
+
+  const head = page.locator(`#chat-message-${soleRun.id} .rail-step-head`);
+  await expect(head).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator(`#chat-message-${soleRun.id} .stream-out`)).toContainText('## main');
+
+  const storedKeys = await page.evaluate(() =>
+    Object.keys(sessionStorage).filter((key) => key.startsWith('polaris.tools/')),
+  );
+  expect(storedKeys).toEqual([]);
+
+  await page.clock.runFor(4100);
+  await expect(head).toHaveAttribute('aria-expanded', 'false');
+});

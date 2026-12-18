@@ -10,6 +10,7 @@ import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
 import { reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
+import { RecentRunTracker } from "./recent-runs.svelte";
 import { restoreTransportPlugins } from "./protocol/wire";
 import { clearPreviewPlugins, syncPreviewPlugins } from "./preview-plugins.svelte";
 import type { PendingAccountLogin, PluginInfo } from "./protocol/generated";
@@ -333,6 +334,7 @@ export class Session {
   #eventLimit = DEFAULT_SETTINGS.tuning.recent_events_limit;
   agents = $state<AgentNode[]>([]);
   readonly generations = new SvelteMap<AgentId, Extract<ServerEvent, { type: "task_generation" }>>();
+  readonly recentRuns = new RecentRunTracker();
   taskModels = $state<ModelAssignment[]>([]);
   messages = $state<ChatMessage[]>([]);
   decisions = $state<Decision[]>([]);
@@ -630,6 +632,7 @@ export class Session {
   }
   close(): void {
     this.generations.clear();
+    this.recentRuns.clear();
     this.#resuming = false;
     this.#rejectUnconfirmedWork();
     ++this.#generation;
@@ -776,6 +779,7 @@ export class Session {
     this.events = [];
     this.agents = [];
     this.generations.clear();
+    this.recentRuns.clear();
     this.taskModels = [];
     this.messages = [];
     this.decisions = [];
@@ -1789,6 +1793,7 @@ export class Session {
         break;
       case "task_chat":
         if (this.selected === event.task_id && event.messages.length) {
+          const existingIds = new Set(this.messages.map((message) => message.id));
           let lastSeq = this.messages.at(-1)?.seq ?? -1;
           let appendOnly = true;
           for (const message of event.messages) {
@@ -1804,6 +1809,11 @@ export class Session {
             const merged = new Map(this.messages.map((message) => [message.id, message]));
             for (const message of event.messages) merged.set(message.id, message);
             this.messages = [...merged.values()].sort((a, b) => a.seq - b.seq);
+          }
+          for (const message of event.messages) {
+            if (!existingIds.has(message.id) && message.kind === "tool" && message.tool?.kind === "run") {
+              this.recentRuns.mark(message.id);
+            }
           }
         }
         if (this.miniChat?.taskId === event.task_id && event.messages.length) {

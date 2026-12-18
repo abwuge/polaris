@@ -8,17 +8,28 @@
   let {
     step,
     showHeader = false,
+    stickToBottom = false,
     onclose,
   }: {
     step: ToolStepView;
     showHeader?: boolean;
+    stickToBottom?: boolean;
     onclose?: () => void;
   } = $props();
 
   let copied = $state(false);
   let copyTimer = 0;
+  let stdoutViewport = $state<HTMLPreElement>();
+  let stderrViewport = $state<HTMLPreElement>();
 
   const diffLines = $derived(step.tool?.diff ? parseDiffLines(step.tool.diff) : []);
+
+  $effect(() => {
+    if (!stickToBottom) return;
+    step.message.id;
+    if (stdoutViewport) stdoutViewport.scrollTop = stdoutViewport.scrollHeight;
+    if (stderrViewport) stderrViewport.scrollTop = stderrViewport.scrollHeight;
+  });
 
   async function copyText(text: string): Promise<void> {
     try {
@@ -90,16 +101,16 @@
       {#if step.tool.stdout || step.tool.stderr || step.tool.error}
         <div class="code-streams">
           {#if step.tool.stdout}
-            <pre class="stream-out" data-quote-content>{step.tool.stdout}</pre>
+            <pre class="stream-out" data-quote-content bind:this={stdoutViewport}>{step.tool.stdout}</pre>
           {/if}
           {#if step.tool.stderr}
             <div class="stream-err">
               <div class="stream-err-label">stderr</div>
-              <pre data-quote-content>{step.tool.stderr}</pre>
+              <pre data-quote-content bind:this={stderrViewport}>{step.tool.stderr}</pre>
             </div>
           {:else if step.tool.error}
             <div class="stream-err">
-              <pre data-quote-content>{step.tool.error}</pre>
+              <pre data-quote-content bind:this={stderrViewport}>{step.tool.error}</pre>
             </div>
           {/if}
         </div>
