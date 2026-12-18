@@ -1,6 +1,6 @@
-# 并行任务审计
+# Parallel Task Auditing
 
-用 `scripts/audit-batch.py` 汇总明确指定的任务和它们的下级任务。它只读本机 SQLite 与可选采样文件，不启动模型、不调整设置，不导出聊天正文、工具输出、命令、文件路径或账户信息。
+`scripts/audit-batch.py` summarizes explicitly specified tasks and their descendant sub-tasks. It reads only the local SQLite database and optional sampling files—it does not invoke models, modify settings, or export chat bodies, tool output, commands, file paths, or account details.
 
 ```sh
 python3 scripts/audit-batch.py --model gemini-4-neon \
@@ -9,17 +9,23 @@ python3 scripts/audit-batch.py --model gemini-4-neon \
   --out ./task-audit.json
 ```
 
-用实际的任务 UUID 替换示例。默认读取 `~/.polaris/polaris.db`，测试库可传 `--data-dir`。指定输出路径时不会覆盖旧报告。测试：`python3 -B scripts/test_audit_batch.py`。
+Replace the example UUIDs with real task IDs. By default the script reads `~/.polaris/polaris.db` (override with `--data-dir`) and refuses to overwrite an existing `--out` file. Run its unit tests with `python3 -B scripts/test_audit_batch.py`.
 
-- **耗时**：以服务端创建到终态为主，按并发任务数拆分时段，不把几个重叠任务的耗时加成实际墙时。工具时间来自保存的执行凭据；剩余时间还含调度、正在尝试的动作、模型请求等，不能都算供应商延迟。
-- **用量**：只从落盘的非零角色用量事件相加。输入已包含缓存读取，缓存不能再相加；差额可能包含缓存写入，不代表唯一文本、上传字节或上下文峰值。没有独立回执则留空，不当作零消耗。界面的周期进展是累计快照，不是额外支出。
-- **质检和协同**：主角色的草稿不等于 QA verdict。已认证的项目消息、接收方插件游标推进、投递完成状态分别统计；不能从插件接收就断言模型读过或采纳。同一文件多次被读也不证明读取了相同范围。
-- **资源**：若另用 `scripts/audit-resources.py --normalized --seconds 180 --interval 2 --out ./resources.jsonl`，可通过 `--resources` 合入与任务重叠的采样，得到服务进程与其子进程和可归因 WebKit 的 CPU、footprint 与读写。此项不是单任务成本，可能漏计很短的进程，也不等于硬盘寿命变化。`--normalized` 只保存计数器和本次采样内的匿名进程序号，不保存原始 PID、进程启动计数、命令行或路径。仍可合入旧采样，但原始文件仅供本地。
-- **可选的协议观测**：用 `--observer-dir` 指定按任务标签组织的 `events.ndjson` 采样。每个目录还应有相同任务的 `admission.json` 校验归属。按序号去重，分别对照消息是否入库、是否被实时观察到。可录角色绑定和进展摘要，不要录全量响应帧。没有采样时，不报告丢帧率或绑定校验。
+## Reported Metrics
 
-## 只看续跑
+- **Timing**: Measured from server task creation to terminal state, partitioned by active concurrency so overlapping tasks are not summed as wall-clock time. Tool duration comes from persisted execution receipts; remaining time includes scheduling, retries, and model requests rather than provider latency alone.
+- **Token usage**: Summed strictly from persisted non-zero role usage events. `input_tokens` already includes cached input reads (never add cached tokens on top); deltas may reflect cache writes and do not represent unique text, uploaded bytes, or peak context size. Missing provider receipts remain null rather than zero. Periodic UI progress snapshots are cumulative, not additional consumption.
+- **QA & coordination**: A role's draft completion claim is distinct from a QA verdict. Authenticated project messages, recipient plugin cursor advances, and delivery completion are tracked separately—plugin receipt does not prove a model read or adopted a message, and multiple reads of a file do not imply identical byte ranges.
+- **System resources (`--resources`)**: Merge overlapping host samples collected via:
+  ```sh
+  python3 scripts/audit-resources.py --normalized --seconds 180 --interval 2 --out ./resources.jsonl
+  ```
+  Reports CPU, memory footprint, and I/O for `polaris-server`, its child processes, and attributable WebKit processes. This reflects host-level overhead rather than per-task cost, may miss short-lived processes, and does not measure SSD wear. `--normalized` strips raw PIDs, spawn counts, command lines, and paths, storing only counters and per-sample anonymous process indices.
+- **Protocol observation (`--observer-dir`)**: Optional per-task-label directories containing `events.ndjson` and a matching `admission.json`. Events are deduplicated by sequence number to compare persisted messages against live-observed frames (role bindings and progress summaries only—avoid capturing full response payloads). Without observer data, drop rates and binding checks are omitted.
 
-续跑前记下每个根任务的最后一个事件序号。保存以下格式的清单，标签和任务 UUID 必须唯一。新报告只统计严格大于该序号的角色、用量和工具事件：
+## Auditing Retries Only
+
+To audit a single retry attempt, record each root task's last event sequence number before retrying and save a manifest with unique `slot` and `task_id` values:
 
 ```json
 [{"slot":"one","task_id":"00000000-0000-4000-8000-000000000001","baseline_event_seq":278}]
@@ -30,6 +36,6 @@ python3 scripts/audit-batch.py --model gemini-4-neon \
   --attempt-manifest ./retry-manifest.json --out ./attempt-audit.json
 ```
 
-可选的 `--observer-log ./live.ndjson` 接收同一清单对应、按 `slot` 记录的脱敏观察（`retry_sent`、`retry_ack`、事件序号及累计进展）。有确认时从 `retry_ack` 计时，否则从库中首个新事件计时；工具和交付收据按时间截取，进展帧不参与用量相加。源观测日志无需原样发送。
+Optional `--observer-log ./live.ndjson` accepts matching sanitized per-slot observations (`retry_sent`, `retry_ack`, event sequences, and cumulative progress). Timing starts at `retry_ack` when present, otherwise at the first new database event; tool and delivery receipts are filtered by timestamp, and progress frames are excluded from token sums.
 
-下级任务的事件序号各自独立，续跑模式只看清单列出的根，不猜下级边界。没有新事件不代表旧任务又完成了一次。任务状态、课题目录和已有消息送达状态是采集时快照；旧消息单列，不能算成这次新发。用这个清单在该次续跑结束后采集；如果同一任务又开了后续轮次，先前边界不会自动封住新增事件。额度保留账和记忆任务没有同一事件水位，不在续跑里混加。
+Because child tasks have independent event sequences, retry mode tracks only the manifest's listed roots without guessing child boundaries. Absence of new events does not mean an old run re-succeeded. Task status, topic catalogs, and prior message delivery states are capture-time snapshots (pre-existing messages are listed separately). Capture the audit immediately after the retry finishes—later turns on the same task are not automatically bounded by an earlier manifest. Quota reservation ledgers and memory jobs lack shared event watermarks and are not mixed into retry totals.

@@ -1,35 +1,32 @@
-# ChatGPT 登录与订阅推理
+# Sign in with ChatGPT & Subscription Inference
 
-Polaris 使用 OpenAI 官方 **Sign in with ChatGPT（SIWC）** 的开源、本机应用 token-sharing 流程。官方文档明确包含个人自用应用和开源客户端；授权范围为当前用户和应用注册实例，不需要 API key。查阅于 2026-10-07。
+Polaris implements OpenAI's official **Sign in with ChatGPT (SIWC)** open-source / native-app token-sharing flow in the optional [`chatgpt-subscription`](../plugins/chatgpt-subscription/) plugin. No API key is required; authorization is scoped to the signed-in user and app registration.
 
-- [开源及本机应用授权](https://developers.openai.com/siwc/token-sharing-open-source)
-- [登录](https://developers.openai.com/siwc/sign-in)
-- [账号与会话](https://developers.openai.com/siwc/profiles-and-sessions)
-- [模型及推理](https://developers.openai.com/siwc/models-and-inference)
-- [界面规范](https://developers.openai.com/siwc/ui-ux-guidelines)
+Official references:
+- [Token sharing for open-source & native apps](https://developers.openai.com/siwc/token-sharing-open-source)
+- [Sign in](https://developers.openai.com/siwc/sign-in)
+- [Profiles and sessions](https://developers.openai.com/siwc/profiles-and-sessions)
+- [Models and inference](https://developers.openai.com/siwc/models-and-inference)
+- [UI/UX guidelines](https://developers.openai.com/siwc/ui-ux-guidelines)
 
-## 使用
+## Usage
 
-在 **设置 → 模型与账号** 点击 **Continue with ChatGPT**，在系统浏览器完成登录和订阅授权。登录后读取账号可用模型。在同一页选择主模型，账号详情提供重新授权、退出和用量入口。
+1. Build and install the plugin (`./scripts/build-plugins.sh chatgpt-subscription`, then **Settings → Plugins → Install Plugin**).
+2. Open **Settings → Models & Accounts**, click **Continue with ChatGPT**, and complete sign-in and subscription consent in the system browser.
+3. Select a primary model from the account's available catalog. Account details provide re-authorization, sign-out, and a link to ChatGPT usage settings.
 
-身份登录成功不等于订阅已授权。未获得 `chatgpt.tokens.use.direct` 时显示“订阅未授权”，该账号不能用于任务推理。用量入口打开 ChatGPT 的额度设置。
+Identity sign-in and subscription inference authorization are separate: without the `chatgpt.tokens.use.direct` scope, the account is marked unauthorized for inference and cannot run tasks.
 
-登录回调监听运行服务的电脑上的 `127.0.0.1` 临时端口，因此远程网页客户端须在服务所在电脑的浏览器完成登录。完成后远程客户端可使用该服务已连接的账号。模型、额度和可用性由 OpenAI 对该账号的实际授权决定。
+Because the OAuth callback listens on an ephemeral `127.0.0.1` port on the host running `polaris-server`, sign-in must be completed in a browser on that host. Once connected, remote web clients can use the authorized account. Model availability and quotas follow OpenAI's actual grant for the account.
 
-## 实现
+## Implementation
 
-`ChatGptAuth` 持有账号注册、OAuth 登录、刷新和撤销；`ChatGptClient` 负责 Responses 请求及流式结果；`Models` 组合 API 客户端与 ChatGPT 客户端，供业务角色和记忆反思共用。
+- **Plugin architecture**: Runs as an isolated plugin process communicating with `polaris-server` over `polaris-plugin-sdk` RPC. `ChatGptProvider` combines `ChatGptAuth` (account registration, OAuth login, token refresh, revocation) and `ChatGptClient` (streaming Responses inference via `polaris-responses`), serving both task roles and memory reflection.
+- **OAuth flow**: Initial registration uses `dynamic_agent_client`, app name `Polaris`, and a stable `ext_agent_host_id`. Authorization uses PKCE S256, random `state` and `nonce`, and `resource=https://api.openai.com/v1`. ID tokens are verified via OpenID discovery/JWKS (signature, algorithm, `iss`, `aud`, expiry, `nonce`). Re-sign-in binds back to the original account registration.
+- **Model catalog & inference**: Models are listed from `/v1/models` with OAuth credentials. Inference calls `/v1/responses` with `stream: true` and `store: false`. Only `response.completed` counts as success; errors, incomplete outputs, and dropped streams fail explicitly. Canceling a task cancels in-flight calls.
+- **Credential storage & refresh**: Registrations and tokens live in `<data-dir>/credentials/chatgpt-accounts` and host identity in `chatgpt-host` (Unix modes `0700` dir / `0600` file). Token refresh is serialized within `ChatGptAuth` and shared across execution roles and reflection. `invalid_grant` requires re-sign-in; transient network errors preserve registration for retry. Clients receive account status only—never OAuth tokens.
+- **Sign-out & deletion**: Sign-out calls the official revocation endpoint before clearing local tokens while retaining the registration ID for re-auth. Deleting an account removes both the registration and settings references; if remote revocation cannot be confirmed, the UI links to ChatGPT account settings.
 
-首次授权使用 `dynamic_agent_client`、应用名 Polaris 和稳定的 `ext_agent_host_id`。授权请求包含 PKCE S256、随机 state、nonce 及 `resource=https://api.openai.com/v1`。回调取得 issued client_id，交换凭据时使用该 ID、code_verifier 和同一 redirect_uri。通过 OpenID discovery/JWKS 校验 ID token 的签名、算法、issuer、audience、有效期和 nonce；重新登录绑定原账号注册。
+## Verification Scope
 
-模型通过 OAuth 请求 `/v1/models` 读取可列出的条目，推理通过 `/v1/responses`，使用 `stream:true`、`store:false`。只有 `response.completed` 才算完成；失败、不完整输出和断流均返回失败。取消任务会取消正在等待的模型调用。
-
-OAuth 注册和 token 保存在 `<data-dir>/credentials/chatgpt-accounts`；主机标识保存在 `chatgpt-host`。Unix 目录权限为 0700、文件权限为 0600。刷新由同一认证对象串行处理，业务角色与反思共享更新结果。明确 `invalid_grant` 要求重新登录，网络故障保留注册供重试。
-
-退出先尝试官方 revocation endpoint，再清除本地 token，保留注册 ID 供重新授权。删除账号同时清除注册和设置中的引用；远程撤销未确认时界面提供 ChatGPT 设置中的处理入口。客户端收到账号状态，不会收到 OAuth token。
-
-## 验证范围
-
-自动化覆盖 PKCE/回调状态、授权拒绝、登录取消与重试、JWT 签名及身份字段校验、模型自动选择、流式完成与断流失败。浏览器与真实本机服务覆盖登录入口、授权 URL、刷新页面恢复待登录状态及取消。
-
-本次未通过真实 ChatGPT 账号完成授权，也未执行真实订阅模型推理；模型目录、刷新和撤销的线上行为仍需真实账号验证。自动化通过不能替代这一验证。
+Automated tests cover PKCE/callback validation, consent denial, cancellation and retry, JWT/JWKS verification, model selection, streaming completion, and dropped-stream failure, plus browser-to-local-server flows for sign-in initiation, pending-state recovery across reloads, and cancellation. Live OpenAI endpoints (catalog, refresh, revocation, and real subscription inference) require manual verification with a real ChatGPT account.

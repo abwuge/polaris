@@ -1,39 +1,54 @@
 # Polaris Project Notes
 
-## Development stage
+Repository-wide engineering conventions for contributors and coding agents.
 
-Polaris is in personal development. Implement only the current interfaces, configuration and data formats. Remove historical-version compatibility code; do not add migrations, legacy aliases, dual-format readers or old-version fallbacks. Update clients and server together when contracts change.
+## Compatibility Policy
 
-## Product participation principle
+Polaris is in active pre-1.0 development. Implement only the current interfaces, configuration schemas, and data formats. Remove historical-version compatibility code—do not add migrations, legacy aliases, dual-format readers, or old-version fallbacks. Update clients and server together whenever protocol or schema contracts change.
 
-Allow users to participate throughout, or leave the whole process to Polaris. Memory extraction, revision, conflict handling and maintenance run autonomously without approval queues. Keep inspection, editing, undo, restoration and task opt-out available; defaults must not require user setup.
+## Product Participation Principle
 
-## Commit workflow
+Users can participate throughout a task or leave the entire run to Polaris. Memory extraction, revision, conflict handling, and maintenance run autonomously without approval queues. Keep inspection, editing, undo, restoration, and per-task opt-out available; defaults must work without manual setup.
 
-Use the existing main branch for development, commits, and pushes. This is a single-developer development repository; do not create additional branches or worktrees unless the user explicitly asks for them. Keep the repository on main.
+## Build & Verification
 
-Create a focused commit proactively whenever an independently reviewable unit is complete and its relevant checks pass. Commit during the work; do not accumulate the whole task into one final commit or wait for the user to request it. Keep dependent changes together so each commit remains coherent.
+Requirements: Rust 1.88+ and Node.js.
 
-## Local macOS delivery
+```sh
+./scripts/build-web.sh
+cargo test --workspace --locked
+python3 scripts/check-plugin-boundaries.py
+for manifest in plugins/*/Cargo.toml; do
+  cargo test --manifest-path "$manifest" --locked --all-features
+done
+npm run --prefix web/polaris-app check
+```
 
-For desktop changes on this Mac, include the installed application in the task unless the user explicitly limits delivery to source or build artifacts. After checks and commits, rebuild the web assets, release binaries and app bundle. Check for active work before restarting. When idle, update and reopen /Applications/Polaris.app, preserving user data. Verify both installed binaries against the build, the running process paths, the client/server handshake and the changed behavior in the installed app before reporting completion.
+Build desktop binaries and optional plugins:
 
-## Frontend UI conciseness
+```sh
+./scripts/build-web.sh
+cargo build --release --locked --bin polaris-ui --bin polaris-server
+./scripts/build-plugins.sh <plugin-dir>
+```
 
-Keep the Polaris frontend (`web/polaris-app/src/`) visually quiet and avoid introducing redundant labels, duplicate titles/entry points, default-state text pills (such as `有效`, `已完成`, `已回复`, `已启用`), or permanent explanatory paragraphs.
+> Always run `./scripts/build-web.sh` before building `polaris-ui` so `crates/polaris-web/web/` contains up-to-date assets.
 
-- Default states stay silent; reserve high-contrast badges or short text for abnormal, blocked, waiting, or conflict states.
-- Use the unified status dot visual language (pulsing blue = running, green = online/done/enabled, amber = paused/waiting/tentative, red = failed/conflict/danger, gray/dashed/slash = off/archived/disconnected).
-- Keep icon semantics single-purpose across the app (`User` for member DM, `BrainCircuit` for memory, `Users` for team/all-roles, `Activity` for run details, `ShieldCheck` for QA, `FolderOpen` for workspace, `Trash2` for delete/uninstall, `RotateCcw` for retry/restore).
-- Use L0 → L1 → L2 progressive disclosure: minimal L0 chrome with inline unit suffixes, L1 hover/focus tooltips (including shortcuts), hover-reveal secondary actions, and `InfoHint` (`ⓘ`) popovers for technical notes, and L2 contextual inputs/warnings only when triggered.
-- Keep concise text for high-risk irreversible impact boundaries, error diagnostics/recovery actions, entity/verdict names, and core setting labels. Preserve full `aria-label`s, keyboard focus rings, and `@media (hover: none)` reachability for all icon-only or hover-revealed controls.
+## Frontend UI Conciseness
 
-## Frontend preview workflow
+Keep `web/polaris-app/src/` visually quiet. Avoid redundant labels, duplicate titles/entry points, default-state text pills (such as `Active`, `Done`, `Replied`, `Enabled`), and permanent explanatory paragraphs.
 
-When modifying `web/polaris-app/` and delivering visual previews, reuse the real Svelte components via the built-in preview scaffold instead of hand-writing mock HTML prototypes or throwaway screenshot scripts:
+- **Default states stay silent**: reserve high-contrast badges or short text for abnormal, blocked, waiting, or conflict states.
+- **Unified status dots**: pulsing blue = running, green = online/done/enabled, amber = paused/waiting/tentative, red = failed/conflict/danger, gray/dashed/slash = off/archived/disconnected.
+- **Single-purpose icons**: `User` (member DM), `BrainCircuit` (memory), `Users` (team/all-roles), `Activity` (run details), `ShieldCheck` (QA), `FolderOpen` (workspace), `Trash2` (delete/uninstall), `RotateCcw` (retry/restore).
+- **L0 → L1 → L2 progressive disclosure**: minimal L0 chrome with inline unit suffixes; L1 hover/focus tooltips (including shortcuts), hover-reveal secondary actions, and `InfoHint` (`ⓘ`) popovers; L2 contextual inputs and warnings only when triggered.
+- **Clarity & accessibility**: keep concise text for irreversible impact boundaries, diagnostics/recovery actions, entity/verdict names, and core setting labels. Preserve full `aria-label`s, keyboard focus rings, and `@media (hover: none)` reachability for all icon-only or hover-revealed controls.
 
-- Interactive dev preview (HMR, no server needed): `npm run --prefix web/polaris-app preview:dev` (supports `?scene=launchpad|workspace|archive|memory|todos|settings&theme=dark|light&tab=execution&bar=0`).
-- Self-contained interactive HTML preview bundle (for `deliver` with the `artifact-preview` plugin): `POLARIS_PREVIEW_OUT=<output-dir> npm run --prefix web/polaris-app preview:bundle` produces only a single zero-external-link `polaris-preview.html` (transpiling `plugins/artifact-preview/web/client.ts` directly without touching `crates/polaris-web/web/`; relative paths resolve from the caller's working directory).
-  Open the HTML directly in a browser to exercise nested attachment previews. When delivered inside Polaris, the host's stricter attachment sandbox still supports the interactive UI, but does not load a second preview plug-in inside that attachment.
-- Multi-scene static PNG screenshots: `npm run --prefix web/polaris-app preview:snap -- --scenes workspace,settings --themes dark,light --viewports desktop,mobile --out <output-dir>` (optionally `--bundle <path/to/polaris-preview.html>` to skip rebuilding; relative paths resolve from the caller's working directory).
-- Extend `web/polaris-app/src/preview/scenes.ts` when adding new core UI views so preview and tests share one source of mock state.
+## Frontend Preview Workflow
+
+Reuse real Svelte components via the built-in preview scaffold instead of hand-writing mock HTML prototypes or throwaway screenshot scripts:
+
+- **Interactive dev preview (HMR, no server needed)**: `npm run --prefix web/polaris-app preview:dev` (supports `?scene=launchpad|workspace|archive|memory|todos|settings&theme=dark|light&tab=execution&bar=0`).
+- **Self-contained HTML preview bundle**: `POLARIS_PREVIEW_OUT=<output-dir> npm run --prefix web/polaris-app preview:bundle` emits a single zero-external-link `polaris-preview.html` (transpiling `plugins/artifact-preview/web/client.ts` without touching `crates/polaris-web/web/`). Relative paths resolve from the caller's working directory. Open directly in a browser to test nested attachment previews; inside Polaris, the host's stricter attachment sandbox still runs the interactive UI without loading a nested preview plugin.
+- **Multi-scene PNG screenshots**: `npm run --prefix web/polaris-app preview:snap -- --scenes workspace,settings --themes dark,light --viewports desktop,mobile --out <output-dir>` (pass `--bundle <path/to/polaris-preview.html>` to skip rebuilding).
+- Extend `web/polaris-app/src/preview/scenes.ts` when adding new core views so preview and tests share one source of mock state.

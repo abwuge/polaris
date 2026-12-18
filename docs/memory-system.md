@@ -1,202 +1,89 @@
-# Polaris 自主记忆系统
+# Autonomous Memory System
 
-记忆是可追溯的历史证据。Polaris 自动提取、纠错、更新、关联、合并和归档，无需审核。用户可以完全不参与，也可以随时编辑、撤销、恢复或暂停维护。当前目标、验收标准和实际观察始终优先于历史记忆。
+Polaris treats memory as **traceable historical evidence**. Extraction, revision, conflict resolution, consolidation, and archiving run autonomously without approval queues—while keeping inspection, editing, undo, restoration, pause, and per-task opt-out available at any time. Current user goals, acceptance criteria, and live tool observations always take precedence over historical memory.
 
-## 信息由谁维护
+Core types and settings live in [`crates/polaris-core/src/memory.rs`](../crates/polaris-core/src/memory.rs). The runtime handles admission, scoping, budgeting, versioning, and audit receipts; query encoding and local embedding inference are implemented by plugins.
 
-| 信息 | 权威来源和读取时机 |
+## Authority Boundaries
+
+| Information | Authoritative source |
 |---|---|
-| 当前目标、定向指导、已执行的步骤 | 当前角色的对话与持久化执行上下文。恢复时继续原角色和原任务。 |
-| 源码、配置、部署及任务进度 | 工作区、运行环境和任务表。需要确认当前状态时读取实际来源。 |
-| 某次工具输出、验收结果、历史消息 | 保存在原任务的消息、事件与证据中。引用携带原任务和时间。 |
-| 用户明确约定、设计理由、失败机制、难以发现的源码入口 | 作为可独立修订和停用的长期记忆，保留条件和原始证据。 |
-| 查找同一主题已完成的计算 | 按上次解决的问题找到公开的历史来源、文件内容校验值和记忆修订号。接收角色按自己当前的问题、工作区和权限读取。 |
+| Active goal, user guidance, executed steps | Current role conversation & persisted execution context |
+| Source code, configs, deployment & task state | Live workspace, environment, and task table |
+| Specific tool output, check receipt, past message | Original task messages, events, and receipts (with task ID & timestamp) |
+| User preferences, design decisions, causal lessons, source navigation clues | Versioned long-term memory with applicability conditions and witness quotes |
+| Prior investigation on the same topic | Historical public sources, content SHA-256 hashes, and memory revisions |
 
-记忆、历史记录和用户规则各有不同的更新入口。普通任务状态留在任务表，待办留在项目待办。用户明确提出并由原始消息支持的项目约定沿用既有聊天纠正路径。含多项独立决策的材料可以按用途提炼。一个完整的失败条件、机制和应对措施可以作为同一条。导入的大文档可以在管理界面保留全文和旧版本，选中确有价值的决策时再提炼。
+## Decision-Time Recall
 
-核心类型与设置位于 `crates/polaris-core/src/memory.rs`。运行时负责准入、范围、预算、版本和审计。查询编码、模型下载和本地推理由已选插件实现。供应商的会话续接与提示缓存仍由原有模型上下文管理负责。
+- Initial and routine turns retrieve relevant memory for the current request, scoped by workspace, role permissions, expiry, and revision validity.
+- When an active role receives a new check result, complete file read, or delegation receipt that shifts its decision context, Polaris can re-check for newly relevant candidate memories using the same permission scope.
+- When a local embedding encoder is available, a completed in-scope file read can also trigger a sanitized local-only recall check before the next decision (no extra LLM call, no replacement of tool receipts, and no arbitrary command output indexing).
+- If new candidates surface mid-plan, planned-but-unexecuted side effects return to the main model for re-evaluation; already executed actions are never rolled back.
+- Once a memory enters a role's active window, subsequent turns append only deltas (edits, reactivations, removals) rather than rewriting the accepted prompt prefix.
 
-## 在作决定时读取记忆
+## Tool Observations, Publications & Role Handoff
 
-首次或普通对话仍按当前需求检索。执行角色在取得实际检查、完整读取或委派回执后，若所面对的决定发生变化，可重新找与当前情形有关的记忆。候选与通常召回使用同一批记录和工作区、角色、时效、版本权限。主模型直接根据当前请求和实际观察判断候选，不再另起一次模型请求筛选。
+Structured reads, inspections, commands, and conversation lookups produce reusable investigation records while the original task retains raw receipts:
 
-未另报阶段时，完成一次受当前角色权限约束的普通文件读取，也可在下一次正常决策前召回。查询以现有读工具的目的及实际新读回的正文为依据，脱敏后只交给可用的本机编码器；不因此另起模型请求、不替代读工具回执，也不把任意命令输出当作召回提示。重复读取同一份内容、失败或不完整的读取不触发此路径。本机编码器不可用时仍可用正常召回或显式查询。
+- **File references** carry path, SHA-256 hash, and exact byte range; **message references** carry task ID, message ID, content hash, and range; **memory references** carry ID and revision.
+- Ordinary requests do not inject historical tool outputs automatically—history retrieval activates on explicit `recall`, `conversation.find_activity` / `conversation.read`, or user-referenced sessions.
+- **`publications` & `trace_publication`**: Roles can read a task's public deliveries in reverse chronological order via `conversation.read` (`view: "publications"`), inspect the public tool intents behind a report via `conversation_trace_publication`, and open a specific receipt via `view: "observation"` using exact UTF-8 byte cursors.
+- **`ancestor_sources`**: Delegated children receive matching paths, intents, and cursors explored by ancestors within the same task (without raw command output or sibling leakage), and can query `conversation_ancestor_sources` on demand.
+- Every reuse re-verifies source visibility, permissions, opt-out status, and file hashes—historical commands are never re-executed automatically.
 
-同一批计划下，若这次新观察找到了此前未见的候选，已经规划而尚未执行的后续副作用会交回主模型重判。已执行的操作和已有回执不回滚，不先执行再纠正。
+## Evidence, Reflection & Maintenance
 
-过去的用户陈述和普通技术经验同样是记忆，不会因为条目标题而变成本次授权。互相冲突的记录必须结合适用条件和实际来源判断。必要时，候选可以附上原本就获准跨任务读取的短公开前情，与用户原话、今天的检查分栏。当前要求更窄时仍以当前要求为准。实际完成情况由本轮工具证据判断。
+- **Evidence capture**: User statements, tool observations, and QA receipts are sanitized field-by-field before storage and tagged with task ID, kind, content hash, and truncation flags. Private role DMs never enter the shared reflection queue.
+- **Inline checkpoints & background queue**: When an execution role reports progress or completes a required check—and shares its model binding with reflection without a separate reflection budget—it may attach a `memory_reflection` payload on its next normal action. Referenced sources are marked consumed; any remaining evidence is processed asynchronously after the task completes.
+- **Typed entries & witness verification**: New memories must specify a purpose (`user_preference`, `design_decision`, `causal_lesson`, or `source_navigation`) and cite eligible evidence. The store verifies witness quotes directly against raw sources, marks first-time causal recommendations as tentative, and suppresses overlapping duplicate rewrites within the same SQLite transaction.
+- **Transactional recovery & budgeting**: Proposals, source links, witness spans, and cursors commit atomically in SQLite. Interrupted jobs resume on server restart; transient failures back off exponentially. Optional per-output and daily UTC token budgets reserve before dispatch and settle against provider-reported usage.
 
-一条记忆已进入当前角色窗口时，后续只追加更改和启用、移出标识，不因工具循环或相关性排序改变重发旧原文。压缩不会把摘要变成逐字证据；确有需要时可显式读取仍获准的精确版本。实际撤权时使用现有的新窗口路径，普通排名变化不重写已接受的前缀。
+## Memory Strength, Decay & Archiving
 
-## 工具观察与角色交接
+Every memory is versioned and auditable. **Strength** (resistance to automatic overwrite/archiving) is distinct from **confidence** (trustworthiness of the claim) and is computed locally on demand without extra LLM calls. Shared decay math lives in [`crates/polaris-runtime/src/adaptive.rs`](../crates/polaris-runtime/src/adaptive.rs) and memory policy in [`crates/polaris-runtime/src/memory/adaptation.rs`](../crates/polaris-runtime/src/memory/adaptation.rs):
 
-结构化读文件、检查工作区、执行命令和查阅历史会产生可复用的探索结果。原任务继续持有原始工具回执。派生索引只记录实际调查的问题、所有者和来源引用。文件引用包含路径、原始文件 SHA-256 和实际读出的字节范围。历史消息引用包含任务、消息 ID、原文哈希和所读范围。长期记忆引用包含 ID 和修订号。多个问题可以指向同一原件。
+- **Base resistance (`B`)**: Starts from purpose (`user_preference` `2.5`, manual decision `2.0`, `design_decision` `1.4`, `source_navigation` `0.8`, other `1.0`), scaled by `0.6 + 0.4 × confidence` (× `0.3` if conflicted, × `0.55` if tentative/inferred, floor `0.2`).
+- **Independent reinforcement**: Counts distinct supporting tasks and explicit "correct" feedback (`n`), setting `R = 1 − 1 / max(1, n)`. Initial resistance is `B × (1 + R / 2)` and half-life is `max(30, 120 × B × (1 + R))` days. Routine recalls and maintenance checks do not extend half-life.
+- **Decay & auto-archive**: After `t` days without new support, strength decays as `initial × 2^(−t / half_life)`. Below `0.08`, idle maintenance auto-archives the entry (preserving full text and version history for restoration) unless maintenance is paused.
+- **Revision threshold**: Automatic updates require newer verifiable evidence (weights: explicit long-term user correction `5.0`, other durable user evidence `1.25`, QA result `1.1`, tool observation `0.85`; counter-evidence decays with `730d` half-life for corrections and `90d` otherwise). Total supporting weight must exceed current resistance `+ 0.1` to revise or `+ 0.3` to supersede/archive. Isolated one-off exceptions do not overturn standing rules.
 
-父角色、子角色和同项目的后续任务使用同一个检索入口。普通业务请求不自动检索或投放派生的历史工具/文件原件；只有角色主动发起 recall 或用户明确引用来源会话时才打开历史检索，显式交接依旧可用。长期记忆继续按当前需求主动召回。编排通知和质检退回仍进入业务提示，角色可据此提出具体问题。续问省略已有实体时，原任务目标也可帮助消歧；用户明确点名的会话链接让检索先限制于该来源。曾经读过但当前工作区无法校验的文件，在重问原问题时可给出标明日期的历史回执位置。匹配使用本地或已配置的语义编码、该项目的词频和语义背景。原始工具探索与派生的记忆阅读记录分别校准。祖先已调查的问题和角色实际消费过的来源参与选择。每个角色只登记本次真实模型请求已收到的来源。共同前缀可以引用同一份证据，后续读取分别归属各自角色。当前请求已经带有本角色交付的完整原话时，会检查更早的回执是否对该问题仍提供新材料；显式查阅与晚到的观察可独立取得。确知某条工具回执时仍可用 `activity_ids` 指定它。
+## Idle Consolidation
 
-第一次使用的来源记录位于原任务和角色名下。角色主动查阅时，若所查问题本来就是公开的任务目标，可以据此为原件增加一个检索入口。被动呈现只登记提示位置。私有跟进的措辞留在本角色。持久化的读取位置使同一来源在后续追加内容时保持原有提示前缀。压缩后找不到原位置的来源在当前请求末尾重新引入。
+When a workspace is idle with no pending reflection jobs, Polaris pairs recently updated memories with related peers via shared sources, existing links, lexical similarity, and embeddings. Each pair is tracked by its exact revision tuple so unchanged pairs are never re-evaluated. Consolidation may link related records, merge duplicates, mark supersession, flag technical conflicts, or propose tentative cross-task generalizations—always preserving original evidence and undo history.
 
-自动共享限于同工作区、允许使用记忆的任务。原消息必须满足当前可见性。定向工具消息的原文和调查目的始终由原角色持有。接收者独立点名同一路径时可验证当前工作区文件。每次使用都会校验来源范围和文件摘要。历史运行结果带发生时间，当前验收仍由本次检查完成。文件已改、任务退出、原消息设为私有或条目删除时，后续请求按源端状态排除。检索不会重新执行历史命令。
+## Recall Scoping, Budgeting & Receipts
 
-执行角色可以通过 `conversation.find_activity` 定位原任务、消息序号和匹配行，再用 `conversation.read` 查阅获准的范围。对话分页使用 UTF-8 字节位置，可用 `cursor.max_bytes` 主动指定页大小。文件 `read` 支持 `offset` 和 `max_bytes`。工作区 `inspect` 提供按匹配位置继续的 `offset`。当前可用空间容不下整份自动材料时，来源引用允许角色决定是否继续读取。
+- **Matching**: Automatic recall combines lexical and semantic matching (whole-word matching for English identifiers; cross-workspace global memories require explicit topical overlap or strong semantic signal). Recall thresholds and calibration parameters live in [`crates/polaris-core/src/tuning.rs`](../crates/polaris-core/src/tuning.rs).
+- **Context & token budgeting**: Optional memory materials are sized against the connection's declared context window, remaining task token budget, serialized input size, and recent actual usage. Under tight task budgets, optional memory is dropped first before trimming earlier re-openable tool bodies or failing with a clear estimate.
+- **Receipts & feedback**: Every recall writes a usage receipt recording selected revisions, read ranges, sources, and exclusion counts. Users can mark receipts as **correct**, **not applicable** (scoped to that task and role), or **incorrect** (marks the current version `conflict` and lowers confidence).
 
-角色交接只附调查主题和可继续读取的定位信息。运行参数中的“协作目标与交接主题长度”按字符限制单项；整份目录仍受交接摘要的字节预算限制。主题放不下时优先保留定位信息。
+## Local Embeddings Plugin & Remote Embeddings
 
-## 证据、维护和恢复
+Optional local vector inference is provided by [`plugins/local-memory-embeddings`](../plugins/local-memory-embeddings/):
 
-独立反思处理用户陈述、实际工具观察和验收回执。执行者的检查只写一份工具观察，质检单独发起的复核写入验收回执。证据按任务、种类和内容摘要标识。写入前脱敏并保留收到的完整文本。若工具在交付观察前已经截断，来源仍带截断标记。历史版本从未存下的部分只能回到原始来源另行验证。计划、角色回答和任务状态由原任务或对话维护。
+- Uses FastEmbed `7.1.0` (ONNX Runtime CPU, 2 inference threads) with [`intfloat/multilingual-e5-small`](https://huggingface.co/intfloat/multilingual-e5-small) pinned to revision `614241f622f53c4eeff9890bdc4f31cfecc418b3` (`query:` / `passage:` prefixes, mean pooling + L2 normalization, 384 dims, 512-token window with tokenizer-verified chunking).
+- Model files (~487 MB) are verified against `model-manifest.json` (SHA-256 + byte size) and cached under `<data-dir>/plugin-data/local-memory-embeddings/models/multilingual-e5-small/614241f622f53c4eeff9890bdc4f31cfecc418b3/`. Downloads support resumable range requests and optional `HF_ENDPOINT`, or you can point the plugin to a pre-verified local directory for fully offline inference.
+- Float32 vectors are stored in SQLite and scanned directly after scope filtering—no external vector database is needed. Changing model/chunking strategy creates a separate index space automatically.
+- **Remote embeddings**: Built into the core as an opt-in provider supporting OpenAI-compatible `/embeddings` endpoints using existing provider credentials. Embedding choice affects vector generation only; autonomous reflection still uses the configured LLM.
 
-执行角色发布阶段报告或完成一项标记为必需的检查时，可以利用下一次业务请求，对尚在其上下文中的新观察提出记忆建议。复用要求业务与反思绑定相同，且用户没有为反思设置独立预算。固定说明放在请求前缀，检查点只列角色已经看到的步骤号，服务端将其映射回真实来源。只有实际写入记忆所引用的证据才从后台待处理队列移除。缺少该机会、模型跳过检查点或发生窗口压缩时，持久队列仍能在任务结束后处理证据。
+## User Controls
 
-队列依照任务、使用许可和已提交的游标读取新材料。工作区内反思请求复用固定指令及任务目标前缀，每批的既有记忆版本和新证据放在后面。长工具输出先给出操作、首尾、与目标有关或后续步骤再次使用的原文片段。模型能按来源 ID 展开同批节选，展开仍受任务许可、维护开关、上下文容量和预算约束。写入时使用原始观察核对引文。用户陈述和普通短记录直接提供。没有已知容量时，自然工作单元是该任务尚待处理的直接证据；同任务已有成功请求时，工作量还参考实测请求规模。模型连接公布的输入与总上下文限制、用户设置和实际超窗响应均参与调节。超长单一来源按 Unicode 位置分页，模型拒绝的窗口缩小后保留原位置。模型连接发生变化后会重新估计窗口。重启可以从上一段已提交的位置继续。相关旧记忆按实际剩余空间提供正文或带版本的标题引用。仅见标题的旧版本不能被自动改写、替代或归档。单次请求可返回空结果。
+The Memory UI supports filtering by project and status, inspecting relation graphs, viewing raw source evidence and version history, editing, archiving, restoring, undoing changes, pausing maintenance globally, and opting individual tasks out of memory.
 
-写入需注明用户偏好、设计决策、因果经验或源码导航，并引用本次实际证据。用户偏好须有用户陈述。源码导航要求所给定位符同时出现在可核验观察及拟写入内容中。首次技术因果经验要指出异常观察以及真实发生的后果、对照结果或后续操作。存储层从原始来源复制对应片段，将操作与观察分别标示，把未来建议列为待验证，并保留见证区间。模型生成的历史叙述不会成为观察正文。相同建议经另一任务独立观察支持的更新，或显式人工修订，可以改变其状态。常规操作、现成文档中的工具常识和没有实际后果的状态差留在原始任务记录中。
+## Testing & Benchmarking
 
-同作用域、角色及有效期内，覆盖同一组来源且见证区间重叠的改写在写事务内抑制。不同区间可以支持独立发现。历史条目缺少区间时，自动写入还需指明已比较的旧条目。用户或治理人员主动归档且完整覆盖所引证据的裁决继续有效。新增独立证据、用户恢复、自动到期与主动归档分别处理。完整来源关系保存在 SQLite；旧 JSON 仅有部分来源的记录仍可通过关系表核实。使用收据按调用标识保存修订和原文区间，较新的无关调用不会让已有反馈地址失效。
-
-全部提议、来源关系、见证位置与处理进度在一个 SQLite 事务中提交，修改使用期望版本与权限复查。任务结束、重新启用记忆及服务启动时补查待处理证据。服务重启会恢复中断作业。瞬时失败退避后重试，连续失败后延长间隔，用户可手动重试。有效期结束的条目退出普通召回，到期条目可自动归档。归档、合并、纠错、删除与恢复均产生可审计修订。
-
-默认使用供应商的输出设置和 90 秒请求超时。可设置每次输出与 UTC 日预算。请求前事务性预留开销，成功后按供应商报告结算；失败且没有供应商用量的请求单列未确认预留。模型拒绝的业务不会推进证据游标。索引失败独立按记忆与模型空间退避，其他记忆仍可建索引。
-
-结构化工具观察和验收回执在解码后逐字段脱敏，避免把 JSON 引号当成凭据的一部分删掉。未改动且键唯一的原件保留收到的字节。摘录可以用后续证据里重复的行和引号片段突出关键信息。运行参数中的“重复行最少字节数”“引号词最少字节数”和“摘录首尾各自占比”只影响摘录选择；完整证据仍按原来的范围和权限打开。
-
-## 记忆怎样改变和淡忘
-
-每条记忆都能修订。用户直接编辑或恢复时，按版本校验后保存。自动维护时，语言模型在现有反思或巩固请求中判断语义，运行时核对来源、范围、时间、证据强度和版本。比如「这轮只打包」是例外；「以后改成我自己重启」才是长期改口。模型仍可能理解错，所以保留原话、理由、历史和撤销入口。私人消息的披露范围不随强度变化。
-
-**强度不是置信度。** 置信度描述记录本身的可信程度，强度描述自动修改需要克服的阻力。展开「来源证据与版本历史」可看当前强度、半衰期和最近支持。稳定性按需在本地计算，不为打分另发模型请求，也不随时间反复改写正文、向量或上下文。以下是初始策略参数，不是按用户历史拟合出的概率：
-
-- 基础值取用户偏好 2.5、其他手工决定 2、设计决定 1.4、源码导航 0.8、其余 1。乘以 0.6 + 0.4 × 置信度；冲突再乘 0.3，其他暂定或推断乘 0.55。下限 0.2，记结果为 B。
-- 只统计当前主张的独立任务和明确「正确」反馈。相同任务合并，撤权来源退出，不把旧版本的相反证据算作现版本支持。独立任务重申的相同公开纠正合并后按来源计数，原话仍归原任务；撤销合并或撤销来源权限也会撤回对应支持。令 n 为有效任务数，R = 1 − 1 / max(1, n)。初始强度为 B × (1 + R/2)，半衰期为 max(30, 120 × B × (1 + R)) 天。新增支持有边际递减，召回、关联和维护检查不会自己续期。
-- 经 t 天无新支持，强度为初始值 × 2 的 (−t / 半衰期) 次方。强度低于 0.08 后，空闲维护会自动归档，保留原文和全部版本，可恢复。过时的前任先退出，避免归档后继时旧规则重新出现。显式有效期另按到期时间处理。暂停维护时不做自动归档。
-
-自动更新要有较新的可核验引文。用户明确长期纠正的权重为 5；其他持续性用户证据 1.25、验收结果 1.1、工具观察 0.85。用户偏好需要用户证据。反证也会衰减，明确纠正的半衰期为 730 天，其他为 90 天。每个任务只贡献最强的一份。总强度超过现有阻力加 0.1 才改写，替代或归档加 0.3；单纯确认支持时保留原文。证据不足时只记该版本与候选内容指纹对应的来源 ID，新的同向证据到来后再比较，不重放旧写入。不同候选、任务撤权和版本变化都会影响计分。变更历史注明当次证据强度和门槛。
-
-例：置信度 1、没有额外佐证的明确偏好，初始阻力 2.5，半衰期 300 天。刚写入时，普通同向用户反证在短期内要来自三个独立任务才足以改写；370 天无支持后阻力约 1.06，一次新的普通持续性证据就够。明确改口无需凑次数。这里比较的是同一决定和适用条件，孤立的一次例外不投票。
-
-通用计算位于 `crates/polaris-runtime/src/adaptive.rs`：信号随时间衰减，同源信号取最强值，再以预期收益和阻力的相对差额给出 0 到 1 的行动强度。记忆层负责证据语义和写入。将来空闲调度可以传入衰减的任务价值、打扰风险和执行成本复用相同计算；分数不代表执行授权。
-
-## 空闲记忆巩固
-
-工作区空闲且没有待执行的反思作业时，从有新版本的记忆出发，用共同来源、已有关系、文本相似性及既有向量寻找相关同伴。每个比较针对一对具体修订，比较结果由版本组合持久标识。模型能在仍有未决问题时请求继续比较相关条目。未改变的组合不会因日历翻页而再次调用模型。自动归纳产生的推断不会成为新的独立见证。
-
-比较提供完整记忆和与之相应的来源。新条目优先引用已记录的见证区间，旧条目可用相关的原始段落，并标注节选。实际模型容量不足时缩小见证范围，保留来源和两个完整修订。模型可建议建立关联、合并内容相同的记录、依据新证据标记替代关系、标记技术冲突，或基于不同任务的独立证据提出暂定归纳。聊天纠正仅在原项目、公开且来源仍授权时参与；新旧声明各自保留原始证据。跨工作区归纳还必须有不同工作区的支持。模型使用反思连接、实际容量和用户预算。写入前再次检查任务是否仍空闲、版本及来源权限。合并和纠错保留历史，用户可在界面查看与撤销。
-
-## 召回、作用域和审计
-
-自动召回按当前问题或角色任务检索，质检补充文字验收条件，检查命令和输出只作为当前工作的证据。英文标识符按完整词匹配，中英文相邻的技术名称可单独命中。跨工作区的全局记忆还需要明确的主题联系，例如匹配的名称、多项标题线索或显著突出的语义相似度。角色主动搜索可以使用更宽的词面匹配，按版本读取仍须通过权限和有效性检查。
-
-每次请求先取得当前有权提出的问题，再用角色已见的观察和消息判断还缺哪些信息。项目与全局条目在检索时受状态、有效期、角色权限、原始纠正范围、替代关系以及本任务反馈约束。用户标为不适用的记录只影响对应的任务和角色。关闭记忆、删除和权限撤销在后续请求重新检查。
-
-一次模型请求的可用空间来自连接声明的输入、输出或合并窗口、该任务尚可使用的 token、当前序列化输入和这一模型已报告的用量。合并窗口先预留显式请求的输出量，否则使用兼容的上次实际输出。首次没有观测时按本次输入大小估计，经连接声明的输出最大值封顶。这个首次估计仍需后续真实请求校正。设置中的字符上限可留空，零表示不加入可选材料。供应商未声明窗口时，先按任务需要选择。若实际拒绝上下文长度，在同一业务请求上缩减可选材料并重选。重试记录与成功请求区分。相同前缀可沿用已接受和已拒绝的规模。字符、UTF-8 字节和计费 token 分开记录。
-
-任务配置了 token 预算时，持久模型客户端在聊天指导、记忆与原件完成装包后检查主执行、质检和任务内角色答复。估算使用同一角色流、模型、系统提示及兼容连接上最近一次成功请求的完整逻辑输入字节、供应商输入和输出 token。延续供应商前缀时计入上一答复。显式输出上限可缩小输出预留。第一次调用或切换到尚无兼容计量的连接时，供应商首个成功响应建立样本。付款 token 由供应商事后报告，估算随内容与输出长度变化，并行角色可能同时消费同一剩余额度。
-
-预估超出任务余量时先去掉可选记忆材料。主执行只将早期已核对可重开的工具正文换成当前任务的原消息游标，保留原始目标、补充要求、必需检查结果、最近一批操作和最后一次取证。质检可用完整当前验收证据重新开窗。任务内角色答复可移除可选对话历史。保留材料仍超过估算余量时，业务返回剩余额、估算输入和输出，且该次模型请求尚未发送。
-
-选择时先检查可见性、授权、修订、适用条件和覆盖情况。已完整读到且当前仍有效的文件可以消除导航需求。设计理由和失败条件可独立保留。同来源近义项比较用途、措辞、数字及限定条件。角色可用 `recall` 主动提出新的决策问题，通过搜索游标继续，或按修订号与 Unicode 偏移量阅读原文。可用空间和每条内容的边际价值共同决定交付量。
-
-查询不会额外调用决策语言模型。语义索引每个不同的公开主题在当前模型空间保存一份编码。模型不可用时仍可按路径和词项查找。活跃角色只对当前需求保留已比较的来源编号。模型空间或同项目可见来源变化后重新比较，使用时仍逐条检查来源。不同问题之间的复用来自语义匹配与对原始材料的引用。
-
-使用收据记录所选历史版本、读取范围、来源及选择和排除理由。检查某次是否实际进入模型输入，要查看当次请求。缓存读取 token 由供应商报告，属于输入 token 的子集。用户可对历史版本的真实收据补充反馈。管理面板按可显示的行数获取历史并支持继续加载。收据保留期不再与列表展示的页数绑定。
-
-自动记忆和显式历史搜索分开校准。短查询每次命中覆盖的词数默认是 3，即至少命中三分之一，还要有足够长的特征词。运行参数也可调整标题词长度、间接匹配的支持词数和异常语义匹配所需的样本量。显式查历史或引用会话时，历史主题覆盖率和历史语义异常门槛只影响调查结果的匹配。改变检索策略不追改已发送的前缀，不绕过项目、角色、来源和授权检查。
-
-## 本地模型
-
-默认 FastEmbed **7.1.0**、ONNX Runtime CPU、两个 CPU 推理线程。模型为 [multilingual-e5-small](https://huggingface.co/intfloat/multilingual-e5-small)，固定 revision `614241f622f53c4eeff9890bdc4f31cfecc418b3`。输入使用 `query:` / `passage:` 前缀，Mean pooling 后 L2 归一化，输出 384 维。模型文件和 tokenizer 声明的窗口为 512 个 token。插件扣除前缀与特殊符号后切段，再以实际 tokenizer 验证每段。长期记忆片段向量关联到记忆 ID，在记录层汇总相似度。长问题的各段按有效 token 数加权并归一化为一个向量。不同编码策略使用独立的索引空间。
-
-已验证的模型文件经临时硬链接交给 FastEmbed 的本地文件加载器，不把整份 ONNX 重复读入 Rust 堆，也不改变池化、归一化或索引空间。编码子进程不从远程补取文件。目录只读或不支持硬链接时仍使用原加载方式。Mac 同一模型的正式构建各测三次：初始化物理峰值中位约 1,507 → 1,310 MiB，常用短查询中位约 60 → 59 ms，27 条查询与文档向量逐值一致。
-
-模型运行在本地向量插件的专用阻塞线程，插件共享一个实例。查询队列优先，后台编码在每个片段之间检查查询。SQLite 保存 float32 向量；按范围过滤后精确计算相似度，不需要独立向量数据库。内容、模型配置、固定 revision 和分段策略共同确定缓存空间，模型配置变化会补建新空间，不混用向量。
-
-安装本地向量插件并选择该 provider 后，在插件私有数据目录自动缓存约 487 MB 文件：
-
-```text
-<data-dir>/plugin-data/local-memory-embeddings/models/multilingual-e5-small/614241f622f53c4eeff9890bdc4f31cfecc418b3/
-  onnx/model.onnx
-  tokenizer.json
-  config.json
-  special_tokens_map.json
-  tokenizer_config.json
-```
-
-`model-manifest.json` 固定各文件 SHA256 与大小，加载前校验。大文件使用最多四个并发范围请求，验证 Content-Range，保留完整分段和断点文件，下载中断后自动继续。首次下载不会阻塞业务任务。默认下载自 Hugging Face；可显式设置服务端 `HF_ENDPOINT`，仍必须匹配固定文件哈希。
-
-插件设置页也允许指定包含上述文件的本地模型目录；指定目录缺失或校验失败会报告失败，不自动下载、不自动切换远程服务。缓存完成后无需网络即可推理。
-
-远程后端须手动选择，支持 OpenAI 兼容 `/embeddings` JSON 接口，并复用现有 provider 私有凭据。校验返回索引、维度、有限数值与归一化。选择本地 embedding 只改变向量生成；自主反思仍会调用配置的语言模型。
-
-定向角色聊天保存在独立消息流中，按收件人进入当前任务的角色请求。聊天消息不提交到共享记忆反思队列，避免通过长期记忆把私聊直接扩散给其他角色。
-
-## 用户参与入口
-
-记忆列表可以按项目与状态查找。关系图展示关联与替代，详情页提供原始来源、版本、别名、编辑、归档和恢复。变化记录保留修改前后内容、原因与撤销入口。召回记录展示实际选中的历史版本、当时投影和各类排除数，可反馈正确、不适用或内容错误。
-
-对当前版本反馈内容错误会将其标为 conflict 并降低置信度。历史版本的反馈附于原收据。针对当前公开记录提供的具体纠正，可作为有原始用户来源的反思输入。不适用反馈限定于该任务与角色。设置可单独暂停维护，运行中的任务也可退出记忆。下次模型调用依据当前有效版本重新投影。
-
-## 验证与打包
+Core workspace tests (`cargo test --workspace --locked`) cover the full memory lifecycle with deterministic mocks without consuming API quota. Optional live and benchmark runners use isolated temporary databases:
 
 ```sh
-cargo test --workspace --locked
-bash scripts/build-web.sh
-cargo build --release --locked --bin polaris-ui --bin polaris-server
-bash scripts/build-macos-app.sh
-```
-
-核心不依赖 FastEmbed 或 ONNX。三平台 CI 独立构建核心和各插件，运行依赖边界检查、核心测试、插件测试、前端生成/检查/构建并分别打包。以下实测数值是模块化整改前的基准，不代表当前版本重新测量的结果。
-
-工作区测试覆盖自动学习 → 跨任务召回 → 用户纠错 → 后续角色请求改变，以及实际工具/验收证据、并发版本保护、别名与关联、项目/角色隔离、冲突、过期、删除来源抑制、撤销/恢复、暂停、重启、预算与远程 embedding 接口契约。自动化单测使用可控 mock，不消耗在线 API 额度。
-
-另用 `memory-smoke` 在临时数据库执行真实质检模型验证：自动提炼用户验收约定，下一任务回答 `cargo test --workspace`；用户纠错后下一次回答变为 `cargo test -p polaris-core`。提炼、跨任务召回和后续响应改变均通过，反思消耗 948 tokens，业务响应共 728 tokens。这个真实模型 smoke 使用确定性全文召回；本地模型的真实语义索引、纠错和删除则由下面的离线测试独立验证。
-
-```sh
-# 可选：读取已配置的质检模型和现有凭据，会实际消耗 API tokens。
-# 测试记忆与工作区位于临时目录，不向现有用户记忆写入测试内容。
+# Optional live LLM smoke test (consumes API tokens; writes only to a temp DB)
 cargo run --release --locked -p polaris-api-models --example memory-smoke
-```
 
-性能工具运行于独立的 `target/memory-bench/bench.db`，不修改实际用户记忆：
-
-```sh
+# Offline local embedding & SQLite scan benchmark (writes only to target/memory-bench/bench.db)
 cargo build --release --locked -p polaris-runtime --example memory_bench
 cargo build --release --locked --manifest-path plugins/local-memory-embeddings/Cargo.toml
 POLARIS_MEMORY_PLUGIN="$PWD/target/release/polaris-local-memory-embeddings" \
 POLARIS_MEMORY_SPACE=multilingual-e5-small-window-weighted-v2 \
 POLARIS_MEMORY_PLUGIN_CONFIG='{"model-dir":""}' \
-/usr/bin/time -l target/release/examples/memory_bench
+target/release/examples/memory_bench
 ```
-
-工具分别测模型就绪、首次编码、30 个不同热查询、小记忆库完整召回、32 条批量编码、长文分段、10,000/100,000 条 SQLite 精确向量扫描、后台推理期间查询，并验证真实本地索引/召回/用户纠错/删除。大规模扫描使用合成向量，包含 SQLite 读取、解码和余弦计算，**不等同于十万条完整正文的 Context Composer 性能**。`time -l` 峰值包含模型、SQLite 和大规模扫描，下载耗时需与缓存后模型加载分开。
-
-### 本机测量
-
-2026-10-07，Apple M2 Pro、16 GiB 内存、release 构建、CPU 两线程。指定经过校验的本地目录，下载地址设置为不可达的 `127.0.0.1:1`；完整运行成功，真实本地索引 → 召回 → 用户纠错 → 更新版本召回 → 删除后排除验证通过。
-
-| 项目 | 实测 |
-|---|---:|
-| 缓存后模型就绪（文件校验 + ONNX 初始化，1 秒轮询精度） | 3,005 ms |
-| 首次短正文编码 | 239 ms |
-| 30 个不同短查询 embedding p50 / p95 | 64 / 65 ms |
-| 小记忆库完整 Context Composer p50 / p95（30 次，含实际查询推理与使用记录写入） | 66 / 67 ms |
-| 32 条短正文编码 | 368 ms |
-| 长记忆编码（9 片段） | 1,400 ms |
-| 1 万条 SQLite 精确扫描 p50 / p95（10 次） | 18 / 20 ms |
-| 10 万条 SQLite 精确扫描 p50 / p95（10 次） | 174 / 213 ms |
-| 后台编码期间一个新查询 | 121 ms |
-| 整个离线测试最大常驻内存（`time -l maximum resident set size`） | 约 1.42 GiB |
-| 整个测试峰值 memory footprint | 约 1.50 GiB |
-
-中文查询与验收经验相似度为 0.9114（单个语义正例，不能当作检索准确率评估）。首次联网运行包含已有断点继续下载，模型就绪约 858 秒；它受当时网络影响，不是纯冷启动性能。下载与文件校验已完成，后续无需重复下载。
-
-小记忆库短查询已达到 p95 ≤ 500 ms 的首轮目标。批量长文、冷启动和十万条完整记忆的端到端延迟不受这一结果覆盖；本地 embedding 短查询计算较轻，但模型加载与运行仍占用明显内存。后台并发数字只测索引推理竞争，没有声称真实在线四角色任务的总体吞吐已验证。真实反思验证覆盖一次明确用户约定及纠错案例，不能当作长期提炼质量评估。Linux/Windows 二进制和更大正文库的实际运行仍须分别验证。
-
-### 按来源复用已完成的调查
-
-角色需要以往工作时，可以用 conversation.read 的 publications 视图读取某个任务自己公开的原始交付。结果按发表时间倒序排列。需要原用户指示或失败前后的事件时，可以继续浏览普通时间线。公开交付没有独立的摘要库。项目级复用同时检查来源及接收任务的许可。
-
-角色打开过报告后，有足够空间的返回页会附带 trace_publication 操作。它列出同一作者在上次发表后、这次发表前实际登记的公开工具目的。工具目的可帮助选择待核实的原件。用 conversation.read 的 observation 视图，传入所选任务、序号和 UTF-8 偏移，即可只读该结果。超过当页空间时跟随 next 续读。精确读取会重新检查当时可见的来源及其引用链，再应用当前脱敏规则。
-
-收到新委派时，子角色可看到本任务内祖先公开调查过的相关路径、调查目的和定位游标。目录按委派提到的文件或目录匹配，不附带命令输出。仅看到位置不会记作读过正文，也不会获得覆盖文件的依据。conversation 的 ancestor_sources 操作根据该角色的祖先链返回调查目的、文件位置或源任务及序号。目录不带正文，同任务下兄弟的独立支线不会互相并入。子角色可以打开部分来源、查当前工作区，或直接继续自己的任务。原任务里某个工作副本的文件回执只描述当时那次读取。
-
-普通时间线、公开交付、单份原件的游标，以及对话和活动搜索页，都按实际序列化返回计量，包括元数据、JSON 转义和续读标记。用户主动指定的最大页字节和调用时实际可用的空间共同约束单页。两者都不限定整个任务累计可取得多少来源。

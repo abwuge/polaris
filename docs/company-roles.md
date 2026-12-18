@@ -1,152 +1,79 @@
-# 任务树与验收
+# Task Tree, Roles & Verification
 
-最初的构想保存在 [原始设计草案](supervisor-agent-design.md)。其中 §8.10 描述按任务自然伸缩的指挥树，§2.6 描述异步监管和推测执行；草案中的数字、概率和阶段建议保留为待验证假设。
+Polaris starts every task in a single **assistant** conversation and scales into a multi-role command tree only when the work requires it. (For the original pre-implementation brainstorm—including the elastic command tree and asynchronous supervision concepts—see the [archived initial design draft](supervisor-agent-design.md).)
 
-当前顶层对用户呈现为**助理**，承担原文 PM 的目标与交付责任。助理使用规划模型，能读取、修改和运行命令，也能委派子任务。简单修改可以直接完成；需要拆分时，再生成技术负责人或执行者。技术负责人也可直接执行或继续拆分。执行者使用工作模型，按上层给出的具体指令干活，缺少信息时汇报阻碍。
+## Roles
 
-`assistant`、`tech_director`、`executor`、`quality_gate` 是职责类型。每个实际成员都有自己的 UUID、父节点、任务指令和状态；子角色可以附带局部检查；同一职责可以有多个成员。层级和成员数量由委派动作产生。
+- **`assistant`**: Root of the command tree. Owns the user's goal and final delivery. Uses the planning model and can handle simple work directly (read, edit, run commands) or delegate sub-tasks.
+- **`tech_director`**: Owns a subsystem that requires planning. Can work directly or delegate further.
+- **`executor`**: Uses a worker model to execute concrete, well-scoped instructions and reports blockers when information is missing.
+- **`quality_gate`**: Independent semantic reviewer created when accumulated operations require verification beyond deterministic receipts.
 
-## 委派与合并
+Every runtime member has its own UUID, parent link, instructions, and status. Multiple members may share a role; hierarchy depth and team size emerge dynamically from delegation.
 
-上层可选择读文件、编辑、执行命令、汇报、委派或提出完成。已确定且有顺序关系的操作可合并为一次模型决策（最多 8 个操作），仍按顺序执行和保存各自的回执；操作失败或收到新的用户要求时停止剩余操作。委派须给出子任务指令、职责、文字验收标准和检查命令。
+## Delegation, Parallelism & Merging
 
-同批子任务各自在独立的工作目录副本中并行运行。子任务的检查只依赖该副本内已经可用的文件。通过验收的改动由上层串行合并。依赖多个子任务的检查放到上层，由上层在合并后的工作目录主动验证。冲突或失败时，保留有改动的副本，并在对应成员的结果中显示路径。根助理直接使用所选目录，启动任务不会切换分支、初始化仓库或暂存文件。
+- A parent role can read, edit, run commands, report progress, delegate, or submit completion. Deterministic sequential operations may be batched in one decision (up to 8 actions); each runs in order with its own receipt, stopping on failure or a new user message.
+- Each delegated child runs in an isolated copy of the workspace with branch-local criteria and checks runnable on its work alone.
+- Verified child changes merge serially into the parent workspace. Cross-child checks (`integration_checks`) run on the parent after merging. On conflict or failure, modified child copies are retained and their paths are reported for recovery.
+- The root assistant operates directly on the selected workspace without switching Git branches, initializing a repo, or staging files.
+- Multiple top-level tasks can run in parallel in the same directory. Active peer snapshots surface other running or queued tasks so sessions can coordinate ownership and handoff timing before modifying shared files.
 
-多个顶层会话可以在同一目录并行工作。助理和子角色都能看到同项目正在运行或排队的任务。子角色另有当前任务编号、父角色和其他活跃成员的公开名称。初始委派只在目标中发送一次，后续交接单独投递。遇到改动重叠或前后依赖时，可直接联系另一会话，约定负责人和交接条件。空搜索分页列出其他会话，使用 next_offset 可以继续查看。结构化编辑会检查已读文件是否变化。执行会修改共享文件的命令前，应先确认分工。
+### Shared Exploration Before Forking
 
-### 共同调查后分叉
+When at least two fresh children in one `delegate` call share the same role, connection, model, and reasoning effort—and need substantial common workspace research—the parent can provide `shared_context`:
 
-例如三个执行者分别改三个服务，都要沿部署清单、环境、区域和路由表找配置。上层可在同一批 `delegate` 中用 `shared_context` 描述**共同问题**，把各服务的要求和检查分别写在 `tasks` 里。第一个进入的成员看到共同问题和所有分支的公开标题，先用 `read`、`inspect` 调查到分歧点，其余显示等待。调查结束后，所有成员（含发起者）从同一份原生会话各自分叉，独立接收任务、私聊和记忆，再并行执行。运行详情只记录一份共同查询与用量。各副本沿用已读文件的版本检查，后续按各自的会话恢复。
+1. The first child explores read-only (`read`, `inspect`) up to the split point while siblings wait.
+2. All children in the group fork from that sealed native session (Responses native replay / provider message history, or ACP `session/fork` on Antigravity) and execute their individual branches in parallel.
+3. Shared exploration is recorded once in run details; if the provider lacks support, produces no material, or is stopped, siblings fall back cleanly to independent execution.
 
-同批至少两个新成员、职责、连接、模型和思考强度相同时可共享。副本与起点不一致的成员独立开始；服务不支持、共同调查没有取得材料或调查者被停止时，其余成员照常独立执行。具体实现：
+### Model Selection & Economy Tier
 
-- 原生 Responses 保留原始输入、工具调用与结果、加密推理项和缓存键。普通消息后端保留原始消息序列。每个分支的首批记录只引用同一任务的已封存窗口，随后独立追加；分支压缩后使用自己的窗口，权限撤销时重开。原生调查调用逐轮计入任务额度。
-- Antigravity 插件使用 ACP `session/fork`；有硬性 token 上限时不发起无法逐次预留额度的外部共同会话。
+- **Default bindings**: Standard API connections generate a role plan on first auto-selection and persist it per task. Whole-task agent plugins (such as Antigravity) default automatic roles to the primary model without an extra planning call.
+- **Explicit overrides**: `delegate.tasks[].model` and `reasoning_effort` select specific models or levels per child; nested children inherit their direct parent's reasoning effort unless explicitly overridden.
+- **All-roles lock**: Enabling **Use this model and effort for all roles** on a new task overrides role preferences across assistant, technical directors, executors, QA, and reflection for that task and its follow-up turns without changing global settings.
+- **Economy tier (`economy: true`)**: When a parent delegates a new executor with a settled approach, narrow file ownership, and a deterministic check, it can opt into an economy worker model (e.g., Neon → Hydrogen when discovered on the same connection at the same effort). QA continues using its configured model, and verified branch-local checks can be reused during integration without repeating branch investigation.
 
-共同阶段需要额外的模型调用，适合重复调查明显的任务；只共用一份短文件或更看重响应时间时，直接并行通常更好。复用原始前缀省去重复调查，不等于免去分支的输入费用，也不保证供应商缓存命中。
+## Evidence-Driven Verification & Independent QA
 
-**隔离实测（2026-12-17，Antigravity / `gemini-4-neon` high）**：迭代中做了五组成对实验，三组沿上述五级配置链查服务，分别写入 `REVISION:PORT`；两组依据共同协议、策略和渠道注册表迁移三份库存 JSON。对照组要求三人从空会话分别查；另一组由上层自行选择分叉。每组两边使用相同数据，以不同顺序运行。两边各 15/15 份输出经外部脚本核对正确，十轮均通过独立质检。按角色实际用量汇总：
+Tasks start from plain natural language—there is no separate "chat" vs. "agent" mode. Verification obligations accumulate from actual tool evidence, independent of delivery method (`reply`, `deliver`, `done`):
 
-| 五组任务 | 独立并行 | 共同调查再分叉 |
-| --- | ---: | ---: |
-| `read` 调用 | 113 | 68 |
-| 执行者（含共同调查）token | 1,226,050 | 979,235 |
-| 上级 token | 352,301 | 424,232 |
-| 质检 token | 437,557 | 388,057 |
-| 整轮输入（含缓存）＋输出 | 2,015,908 | 1,791,524 |
-| 整轮未缓存输入＋输出 | 971,107 | 919,373 |
-| 平均每轮用时 | 179 秒 | 210 秒 |
+- **`inspect` / `read`**: Structured read-only tools; require no extra model verification.
+- **`replace`**: Replaces one unique exact match and verifies via byte read-back. Payload size (`old + new` UTF-8 bytes) defaults to `replace_kib = 64` KiB.
+- **Local documentation threshold (`document_edit_bytes`)**: Within a turn, edits limited to a single Markdown file at the repo root or under `docs/` whose cumulative replacement bytes stay within `document_edit_bytes` (default `4096` bytes; `0` forces QA on all doc edits) and match write receipts pass local verification unless another review obligation applies. Source code, configs, multi-file edits, mode/symlink changes, and `edit` full writes always require independent review.
+- **`run`**: Executes a shell command and persists its receipt. `required: true` marks an acceptance check that must pass; it does not lower shell risk. Passing checks can be reused within the same turn while workspace fingerprint, check list, and user request version are unchanged.
+- **Independent QA (`quality_gate`)**: Triggered automatically by delegated merges, full writes, opaque shell commands, external side effects, unverified claims, or explicit `review_criteria`. QA inspects exit codes, output sizes, and receipt IDs, can expand raw outputs or run verification commands directly in the subject's workspace, and either approves or returns actionable defects.
 
-上级提前阅读后再委派会抵消收益。第一组迁移的未缓存输入＋输出反增 7.2%；调整为分工明确就直接委派后，换字段反序复测少了 16.9%。质检本身也有波动，不能把差值全算作分叉的效果。另用两名执行者读取同一短文件，强制分叉的执行用量反从 19,536 增至 22,730 token。这些是小样本的 token 和耗时对照，未按价格加权。
+All runtime defaults (such as `replace_kib`, `document_edit_bytes`, `child_idle_secs`, `update_drain_secs`) are centralized in [`crates/polaris-core/src/tuning.rs`](../crates/polaris-core/src/tuning.rs).
 
-## 执行者选型：调查与建议（2026-12-17）
+## Supervision, Interruption & Updates
 
-当前有两条选型路径。模型能通过 `delegate.tasks[].model` 给各成员分配不同型号，但[指挥者提示](../prompts/controller.md)要求仅为明确指定的型号查询目录，通常省略此字段。省略后，[运行时](../crates/polaris-runtime/src/orchestrator.rs)按职责取默认绑定：
+- Waiting on children never reduces a parent's own tool or execution capability.
+- The runtime notifies a parent once if a direct child fails unexpectedly while siblings run, or if a direct child has no activity for `child_idle_secs` (default `90s`). Supervision notices are evidence, not user instructions.
+- A finished child stays in a waiting state until its changes merge successfully. Canceling a task stops the entire subtree while retaining any published unmerged recovery copies.
+- When an external dependency or missing authorization blocks all remaining essential work, a role can pause cleanly via `blocked`; the user can resume the same task later.
+- Graceful server updates wait up to `update_drain_secs` (default `60s`) for active work, memory maintenance, and autonomous tasks to reach a safe handoff point; on timeout, the existing server stays active and reopens admission.
 
-- Antigravity 等整任务代理不提供普通推理调用。[自动选型](../crates/polaris-runtime/src/llm/models/selection.rs)跳过额外的规划请求，自动职责沿用主模型。这不是插件只能用一个型号。
-- 普通模型首次需要自动选型时收到总目标、可用型号、偏好及符合条件的历史统计，看不到本次待派的子任务指令和验收条件。同一职责共用一个计划。选型没有给出有效候选时沿用默认值，已确定的职责绑定随任务保存。
-- 全角色锁定独立于上述两条路径。锁定时执行者与主模型一致是用户指定的行为。
+## Configuration & Providers
 
-**隔离验证**：使用 `cd0b52f` 的已安装服务，走 WebSocket 创建任务。两种本地模拟服务分别实现 Responses 和 Chat Completions 协议，返回预设决定；检查实际 HTTP 型号、强度、共同上下文引用、工作副本、检查结果和合并后的两份文件。11 组均通过。这里验证的是调度行为，不是不同模型的质量或价格。
+Configure connections in **Settings → Models & Accounts**. Built-in API connections ship with the core binary; optional subscription backends are installed as plugins via **Settings → Plugins**. Verified model capabilities and cost metadata live in [`crates/polaris-runtime/src/llm/models/catalog.json`](../crates/polaris-runtime/src/llm/models/catalog.json).
 
-| 输入 | 实际执行 |
-| --- | --- |
-| 自动计划选工作型号（两个协议） | 两人都用工作型号；只调查一次，两个分支并行 |
-| 计划省略执行者 / 所有角色锁定 | 两人都用主型号；前者有一次选型请求，后者零次 |
-| 手动指定执行者型号 | 两人都用指定型号 |
-| 同批显式指定两个不同型号（两个协议） | 两人分别使用指定型号，各自调查并行执行 |
-| 工作型号 low，助理直接委派 | 两名执行者均为 low |
-| 经 high 技术负责人再派；执行者 low 分别来自自动计划、手动角色配置 | 工作型号仍然生效，实际强度却都成了 high |
-| 技术负责人给两个子任务显式指定 low | 两名执行者恢复为 low |
+- Credentials are stored in `~/.polaris/credentials/<provider-id>` (or `$POLARIS_HOME/credentials/`), with directory mode `0700` and file mode `0600`.
+- Task step, token, duration, and retry limits are unlimited by default and can be configured under **Settings → Execution**.
+- Task pages default to the assistant's main conversation; see [Role Conversations](role-conversations.md) for group chat, DMs, and message routing, and [Autonomous Memory System](memory-system.md) for memory lifecycle and controls.
+- For ChatGPT subscription setup, see [Sign in with ChatGPT](chatgpt-sign-in.md).
 
-嵌套强度差异来自[委派逻辑](../crates/polaris-runtime/src/orchestrator/execution.rs)：再派时用本次指定值或已有节点的强度覆盖职责设置；新节点缺省时继承直接上级。这和执行型号是否改变是两个问题。
+### Antigravity Subscription Plugin
 
-**分层执行**：直接上级在原来的委派动作里，可以对已确定接口、文件范围和独立检查的新执行者选择 `economy`。比如上级确定协议后，三个适配器的字段映射可以交给经济型号；协议的冲突语义由上级或技术负责人决定。交接给出已定方案和可执行检查；合入后的整体验收使用已有的分支检查证据，仅补组合相关的检查。
+1. Install the official [Antigravity CLI](https://antigravity.google/docs/getting-started/?tab=cli) on the machine running `polaris-server` and verify login with `agy login --status` (or sign in via `agy login`).
+2. Build and install `plugins/antigravity-agent` (`./scripts/build-plugins.sh antigravity-agent`), then connect the subscription under **Settings → Models & Accounts**.
+3. To switch Google accounts, remove the connection in Polaris and reconnect (disconnecting stops Polaris sessions without logging out the local CLI).
 
-- 首个组合是 Neon → Hydrogen：要求上级连接已发现 Hydrogen、支持同一思考强度，且执行者使用自动分配。开始规划时锁定已知候选，不因目录在规划中到期而静默换回主模型。该选择不新增模型查询或推理轮次。不符合条件、锁定所有角色、手动设置、指定型号和已有成员续接均沿用原规则。质检模型不随执行者改变。若验收发现具体缺陷，上级仍可补充指令、接管或另派新节点。
-- 先选型再按同一连接、型号、强度和共同问题分组。混合型号时可传递获准使用的原始证据；原生提供方会话只在匹配的组内共享。
-- 把同一批真实任务的同型方案和分层方案交错配对，对照实际成员绑定、首次验收、返工、合并、上级接管、最终正确性、总耗时和全树用量。缓存输入、未缓存输入与输出分别按实际价格计；订阅看可核对的额度变化。额外检查、重做与缓存损失都要算在分层方案里。
+Each role runs in its own [`agy acp`](https://antigravity.google/docs/ide/extensions/acp/) session with Polaris supplying role tools via MCP and managing workspaces, delegation, merging, and QA. Because the CLI manages internal sub-calls, leave per-task token limits empty when using an agent connection (use duration/step limits instead), and leave reflection token limits empty or bind reflection to a connection that supports token budgets. Follow [Antigravity Terms (§5–6)](https://antigravity.google/terms/) and check quota via [`agy usage`](https://antigravity.google/docs/cli/commands/usage/).
 
-**签名 Mac 构建实测（2026-12-17）**：在隔离数据目录使用真实 Antigravity，关闭记忆和额外积分，只处理合成工作。两侧的最终验收由外部脚本核对，并另查独立质检、合入与各角色实际型号。迁移任务先测同型及直接手设 Hydrogen，再测带约束交接、分支检查回执复用的分层方案。早期发现的模型目录过期误回退已修复，该轮不计为 Hydrogen。
+### Live Smoke Examples
 
-| 同一份双区域配置迁移 | 上级／执行者／质检（均 high） | 端到端 | 通过 | 整轮 API 等价成本 |
-| --- | --- | ---: | ---: | ---: |
-| 同型基线 | Neon／Neon／Neon | 220.9 秒 | 2/2 文件 | $0.843 |
-| 只手设执行者型号 | Neon／Hydrogen／Neon | 229.0 秒 | 2/2 文件 | $0.757 |
-| 按验收条件分派并复用检查回执 | Neon／Hydrogen／Neon | 204.2 秒 | 2/2 文件 | $0.734 |
+Two optional examples exercise real API models (and consume API tokens) against isolated temporary databases:
 
-最后一轮两位执行者确实由上级选了 `economy`，三次独立判决都首次通过。相比同型基线，时间减 7.6%，整轮 API 等价成本减 12.9%；执行者从启动到双分支合入的阶段 104.6→84.4 秒，根节点实际运行的检查 3→1。总 token 并未等比例减少。等价成本按 [Gemini API 标准价](https://aistudio.google.com/docs/pricing#gemini-4-neon)对未缓存输入、缓存读、输出分别计价，不是订阅账单。共享订阅额度不仅有回写滞后，同一重置窗口的读数还出现短时回跳，因此不用它精确归因单轮。
-
-同一构建另做两项 Python 修复的配对消融，两侧都复用检查回执：固定全 Neon 与上级自行把两个执行者选为 Hydrogen 相比，245.5→223.6 秒（减 8.9%）、等价成本 $0.908→$0.661（减 27.2%）；执行者阶段 131.4→92.6 秒。两侧各通过两个模块的 18 项外部断言，三次独立判决均首次通过。迁移组比较整套改动，代码组主要比较执行者选型，两个小样本不代表所有任务都会提速。
-
-合入验收回归覆盖了两个副本分别满足总量上限、合并后共同超限的情形：两份通过的分支检查回执仍保留，上层在合并后实际运行一次组合检查并拒绝把未通过的结果标成成功。
-
-**为何不能直接用历史成功率选执行者**：[现有统计 SQL](../crates/polaris-runtime/src/llm/models/selection.rs#L407-L434)只在同工作区、开启记忆且已成功或失败的带计划任务中取数。它每组按不同的根任务 ID 计数，以根任务最终状态记成功；连接取任务级职责计划的 `profile_id`，型号取 `RoleActivity.model`，不读取成员绑定、成员结果或思考强度。不同强度会混在一起；成员显式换连接时，事件里的型号会被归到计划里的旧连接，若该组合不在候选中，[选型输入](../crates/polaris-runtime/src/llm/models/selection.rs#L263-L271)还会丢掉这一组。用原 SQL 跑内存 SQLite：同一成功任务内，同型号 low（另一连接）执行两次，一次被拒、一次合入；high（计划连接）执行一次，质检通过但合入冲突。查询把三次用量全归给计划连接，报成一次完成、一次成功。
-
-[质检事件](../crates/polaris-core/src/event.rs#L99-L115)的 `agent_id` 是质检者，`QualityReview.subject` 才是受审成员；按后者关联该次交付，质检自身的用量单列。子任务通过质检后仍可能[合入冲突](../crates/polaris-runtime/src/orchestrator/execution.rs#L1908-L1954)。**回归建议**：用上述例子让 low 的两次尝试复用同一成员 ID。按任务、成员和执行尝试记录实际连接、型号、强度，分别断言三次执行、两次质检通过、一次合入；根任务成功和质检者用量都不能补记为执行者成功。
-
-## 独立验收
-
-各成员的工具调用和模型用量都可在运行详情查看。
-
-任务创建只需要自然语言请求，不区分聊天和执行模式。所有操作进入同一执行循环，验证义务随实际操作积累；回复、附件交付和结束原任务是交付或生命周期语义，不是质检模式。运行时持久保存实际写入和检查的回执，拒绝将缺少或失效的证据当成成功。普通问答、结构化只读检查和经程序验证的单纯附件交付无需独立质检。
-
-- `inspect`、`read` 是结构化只读工具，不需要额外模型验收。
-- `replace` 只替换唯一匹配的文本，写入后回读核对。每次调用按旧文本与新文本合计的 UTF-8 字节数计量，默认上限为 64 KiB，可用 `replace_kib` 调整。
-- 独立验收按任务轮次单独计量。只有根目录或 `docs/` 下的单个 Markdown 文件，累计替换字节数在 `document_edit_bytes` 阈值以内且最终差异与写入回执一致，才可在没有其他审核要求时直接通过本地核验。阈值默认 4096 字节，设为 0 时全部文档编辑都要独立审核。每轮开始时确定阈值，中途续接沿用原值。源码、配置和其他非文档编辑始终需要独立审核。
-- `edit` 验证实际写入字节；源码及配置的完整写入须独立审核。修改多个文件、非回执覆盖的差异、执行位或链接变化等，仍需独立审核。阈值只是局部变更边界，不证明修改的语义安全性。
-- `run` 执行 shell 命令并保存实际回执；`required: true` 表示必过检查，并不改变 shell 操作的风险等级。同一请求及工作区版本下可复用，不必在交付前重复运行。请求或工作区版本变化后，旧结果作为历史证据保留。后续操作对外部状态的影响由质检结合执行顺序判断。
-- 决策中的 `review_criteria` 可显式要求独立语义审核，无需单独的模型步骤；委派集成、未检查的完整写入、不透明 shell 操作、外部状态修改、缺乏证据的完成声明等自动添加独立审核义务。质检模型可以采信已有证据、调阅原始输出、主动调用命令工具进行复核或退回执行者修正。质检收到每项检查的实际退出码、输出大小和记录编号。工具时间线按新增记录发送，模型可以通过编号查阅已保存的输出。运行时不会根据检查列表、历史命令或缺失结果自动执行任何命令。质检调用在被审查角色的工作目录中运行，记录在质检角色名下，结果返回模型继续判断。
-- `reply` 可保留此前未完成的任务结果；`deliver` 可携带文件并选择 `preserve_prior`。本轮操作产生的检查义务不因保留此前状态而消失。未完成的原任务不得被仅回答追问或交付诊断文件标为成功。
-
-验证规则不是自然语言意图分类器：模型仍需理解请求、选择有意义的检查并为高风险语义主动申请审核。工作区快照不能证明任意 shell 操作未产生外部副作用。
-
-任务步数、token、时长和补做次数默认不设限，可在设置中指定。选型、所有成员、聊天和上下文压缩的实际用量合并计入任务；并行调用可能在限额检查前已经发出。停止任务会取消整个子树。
-
-## 配置与启动
-
-在设置 → 模型与账号连接一个服务并选择主模型。普通模型连接在本轮任务首次需要自动选型时生成角色计划，其他角色按需复用。代理连接的自动角色默认跟随主模型。记忆反思默认跟随主模型，也可在高级模型设置中单独指定。
-
-新任务的 **所有角色使用此模型和强度** 开关会覆盖本次任务的角色偏好，涵盖助理、技术负责人、执行者、独立质检和已启用的反思。嵌套委派和后续继续任务沿用同一连接、模型与强度。开关不会强制创建成员、开启记忆或覆盖全局角色设置。在 **运行详情 → 任务模型分配** 查看配置，在成员及工具记录中查看实际工作。
-
-API 密钥保存在 `~/.polaris/credentials/<provider-id>`，目录权限 `0700`、文件权限 `0600`；设置 `POLARIS_HOME` 后跟随该目录。ChatGPT 授权流程见 [ChatGPT 登录](chatgpt-sign-in.md)。
-
-```sh
-cargo test --workspace --locked
-./scripts/build-web.sh
-cargo build --release --locked --bin polaris-ui --bin polaris-server
-./scripts/build-macos-app.sh
-```
-
-API 模型接入随核心构建。订阅插件通过「设置 → 插件」安装后可配置。项目在 [模型能力表](../crates/polaris-runtime/src/llm/models/catalog.json) 维护已验证的能力和成本依据。任务模型分配随任务保存，后续选型参考工作区近期验收及实际用量。
-
-`configure-company` 示例从标准输入读取密钥，配置规划模型和工作模型。`company-smoke --premature` 在临时库中验证提前声称完成后的补做；`company-smoke --delegate` 验证两个真实工作模型执行者的隔离、合并和整体验收。这些测试实际消耗 API tokens。
-
-### Antigravity 订阅
-
-1. 在运行服务的电脑上安装[官方 CLI](https://antigravity.google/docs/getting-started/?tab=cli)，用 `agy login --status` 检查 Google 登录。需要时通过 `agy login` 授权。
-2. 运行 `./scripts/build-plugins.sh antigravity-agent`，从「设置 → 插件」安装 `target/plugins/antigravity-agent.zip`。在「模型与账号」连接订阅，选择模型和思考强度。
-3. 要切换 Google 账号，先删除 Polaris 中的旧连接，再用新账号连接。断开 Polaris 连接会停止该连接的会话，本机 CLI 保持登录。
-
-每个角色由独立的 [`agy acp` 会话](https://antigravity.google/docs/ide/extensions/acp/) 执行。Polaris 通过 MCP 提供角色工具，管理工作区、委派、合并和独立验收。继续中断的任务时，各角色从自己的原生会话恢复。登录由官方 CLI 处理，插件只使用个人 Google 登录，关闭额外 AI 积分消费。任务文本、图片、选中的记忆和工具结果会发给 Google。请遵守 [Antigravity 条款第 5、6 节](https://antigravity.google/terms/)，仅连接自己的账号，按数据授权范围使用。
-
-CLI 自行安排内部调用。Polaris 能确认角色模型和思考强度，无法指定每次内部辅助调用。用量按 CLI 回报记录，订阅可用量请看[模型额度](https://antigravity.google/docs/cli/commands/usage/)。需要限制任务时可设置时长和步数。使用代理连接时须留空任务 token 限额。启用代理反思时也须留空单次输出和每日反思 token 限额，或为反思单独选择支持限额的连接。
-
-## 用户参与与记忆
-
-任务页打开全体成员群聊，显示成员之间的消息和最终交付。打开「成员」可查看指挥树并进入成员私聊或工作群。打开「运行详情」可查看工具、质检和模型用量。群聊未选择接收对象时发给助理。消息隔离、广播和结束后聊天见 [成员聊天](role-conversations.md)。
-
-同一执行轮次内，在用户要求、记忆版本、设置等不变且召回仍有效时复用记忆材料；新的指令、撤销或修改记忆、有效期到达等触发重新召回。任务完成后自主提炼经验；检查、编辑、撤销、恢复、暂停记忆维护和任务退出仍可随时使用。遵循当前产品约定，记忆维护无需审批队列，见 [自主记忆系统](memory-system.md)。
-
-任务订阅直接接收事务提交后的事件、决策、进度和聊天更新，不再定时轮询任务数据库。订阅建立时补齐缺失状态，订阅落后时由持久化快照恢复；客户端按消息 ID 合并更新，包括已读和交付状态。客户端与服务端同步更新，只支持当前接口和数据格式。
-
-
-## 委派监督、中断与验证
-
-等待子任务不降低上级的执行权限。直接子角色异常失败且其他成员仍在执行时，运行时向上级发送一次监督事件；连续 90 秒没有运行活动的直接子角色也触发一次提醒，同一静默期不重复调用模型。正在管理下级的角色由自己的监督循环负责。正常进展和全部子任务完成不增加额外监督调用。监督消息不是用户指令。
-
-子角色完成自身工作后尚未合并时仍显示等待，只有合并成功才标记成功。取消整个任务时保留已公布恢复路径的未合并副本，原会话中可以定位它；正常合并和空副本恢复按原流程清理。发现外部授权等真实阻塞且没有可继续的必要工作时，角色可用 blocked 动作暂停任务，用户可以继续原任务。未完成消息保留原 ID，停止后显示中断；显式继续原任务或原角色时恢复投递。实际回复错误与中断不同，不会盲目重放。
-
-运行时可在同一轮中复用通过的检查：仅补充只读证据且工作区指纹、检查列表、用户请求版本均未变化时，检查结果保留；执行不透明命令、编辑、委派或其他可能改变状态的操作时失效。失败检查、跨轮次与跨任务的任意 shell 命令不直接复用，避免把外部状态未知的检查结果当成当前证据。
-
-平滑更新最多等待 60 秒到达安全切换点。超时保留旧服务并重新开放准入，已暂停的工作重新调度；记忆维护尚未退出时等待其完成后才启动下一维护循环，不运行两个维护器。
+- `cargo run -p polaris-runtime --example configure-company` — reads keys from stdin to configure planner/worker models.
+- `cargo run -p polaris-api-models --example company-smoke -- --premature` / `--delegate` — verifies premature-completion rework and dual-executor isolation/merge/QA.

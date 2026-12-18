@@ -1,29 +1,34 @@
-# 成员聊天与消息接收
+# Role Conversations & Message Routing
 
-任务团队来自运行时的实际节点。助理是指挥树根，技术负责人和执行者按任务生成；独立质检按当前操作的验证义务创建，在需要独立语义审核时核对实际证据。每个成员有独立 UUID，即使职责相同，也能分别聊天和接收指令。
+A task's team consists of concrete runtime nodes: the **assistant** is the root of the command tree; **technical directors** and **executors** are spawned on demand; **independent QA** is created when an action carries semantic review obligations. Every member has its own UUID, so multiple members with the same role can be messaged and instructed individually.
 
-任务页默认打开助理主会话，显示任务的原始提问、与助理的主线对话、折叠的工具调用步骤、委派给子角色的快捷入口与最终交付。多成员协作时，可通过顶栏切换或右侧「成员」面板进入全体成员群聊或单个子成员私聊；同名角色按创建顺序编号区分。群聊仅显示公开沟通、工作指令与交付，不混入工具输出或子成员私聊。结束后的成员记录和分支继续保留。
+By default, a task opens on the assistant's main conversation, showing the original request, main thread, collapsed tool steps, delegation shortcuts, and final deliveries. During multi-member work, use the top bar or the **Members** panel to switch to the team group chat or any member's direct messages (DMs). Members sharing a role are numbered in creation order. The group chat shows only public coordination, instructions, and deliveries—never raw tool output or private DMs. Completed member transcripts and branches remain inspectable.
 
-## 接收对象
+## Message Routing
 
-| 发送入口 | 实际接收对象 |
+| Entry point | Recipients |
 |---|---|
-| 助理主会话 | 顶层助理（公开主线消息） |
-| 子成员私聊 | 当前成员（仅该成员可见） |
-| 群聊输入 `@` 选择对象 | 所选成员 UUID |
-| 群聊未选择对象 | 顶层助理 |
-| `@全体成员` | 发送时的团队成员；需手动输入 `YES` |
+| Assistant main conversation | Root assistant (public main thread) |
+| Member DM | That specific member only |
+| Group chat with `@` selection | Selected member UUID(s) |
+| Group chat without `@` selection | Root assistant |
+| `@all` (broadcast) | All current team members (requires typing `YES` to confirm) |
 
-输入框默认按 `Enter` 发送、`Shift+Enter` 换行（中文输入法拼字期间不触发，同时兼容 `⌘↵` / `Ctrl+↵`）。
+Press `Enter` to send and `Shift+Enter` for a newline (IME composition is respected; `⌘↵` / `Ctrl+↵` also sends).
 
-服务端验证接收者属于当前任务，并检查广播确认；逐个选择全体成员也需要确认。发送重试沿用消息编号，内容和接收对象相同的重试不会重复入库。
+The server verifies that all recipients belong to the task and enforces broadcast confirmation (including manually selecting every member). Retried sends reuse the message ID so identical content and recipients are never duplicated.
 
-用户可看到全部消息。模型请求仅收到发给自己的用户指导和明确转交的工作指令。指挥转交沿父子边进行；质检可直接向助理汇报。私聊正文不会自动转发给其他成员，聊天也不进入共享记忆提炼。
+## Isolation
 
-## 消息与执行
+Users can read every message across the task. Model requests, however, receive only user guidance addressed to that member and explicit work handoffs. Command handoffs travel along parent–child edges; QA can report directly to the assistant. Private DM bodies are never forwarded automatically to other members and are excluded from shared memory extraction.
 
-发送成功表示已保存。每个接收对象分别显示接收状态。发给助理的消息由当前执行回合处理，助理等待子任务时，可以根据成员状态和质检记录直接回复，也可以把纠正指令转交给正在工作的子角色。命令运行时收到的新消息进入下一步。助理可以直接回答、调用工具或派生子角色。交付时，助理同时确认这一轮已处理的消息。有文件变更或显式要求的交付需要验收。
+## Execution & Persistence
 
-下一次业务调用读取新的指导。验收期间出现新用户消息，会重新执行和验收后再交付。任务结束后，发给助理的消息会在同一对话里开始下一轮。助理可直接回答，也可继续操作同一个工作区。每轮保存已验收的交付，并重新计算步骤、用量和运行时间。单独发给已结束工作的其他成员时，可以询问该成员的工作记录。
+A send acknowledgement confirms durable storage, and delivery status is tracked per recipient:
 
-消息、回复、转交、接收状态和成员树保存在 SQLite。重连后的任务快照恢复这些状态，成员事件携带 UUID，多个执行者的工具结果和模型状态可分别查看。
+- Messages to the assistant are handled in the active turn. While waiting on child tasks, the assistant can reply directly using member status and QA records, execute tools, or relay corrections to active children.
+- Messages arriving while a command is running take effect on the next step.
+- New user messages arriving during verification trigger re-execution and re-verification before final delivery.
+- After a task finishes, messaging the assistant starts a new turn in the same conversation and workspace, preserving prior verified deliveries and resetting per-turn step, usage, and duration counters. Messaging a finished child member lets you query its work record.
+
+Messages, replies, handoffs, delivery states, and the member tree are stored in SQLite. Reconnecting clients restore state from persisted snapshots, and member events carry their UUID so parallel executors' tool outputs and model states remain distinct.

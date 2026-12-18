@@ -1,47 +1,42 @@
-# 上下文管理
+# Context Management
 
-每个模型会话只有一个活跃窗口的持久化所有者。执行、定向指导、记忆召回、角色聊天和质检只提交本次新增项；执行记录、检索游标与验收记录属于业务状态，不用于重新拼装原始请求。模型成功响应与本次提交的业务游标在同一数据库事务内保存。中断时尚未提交的输入批次保持原文；已成功提交的批次通过唯一 ID 读取原始响应，不再次生成。
+Every model session has a single persisted owner for its active context window. Execution steps, user guidance, memory deltas, role chats, and QA submit only newly arrived items—business logs, search cursors, and review records remain separate and are never used to reconstruct prompts. Successful model responses and committed business cursors are saved in the same SQLite transaction; uncommitted input batches remain verbatim across interruptions, and committed batches reload their original response by ID without re-generating.
 
-设置 → 上下文提供自动压缩开关。执行历史正常情况下只追加，不因工具执行完成、轮次结束或任务续轮而改写已有观察。连接公布模型容量时，以最近一次实报输入与输出 token 达到该容量的 90% 为提前压缩触发；没有容量信息时，由模型报告上下文超限触发。可选材料优先使用连接公布的容量、当前请求实际大小、用户限额及供应商已报告用量。[OpenAI 文档](https://developers.openai.com/api/docs/guides/agents-api/errors) 将 `context_length_exceeded` 定义为输入超过模型上下文窗口；API 网关可能采用不同的错误格式。
+Default thresholds and timeouts referenced below are defined in [`crates/polaris-core/src/tuning.rs`](../crates/polaris-core/src/tuning.rs).
 
-GPT 使用实际已提交的 Responses provider replay 原文调用同一连接的 `POST /responses/compact`。压缩请求保留原有模型、缓存键及已闭合的原生输入项序列（包括原始消息、工具输出、assistant 输出与加密推理项）；不从执行记录生成替代消息，不重排、不添加新系统提示。服务端返回的完整 `output` 原样替换活跃 provider replay，下一次推理只追加尚未提交的新材料。业务执行记录与活跃模型窗口独立。不存在用于重新生成历史或比对前缀的第二份逻辑历史。压缩失败保留原始窗口；服务端报告的缓存命中 token 计入用量。压缩输入可复用原前缀缓存，压缩结果形成新窗口后的实际命中取决于供应商。
+## Automatic Compaction
 
-其他模型仍由同一模型生成工作摘要。摘要请求直接使用模型客户端，不混入长期记忆召回。如果摘要输入也超限，按 UTF-8 边界分块压缩，再合并摘要。每次成功的摘要必须比原文短；失败保留已有历史并报告原因。原来的逐条 800 字节截断已移除，文件与对话可按 UTF-8 字节位置继续读取，工作区检索可从匹配位置继续。工具观察按本次实际可用空间进入业务请求。
+Automatic compaction is enabled by default under **Settings → Context**. Execution history is strictly append-only during normal runs—it is not rewritten when tools finish, turns end, or tasks resume.
 
-新一批尚未被业务模型处理的工具结果保留原文。对于远程压缩，供应商压缩已配对的历史。最后一个调用若仍等候结果，其所在响应暂留在压缩范围之外，按原顺序接回压缩结果之后。原始执行记录与步骤编号保持不变；对于其他模型，仅摘要已经提交的旧消息；本次新增输入及最近保留的消息使用原文。摘要属于历史证据，不能变更目标或代替实际验收。成功压缩持久化记录在对应 provider 时间线上，实际 token 用量计入执行者和任务用量；任务取消及时间限额同样覆盖压缩。
+- **Triggers**: When a connection publishes model context capacity, compaction triggers proactively once the last reported input + output tokens reach `compact_at_pct` (default `90%`). Without published capacity, compaction triggers on context-length overflow errors (such as OpenAI's [`context_length_exceeded`](https://developers.openai.com/api/docs/guides/agents-api/errors)). Advanced settings also allow setting a serialized UTF-8 byte trigger for the active window.
+- **OpenAI Responses remote compaction**: GPT models on Responses connections call `POST /responses/compact` with the exact committed provider replay (original messages, tool outputs, assistant outputs, encrypted reasoning items, model, and cache key—never reconstructed or reordered). The returned `output` replaces the active provider replay verbatim; any trailing pending tool call stays outside compaction and is re-attached afterward. If a gateway does not support `/responses/compact`, Polaris fails explicitly rather than silently switching strategies.
+  - References: [OpenAI Compaction](https://developers.openai.com/api/docs/guides/compaction), [Codex Prompting Guide](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide).
+- **Working summary (other models)**: Non-Responses models compact committed old messages into a working summary using the same model (without injecting long-term memory). Oversized inputs chunk on UTF-8 boundaries; every accepted summary must be strictly shorter than its input. Unprocessed tool results and configured recent messages remain verbatim.
+- **Safety & limits**: At most one compaction runs per decision; failures preserve the existing window and report the error. Compaction counts toward task usage, cancellation, and time limits. Summaries are historical evidence and never alter goals or replace actual checks.
 
-高级设置可指定提前压缩的活跃窗口长度（序列化后的 UTF-8 字节）。远程压缩以实际 provider replay 的长度及供应商实报 token 用量为依据，不因本地仍保留大量原始历史而反复压缩。其他模型也由同一管理器压缩已提交的原始消息，并保留配置指定的最近消息。长度留空时根据模型容量及最近实际 token 用量触发，接口超限作为兜底。
+## Native Tools & Streaming Recovery
 
-执行、独立质检和角色聊天均使用同一 Responses 原生窗口压缩规则。已进入上下文的工具结果不会因窗口超限或任务预算不足被自动截短或替换为回执索引。工具首次获取的分页和可用空间限制仍然生效；这与已进入上下文的历史压缩不同。GPT 远程压缩需要 Responses 协议及接口对 `/responses/compact` 的支持，网关不支持时明确报错。官方要求提交给压缩端点的输入仍在模型窗口内；自动超限恢复只压缩最近一次成功提交的原生窗口，未被模型处理的整批观察随后原样追加。单次决策最多压缩一次，无法压缩或压缩后仍超限时报告错误并保留剩余原始上下文。质检、目标守护和技术指导仍有各自的授权证据范围；质检按同一任务和审查对象复用已提交窗口。最终交付仍由实际检查和质检判定。
+- **Transport**: OpenAI Responses nodes prefer WebSocket (`model_connect_secs = 15s`, `model_idle_secs = 300s`), falling back to HTTP SSE when upgrade is unsupported. When the native window and parameters match, WebSocket sends only incremental items plus the previous response ID, rebuilding from the persisted native replay if continuation fails.
+- **Tool execution**: Each node exposes role-scoped function definitions (at most one function call per round). Validated tool items can begin executing while streaming continues, returning results via `function_call_output` with the matching `call_id`. Live previews never enter chat history or expose raw reasoning / incomplete arguments.
+- **Retries**: Transient disconnects, idle timeouts, and recoverable upstream errors before call confirmation retry up to `max_retries` (default `10`), honoring `Retry-After` or exponential backoff from `retry_delay_ms` (`200ms`) with `retry_jitter_pct` (`10%`), falling back to HTTP on the final attempt. Auth errors, insufficient balance, and explicit incomplete responses do not retry.
+- **Repetition cutoff**: Sustained degenerate output aborts the stream immediately. Any already-confirmed or cleanly parsed valid call passes normal permission/argument validation and is preserved without automatic replay; otherwise Polaris issues a repair turn (up to `format_repairs = 2` per decision).
 
-接口格式与续接规则：[OpenAI Compaction](https://developers.openai.com/api/docs/guides/compaction)、[Codex Prompting Guide](https://developers.openai.com/cookbook/examples/gpt-5/codex_prompting_guide)。
+## Prompt Cache & Incremental History
 
-任务默认不预设 token、时长、步数或补做次数限额。需要设限时在设置 → 执行的折叠详情中填写；留空取消该项限额。实际用量在任务 → 运行详情中查看。设置了任务 token 预算时，执行角色每次决策会看到任务剩余额度和上一轮模型实报用量，可为验证和向用户交付预留空间。
+- Execution nodes keep a stable Responses cache key across follow-up turns and server restarts.
+- Original goal, current request, and delegated check requirements stay at the prefix; guidance and recall updates append chronologically.
+- Memory updates append only new entries, changed fields, and activated/removed IDs. Recall limit changes, ranking shifts, and file modifications never rewrite accepted history—only explicit deletion, revocation, or disabling recall triggers a clean window rebuild.
+- Role chats maintain their own durable cache keys and replays. Run details separate current-turn budget usage from lifetime task totals (input, output, and known cached reads, where cached tokens are a subset of input tokens).
 
+## Independent QA Window Reuse
 
-### 原生工具与流式恢复
+When independent QA resumes on the same task and subject across turns, it scopes pending evidence to tool outputs produced after the role's last formal public delivery (or the entire unverified span if none exists). QA reuses its role, cache key, and prior history across deliveries, appending only the new review scope and allowing long receipts to be expanded on demand by ID.
 
-OpenAI Responses 执行节点优先使用 WebSocket。连接超时为 15 秒，网关不支持升级时使用 HTTP 事件流。两种传输都采用 300 秒空闲超时，持续收到事件的请求可运行更久。任务的时间、步数和 token 限额仍然生效。原生窗口和请求参数匹配时，WebSocket 只提交新增项和上一响应的 ID。续传 ID 失效时可用已保存的原生窗口重建连接。压缩后发送新窗口和新增项。授权撤销后重新建立窗口，模型绑定不一致时明确报错。
+## Finite Task Budgets & Reservation Ledger
 
-执行节点按角色和当前权限提供函数清单。每轮最多调用一个函数。工具项完成并通过参数校验后即可开始执行，执行结果通过同一 `call_id` 的 `function_call_output` 传回。普通回复中的 JSON 不触发工具。当前角色的会话实时预览回复和工具状态。预览不进入聊天记录，也不显示推理原文或未完成的参数。
+Task token, step, duration, and retry limits are unlimited by default (**Settings → Execution**). When a total task token budget is configured:
 
-未确认调用前的暂时性断流、空闲超时与可恢复的上游错误默认最多重试 10 次。优先采用服务端的 `Retry-After`，否则从 200 毫秒起指数退避并加入约 10% 随机浮动。最后一次使用 HTTP。每次重新发送都重新检查额度。凭据错误、余额不足和明确的未完成响应不会触发网络重试。
-
-工具参数与模型终态同时到达时，先完成本轮用量结算和持久化，再写入动作检查点，避免两个 SQLite 写事务互相等待。若只收到工具参数、模型仍在流式输出，仍可提前开始获准的操作。
-
-检测到持续重复的输出时立即断开流。已确认的调用，或调用名和 ID 明确、完整参数对象后仅有重复尾部的调用，须经同样的权限和参数校验。下一轮保留有效调用及实际结果，弃用中断的连接和响应 ID。已确认的操作不会因为随后断流而自动重做。没有可恢复调用时从上次有效输入发起修正，一次决策最多修正两次。检测依赖服务端实际发出的内容，无法检查未返回的内部推理。
-
-同一执行节点在对话续轮和进程重启后沿用其 Responses 缓存键。原始目标、本轮请求和实际委派的检查要求放在执行历史前。执行期间收到的定向指导和召回变化按发生顺序追加。召回只追加新增条目、变更字段及启用或移出的 ID。记忆归档时，当前执行仅追加移出的 ID，之前读过的内容留在历史里，并从可引用的记忆中移出。召回限额、相关性变化、记忆版本更新和已读文件发生变化均不得清除此前已呈现的历史；新的召回和共享证据只追加，预算只约束本次新增材料。原始文件快照不冒充当前文件状态。明确删除、授权撤销或关闭召回时，后续请求清除不再有权使用的内容。角色聊天以独立且持久的缓存键和 provider replay 续接，已提交的可见消息与状态快照保持原文，当前角色状态和待回复消息编号作为新快照追加；新问题只筛选尚未提交的可选证据。任务 → 运行详情 → 模型用量显示输入、输出和可取得的缓存命中 token。同一步内发生的续推理和压缩可合并计量。缓存命中量属于输入量，任务累计用量另计远程记忆检索的嵌入 token。
-
-
-运行详情分别展示本轮预算用量与整个对话的已记录业务模型用量。后者从持久化 RoleActivity 事件累计，输入、输出与已知缓存分别统计；没有缓存细分的输入标为未知，不假定未缓存。运行时只在新一轮初始化时读取历史总量，随后按事件增量累加。累计用量不等于供应商账单，也不包含未记录的后台记忆调用或失败请求的未知消耗。
-
-独立质检恢复同一任务时，只把该角色上一次正式公开交付之后的工具结果作为当前待核证据。之前没有正式交付时可恢复尚未验收的整个区间，普通过程回复不构成边界。上次公开交付作为带时间和来源的历史答复进入新审查，原工具回执仍可由执行角色按需核对。质检用当前公开问题和验收标准检索，同一任务和审查对象跨交付边界复用质检角色、缓存键和原始历史，追加新的审查范围而非重建前缀。首次提交时尚未展示的长回执可用引用，模型要求展开时追加所请求的原始回执。原生模型通过远程压缩继续，非原生质检或聊天使用同一管理器的工作摘要，无法安全压缩时明确报错。
-
-### 有限任务额度和未核销的请求
-
-用户给任务设置总 token 额度后，业务角色、子角色和质检从同一任务账本预留下一次供应商请求。预留发生在发送前，依据完整的实际输入、连接可提供的计数和输出额度。供应商返回用量时，以实报结算。进程中断或已发请求没有权威回执时，原预留留在账上，恢复工作或再次尝试均须占用尚可用的余额。账本中的未核销额不能当作已付费用。若连接本身不能证明输入费用，上限可能保守地拒绝一份实际能容纳的请求。
-
-任务累计 token 预算不足时，不通过改写执行历史来获得更多可用额度。如果有限额度无法安全覆盖原生远程压缩（压缩接口不支持强制输出 token 上限），明确报告这一限制，不转为文本摘要。质检可先读目标、验收标准、拟交付文本和已有检查的来源，再按需重开原件。必须查阅的原件若无法容纳，质检可保留未通过状态。额度独立于是否开启历史复用，也独立于服务商的前缀缓存。已缓存输入仍是供应商上报输入的一部分。
-
-零计费的本地向量工作器可以在有额度的任务里按自身能力声明生成查询向量。已缓存的查询也可使用。对无法在请求前确定成本的可选操作，有限额度下会保守降级。推理 token 费用、CPU 时间和用户等待时间应各自计量。
+- Every role (assistant, children, QA) reserves against one shared task ledger before sending a provider request, settling against provider-reported usage upon completion.
+- Interrupted or unconfirmed requests leave their reservations on the ledger (tracked separately from settled usage—never zeroed out or double-counted as billed cost).
+- Under tight budgets, Polaris drops optional memory first, then replaces older re-openable tool bodies with message cursors while keeping the goal, guidance, required checks, and latest observations. It never rewrites committed history or falls back to lossy summaries to bypass remote-compaction budget limits.
+- Zero-cost local embedding workers continue serving query vectors under finite token budgets; optional operations with unknown pre-request cost degrade conservatively.
