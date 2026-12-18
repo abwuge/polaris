@@ -36,6 +36,7 @@ enum Launch {
 const LOST: &str = "Antigravity 会话中断，请检查 agy 登录和网络连接";
 const MODE: &str = "Antigravity 会话未保持默认权限模式，已停止任务";
 const PROTOCOL: &str = "当前 agy 未提供所需的 ACP 功能，请更新 Antigravity CLI";
+const MODEL_CATALOG_UNAVAILABLE: &str = "无法获取 Antigravity 模型列表，请检查网络连接";
 pub type Message = (String, Vec<ImageAttachment>);
 
 pub async fn models(config: &Config) -> Result<Vec<ModelOption>> {
@@ -46,7 +47,7 @@ pub async fn models(config: &Config) -> Result<Vec<ModelOption>> {
         catalog
     })
     .await
-    .context("读取 Antigravity 模型列表超时")?
+    .map_err(|_| anyhow::Error::from(TransientFailure::timeout("读取 Antigravity 模型列表超时")))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -96,14 +97,22 @@ pub async fn run(
             launch,
         )
         .await?;
+        let setup = async {
+            client.bind(options, &assignment.model).await?;
+            cli::verify(email, config).await?;
+            server.bind(&client.session)?;
+            Ok::<_, anyhow::Error>(())
+        }
+        .await;
+        if let Err(err) = setup {
+            client.close(false).await;
+            return Err(err);
+        }
         if !assignment.resume {
             if let Some(dir) = &session_dir {
                 dir.record_opened(&client.session)?;
             }
         }
-        client.bind(options, &assignment.model).await?;
-        cli::verify(email, config).await?;
-        server.bind(&client.session)?;
         Ok::<_, anyhow::Error>(client)
     });
     // Revoke the endpoint, including outstanding callbacks, before waiting
@@ -249,7 +258,13 @@ impl<'a> Client<'a> {
     }
 
     async fn catalog(&mut self, initial: &Value) -> Result<Vec<ModelOption>> {
-        let selection = option(initial, "model").context(PROTOCOL)?;
+        let selection = match model_selection(initial) {
+            ModelSelection::Available(selection) => selection,
+            ModelSelection::Unavailable => {
+                return Err(TransientFailure::connection(MODEL_CATALOG_UNAVAILABLE).into());
+            }
+            ModelSelection::InvalidProtocol => bail!(PROTOCOL),
+        };
         let mut catalog = Vec::new();
         for model in selection["options"].as_array().context(PROTOCOL)? {
             let id = model["value"].as_str().context(PROTOCOL)?;
@@ -274,6 +289,13 @@ impl<'a> Client<'a> {
         // session/new and each setter return the full selection. Even setting
         // the current value in agy queues another asynchronous config snapshot.
         // Avoid that race without ignoring any changes during the assignment.
+        match model_selection(&options) {
+            ModelSelection::Available(_) => {}
+            ModelSelection::Unavailable => {
+                return Err(TransientFailure::connection(MODEL_CATALOG_UNAVAILABLE).into());
+            }
+            ModelSelection::InvalidProtocol => bail!(PROTOCOL),
+        }
         ensure!(
             available(&options, "model", &model.id),
             "当前 Antigravity 账号未提供所选模型，请刷新模型列表"
@@ -302,6 +324,9 @@ impl<'a> Client<'a> {
                 }),
             )
             .await?;
+        if key == "model" && matches!(model_selection(&result), ModelSelection::Unavailable) {
+            return Err(TransientFailure::connection(MODEL_CATALOG_UNAVAILABLE).into());
+        }
         if !selected(&result, key, value) {
             match key {
                 "model" => bail!("Antigravity 未确认所选模型，请刷新模型列表"),
@@ -526,6 +551,8 @@ fn cli_warning(text: &str) -> Option<anyhow::Error> {
             .into()
         } else if message.contains("UNAUTHENTICATED") || message.contains("401") {
             anyhow::anyhow!("Antigravity 登录已失效，请重新连接 Google 账号")
+        } else if cli::looks_like_connection_error(message) {
+            TransientFailure::connection("Antigravity 网络连接异常，请检查网络连接").into()
         } else {
             TransientFailure::upstream(
                 "Antigravity 未完成本轮任务，请检查额度、登录状态和网络连接",
@@ -533,6 +560,31 @@ fn cli_warning(text: &str) -> Option<anyhow::Error> {
             .into()
         },
     )
+}
+
+enum ModelSelection<'a> {
+    Available(&'a Value),
+    Unavailable,
+    InvalidProtocol,
+}
+
+fn model_selection(config: &Value) -> ModelSelection<'_> {
+    let Some(items) = config["configOptions"].as_array() else {
+        return ModelSelection::InvalidProtocol;
+    };
+    let Some(selection) = items.iter().find(|item| item["id"] == "model") else {
+        // Under offline or degraded networks, agy still returns ACP
+        // `configOptions` (e.g. `mode`) while omitting `model` because it
+        // could not fetch the remote catalog.
+        return ModelSelection::Unavailable;
+    };
+    let Some(options) = selection["options"].as_array() else {
+        return ModelSelection::InvalidProtocol;
+    };
+    if options.is_empty() {
+        return ModelSelection::Unavailable;
+    }
+    ModelSelection::Available(selection)
 }
 
 fn option<'a>(config: &'a Value, name: &str) -> Option<&'a Value> {
@@ -553,6 +605,9 @@ fn selected(config: &Value, key: &str, value: &str) -> bool {
 }
 
 fn check_binding(config: &Value, model: &ModelId) -> Result<()> {
+    if config["configOptions"].is_array() && option(config, "model").is_none() {
+        return Err(TransientFailure::connection(MODEL_CATALOG_UNAVAILABLE).into());
+    }
     ensure!(
         selected(config, "model", &model.id),
         "Antigravity 会话的模型与选择不符，已停止任务"
@@ -614,9 +669,22 @@ fn check_error(frame: &Value, method: &str) -> Result<()> {
                 _ => bail!("Antigravity 未接受会话参数，请检查 agy 版本"),
             },
             _ => {
+                let code = error["code"].as_i64().unwrap_or_default();
+                let diagnostic = error["message"].as_str().unwrap_or_default();
+                if diagnostic.contains("RESOURCE_EXHAUSTED") || diagnostic.contains("429") {
+                    return Err(TransientFailure::rate_limited(
+                        "Antigravity 暂时限流，请在“模型与账号”查看可用额度和恢复时间",
+                    )
+                    .into());
+                }
+                if cli::looks_like_connection_error(diagnostic) {
+                    return Err(TransientFailure::connection(format!(
+                        "Antigravity 网络连接异常（ACP {code}），请检查网络连接"
+                    ))
+                    .into());
+                }
                 return Err(TransientFailure::upstream(format!(
-                    "Antigravity 请求失败（ACP {}），请检查登录、额度和网络",
-                    error["code"].as_i64().unwrap_or_default()
+                    "Antigravity 请求失败（ACP {code}），请检查登录、额度和网络"
                 ))
                 .into());
             }
@@ -670,5 +738,72 @@ mod tests {
             assert!(check_binding(&config, &model).is_err());
             config["configOptions"][i]["currentValue"] = previous;
         }
+        let offline = json!({"configOptions":[{"id":"mode","currentValue":"default"}]});
+        let err = check_binding(&offline, &model).unwrap_err();
+        let transient = cli::transient_failure(&err).expect("missing model in configOptions is transient");
+        assert_eq!(transient.kind, polaris_plugin_sdk::llm::TransientKind::Connection);
+    }
+
+    #[test]
+    fn model_selection_distinguishes_offline_catalog_from_protocol_and_populated_list() {
+        let offline_mode_only = json!({"configOptions":[
+            {"id":"mode","currentValue":"default","options":[{"value":"default"}]}
+        ]});
+        assert!(matches!(
+            model_selection(&offline_mode_only),
+            ModelSelection::Unavailable
+        ));
+
+        let empty_models = json!({"configOptions":[
+            {"id":"model","currentValue":"","options":[]},
+            {"id":"mode","currentValue":"default","options":[{"value":"default"}]}
+        ]});
+        assert!(matches!(
+            model_selection(&empty_models),
+            ModelSelection::Unavailable
+        ));
+
+        let missing_config_options = json!({"sessionId":"abc"});
+        assert!(matches!(
+            model_selection(&missing_config_options),
+            ModelSelection::InvalidProtocol
+        ));
+
+        let populated = json!({"configOptions":[
+            {"id":"model","currentValue":"other","options":[{"value":"other"}]},
+            {"id":"mode","currentValue":"default","options":[{"value":"default"}]}
+        ]});
+        assert!(matches!(
+            model_selection(&populated),
+            ModelSelection::Available(_)
+        ));
+    }
+
+    #[test]
+    fn cli_warning_and_acp_errors_classify_network_failures_as_connection() {
+        use polaris_plugin_sdk::llm::TransientKind;
+
+        let net_warn = cli_warning(
+            "⚠ agent executor error: Post \"https://example.invalid\": dial tcp: lookup example.invalid: no such host (private-diagnostic)",
+        )
+        .unwrap();
+        let transient = cli::transient_failure(&net_warn).unwrap();
+        assert_eq!(transient.kind, TransientKind::Connection);
+        assert!(!transient.message.contains("private-diagnostic"));
+
+        let eof_warn = cli_warning("⚠ API error: Post \"https://example.invalid\": EOF").unwrap();
+        assert_eq!(
+            cli::transient_failure(&eof_warn).unwrap().kind,
+            TransientKind::Connection
+        );
+
+        let acp_net_err = check_error(
+            &json!({"error":{"code":-32001,"message":"proxyconnect tcp: connection refused (private-diagnostic)"}}),
+            "session/prompt",
+        )
+        .unwrap_err();
+        let transient = cli::transient_failure(&acp_net_err).unwrap();
+        assert_eq!(transient.kind, TransientKind::Connection);
+        assert!(!transient.message.contains("private-diagnostic"));
     }
 }

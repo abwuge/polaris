@@ -182,8 +182,8 @@ impl Drop for ProbeSlotGuard {
     }
 }
 
-fn looks_like_network_error(stderr: &str) -> bool {
-    let lower = stderr.to_ascii_lowercase();
+pub fn looks_like_connection_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
     [
         "timeout",
         "timed out",
@@ -206,14 +206,29 @@ fn looks_like_network_error(stderr: &str) -> bool {
         "unavailable",
         "reset by peer",
         "broken pipe",
-        "502",
-        "503",
-        "504",
-        "429",
-        "resource_exhausted",
+        "dial tcp",
+        "dial udp",
+        "no such host",
+        "server misbehaving",
+        "temporary failure in name resolution",
+        "unexpected eof",
+        ": eof",
+        "stream error",
+        "bad gateway",
+        "gateway timeout",
     ]
     .iter()
     .any(|marker| lower.contains(marker))
+}
+
+fn looks_like_network_error(stderr: &str) -> bool {
+    if looks_like_connection_error(stderr) {
+        return true;
+    }
+    let lower = stderr.to_ascii_lowercase();
+    ["502", "503", "504", "429", "resource_exhausted"]
+        .iter()
+        .any(|marker| lower.contains(marker))
 }
 
 async fn run_identity_probe(status_timeout: Duration) -> ProbeOutcome {
@@ -551,20 +566,30 @@ pub async fn verify(expected: &str, config: &Config) -> Result<()> {
 
 pub async fn usage(config: &Config) -> Result<Value> {
     let cwd = private_dir()?;
-    let output = timeout(
+    let output = match timeout(
         config.usage,
         command()?
             .current_dir(cwd.path())
             .args(["usage", "--json"])
+            .stderr(Stdio::piped())
             .output(),
     )
     .await
-    .context("读取 Antigravity 用量超时")?
-    .context(INSTALL)?;
-    ensure!(
-        output.status.success(),
-        "无法查询额度，请在服务端检查 agy usage --json"
-    );
+    {
+        Ok(Ok(output)) => output,
+        Ok(Err(_)) => bail!(INSTALL),
+        Err(_) => return Err(TransientFailure::timeout("读取 Antigravity 用量超时").into()),
+    };
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if looks_like_network_error(&stderr) {
+            return Err(TransientFailure::connection(
+                "查询 Antigravity 额度时网络异常，请检查网络连接",
+            )
+            .into());
+        }
+        bail!("无法查询额度，请在服务端检查 agy usage --json");
+    }
     quota(&serde_json::from_slice(&output.stdout)?)
 }
 

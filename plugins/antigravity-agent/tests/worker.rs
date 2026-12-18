@@ -785,4 +785,138 @@ async fn login_status_timeout_emits_transient_coalesces_probes_and_keeps_account
     let events = worker.until(&id, "transient").await;
     assert_eq!(events[0]["transient"]["kind"], "InterruptedStream");
     worker.close(id).await;
+
+    // 5. Go net/http DNS & EOF errors in `agy login --status` also classify as Connection.
+    for msg in [
+        "Error: could not verify saved credentials: Post \"https://oauth2.googleapis.com\": dial tcp: lookup oauth2.googleapis.com: no such host",
+        "Error: could not verify saved credentials: Post \"https://oauth2.googleapis.com\": EOF",
+    ] {
+        fs::write(&net_err_file, msg).unwrap();
+        let id = worker.start("", "should-retry").await;
+        let events = worker.until(&id, "transient").await;
+        assert_eq!(events[0]["transient"]["kind"], "Connection", "{msg}");
+        worker.close(id).await;
+        assert_eq!(worker.call("ready", worker.profile.clone()).await, true);
+    }
+    fs::remove_file(&net_err_file).unwrap();
+
+    // 6. Network warning during prompt classifies as Connection without leaking diagnostics.
+    let id = worker.start("", "net-warning").await;
+    let events = worker.until(&id, "transient").await;
+    assert_eq!(events[0]["transient"]["kind"], "Connection");
+    assert!(!events[0].to_string().contains("private-diagnostic"));
+    worker.close(id).await;
+
+    // 7. `agent_usage` surfaces a clear network error instead of a generic CLI failure.
+    let usage_err = worker.home.path().join("usage_network_error");
+    fs::write(
+        &usage_err,
+        "Error: proxyconnect tcp: dial tcp 127.0.0.1:1: connect: connection refused",
+    )
+    .unwrap();
+    let err = worker
+        .request("agent_usage", worker.profile["id"].clone())
+        .await
+        .unwrap_err();
+    assert!(err.contains("网络异常"), "{err}");
+    fs::remove_file(&usage_err).unwrap();
+}
+
+#[tokio::test]
+async fn offline_model_catalog_emits_connection_transient_and_recovers_on_resume() {
+    let mut worker = Worker::connect().await;
+
+    // 1. Fresh session where agy omits `model` or returns an empty `model.options`
+    //    because it could not reach the backend emits Transient::Connection, not
+    //    a permanent "未提供所选模型" failure, and never sends the prompt.
+    for role in ["offline-catalog", "empty-catalog"] {
+        let _ = fs::remove_file(worker.home.path().join("closed"));
+        let id = worker.start(role, "not sent").await;
+        let events = worker.until(&id, "transient").await;
+        assert_eq!(events.len(), 1, "{role}: {events:?}");
+        assert_eq!(events[0]["transient"]["kind"], "Connection", "{role}");
+        assert!(
+            events[0]["transient"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("无法获取 Antigravity 模型列表"),
+            "{role}: {events:?}"
+        );
+        assert!(
+            worker.home.path().join("closed").exists(),
+            "{role}: failed bind should close agy cleanly"
+        );
+        assert!(!worker.home.path().join("prompts").exists());
+        worker.close(id).await;
+    }
+
+    // 2. `models` refresh during offline catalog reports a network error instead of ACP version mismatch.
+    let offline_flag = worker.home.path().join("offline_catalog");
+    fs::write(&offline_flag, "1").unwrap();
+    let err = worker
+        .request("models", worker.profile.clone())
+        .await
+        .unwrap_err();
+    assert!(err.contains("无法获取 Antigravity 模型列表"), "{err}");
+    fs::remove_file(&offline_flag).unwrap();
+
+    // 3. A persisted session interrupted by an offline resume attempt emits
+    //    Transient::Connection, closes agy cleanly, and resumes verbatim once
+    //    connectivity returns.
+    let key = "role-session-offline-resume";
+    let id1 = json!(Uuid::new_v4());
+    let first = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist",
+        "goal":"step-79-context",
+        "tools":[],
+        "images":[],
+        "session_key":key,
+        "resume":false
+    });
+    worker
+        .call("agent_start", json!([id1, worker.profile, first]))
+        .await;
+    let events1 = worker.until(&id1, "finished").await;
+    assert_eq!(events1[0]["text"], "received-step-79-context");
+    worker.close(id1).await;
+
+    fs::write(&offline_flag, "1").unwrap();
+    let _ = fs::remove_file(worker.home.path().join("closed"));
+    let id2 = json!(Uuid::new_v4());
+    let resume_offline = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist",
+        "goal":"echo-history",
+        "tools":[],
+        "images":[],
+        "session_key":key,
+        "resume":true
+    });
+    worker
+        .call("agent_start", json!([id2, worker.profile, resume_offline]))
+        .await;
+    let events2 = worker.until(&id2, "transient").await;
+    assert_eq!(events2[0]["transient"]["kind"], "Connection");
+    assert!(worker.home.path().join("closed").exists());
+    worker.close(id2).await;
+
+    // Network recovers -> resuming the same persisted session succeeds verbatim.
+    fs::remove_file(&offline_flag).unwrap();
+    let id3 = json!(Uuid::new_v4());
+    let resume_recovered = json!({
+        "model":{"model":"active","reasoning_effort":"deep"},
+        "instructions":"role-persist",
+        "goal":"echo-history",
+        "tools":[],
+        "images":[],
+        "session_key":key,
+        "resume":true
+    });
+    worker
+        .call("agent_start", json!([id3, worker.profile, resume_recovered]))
+        .await;
+    let events3 = worker.until(&id3, "finished").await;
+    assert_eq!(events3[0]["text"], "history:step-79-context|echo-history");
+    worker.close(id3).await;
 }

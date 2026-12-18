@@ -47,6 +47,9 @@ if args == ['login', '--no-browser']:
     account.write_text('switched@example.invalid')
     sys.exit()
 if args == ['usage', '--json']:
+    usage_err_file = home / 'usage_network_error'
+    if usage_err_file.exists():
+        sys.exit(usage_err_file.read_text().strip())
     print(json.dumps({'command': {'data': {'groups': [
         {
             'name': 'Gemini Models',
@@ -96,9 +99,13 @@ def option(key, current, values):
 
 
 def config():
+    mode = option('mode', 'auto' if 'wrong-mode' in role else 'default', ['default'])
+    if (home / 'offline_catalog').exists() or 'offline-catalog' in role:
+        return {'configOptions': [mode]}
+    if 'empty-catalog' in role:
+        return {'configOptions': [option('model', '', []), mode]}
     models = ['fixed', 'other', 'active'] if 'missing-model' not in role else ['other']
-    options = [option('model', model, models),
-               option('mode', 'auto' if 'wrong-mode' in role else 'default', ['default'])]
+    options = [option('model', model, models), mode]
     if levels[model]:
         values = ['normal'] if 'missing-effort' in role else levels[model]
         options.append(option('thought_level', effort, values))
@@ -191,6 +198,7 @@ for line in sys.stdin:
         result = dict(config(), sessionId=sid)
     elif method == 'session/close':
         assert params['sessionId'] == sid
+        (home / 'closed').write_text(sid)
         result = {}
     elif method == 'session/set_config_option':
         assert params['sessionId'] == sid
@@ -297,6 +305,10 @@ for line in sys.stdin:
             sys.exit(1)
         if goal == 'warning':
             update('agent_message_chunk', '\n⚠ agent executor error: Error 429, Status: RESOURCE_EXHAUSTED, Details: private-diagnostic\n')
+            send(id=frame['id'], result={'stopReason': 'end_turn'})
+            continue
+        if goal == 'net-warning':
+            update('agent_message_chunk', '\n⚠ agent executor error: Post "https://example.invalid": dial tcp: lookup example.invalid: no such host (private-diagnostic)\n')
             send(id=frame['id'], result={'stopReason': 'end_turn'})
             continue
         if goal == 'config':

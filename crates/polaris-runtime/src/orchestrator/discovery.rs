@@ -183,9 +183,7 @@ impl RunContext {
         question: &str,
     ) -> Result<Option<Seed>> {
         let tuning = self.runner.store.tuning();
-        let random = std::hash::RandomState::new();
-        let mut backoff = crate::llm::retry::initial_backoff(tuning);
-        let mut retries = 0u32;
+        let mut retry_budget = crate::llm::retry::RetryBudget::new(tuning);
         loop {
             self.check_request_admission()?;
             let request = scout.discovery_request(question);
@@ -198,24 +196,18 @@ impl RunContext {
                 Err(error) => {
                     let llm_err = crate::llm::agent_evidence::provider_error(error);
                     if let LlmError::Transient { kind, retry_after, detail } = llm_err {
-                        if retries < tuning.max_retries {
-                            retries += 1;
-                            let (delay, next) = crate::llm::retry::next_backoff_delay(
-                                tuning,
-                                &random,
-                                retries,
-                                backoff,
-                                retry_after,
-                            );
-                            backoff = next;
+                        if let Some(wait) =
+                            retry_budget.next_wait(kind, retry_after, detail.as_deref())
+                        {
                             tracing::warn!(
                                 kind = %kind,
                                 detail = detail.as_deref().unwrap_or(""),
-                                retry = retries,
-                                delay_ms = delay.as_millis(),
+                                retry = wait.attempt,
+                                outage_probe = wait.outage_probe,
+                                delay_ms = wait.delay.as_millis(),
                                 "retrying shared discovery start after transient failure"
                             );
-                            tokio::time::sleep(delay).await;
+                            tokio::time::sleep(wait.delay).await;
                             continue;
                         }
                         return Err(RoleError::new(LlmError::transient_with_retry(kind, retry_after, detail).to_string()).into());
@@ -240,25 +232,21 @@ impl RunContext {
                     Err(error) => {
                         let llm_err = crate::llm::agent_evidence::provider_error(error);
                         if let LlmError::Transient { kind, retry_after, detail } = llm_err {
-                            if queries.observed == 0 && retries < tuning.max_retries {
-                                retries += 1;
-                                let (delay, next) = crate::llm::retry::next_backoff_delay(
-                                    tuning,
-                                    &random,
-                                    retries,
-                                    backoff,
-                                    retry_after,
-                                );
-                                backoff = next;
-                                tracing::warn!(
-                                    kind = %kind,
-                                    detail = detail.as_deref().unwrap_or(""),
-                                    retry = retries,
-                                    delay_ms = delay.as_millis(),
-                                    "retrying shared discovery after transient poll error"
-                                );
-                                retry_delay = Some(delay);
-                                break;
+                            if queries.observed == 0 {
+                                if let Some(wait) =
+                                    retry_budget.next_wait(kind, retry_after, detail.as_deref())
+                                {
+                                    tracing::warn!(
+                                        kind = %kind,
+                                        detail = detail.as_deref().unwrap_or(""),
+                                        retry = wait.attempt,
+                                        outage_probe = wait.outage_probe,
+                                        delay_ms = wait.delay.as_millis(),
+                                        "retrying shared discovery after transient poll error"
+                                    );
+                                    retry_delay = Some(wait.delay);
+                                    break;
+                                }
                             }
                             return Err(RoleError::new(LlmError::transient_with_retry(kind, retry_after, detail).to_string()).into());
                         }
@@ -275,25 +263,23 @@ impl RunContext {
                             message,
                             retry_after,
                         } => {
-                            if queries.observed == 0 && retries < tuning.max_retries {
-                                retries += 1;
-                                let (delay, next) = crate::llm::retry::next_backoff_delay(
-                                    tuning,
-                                    &random,
-                                    retries,
-                                    backoff,
+                            if queries.observed == 0 {
+                                if let Some(wait) = retry_budget.next_wait(
+                                    kind,
                                     retry_after,
-                                );
-                                backoff = next;
-                                tracing::warn!(
-                                    kind = %kind,
-                                    detail = %message,
-                                    retry = retries,
-                                    delay_ms = delay.as_millis(),
-                                    "retrying shared discovery after transient failure"
-                                );
-                                retry_delay = Some(delay);
-                                break;
+                                    Some(message.as_str()),
+                                ) {
+                                    tracing::warn!(
+                                        kind = %kind,
+                                        detail = %message,
+                                        retry = wait.attempt,
+                                        outage_probe = wait.outage_probe,
+                                        delay_ms = wait.delay.as_millis(),
+                                        "retrying shared discovery after transient failure"
+                                    );
+                                    retry_delay = Some(wait.delay);
+                                    break;
+                                }
                             }
                             return Err(RoleError::new(
                                 LlmError::transient_with_retry(kind, retry_after, Some(message))
