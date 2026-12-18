@@ -343,6 +343,7 @@ impl Store {
         for stmt in stmts {
             sqlx::query(stmt).execute(&self.pool).await?;
         }
+        self.reconcile_resolved_autonomous_items().await?;
         Ok(())
     }
 
@@ -548,6 +549,132 @@ impl Store {
         tx.commit().await?;
         self.notify_autonomous_changed();
         Ok(item)
+    }
+
+    pub(crate) async fn resolve_active_autonomous_items_for_task_in_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task_id: &str,
+        status: AutonomousItemStatus,
+    ) -> Result<Vec<AutonomousItem>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM autonomous_items
+             WHERE task_id = ? AND status = 'active'
+             ORDER BY updated_at DESC, created_at DESC",
+        )
+        .bind(task_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let now = Utc::now();
+        let now_rfc3339 = now.to_rfc3339();
+        let next_status = status_str(status);
+        let mut resolved = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let mut item: AutonomousItem = serde_json::from_str(&raw)?;
+            item.status = status;
+            item.unread = false;
+            item.updated_at = now;
+            let body = serde_json::to_string(&item)?;
+            sqlx::query(
+                "UPDATE autonomous_items
+                 SET status = ?, unread = 0, updated_at = ?, body = ?
+                 WHERE id = ?",
+            )
+            .bind(next_status)
+            .bind(&now_rfc3339)
+            .bind(&body)
+            .bind(item.id.to_string())
+            .execute(&mut **tx)
+            .await?;
+            resolved.push(item);
+        }
+        Ok(resolved)
+    }
+
+    pub async fn resolve_active_autonomous_items_for_task(
+        &self,
+        task_id: TaskId,
+        status: AutonomousItemStatus,
+    ) -> Result<Vec<AutonomousItem>> {
+        let tid = task_id.to_string();
+        let has_active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM autonomous_items WHERE task_id = ? AND status = 'active')",
+        )
+        .bind(&tid)
+        .fetch_one(&self.pool)
+        .await?;
+        if !has_active {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let resolved =
+            Self::resolve_active_autonomous_items_for_task_in_tx(&mut tx, &tid, status).await?;
+        tx.commit().await?;
+        if !resolved.is_empty() {
+            self.notify_autonomous_changed();
+        }
+        Ok(resolved)
+    }
+
+    /// Reconcile stale `active` Launchpad items that were already replied to or whose
+    /// backing task has since been progressed by a user message or deleted.
+    pub async fn reconcile_resolved_autonomous_items(&self) -> Result<usize> {
+        let active_items = self.list_active_autonomous_items().await?;
+        if active_items.is_empty() {
+            return Ok(0);
+        }
+        let mut reconciled = 0usize;
+        for item in active_items {
+            let has_reply_feedback: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM autonomous_feedback
+                    WHERE item_id = ? AND kind = 'reply'
+                )",
+            )
+            .bind(item.id.to_string())
+            .fetch_one(&self.pool)
+            .await?;
+
+            let target_status = if has_reply_feedback {
+                Some(AutonomousItemStatus::Accepted)
+            } else if let Some(tid) = item.task_id {
+                let tid_str = tid.to_string();
+                let task_exists: bool =
+                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?)")
+                        .bind(&tid_str)
+                        .fetch_one(&self.pool)
+                        .await?;
+                if !task_exists {
+                    Some(AutonomousItemStatus::Dismissed)
+                } else {
+                    let user_timestamps: Vec<Option<String>> = sqlx::query_scalar(
+                        "SELECT json_extract(body, '$.timestamp')
+                         FROM chat_messages
+                         WHERE task_id = ? AND sender_type = 'user'",
+                    )
+                    .bind(&tid_str)
+                    .fetch_all(&self.pool)
+                    .await?;
+                    let progressed_after_publish = user_timestamps
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
+                        .any(|ts| ts.with_timezone(&Utc) > item.created_at);
+                    progressed_after_publish.then_some(AutonomousItemStatus::Accepted)
+                }
+            } else {
+                None
+            };
+
+            if let Some(status) = target_status {
+                self.update_autonomous_item_status(item.id, status, Some(false))
+                    .await?;
+                reconciled += 1;
+            }
+        }
+        Ok(reconciled)
     }
 
     pub async fn record_autonomous_feedback(
@@ -1500,5 +1627,189 @@ mod tests {
 
         // Structured autonomous_kind is discovered by latest_onboarding_task_id.
         assert!(store.latest_onboarding_task_id().await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn resolve_and_reconcile_autonomous_items_cover_reply_user_message_and_deleted_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("state.db");
+        let store = Store::open(&db).await.unwrap();
+        let ws = dir.path().to_string_lossy().into_owned();
+
+        async fn make_task(store: &Store, ws: &str, goal: &str) -> TaskId {
+            let tid = store.queue_task(goal.to_owned(), ws, true).await.unwrap();
+            store
+                .put_agent(&polaris_core::AgentNode {
+                    id: polaris_core::AgentId(Uuid::new_v4()),
+                    task_id: tid,
+                    parent_id: None,
+                    role: polaris_core::AgentRole::Assistant,
+                    model_binding: None,
+                    title: String::new(),
+                    instruction: String::new(),
+                    verification: None,
+                    status: polaris_core::AgentStatus::Succeeded,
+                    result: String::new(),
+                })
+                .await
+                .unwrap();
+            store.set_task_status(tid, TaskStatus::Succeeded).await.unwrap();
+            tid
+        }
+
+        let make_item = |kind: AutonomousItemKind,
+                         task_id: Option<TaskId>,
+                         created_at: chrono::DateTime<Utc>,
+                         title: &str| AutonomousItem {
+            id: Uuid::new_v4(),
+            kind,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(ws.clone()),
+            task_id,
+            title: title.into(),
+            summary: title.into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: Vec::new(),
+            commit_sha: None,
+            unread: true,
+            created_at,
+            updated_at: created_at,
+        };
+
+        // 1. resolve_active_autonomous_items_for_task resolves only the targeted task.
+        let t_resolve = make_task(&store, &ws, "target").await;
+        let t_other = make_task(&store, &ws, "other").await;
+        let now = Utc::now();
+        let target_item = make_item(AutonomousItemKind::Preview, Some(t_resolve), now, "target preview");
+        let other_item = make_item(AutonomousItemKind::Topic, Some(t_other), now, "other topic");
+        store.put_autonomous_item(&target_item).await.unwrap();
+        store.put_autonomous_item(&other_item).await.unwrap();
+
+        let resolved = store
+            .resolve_active_autonomous_items_for_task(t_resolve, AutonomousItemStatus::Accepted)
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, target_item.id);
+        assert_eq!(resolved[0].status, AutonomousItemStatus::Accepted);
+        assert!(!resolved[0].unread);
+        assert_eq!(
+            store.get_autonomous_item(other_item.id).await.unwrap().unwrap().status,
+            AutonomousItemStatus::Active
+        );
+
+        // 2. delete_task dismisses active autonomous items belonging to the deleted task.
+        store.delete_task(t_other).await.unwrap();
+        let dismissed_other = store.get_autonomous_item(other_item.id).await.unwrap().unwrap();
+        assert_eq!(dismissed_other.status, AutonomousItemStatus::Dismissed);
+        assert!(!dismissed_other.unread);
+
+        // 3. Startup reconciliation across Store::open handles legacy stale active items accurately.
+        let t_replied_feedback = make_task(&store, &ws, "ask feedback").await;
+        let t_user_progressed = make_task(&store, &ws, "preview progressed").await;
+        let t_new_card_after_msg = make_task(&store, &ws, "new card after msg").await;
+        let t_untouched = make_task(&store, &ws, "untouched topic").await;
+
+        let past = Utc::now() - Duration::minutes(10);
+        let future = Utc::now() + Duration::minutes(10);
+
+        let item_feedback = make_item(AutonomousItemKind::Ask, Some(t_replied_feedback), now, "replied ask");
+        store.put_autonomous_item(&item_feedback).await.unwrap();
+        store
+            .record_autonomous_feedback(
+                Some(item_feedback.id),
+                AutonomousFeedbackKind::Reply,
+                "ask",
+                Some(&ws),
+            )
+            .await
+            .unwrap();
+
+        let item_progressed = make_item(AutonomousItemKind::Preview, Some(t_user_progressed), past, "progressed preview");
+        store.put_autonomous_item(&item_progressed).await.unwrap();
+        store
+            .submit_user_message(crate::chat::UserMessage {
+                task: t_user_progressed,
+                id: Uuid::new_v4(),
+                content: "按方案B实现".into(),
+                recipients: Vec::new(),
+                broadcast: false,
+                confirmation: None,
+                private: false,
+                quote: None,
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // Card published AFTER an earlier user message must stay active.
+        store
+            .submit_user_message(crate::chat::UserMessage {
+                task: t_new_card_after_msg,
+                id: Uuid::new_v4(),
+                content: "earlier message".into(),
+                recipients: Vec::new(),
+                broadcast: false,
+                confirmation: None,
+                private: false,
+                quote: None,
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let item_newer = make_item(AutonomousItemKind::Ask, Some(t_new_card_after_msg), future, "newer ask");
+        store.put_autonomous_item(&item_newer).await.unwrap();
+
+        let item_untouched = make_item(AutonomousItemKind::Topic, Some(t_untouched), past, "fresh topic");
+        store.put_autonomous_item(&item_untouched).await.unwrap();
+
+        let item_standalone = make_item(AutonomousItemKind::Topic, None, past, "standalone topic");
+        store.put_autonomous_item(&item_standalone).await.unwrap();
+
+        let item_orphan = make_item(AutonomousItemKind::Preview, Some(TaskId(Uuid::new_v4())), past, "orphan preview");
+        store.put_autonomous_item(&item_orphan).await.unwrap();
+
+        drop(store);
+
+        // Reopening runs initialize_autonomous_schema -> reconcile_resolved_autonomous_items.
+        let reopened = Store::open(&db).await.unwrap();
+        let fb_after = reopened.get_autonomous_item(item_feedback.id).await.unwrap().unwrap();
+        assert_eq!(fb_after.status, AutonomousItemStatus::Accepted);
+        assert!(!fb_after.unread);
+
+        let prog_after = reopened.get_autonomous_item(item_progressed.id).await.unwrap().unwrap();
+        assert_eq!(prog_after.status, AutonomousItemStatus::Accepted);
+        assert!(!prog_after.unread);
+
+        let orphan_after = reopened.get_autonomous_item(item_orphan.id).await.unwrap().unwrap();
+        assert_eq!(orphan_after.status, AutonomousItemStatus::Dismissed);
+        assert!(!orphan_after.unread);
+
+        assert_eq!(
+            reopened.get_autonomous_item(item_newer.id).await.unwrap().unwrap().status,
+            AutonomousItemStatus::Active
+        );
+        assert_eq!(
+            reopened.get_autonomous_item(item_untouched.id).await.unwrap().unwrap().status,
+            AutonomousItemStatus::Active
+        );
+        assert_eq!(
+            reopened.get_autonomous_item(item_standalone.id).await.unwrap().unwrap().status,
+            AutonomousItemStatus::Active
+        );
+
+        let active_ids: Vec<Uuid> = reopened
+            .list_active_autonomous_items()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(active_ids.len(), 3);
+        assert!(active_ids.contains(&item_newer.id));
+        assert!(active_ids.contains(&item_untouched.id));
+        assert!(active_ids.contains(&item_standalone.id));
     }
 }

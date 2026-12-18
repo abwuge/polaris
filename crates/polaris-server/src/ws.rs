@@ -801,6 +801,8 @@ pub async fn handle_text_connection(
                 }).await;
                 match result {
                     Ok(_) => {
+                        crate::autonomous::resolve_active_items_on_user_message(&state, task_id)
+                            .await;
                         reply.ok();
                         dispatch_chat(state.clone(), task_id);
                     }
@@ -4746,6 +4748,114 @@ mod memory_protocol_tests {
         };
         assert_eq!(dismissed.status, AutonomousItemStatus::Dismissed);
         assert!(store.list_recent_autonomous_feedback(0, 20).await.unwrap().len() >= 3);
+
+        // 7b. ActOnAutonomousItem: Reply on an active Ask item resumes backing task,
+        // returns TaskStarted, and transitions the card to Accepted (not active).
+        let ask_item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Ask,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(workspace.canonicalize().unwrap().to_string_lossy().into_owned()),
+            task_id: Some(onboard_id),
+            title: "Confirm rollout".into(),
+            summary: "Ready to rebuild and restart".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec!["Build and commit".into()],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&ask_item).await.unwrap();
+        let ServerEvent::TaskStarted { task_id: replied_task } = roundtrip(
+            &tx,
+            &mut rx,
+            110,
+            Command::ActOnAutonomousItem {
+                id: ask_item.id,
+                action: AutonomousFeedbackKind::Reply,
+                note: Some("Build and commit".into()),
+                request_id: Some(Uuid::new_v4()),
+            },
+        )
+        .await
+        else {
+            panic!("expected TaskStarted for Reply on Ask with backing task");
+        };
+        assert_eq!(replied_task, onboard_id);
+        let replied_ask = store.get_autonomous_item(ask_item.id).await.unwrap().unwrap();
+        assert_eq!(replied_ask.status, AutonomousItemStatus::Accepted);
+        assert!(!replied_ask.unread);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending = store.tasks_with_pending_chat().await.unwrap();
+                let active = store.count_active_autonomous_tasks().await.unwrap();
+                if pending.is_empty() && active == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 7c. Sending a direct chat message to the backing task also resolves active cards.
+        let direct_preview = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(workspace.canonicalize().unwrap().to_string_lossy().into_owned()),
+            task_id: Some(onboard_id),
+            title: "Direct message preview".into(),
+            summary: "Implement plan B".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: Some("<p>Plan B</p>".into()),
+            quick_replies: vec![],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&direct_preview).await.unwrap();
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                111,
+                Command::SendMessage {
+                    task_id: onboard_id,
+                    message_id: Uuid::new_v4(),
+                    content: "Implement plan B".into(),
+                    recipients: vec![],
+                    broadcast: false,
+                    confirmation: None,
+                    private: Some(false),
+                    quote: None,
+                    images: None,
+                },
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let resolved_preview = store.get_autonomous_item(direct_preview.id).await.unwrap().unwrap();
+        assert_eq!(resolved_preview.status, AutonomousItemStatus::Accepted);
+        assert!(!resolved_preview.unread);
+        assert!(store.list_active_autonomous_items().await.unwrap().is_empty());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let pending = store.tasks_with_pending_chat().await.unwrap();
+                let active = store.count_active_autonomous_tasks().await.unwrap();
+                if pending.is_empty() && active == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
 
         // 8. Enable autonomous assistance + add open ProjectTodo, then TriggerAutonomousCycle.
         store

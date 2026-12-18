@@ -534,6 +534,12 @@ pub async fn act_on_autonomous_item(
                     }
                 }
             }
+            if let Some(tid) = started_task.or(item.task_id) {
+                let _ = state
+                    .store
+                    .resolve_active_autonomous_items_for_task(tid, AutonomousItemStatus::Accepted)
+                    .await;
+            }
             updated
         }
         AutonomousFeedbackKind::Reply => {
@@ -561,7 +567,23 @@ pub async fn act_on_autonomous_item(
                         })
                         .await?;
                     crate::ws::dispatch_chat(state.clone(), tid);
-                    state.store.mark_autonomous_item_read(item.id).await?
+                    started_task = Some(tid);
+                    let updated = state
+                        .store
+                        .update_autonomous_item_status(
+                            item.id,
+                            AutonomousItemStatus::Accepted,
+                            Some(false),
+                        )
+                        .await?;
+                    let _ = state
+                        .store
+                        .resolve_active_autonomous_items_for_task(
+                            tid,
+                            AutonomousItemStatus::Accepted,
+                        )
+                        .await;
+                    updated
                 } else {
                     state
                         .store
@@ -601,6 +623,43 @@ pub async fn act_on_autonomous_item(
     };
 
     Ok((updated, started_task))
+}
+
+/// Resolve any still-active Launchpad items attached to `task_id` once the user
+/// directly sends a message to that task, recording reply engagement and broadcasting updates.
+pub async fn resolve_active_items_on_user_message(state: &AppState, task_id: TaskId) {
+    let resolved = match state
+        .store
+        .resolve_active_autonomous_items_for_task(task_id, AutonomousItemStatus::Accepted)
+        .await
+    {
+        Ok(items) => items,
+        Err(error) => {
+            warn!(%error, %task_id, "failed to resolve active autonomous items on user message");
+            return;
+        }
+    };
+    if resolved.is_empty() {
+        return;
+    }
+    for item in resolved {
+        if let Err(error) = state
+            .store
+            .record_autonomous_feedback(
+                Some(item.id),
+                AutonomousFeedbackKind::Reply,
+                item_category(&item),
+                item.workspace.as_deref(),
+            )
+            .await
+        {
+            warn!(%error, item_id = %item.id, "failed to record implicit reply feedback");
+        }
+        state.broadcast_global(ServerEvent::AutonomousItemUpdated {
+            item: Box::new(item),
+        });
+    }
+    state.broadcast_global(ServerEvent::AutonomousChanged);
 }
 
 fn build_autonomous_dossier(

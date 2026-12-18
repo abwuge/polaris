@@ -1197,6 +1197,13 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
+        let dismissed_autonomous = !Self::resolve_active_autonomous_items_for_task_in_tx(
+            &mut tx,
+            &id,
+            polaris_core::AutonomousItemStatus::Dismissed,
+        )
+        .await?
+        .is_empty();
         sqlx::query(
             "DELETE FROM goals WHERE id = ? AND NOT EXISTS(SELECT 1 FROM tasks WHERE goal_id = ?)",
         )
@@ -1206,6 +1213,9 @@ impl Store {
         .await?;
         tx.commit().await?;
         self.notify_memory_changed();
+        if dismissed_autonomous {
+            self.notify_autonomous_changed();
+        }
         let staging = self.credentials_dir.parent().unwrap_or_else(|| Path::new("."))
             .join("artifact-staging").join(&id);
         if let Err(error) = tokio::fs::remove_dir_all(staging).await {
