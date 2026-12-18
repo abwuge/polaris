@@ -2255,7 +2255,8 @@ mod memory_protocol_tests {
             instruction: goal.text.clone(), verification: Some(polaris_core::Verification {
                 criteria: vec!["Keep this criterion".into()], checks: vec!["true".into()],
             }),
-            status: polaris_core::AgentStatus::Failed, result: "Model request failed".into(),
+            status: polaris_core::AgentStatus::Failed, wait_reason: None, wait_target: None,
+            result: "Model request failed".into(),
         }).await.unwrap();
         store.send_user_message(
             original.id, Uuid::new_v4(), "Prior follow-up to resume".into(), vec![root], false, None,
@@ -3993,6 +3994,8 @@ mod memory_protocol_tests {
             instruction: goal.text.clone(),
             verification: None,
             status: AgentStatus::Running,
+            wait_reason: None,
+            wait_target: None,
             result: String::new(),
         };
         store.put_agent(&agent).await.unwrap();

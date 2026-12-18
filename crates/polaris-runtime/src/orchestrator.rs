@@ -17,6 +17,8 @@ mod discovery;
 use discovery::Discovery;
 
 mod execution;
+#[cfg(test)]
+mod wait_tests;
 use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
 use crate::qa::QualityGate;
@@ -337,6 +339,8 @@ impl Orchestrator {
                 instruction: goal.text,
                 verification: None,
                 status: AgentStatus::Pending,
+                wait_reason: None,
+                wait_target: None,
                 result: String::new(),
             })
             .await?;
@@ -535,7 +539,7 @@ impl Orchestrator {
                     node.status,
                     AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Pending
                 ) {
-                    node.status =
+                    let next_status =
                         if (status == TaskStatus::Succeeded || (replied_only && result.is_ok()))
                             && node.role == AgentRole::QualityGate
                         {
@@ -545,6 +549,7 @@ impl Orchestrator {
                         } else {
                             AgentStatus::Cancelled
                         };
+                    node.clear_waiting(next_status);
                     run.save_node(&node).await?;
                 }
             }
@@ -891,11 +896,16 @@ impl RunContext {
     }
 
     async fn save_node(&self, node: &AgentNode) -> Result<()> {
-        self.runner.store.put_agent(node).await?;
+        let mut node = node.clone();
+        if node.status != AgentStatus::Waiting {
+            node.wait_reason = None;
+            node.wait_target = None;
+        }
+        self.runner.store.put_agent(&node).await?;
         self.runner.active_roles.touch(node.id, node.status);
         self.emit(
             node.id,
-            EventKind::AgentChanged { node: node.clone() },
+            EventKind::AgentChanged { node },
             None,
         )
         .await?;
@@ -1089,9 +1099,11 @@ impl RunContext {
             instruction: "独立核对实际交付和检查结果".into(),
             verification: None,
             status: AgentStatus::Running,
+            wait_reason: None,
+            wait_target: None,
             result: String::new(),
         });
-        node.status = AgentStatus::Running;
+        node.clear_waiting(AgentStatus::Running);
         self.save_node(&node).await?;
         if known_id.is_none() {
             self.runner.store.put_context_state(self.task, self.root, stream, &node.id).await?;

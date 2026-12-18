@@ -1429,7 +1429,7 @@ impl Executor {
                 ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
                 ConversationAction::StartTask { .. } => format!("创建独立子任务\n{}", h.observation),
                 ConversationAction::OwnedTasks => format!("查看所属子任务\n{}", h.observation),
-                ConversationAction::AwaitTask { task_id } => format!("等待子任务 {task_id}\n{}", h.observation),
+                ConversationAction::AwaitTask { task_id } => format!("等待独立任务 {task_id}\n{}", h.observation),
                 ConversationAction::StopTask { task_id } => format!("请求停止子任务 {task_id}\n{}", h.observation),
             },
             ExecutorStep::Report {

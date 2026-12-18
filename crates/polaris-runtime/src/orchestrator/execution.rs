@@ -281,7 +281,7 @@ impl RunContext {
             let previous_node = if node.id == self.root {
                 self.round.prior_root.clone().unwrap_or_else(|| node.clone())
             } else { node.clone() };
-            node.status = AgentStatus::Running;
+            node.clear_waiting(AgentStatus::Running);
             self.save_node(&node).await?;
             let recovery_path = workspace.display().to_string();
             // Keep the large role execution state off the worker stack.
@@ -312,11 +312,18 @@ impl RunContext {
                     let summary = &completion.summary;
                     // A child has proposed a valid result, but has not yet
                     // delivered to the parent until its checkout merges.
-                    if node.parent_id.is_some() {
-                        node.status = AgentStatus::Waiting;
+                    if let Some(parent_id) = node.parent_id {
+                        let parent_title = self
+                            .runner
+                            .store
+                            .agent(self.task, parent_id)
+                            .await
+                            .ok()
+                            .map(|parent| parent.title);
+                        node.set_waiting(AgentWaitReason::Merge, parent_title);
                         node.result = format!("{summary}\n待合并；工作副本：{recovery_path}");
                     } else {
-                        node.status = AgentStatus::Succeeded;
+                        node.clear_waiting(AgentStatus::Succeeded);
                         node.result = summary.clone();
                     }
                 }
@@ -324,16 +331,16 @@ impl RunContext {
                     node = previous_node;
                 }
                 Err(OrchestratorError::PausedForUpdate) if node.id == self.root => {
-                    node.status = AgentStatus::Pending;
+                    node.clear_waiting(AgentStatus::Pending);
                 }
                 Err(OrchestratorError::PausedForUpdate) => {
-                    node.status = AgentStatus::Cancelled;
+                    node.clear_waiting(AgentStatus::Cancelled);
                 }
                 Err(OrchestratorError::Cancelled | OrchestratorError::BudgetExhausted) => {
-                    node.status = AgentStatus::Cancelled
+                    node.clear_waiting(AgentStatus::Cancelled);
                 }
                 Err(e) => {
-                    node.status = AgentStatus::Failed;
+                    node.clear_waiting(AgentStatus::Failed);
                     node.result = crate::util::scrub(&e.to_string());
                     if node.parent_id.is_some() {
                         node.result.push_str(&format!("\n工作副本：{recovery_path}"));
@@ -341,6 +348,10 @@ impl RunContext {
                 }
             }
             if node.id == self.root && result.is_ok() {
+                if node.status != AgentStatus::Waiting {
+                    node.wait_reason = None;
+                    node.wait_target = None;
+                }
                 self.runner.active_roles.touch(node.id, node.status);
                 self.emit(node.id, EventKind::AgentChanged { node }, None).await?;
             } else {
@@ -561,6 +572,10 @@ impl RunContext {
                 let (completion, user_seq) = if let Some((summary, user_seq)) = control.review.proposal.clone() {
                     (Some(summary), user_seq)
                 } else {
+                    if node.status == AgentStatus::Waiting {
+                        node.clear_waiting(AgentStatus::Running);
+                        self.save_node(node).await?;
+                    }
                     let user_seq = self.request_revision(node).await?;
                     executor.observe_request(user_seq).await;
                     self.role_event(
@@ -938,6 +953,11 @@ impl RunContext {
                             "正在独立质检交付内容".into(),
                             None,
                         );
+                        node.set_waiting(
+                            AgentWaitReason::QualityReview,
+                            Some(binding.model.id.clone()),
+                        );
+                        self.save_node(node).await?;
                         // Serialize the shared role's running/completed pair and verdict,
                         // not just the model calls inside QualityGate.
                         let mut review_role = self.qa_node.lock().await;
@@ -1016,6 +1036,10 @@ impl RunContext {
                                     control.pending_effects.pop();
                                     control.review.clear_proposal();
                                     executor.checkpoint(Some(&control), None).await?;
+                                    if node.status == AgentStatus::Waiting {
+                                        node.clear_waiting(AgentStatus::Running);
+                                        self.save_node(node).await?;
+                                    }
                                     continue;
                                 }
                                 self.check_request_admission()?;
@@ -1056,6 +1080,10 @@ impl RunContext {
                     if self.request_revision(node).await? != user_seq {
                         control.review.clear_proposal();
                         executor.checkpoint(Some(&control), None).await?;
+                        if node.status == AgentStatus::Waiting {
+                            node.clear_waiting(AgentStatus::Running);
+                            self.save_node(node).await?;
+                        }
                         continue;
                     }
                     if node.parent_id.is_none() {
@@ -1075,6 +1103,10 @@ impl RunContext {
                             executor.clear_preview();
                             control.review.clear_proposal();
                             executor.checkpoint(Some(&control), None).await?;
+                            if node.status == AgentStatus::Waiting {
+                                node.clear_waiting(AgentStatus::Running);
+                                self.save_node(node).await?;
+                            }
                             continue;
                         }
                         let published_message = control
@@ -1110,6 +1142,10 @@ impl RunContext {
                         executor.clear_preview();
                         control.review.clear_proposal();
                         executor.checkpoint(Some(&control), None).await?;
+                        if node.status == AgentStatus::Waiting {
+                            node.clear_waiting(AgentStatus::Running);
+                            self.save_node(node).await?;
+                        }
                         continue;
                     }
                     let outcome = outcome.unwrap();
@@ -1138,6 +1174,10 @@ impl RunContext {
                     }).await?;
                     if exhausted {
                         return Err(OrchestratorError::Incomplete(outcome.reason));
+                    }
+                    if node.status == AgentStatus::Waiting {
+                        node.clear_waiting(AgentStatus::Running);
+                        self.save_node(node).await?;
                     }
                     let notice = self.runner.store.redact(&outcome.reason).await;
                     self.runner.store.generation_progress(
@@ -1276,16 +1316,29 @@ impl RunContext {
         };
         let mut owner = parent.clone();
         if !waiting {
-            owner.status = AgentStatus::Waiting;
+            let target = self.owned_task_wait_target(task).await;
+            owner.set_waiting(AgentWaitReason::OwnedTask, Some(target));
             self.save_node(&owner).await?;
         }
         let (_notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
         let result = Box::pin(self.wait_with_chat(&owner, executor, user_seq, control, work, notices)).await?;
         if !waiting {
-            owner.status = AgentStatus::Running;
+            owner.clear_waiting(AgentStatus::Running);
             self.save_node(&owner).await?;
         }
         Ok(result)
+    }
+
+    async fn owned_task_wait_target(&self, task: TaskId) -> String {
+        let title = self.runner.store.task_title(task).await.ok().flatten();
+        let goal = if title.as_deref().map(str::trim).is_some_and(|t| !t.is_empty()) {
+            None
+        } else if let Ok((state, _)) = self.runner.store.get_task(task).await {
+            self.runner.store.get_goal(state.goal_id).await.ok().map(|g| g.text)
+        } else {
+            None
+        };
+        format_owned_task_target(title.as_deref(), goal.as_deref(), task)
     }
 
     async fn work_during_delegation(
@@ -1764,7 +1817,11 @@ impl RunContext {
         if let Some((tasks, integration_checks)) = delegation {
             let workspace = executor.workspace();
             let mut parent = node.clone();
-            if !waiting { parent.status = AgentStatus::Waiting; self.save_node(&parent).await?; }
+            if !waiting {
+                let target = summarize_subtask_targets(&tasks.tasks);
+                parent.set_waiting(AgentWaitReason::Subtasks, target);
+                self.save_node(&parent).await?;
+            }
             let step = delegation_step.expect("delegation was announced");
             let (result, merged) = Box::pin(self.delegate_with_chat(
                 &parent, &workspace, tasks, executor, user_seq, control,
@@ -1782,7 +1839,10 @@ impl RunContext {
             executor.finish_delegation(step, result, merged);
             control.pending_effects.truncate(depth);
             executor.checkpoint(Some(control), None).await?;
-            if !waiting { parent.status = AgentStatus::Running; self.save_node(&parent).await?; }
+            if !waiting {
+                parent.clear_waiting(AgentStatus::Running);
+                self.save_node(&parent).await?;
+            }
         }
         Ok((completion, failed))
     }
@@ -1910,6 +1970,8 @@ impl RunContext {
                 instruction,
                 verification: Some(task.dod),
                 status: AgentStatus::Pending,
+                wait_reason: None,
+                wait_target: None,
                 result: format!("工作副本：{}", checkout.path().display()),
             };
             self.save_node(&node).await?;
@@ -2025,5 +2087,95 @@ impl RunContext {
             return Err(OrchestratorError::Cancelled);
         }
         Ok((observations.join("\n"), merged_count))
+    }
+}
+
+fn summarize_subtask_targets(tasks: &[crate::executor::DelegatedTask]) -> Option<String> {
+    let titles: Vec<&str> = tasks
+        .iter()
+        .map(|task| task.title.trim())
+        .filter(|title| !title.is_empty())
+        .collect();
+    match titles.as_slice() {
+        [] => None,
+        [one] => Some((*one).to_owned()),
+        [first, second] => Some(format!("{first}, {second}")),
+        [first, second, rest @ ..] => Some(format!("{first}, {second} (+{})", rest.len())),
+    }
+}
+
+fn format_owned_task_target(title: Option<&str>, goal: Option<&str>, task: TaskId) -> String {
+    if let Some(title) = title.map(str::trim).filter(|title| !title.is_empty()) {
+        return title.to_owned();
+    }
+    if let Some(first_line) = goal
+        .and_then(|text| text.lines().map(str::trim).find(|line| !line.is_empty()))
+    {
+        if first_line.chars().count() > 48 {
+            let prefix: String = first_line.chars().take(47).collect();
+            return format!("{prefix}…");
+        }
+        return first_line.to_owned();
+    }
+    task.to_string().chars().take(8).collect()
+}
+
+#[cfg(test)]
+mod wait_target_tests {
+    use super::*;
+    use crate::executor::{DelegatedRole, DelegatedTask};
+
+    fn task_with_title(title: &str) -> DelegatedTask {
+        DelegatedTask {
+            resume_agent: None,
+            activity_ids: Vec::new(),
+            title: title.into(),
+            instruction: String::new(),
+            role: DelegatedRole::Executor,
+            model: None,
+            economy: false,
+            reasoning_effort: None,
+            dod: Verification::default(),
+        }
+    }
+
+    #[test]
+    fn summarize_subtask_targets_handles_zero_one_two_and_more() {
+        assert_eq!(summarize_subtask_targets(&[task_with_title("   ")]), None);
+        assert_eq!(
+            summarize_subtask_targets(&[task_with_title(" API ")],),
+            Some("API".into())
+        );
+        assert_eq!(
+            summarize_subtask_targets(&[task_with_title("API"), task_with_title("UI")]),
+            Some("API, UI".into())
+        );
+        assert_eq!(
+            summarize_subtask_targets(&[
+                task_with_title("API"),
+                task_with_title("  "),
+                task_with_title("UI"),
+                task_with_title("QA"),
+                task_with_title("Docs"),
+            ]),
+            Some("API, UI (+2)".into())
+        );
+    }
+
+    #[test]
+    fn format_owned_task_target_falls_back_from_title_to_goal_to_short_id() {
+        let task = TaskId::new();
+        assert_eq!(
+            format_owned_task_target(Some("  Sync plugin  "), Some("Long goal"), task),
+            "Sync plugin"
+        );
+        let long_cjk = format!("\n  {}\nsecond line", "中文目标测试".repeat(12));
+        let truncated = format_owned_task_target(Some("  "), Some(&long_cjk), task);
+        assert_eq!(truncated.chars().count(), 48);
+        assert!(truncated.ends_with('…'));
+
+        let short_id = format_owned_task_target(None, Some("   \n  "), task);
+        assert_eq!(short_id, task.to_string().chars().take(8).collect::<String>());
+        assert_eq!(short_id.len(), 8);
     }
 }

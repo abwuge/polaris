@@ -8,7 +8,7 @@
   } from "@lucide/svelte";
   import type { AgentNode, Event } from "../lib/protocol/generated";
   import { memberLabel } from "../lib/chat";
-  import { agentStatusLabel } from "../lib/i18n";
+  import { agentStatusDetail, agentStatusLabel } from "../lib/i18n";
   import { formatTokens } from "../lib/format";
 
   let {
@@ -53,7 +53,16 @@
     node.status === "running" ||
       (node.status === "waiting" && signal?.status === "running"),
   );
-  const statusText = $derived(agentStatusLabel(node.status));
+  const statusText = $derived(agentStatusLabel(node.status, node.wait_reason));
+  const statusDetail = $derived(
+    agentStatusDetail(node.status, node.wait_reason, node.wait_target),
+  );
+  const summaryText = $derived(
+    generationStatus ||
+      (node.status === "waiting" && node.wait_target?.trim() ? statusDetail : "") ||
+      signal?.summary ||
+      node.result,
+  );
   const showStatusText = $derived(
     node.status === "failed" ||
       node.status === "waiting" ||
@@ -67,7 +76,7 @@
   class:selected
   class:running={isRunning}
   data-role={node.role}
-  title={`${displayName} · ${statusText}`}
+  title={`${displayName} · ${statusDetail}`}
   {onclick}
 >
   <span class="member-avatar" data-role={node.role}>
@@ -97,14 +106,15 @@
           class="member-status"
           class:failed={node.status === "failed"}
           class:waiting={node.status === "waiting"}
+          title={statusDetail}
         >
           {statusText}
         </span>
       {/if}
     </div>
 
-    {#if generationStatus || signal?.summary || node.result}
-      <p class="member-summary">{generationStatus || signal?.summary || node.result}</p>
+    {#if summaryText}
+      <p class="member-summary">{summaryText}</p>
     {/if}
 
     {#if signal?.model || totalTokens > 0 || messageCount > 0}

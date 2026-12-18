@@ -2632,7 +2632,8 @@ async fn continuation_without_state_uses_only_visible_role_history_and_shell_eve
     store.put_agent(&AgentNode {
         id: other, task_id: task, parent_id: Some(root), role: AgentRole::Executor,
         model_binding: None, title: "Other member".into(), instruction: String::new(),
-        verification: None, status: AgentStatus::Cancelled, result: String::new(),
+        verification: None, status: AgentStatus::Cancelled, wait_reason: None, wait_target: None,
+        result: String::new(),
     }).await.unwrap();
     store.send_user_message(task, uuid::Uuid::new_v4(), "Earlier addressed correction".into(), vec![], false, None).await.unwrap();
     store.role_message(task, root, vec![], ChatKind::Delivery, "Previous accepted delivery".into(), None).await.unwrap();

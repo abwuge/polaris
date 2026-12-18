@@ -10,7 +10,10 @@ use std::collections::HashSet;
 
 mod native;
 
-pub(super) struct Discovery(Mutex<Phase>);
+pub(super) struct Discovery {
+    phase: Mutex<Phase>,
+    leader: watch::Sender<Option<String>>,
+}
 enum Phase {
     Pending(String),
     Independent,
@@ -64,7 +67,11 @@ impl Discovery {
         // instructions and verification remain in its own assignment.
         let titles: Vec<_> = batch.tasks.iter().map(|task| task.title.as_str()).collect();
         let goal = format!("{question}\n\nPlanned branches: {}", serde_json::json!(titles));
-        Some(Arc::new(Self(Mutex::new(Phase::Pending(goal)))))
+        let (leader, _) = watch::channel(None);
+        Some(Arc::new(Self {
+            phase: Mutex::new(Phase::Pending(goal)),
+            leader,
+        }))
     }
 
     pub(super) async fn join(
@@ -76,18 +83,42 @@ impl Discovery {
     ) -> Result<()> {
         // This lock belongs only to the current delegation. The first admitted
         // worker collects evidence; the others perform no inference yet.
-        let mut phase = match self.0.try_lock() {
+        let mut phase = match self.phase.try_lock() {
             Ok(phase) => phase,
             Err(_) => {
+                let mut leader_rx = self.leader.subscribe();
+                let target = leader_rx.borrow_and_update().clone();
                 let mut waiting = node.clone();
-                waiting.status = AgentStatus::Waiting;
+                waiting.set_waiting(AgentWaitReason::PeerDiscovery, target);
                 run.save_node(&waiting).await?;
-                let phase = self.0.lock().await;
+                let phase = {
+                    let lock = self.phase.lock();
+                    tokio::pin!(lock);
+                    loop {
+                        if waiting.wait_target.is_some() {
+                            break lock.await;
+                        }
+                        tokio::select! {
+                            guard = &mut lock => break guard,
+                            changed = leader_rx.changed() => {
+                                if changed.is_err() {
+                                    break lock.await;
+                                }
+                                let leader = leader_rx.borrow_and_update().clone();
+                                if leader.as_deref().is_some_and(|title| !title.trim().is_empty()) {
+                                    waiting.set_waiting(AgentWaitReason::PeerDiscovery, leader);
+                                    run.save_node(&waiting).await?;
+                                }
+                            }
+                        }
+                    }
+                };
                 run.save_node(node).await?;
                 phase
             }
         };
         if let Phase::Pending(question) = &mut *phase {
+            self.leader.send_replace(Some(node.title.clone()));
             let mut question = std::mem::take(question);
             if let Some(lang) = run.runner.store.preferred_user_language(run.task, &[]).await? {
                 question.push_str(&format!("\n\nPreferred user language: {lang}."));

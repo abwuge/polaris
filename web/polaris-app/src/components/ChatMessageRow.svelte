@@ -23,7 +23,7 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel, senderLabel } from "../lib/chat";
-  import { agentStatusLabel, t, tDynamic } from "../lib/i18n";
+  import { agentStatusDetail, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
   import Markdown from "./Markdown.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
@@ -164,7 +164,7 @@
       <button
         type="button"
         class="delegation-bar"
-        title={`${roleName(delegationTarget.id)} · ${agentStatusLabel(delegationTarget.status)}`}
+        title={`${roleName(delegationTarget.id)} · ${agentStatusDetail(delegationTarget.status, delegationTarget.wait_reason, delegationTarget.wait_target)}`}
         onclick={() => onselectAgent?.(delegationTarget.id)}
       >
         <span class="delegation-left">

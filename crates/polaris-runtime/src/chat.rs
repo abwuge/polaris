@@ -1245,8 +1245,12 @@ impl Store {
                     node = prior;
                 }
             } else {
-                node.status = AgentStatus::Succeeded;
+                node.clear_waiting(AgentStatus::Succeeded);
                 node.result = content.clone();
+            }
+            if node.status != AgentStatus::Waiting {
+                node.wait_reason = None;
+                node.wait_target = None;
             }
             sqlx::query("UPDATE agent_nodes SET parent_id=?, role=?, status=?, body=? WHERE task_id=? AND id=?")
                 .bind(node.parent_id.map(|id| id.to_string()))
@@ -2298,7 +2302,7 @@ mod tests {
             id: AgentId::new(), task_id: task, parent_id: Some(parent),
             role: AgentRole::Executor, model_binding: None, title: title.into(),
             instruction: String::new(), verification: None, status: AgentStatus::Running,
-            result: String::new(),
+            wait_reason: None, wait_target: None, result: String::new(),
         };
         let owner = make(root.id, "owner");
         let leaf = make(owner.id, "leaf");

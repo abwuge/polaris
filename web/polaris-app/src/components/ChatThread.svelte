@@ -23,7 +23,13 @@
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
   import { userMarkdownQuote } from "../lib/user-markdown";
-  import { agentStatusLabel, roleLabel as roleTypeLabel, t, tDynamic } from "../lib/i18n";
+  import {
+    agentStatusDetail,
+    agentStatusLabel,
+    roleLabel as roleTypeLabel,
+    t,
+    tDynamic,
+  } from "../lib/i18n";
   import ImagePreviews from "./ImagePreviews.svelte";
   import Markdown from "./Markdown.svelte";
   import ToolStepGroup from "./ToolStepGroup.svelte";
@@ -453,6 +459,8 @@
             class="pill sm-pill"
             class:failed={agentNode.status === "failed"}
             class:waiting={agentNode.status === "waiting"}
+            title={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
+            aria-label={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
             data-status={agentNode.status}
           >
             <span
@@ -460,7 +468,7 @@
               class:failed={agentNode.status === "failed"}
               class:waiting={agentNode.status === "waiting"}
             ></span>
-            {agentStatusLabel(agentNode.status)}
+            {agentStatusLabel(agentNode.status, agentNode.wait_reason)}
           </span>
         {:else}
           <span
@@ -468,8 +476,8 @@
             class:running={agentNode.status === "running"}
             class:succeeded={agentNode.status === "succeeded"}
             role="img"
-            title={agentStatusLabel(agentNode.status)}
-            aria-label={agentStatusLabel(agentNode.status)}
+            title={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
+            aria-label={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
             data-status={agentNode.status}
           ></span>
         {/if}

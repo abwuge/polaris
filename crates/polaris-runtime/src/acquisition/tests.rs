@@ -141,6 +141,8 @@ async fn child_forks_without_handoff_and_rechecks_files_and_revoked_sources_afte
                 instruction: title.into(),
                 verification: None,
                 status: AgentStatus::Running,
+                wait_reason: None,
+                wait_target: None,
                 result: String::new(),
             })
             .await

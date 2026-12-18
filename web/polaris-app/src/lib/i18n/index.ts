@@ -33,6 +33,14 @@ const agentKeys: Record<string, MessageKey> = {
   cancelled: "status.agent.cancelled",
 };
 
+const agentWaitReasonKeys: Record<string, MessageKey> = {
+  subtasks: "status.agent.waiting.subtasks",
+  peer_discovery: "status.agent.waiting.peer_discovery",
+  merge: "status.agent.waiting.merge",
+  owned_task: "status.agent.waiting.owned_task",
+  quality_review: "status.agent.waiting.quality_review",
+};
+
 const deviationKeys: Record<string, MessageKey> = {
   none: "status.deviation.none",
   slight: "status.deviation.slight",
@@ -102,9 +110,32 @@ export function taskStatusLabel(status: string | null | undefined): string {
   return Object.hasOwn(taskKeys, status) ? t(taskKeys[status]) : status;
 }
 
-export function agentStatusLabel(status: string | null | undefined): string {
+export function agentStatusLabel(
+  status: string | null | undefined,
+  waitReason?: string | null,
+): string {
   if (!status) return t("status.agent.pending");
+  if (
+    status === "waiting" &&
+    waitReason &&
+    Object.hasOwn(agentWaitReasonKeys, waitReason)
+  ) {
+    return t(agentWaitReasonKeys[waitReason]);
+  }
   return Object.hasOwn(agentKeys, status) ? t(agentKeys[status]) : status;
+}
+
+export function agentStatusDetail(
+  status: string | null | undefined,
+  waitReason?: string | null,
+  waitTarget?: string | null,
+): string {
+  const label = agentStatusLabel(status, waitReason);
+  const target = waitTarget?.trim();
+  if (status === "waiting" && target) {
+    return t("status.agent.waitingWithTarget", { label, target });
+  }
+  return label;
 }
 
 export function deviationLabel(level: string): string {

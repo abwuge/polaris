@@ -78,6 +78,8 @@ async fn team(store: &Store) -> Team {
                 instruction: title.into(),
                 verification: None,
                 status: AgentStatus::Running,
+                wait_reason: None,
+                wait_target: None,
                 result: String::new(),
             })
             .await

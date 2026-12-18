@@ -893,6 +893,8 @@ impl Store {
             instruction: text,
             verification: None,
             status: AgentStatus::Pending,
+            wait_reason: None,
+            wait_target: None,
             result: String::new(),
         };
         let now = Utc::now().to_rfc3339();
@@ -1484,6 +1486,17 @@ impl Store {
     }
 
     pub async fn put_agent(&self, node: &polaris_core::AgentNode) -> Result<()> {
+        let mut normalized;
+        let node = if node.status != polaris_core::AgentStatus::Waiting
+            && (node.wait_reason.is_some() || node.wait_target.is_some())
+        {
+            normalized = node.clone();
+            normalized.wait_reason = None;
+            normalized.wait_target = None;
+            &normalized
+        } else {
+            node
+        };
         sqlx::query(
             "INSERT INTO agent_nodes(id,task_id,parent_id,role,status,body) VALUES(?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, role=excluded.role, status=excluded.status, body=excluded.body",

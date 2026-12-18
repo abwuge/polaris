@@ -184,6 +184,8 @@ mod tests {
                     model_binding: None,
                     title: "test".into(),
                     status: AgentStatus::Running,
+                    wait_reason: None,
+                    wait_target: None,
                     instruction: String::new(),
                     result: String::new(),
                     verification: None,

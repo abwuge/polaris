@@ -4,8 +4,8 @@ import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { expect, test } from '@playwright/test';
 import { unzipSync } from 'fflate';
-import type { PluginInfo, PluginManifest } from '../src/lib/protocol/generated';
-import { openFixtureApp } from './app-fixture';
+import type { AgentNode, PluginInfo, PluginManifest } from '../src/lib/protocol/generated';
+import { openFixtureApp, respond, runningTask } from './app-fixture';
 
 function loadBuiltChinesePlugin(): { manifest: PluginManifest; source: string; entries: string[] } {
   const repoRoot = resolve(import.meta.dirname, '../../..');
@@ -175,4 +175,166 @@ test('same-ID locale updates replace stale translations without refetching uncha
   await expect.poll(() => lists).toBeGreaterThan(before);
   await checkLabel(current);
   expect(downloads).toBe(2);
+});
+
+test('structured agent wait_reason and wait_target render cleanly in English and Simplified Chinese', async ({ page }) => {
+  const { manifest, source } = loadBuiltChinesePlugin();
+  const taskId = 'layout-task-0';
+  const makeAgent = (
+    id: string,
+    title: string,
+    overrides: Partial<AgentNode>,
+  ): AgentNode => ({
+    id,
+    task_id: taskId,
+    parent_id: id === 'agent-root' ? null : 'agent-root',
+    role: id === 'agent-root' ? 'assistant' : 'executor',
+    model_binding: null,
+    title,
+    instruction: `Work for ${title}`,
+    verification: null,
+    status: 'waiting',
+    result: '工作副本：/tmp/stale-branch-copy',
+    ...overrides,
+  });
+
+  const agents: AgentNode[] = [
+    makeAgent('agent-root', 'Lead Assistant', {
+      wait_reason: 'subtasks',
+      wait_target: 'API, UI (+1)',
+    }),
+    makeAgent('agent-peer', 'Peer Worker', {
+      wait_reason: 'peer_discovery',
+      wait_target: 'Scout Worker',
+    }),
+    makeAgent('agent-merge', 'Merge Worker', {
+      wait_reason: 'merge',
+      wait_target: 'Lead Assistant',
+    }),
+    makeAgent('agent-owned', 'Owned Coordinator', {
+      wait_reason: 'owned_task',
+      wait_target: 'Nightly Sync',
+    }),
+    makeAgent('agent-qa', 'QA Candidate', {
+      wait_reason: 'quality_review',
+      wait_target: 'qa-verifier-v1',
+    }),
+    makeAgent('agent-generic', 'Legacy Waiter', {
+      result: 'Stale legacy summary',
+    }),
+  ];
+
+  const cases = [
+    {
+      name: 'Lead Assistant',
+      enLabel: 'Waiting on subtasks',
+      enDetail: 'Waiting on subtasks: API, UI (+1)',
+      zhLabel: '等待子任务',
+      zhDetail: '等待子任务：API, UI (+1)',
+      hasTarget: true,
+    },
+    {
+      name: 'Peer Worker',
+      enLabel: 'Waiting on peer',
+      enDetail: 'Waiting on peer: Scout Worker',
+      zhLabel: '等待同级探索',
+      zhDetail: '等待同级探索：Scout Worker',
+      hasTarget: true,
+    },
+    {
+      name: 'Merge Worker',
+      enLabel: 'Waiting to merge',
+      enDetail: 'Waiting to merge: Lead Assistant',
+      zhLabel: '等待合并',
+      zhDetail: '等待合并：Lead Assistant',
+      hasTarget: true,
+    },
+    {
+      name: 'Owned Coordinator',
+      enLabel: 'Waiting on task',
+      enDetail: 'Waiting on task: Nightly Sync',
+      zhLabel: '等待独立任务',
+      zhDetail: '等待独立任务：Nightly Sync',
+      hasTarget: true,
+    },
+    {
+      name: 'QA Candidate',
+      enLabel: 'Waiting on QA',
+      enDetail: 'Waiting on QA: qa-verifier-v1',
+      zhLabel: '等待质检',
+      zhDetail: '等待质检：qa-verifier-v1',
+      hasTarget: true,
+    },
+    {
+      name: 'Legacy Waiter',
+      enLabel: 'Waiting',
+      enDetail: 'Waiting',
+      zhLabel: '等待中',
+      zhDetail: '等待中',
+      hasTarget: false,
+    },
+  ];
+
+  let zhEnabled = false;
+  await openFixtureApp(page, {
+    command(command, _attempt, _socket, seq) {
+      if (command.type === 'list_plugins') {
+        return {
+          type: 'plugin_list',
+          plugins: zhEnabled ? [{ manifest, enabled: true, config: {}, error: null }] : [],
+        };
+      }
+      if (command.type === 'get_plugin_web' && command.id === manifest.id) {
+        return { type: 'plugin_web', source };
+      }
+      if (command.type === 'subscribe_task') {
+        const result = respond(command, seq);
+        if (result.type === 'task_snapshot') {
+          return { ...result, agents };
+        }
+      }
+    },
+  });
+
+  async function verifyAll(locale: 'en' | 'zh-CN') {
+    await expect(page.locator('html')).toHaveAttribute('lang', locale);
+    await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+    const membersBtn = page.getByRole('button', {
+      name: locale === 'en' ? 'Members' : '成员',
+      exact: true,
+    });
+    if ((await page.locator('.member-row').count()) === 0) {
+      await membersBtn.click();
+    }
+
+    for (const item of cases) {
+      const label = locale === 'en' ? item.enLabel : item.zhLabel;
+      const detail = locale === 'en' ? item.enDetail : item.zhDetail;
+      const card = page.locator('.member-row').filter({
+        has: page.locator('.member-name', { hasText: item.name }),
+      });
+      await expect(card).toHaveAttribute('title', `${item.name} · ${detail}`);
+      await expect(card.locator('.member-status')).toHaveText(label);
+      await expect(card.locator('.member-status')).toHaveAttribute('title', detail);
+      if (item.hasTarget) {
+        await expect(card.locator('.member-summary')).toHaveText(detail);
+      } else {
+        await expect(card.locator('.member-summary')).toHaveText('Stale legacy summary');
+      }
+
+      if (item.name !== 'Lead Assistant') {
+        await card.click();
+        const pill = page.locator('.dm-strip .pill.sm-pill');
+        await expect(pill).toHaveText(label);
+        await expect(pill).toHaveAttribute('title', detail);
+        await expect(pill).toHaveAttribute('aria-label', detail);
+      }
+    }
+  }
+
+  await verifyAll('en');
+
+  zhEnabled = true;
+  await page.reload();
+  await verifyAll('zh-CN');
 });

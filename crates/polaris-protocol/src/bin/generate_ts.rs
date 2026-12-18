@@ -2,12 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AppSettings, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
-    AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings, AutonomousSnapshot,
-    BillingKind, Budget, BudgetUsage, Decision, DecisionId, DeviationLevel, Event, EventKind,
-    EventSeq, FileSettings, Goal, GoalId, HostTelemetrySample, InterventionLevel, ProviderProfile,
-    ProviderUsageFact, RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep,
-    ToolStepKind, Verification,
+    AgentRole, AgentWaitReason, AppSettings, AutonomousFeedbackKind, AutonomousItem,
+    AutonomousItemKind, AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings,
+    AutonomousSnapshot, BillingKind, Budget, BudgetUsage, Decision, DecisionId, DeviationLevel,
+    Event, EventKind, EventSeq, FileSettings, Goal, GoalId, HostTelemetrySample,
+    InterventionLevel, ProviderProfile, ProviderUsageFact, RoleSettings, RoleStatus, TaskId,
+    TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind, Verification,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, PendingAccountLogin, ProgressView, ProviderListItem,
@@ -39,6 +39,7 @@ fn main() -> anyhow::Result<()> {
     export::<HostTelemetrySample>(&cfg)?;
     export::<FileSettings>(&cfg)?;
     export::<AgentRole>(&cfg)?;
+    export::<AgentWaitReason>(&cfg)?;
     export::<RoleStatus>(&cfg)?;
     export::<Budget>(&cfg)?;
     export::<BudgetUsage>(&cfg)?;

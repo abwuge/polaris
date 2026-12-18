@@ -143,8 +143,14 @@ async fn exercise(common: Common) {
             loop {
                 let children: Vec<_> =
                     store.agents(task).await.unwrap().into_iter().filter(|n| n.parent_id.is_some()).collect();
-                if children.iter().any(|n| n.status == AgentStatus::Waiting) {
-                    break children.into_iter().find(|n| n.status == AgentStatus::Running).unwrap();
+                if let Some(leader) = children.iter().find(|n| n.status == AgentStatus::Running).cloned() {
+                    if let Some(peer) = children.iter().find(|n| n.status == AgentStatus::Waiting) {
+                        if peer.wait_reason == Some(AgentWaitReason::PeerDiscovery)
+                            && peer.wait_target.as_deref() == Some(leader.title.as_str())
+                        {
+                            break leader;
+                        }
+                    }
                 }
                 tokio::task::yield_now().await;
             }
@@ -160,8 +166,15 @@ async fn exercise(common: Common) {
     let report = tokio::time::timeout(Duration::from_secs(8), run).await.unwrap().unwrap().unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
     assert_eq!(worker.shared.load(Ordering::SeqCst), 1);
+    for agent in store.agents(task).await.unwrap() {
+        assert_eq!(agent.wait_reason, None, "wait_reason should be cleared after completion: {agent:?}");
+        assert_eq!(agent.wait_target, None, "wait_target should be cleared after completion: {agent:?}");
+    }
     if let Some(leader) = stopped {
-        assert_eq!(store.agent(task, leader.id).await.unwrap().status, AgentStatus::Cancelled);
+        let saved_leader = store.agent(task, leader.id).await.unwrap();
+        assert_eq!(saved_leader.status, AgentStatus::Cancelled);
+        assert_eq!(saved_leader.wait_reason, None);
+        assert_eq!(saved_leader.wait_target, None);
         assert_eq!(worker.starts.lock().unwrap().len(), 1);
         let (original, edited) =
             if leader.title == "first" { ("a.txt", "b.txt") } else { ("b.txt", "a.txt") };
