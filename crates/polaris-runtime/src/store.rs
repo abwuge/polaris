@@ -798,6 +798,7 @@ impl Store {
                      autonomous_kind = ?,
                      autonomous_promoted = ?,
                      autonomous_category = ?,
+                     autonomous_opportunity_key = ?,
                      display_goal = ?,
                      title = COALESCE(?, title)
                  WHERE id = ?",
@@ -805,6 +806,7 @@ impl Store {
             .bind(opts.kind)
             .bind(promoted)
             .bind(opts.category)
+            .bind(opts.opportunity_key)
             .bind(opts.display_goal)
             .bind(initial_title)
             .bind(task_id.to_string())

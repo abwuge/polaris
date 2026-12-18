@@ -4050,6 +4050,7 @@ async fn autonomous_cycle_defers_title_until_post_inspection_and_falls_back_to_p
                 polaris_runtime::autonomous::AutonomousTaskOptions {
                     kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
                     category: Some("open_todo"),
+                    opportunity_key: None,
                     initial_title: None,
                     display_goal: Some(""),
                 },
@@ -4133,6 +4134,7 @@ async fn autonomous_cycle_defers_title_until_post_inspection_and_falls_back_to_p
                 polaris_runtime::autonomous::AutonomousTaskOptions {
                     kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
                     category: Some("open_todo"),
+                    opportunity_key: None,
                     initial_title: None,
                     display_goal: Some(""),
                 },

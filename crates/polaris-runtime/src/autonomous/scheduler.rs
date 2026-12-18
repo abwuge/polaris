@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use crate::adaptive::{independent_support, Opportunity, Signal};
 use crate::autonomous::sensors::is_critical_battery;
-use crate::autonomous::store::{AutonomousFeedbackRecord, AutonomousRunRecord};
+use crate::autonomous::store::{
+    ActiveAutonomousItemRecord, AutonomousFeedbackRecord, AutonomousRunRecord,
+};
 use crate::store::Result;
 use crate::Store;
 
@@ -55,6 +57,21 @@ pub struct CandidateOpportunity {
     pub is_dormant: bool,
 }
 
+impl CandidateOpportunity {
+    /// Canonical deduplication key for this specific opportunity across patrol runs,
+    /// active Launchpad items, and targeted feedback.
+    pub fn opportunity_key(&self) -> String {
+        match &self.kind {
+            OpportunityKind::OpenTodo { todo_id, .. } => format!("open_todo:{todo_id}"),
+            OpportunityKind::FailedTask { task_id, .. } => format!("failed_task:{task_id}"),
+            OpportunityKind::UncertainMemory { memory_id, .. } => {
+                format!("uncertain_memory:{memory_id}")
+            }
+            OpportunityKind::DormantProjectScout { .. } => format!("scout:{}", self.workspace),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SchedulerInput {
     pub now: i64,
@@ -64,6 +81,7 @@ pub struct SchedulerInput {
     pub today_autonomous_tokens: u64,
     pub active_workspaces: HashSet<String>,
     pub active_autonomous_tasks: u32,
+    pub active_items: Vec<ActiveAutonomousItemRecord>,
     pub recent_feedback: Vec<AutonomousFeedbackRecord>,
     pub candidates: Vec<CandidateOpportunity>,
     pub recent_autonomous_runs: Vec<AutonomousRunRecord>,
@@ -118,13 +136,30 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
 
     // Hard-avoid workspaces that currently have an active foreground task,
     // while keeping unrelated workspaces eligible.
-    let eligible: Vec<&CandidateOpportunity> = input
+    let idle_workspace_candidates: Vec<&CandidateOpportunity> = input
         .candidates
         .iter()
         .filter(|candidate| !input.active_workspaces.contains(&candidate.workspace))
         .collect();
-    if eligible.is_empty() {
+    if idle_workspace_candidates.is_empty() {
         return AutonomousDecision::skip("active_workspace_busy");
+    }
+
+    // Hard-avoid opportunities that already have an active, unresolved Launchpad item
+    // waiting on the user so background patrols never re-discover or spam duplicates.
+    let surfaced_keys: HashSet<&str> = input
+        .active_items
+        .iter()
+        .filter_map(|item| item.opportunity_key.as_deref())
+        .map(str::trim)
+        .filter(|key| !key.is_empty())
+        .collect();
+    let eligible: Vec<&CandidateOpportunity> = idle_workspace_candidates
+        .into_iter()
+        .filter(|candidate| !surfaced_keys.contains(candidate.opportunity_key().as_str()))
+        .collect();
+    if eligible.is_empty() {
+        return AutonomousDecision::skip("all_candidates_already_surfaced");
     }
 
     let mut scored: Vec<(CandidateOpportunity, f64, f64, f64)> = eligible
@@ -180,7 +215,9 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
 
 fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> (f64, f64) {
     let mut gain_signals: Vec<(String, Signal)> = Vec::new();
+    let mut pos_feedback_signals: Vec<(String, Signal)> = Vec::new();
     let mut cost_signals: Vec<(String, Signal)> = Vec::new();
+    let candidate_key = candidate.opportunity_key();
 
     // 1. Primary objective evidence signal for this candidate.
     let (evidence_weight, evidence_half_life, evidence_time) = match &candidate.kind {
@@ -236,14 +273,28 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         }
     }
 
-    // 3. Feedback calibration: positive boosts gain; negative adds decaying resistance (never permanent ban).
+    // 3. Feedback calibration:
+    // - Positive feedback is deduplicated per item and smoothly saturated (capped at +0.75)
+    //   so sustained engagement lifts willingness without ever defeating cadence/recency pacing.
+    // - Negative feedback on a specific opportunity_key applies targeted decaying resistance
+    //   to that exact opportunity while keeping unrelated sibling items eligible.
     for fb in &input.recent_feedback {
+        let opp_match = fb
+            .opportunity_key
+            .as_deref()
+            .is_some_and(|key| key == candidate_key);
         let ws_match = fb.workspace.as_deref() == Some(candidate.workspace.as_str());
         let cat_match = fb.category == candidate.category;
-        let relevance = match (ws_match, cat_match) {
-            (true, true) => 1.0,
-            (true, false) | (false, true) => 0.55,
-            (false, false) => 0.20,
+        let relevance = if opp_match {
+            1.0
+        } else if fb.opportunity_key.is_some() {
+            if ws_match { 0.25 } else { 0.10 }
+        } else {
+            match (ws_match, cat_match) {
+                (true, true) => 1.0,
+                (true, false) | (false, true) => 0.55,
+                (false, false) => 0.20,
+            }
         };
         let group_id = fb
             .item_id
@@ -252,8 +303,8 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
 
         match fb.kind {
             AutonomousFeedbackKind::Accept => {
-                gain_signals.push((
-                    format!("pos:accept:{group_id}"),
+                pos_feedback_signals.push((
+                    format!("pos:{group_id}"),
                     Signal {
                         weight: 0.65 * relevance,
                         observed_at: fb.created_at,
@@ -262,8 +313,8 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                 ));
             }
             AutonomousFeedbackKind::Reply => {
-                gain_signals.push((
-                    format!("pos:reply:{group_id}"),
+                pos_feedback_signals.push((
+                    format!("pos:{group_id}"),
                     Signal {
                         weight: 0.45 * relevance,
                         observed_at: fb.created_at,
@@ -272,8 +323,8 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                 ));
             }
             AutonomousFeedbackKind::Open => {
-                gain_signals.push((
-                    format!("pos:open:{group_id}"),
+                pos_feedback_signals.push((
+                    format!("pos:{group_id}"),
                     Signal {
                         weight: 0.20 * relevance,
                         observed_at: fb.created_at,
@@ -282,22 +333,40 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                 ));
             }
             AutonomousFeedbackKind::Dismiss => {
+                let (weight, half_life, prefix) = if opp_match {
+                    (2.60, Duration::from_secs(7 * 86_400), "neg:opp_dismiss")
+                } else {
+                    (
+                        1.35 * relevance,
+                        Duration::from_secs(3 * 86_400),
+                        "neg:dismiss",
+                    )
+                };
                 cost_signals.push((
-                    format!("neg:dismiss:{group_id}"),
+                    format!("{prefix}:{group_id}"),
                     Signal {
-                        weight: 1.35 * relevance,
+                        weight,
                         observed_at: fb.created_at,
-                        half_life: Duration::from_secs(3 * 86_400),
+                        half_life,
                     },
                 ));
             }
             AutonomousFeedbackKind::Revert => {
+                let (weight, half_life, prefix) = if opp_match {
+                    (3.40, Duration::from_secs(14 * 86_400), "neg:opp_revert")
+                } else {
+                    (
+                        2.40 * relevance,
+                        Duration::from_secs(7 * 86_400),
+                        "neg:revert",
+                    )
+                };
                 cost_signals.push((
-                    format!("neg:revert:{group_id}"),
+                    format!("{prefix}:{group_id}"),
                     Signal {
-                        weight: 2.40 * relevance,
+                        weight,
                         observed_at: fb.created_at,
-                        half_life: Duration::from_secs(7 * 86_400),
+                        half_life,
                     },
                 ));
             }
@@ -337,11 +406,11 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
 
     // Smooth time-decaying cadence pacing:
     // - Short-term anti-burst spacing prevents firing back-to-back every 5 minutes
-    //   when idle first starts, then decays smoothly (~30m half-life).
+    //   even with saturated positive feedback, then decays smoothly (~30m half-life).
     // - Gentle rolling fatigue (6h half-life, capped softly at 0.55) avoids a flat
     //   24h brick wall that would stall prolonged idle sessions after a few runs.
-    // - Per-(workspace, category) and per-workspace recency signals naturally rotate
-    //   consecutive idle cycles across different opportunities.
+    // - Per-opportunity, per-(workspace, category), and per-workspace recency signals
+    //   naturally rotate consecutive cycles across distinct todos/tasks/workspaces.
     if let Some(latest_run_at) = input
         .recent_autonomous_runs
         .iter()
@@ -351,7 +420,7 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         cost_signals.push((
             "cadence:burst".into(),
             Signal {
-                weight: 1.90,
+                weight: 2.60,
                 observed_at: latest_run_at,
                 half_life: Duration::from_secs(30 * 60),
             },
@@ -375,6 +444,9 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
             .min(0.55);
         cost += rolling_fatigue;
 
+        let mut opp_repeat_count = 0u32;
+        let mut opp_repeat_extra = 0.0_f64;
+
         for run in &input.recent_autonomous_runs {
             let at = run.updated_at.max(run.created_at);
             if run.workspace == candidate.workspace {
@@ -397,7 +469,33 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                     ));
                 }
             }
+            if run.opportunity_key.as_deref() == Some(candidate_key.as_str()) {
+                let (opp_weight, opp_half_life) = match candidate.kind {
+                    OpportunityKind::DormantProjectScout { .. } => {
+                        (1.80, Duration::from_secs(6 * 3600))
+                    }
+                    _ => (2.80, Duration::from_secs(12 * 3600)),
+                };
+                cost_signals.push((
+                    format!("recency:opp:{candidate_key}"),
+                    Signal {
+                        weight: opp_weight,
+                        observed_at: at,
+                        half_life: opp_half_life,
+                    },
+                ));
+                opp_repeat_count += 1;
+                if opp_repeat_count > 1 {
+                    opp_repeat_extra += Signal {
+                        weight: 0.45,
+                        observed_at: at,
+                        half_life: Duration::from_secs(24 * 3600),
+                    }
+                    .at(input.now);
+                }
+            }
         }
+        cost += opp_repeat_extra.min(1.35);
     }
 
     // Mild objective host resource pressure (only if telemetry is enabled & present; never requires AC power!).
@@ -414,7 +512,9 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         }
     }
 
-    let gain = independent_support(input.now, gain_signals);
+    let raw_positive_feedback = independent_support(input.now, pos_feedback_signals);
+    let bounded_positive_feedback = 0.75 * (1.0 - (-raw_positive_feedback).exp());
+    let gain = independent_support(input.now, gain_signals) + bounded_positive_feedback;
     let total_cost = cost + independent_support(input.now, cost_signals);
     (gain, total_cost)
 }
@@ -591,6 +691,7 @@ mod tests {
             today_autonomous_tokens: 0,
             active_workspaces: HashSet::new(),
             active_autonomous_tasks: 0,
+            active_items: Vec::new(),
             recent_feedback: Vec::new(),
             candidates: vec![CandidateOpportunity {
                 kind: OpportunityKind::OpenTodo {
@@ -680,6 +781,7 @@ mod tests {
             kind: AutonomousFeedbackKind::Revert,
             category: "open_todo".into(),
             workspace: Some("/repo/a".into()),
+            opportunity_key: None,
             created_at: now - 60,
         });
         let right_after = evaluate(&input);
@@ -729,6 +831,7 @@ mod tests {
                 kind: AutonomousFeedbackKind::Accept,
                 category: "open_todo".into(),
                 workspace: Some("/repo/a".into()),
+                opportunity_key: None,
                 created_at: now - 600 * i,
             });
         }
@@ -759,6 +862,7 @@ mod tests {
         input.recent_autonomous_runs.push(AutonomousRunRecord {
             workspace: "/repo/a".into(),
             category: Some("open_todo".into()),
+            opportunity_key: None,
             created_at: now - 600,
             updated_at: now - 300,
         });
@@ -780,6 +884,7 @@ mod tests {
             .map(|i| AutonomousRunRecord {
                 workspace: format!("/repo/ws-{i}"),
                 category: Some("project_scout".into()),
+                opportunity_key: None,
                 created_at: long_idle_now - i * 4200 - 300,
                 updated_at: long_idle_now - i * 4200,
             })
@@ -787,5 +892,214 @@ mod tests {
         let steady_decision = evaluate(&steady);
         assert!(steady_decision.should_act);
         assert!(steady_decision.intensity > 0.0);
+    }
+
+    #[test]
+    fn heavy_positive_feedback_saturates_and_never_defeats_anti_burst_pacing() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        // Simulate 20 recent positive interactions (Accept + Reply + Open on the same workspace)
+        // that previously inflated gain past 5.6 and caused back-to-back 5-minute bursts.
+        for i in 1..=20 {
+            let item_id = Uuid::new_v4();
+            for kind in [
+                AutonomousFeedbackKind::Accept,
+                AutonomousFeedbackKind::Reply,
+                AutonomousFeedbackKind::Open,
+            ] {
+                input.recent_feedback.push(AutonomousFeedbackRecord {
+                    id: i * 10,
+                    item_id: Some(item_id),
+                    kind,
+                    category: "preview".into(),
+                    workspace: Some("/repo/a".into()),
+                    opportunity_key: None,
+                    created_at: now - 3600 * i,
+                });
+            }
+        }
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            workspace: "/repo/b".into(),
+            category: Some("open_todo".into()),
+            opportunity_key: Some("open_todo:other".into()),
+            created_at: now - 600,
+            updated_at: now - 300,
+        });
+
+        let right_after = evaluate(&input);
+        assert!(
+            !right_after.should_act,
+            "saturated positive feedback must not override 5-minute anti-burst spacing (gain={}, cost={})",
+            right_after.gain,
+            right_after.cost
+        );
+        assert!(right_after.gain <= 3.5, "gain should remain bounded, got {}", right_after.gain);
+    }
+
+    #[test]
+    fn active_launchpad_item_hard_deduplicates_its_opportunity_and_rotates_to_sibling() {
+        let now = 1_700_000_000;
+        let todo_wait_id = Uuid::new_v4();
+        let todo_qa_id = Uuid::new_v4();
+        let todo_wait = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: todo_wait_id,
+                title: "优化：现在等待时都叫等待子任务".into(),
+                description: "区分等待原因".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Open todo: 优化：现在等待时都叫等待子任务".into(),
+            is_dormant: false,
+        };
+        let todo_qa = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: todo_qa_id,
+                title: "优化：质检输出精简".into(),
+                description: "精简质检日志".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Open todo: 优化：质检输出精简".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![todo_wait.clone(), todo_qa.clone()];
+        input.active_items = vec![ActiveAutonomousItemRecord {
+            item_id: Uuid::new_v4(),
+            kind: polaris_core::AutonomousItemKind::Preview,
+            workspace: Some("/repo/polaris".into()),
+            task_id: Some(TaskId::new()),
+            opportunity_key: Some(todo_wait.opportunity_key()),
+            title: "等待状态方案预览".into(),
+            summary: "A/B/C 方案".into(),
+            created_at: now - 300,
+        }];
+
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert_eq!(
+            decision.selected.as_ref().unwrap().opportunity_key(),
+            todo_qa.opportunity_key(),
+            "already-surfaced todo must be skipped in favor of sibling open todo"
+        );
+
+        // When ALL candidates already have active Launchpad items, skip cleanly.
+        input.active_items.push(ActiveAutonomousItemRecord {
+            item_id: Uuid::new_v4(),
+            kind: polaris_core::AutonomousItemKind::Preview,
+            workspace: Some("/repo/polaris".into()),
+            task_id: Some(TaskId::new()),
+            opportunity_key: Some(todo_qa.opportunity_key()),
+            title: "质检精简预览".into(),
+            summary: "方案预览".into(),
+            created_at: now - 60,
+        });
+        let all_surfaced = evaluate(&input);
+        assert!(!all_surfaced.should_act);
+        assert_eq!(all_surfaced.reason, "all_candidates_already_surfaced");
+    }
+
+    #[test]
+    fn per_opportunity_recency_rotates_across_same_workspace_open_todos_instead_of_repeating_first() {
+        let now = 1_700_000_000;
+        let todo_first = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "A: 等待状态优化".into(),
+                description: "first alphabetically".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Open todo: A: 等待状态优化".into(),
+            is_dormant: false,
+        };
+        let todo_second = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "B: 质检输出优化".into(),
+                description: "second alphabetically".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Open todo: B: 质检输出优化".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![todo_first.clone(), todo_second.clone()];
+        // 3 hours ago, todo_first was already inspected (no active card left).
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            workspace: "/repo/polaris".into(),
+            category: Some("open_todo".into()),
+            opportunity_key: Some(todo_first.opportunity_key()),
+            created_at: now - 3 * 3600 - 120,
+            updated_at: now - 3 * 3600,
+        });
+
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert_eq!(
+            decision.selected.as_ref().unwrap().opportunity_key(),
+            todo_second.opportunity_key(),
+            "scheduler must rotate to unvisited sibling todo instead of repeating todo_first"
+        );
+    }
+
+    #[test]
+    fn targeted_dismiss_cools_down_that_opportunity_without_silencing_siblings() {
+        let now = 1_700_000_000;
+        let dismissed_todo = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "A: Dismissed todo".into(),
+                description: "user dismissed".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Open todo: A: Dismissed todo".into(),
+            is_dormant: false,
+        };
+        let sibling_todo = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "B: Fresh sibling todo".into(),
+                description: "untouched".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Open todo: B: Fresh sibling todo".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![dismissed_todo.clone(), sibling_todo.clone()];
+        input.recent_feedback.push(AutonomousFeedbackRecord {
+            id: 1,
+            item_id: Some(Uuid::new_v4()),
+            kind: AutonomousFeedbackKind::Dismiss,
+            category: "preview".into(),
+            workspace: Some("/repo/polaris".into()),
+            opportunity_key: Some(dismissed_todo.opportunity_key()),
+            created_at: now - 1800,
+        });
+
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert_eq!(
+            decision.selected.as_ref().unwrap().opportunity_key(),
+            sibling_todo.opportunity_key()
+        );
+
+        // If only the dismissed todo exists, it stays cooled down right after dismissal.
+        input.candidates = vec![dismissed_todo];
+        assert!(!evaluate(&input).should_act);
     }
 }

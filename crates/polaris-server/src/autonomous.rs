@@ -15,11 +15,12 @@ use polaris_core::{
 };
 use polaris_protocol::{AlertKind, PluginKind, ServerEvent};
 use polaris_runtime::autonomous::{
-    evaluate, sample_host_telemetry_if_enabled,
-    store::format_host_telemetry_patterns, AutonomousDecision, CandidateOpportunity, SchedulerInput,
+    evaluate, sample_host_telemetry_if_enabled, store::format_host_telemetry_patterns,
+    ActiveAutonomousItemRecord, AutonomousDecision, AutonomousRunRecord, CandidateOpportunity,
+    SchedulerInput,
 };
 use polaris_runtime::chat::UserMessage;
-use tokio::sync::watch;
+use tokio::sync::{watch, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -343,6 +344,7 @@ pub async fn start_autonomous_onboarding(
         polaris_runtime::autonomous::AutonomousTaskOptions {
             kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_ONBOARDING),
             category: None,
+            opportunity_key: None,
             initial_title: Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE),
             display_goal: Some(display_goal),
         },
@@ -504,6 +506,7 @@ pub async fn act_on_autonomous_item(
                             polaris_runtime::autonomous::AutonomousTaskOptions {
                                 kind: None,
                                 category: None,
+                                opportunity_key: None,
                                 initial_title: Some(item.title.as_str()),
                                 display_goal: None,
                             },
@@ -634,6 +637,36 @@ pub async fn act_on_autonomous_item(
         }
     };
 
+    if matches!(
+        action,
+        AutonomousFeedbackKind::Accept
+            | AutonomousFeedbackKind::Reply
+            | AutonomousFeedbackKind::Dismiss
+    ) {
+        if let Ok(Some(opp_key)) = state.store.autonomous_item_opportunity_key(item.id).await {
+            let sibling_status = if action == AutonomousFeedbackKind::Dismiss {
+                AutonomousItemStatus::Dismissed
+            } else {
+                AutonomousItemStatus::Accepted
+            };
+            if let Ok(siblings) = state
+                .store
+                .resolve_active_autonomous_items_for_opportunity(
+                    &opp_key,
+                    Some(item.id),
+                    sibling_status,
+                )
+                .await
+            {
+                for sibling in siblings {
+                    state.broadcast_global(ServerEvent::AutonomousItemUpdated {
+                        item: Box::new(sibling),
+                    });
+                }
+            }
+        }
+    }
+
     Ok((updated, started_task))
 }
 
@@ -674,6 +707,17 @@ pub async fn resolve_active_items_on_user_message(state: &AppState, task_id: Tas
     state.broadcast_global(ServerEvent::AutonomousChanged);
 }
 
+fn compact_snippet(raw: &str, max_chars: usize) -> String {
+    let single_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = single_line.chars();
+    let taken: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{taken}…")
+    } else {
+        taken
+    }
+}
+
 fn build_autonomous_dossier(
     selected: &CandidateOpportunity,
     decision: &AutonomousDecision,
@@ -681,6 +725,8 @@ fn build_autonomous_dossier(
     host: Option<&HostTelemetrySample>,
     host_patterns: &str,
     recent_feedback: &[polaris_runtime::autonomous::AutonomousFeedbackRecord],
+    active_items: &[ActiveAutonomousItemRecord],
+    recent_runs: &[AutonomousRunRecord],
 ) -> String {
     let provider_block = format_provider_facts(providers);
     let host_block = match host {
@@ -720,6 +766,56 @@ fn build_autonomous_dossier(
             .collect::<Vec<_>>()
             .join("\n")
     };
+    let active_items_block = {
+        let ws_items: Vec<String> = active_items
+            .iter()
+            .filter(|item| item.workspace.as_deref() == Some(selected.workspace.as_str()))
+            .take(8)
+            .map(|item| {
+                let opp = item.opportunity_key.as_deref().unwrap_or("-");
+                let task = item
+                    .task_id
+                    .map(|t| t.to_string())
+                    .unwrap_or_else(|| "-".into());
+                format!(
+                    "- [{:?}] {} (task={}, opportunity={}) — {}",
+                    item.kind,
+                    compact_snippet(&item.title, 80),
+                    task,
+                    opp,
+                    compact_snippet(&item.summary, 140)
+                )
+            })
+            .collect();
+        if ws_items.is_empty() {
+            "None.".into()
+        } else {
+            ws_items.join("\n")
+        }
+    };
+    let recent_runs_block = {
+        let ws_runs: Vec<String> = recent_runs
+            .iter()
+            .filter(|run| run.workspace == selected.workspace)
+            .take(8)
+            .map(|run| {
+                let at = DateTime::from_timestamp(run.updated_at.max(run.created_at), 0)
+                    .map(|dt| dt.to_rfc3339())
+                    .unwrap_or_else(|| "-".into());
+                format!(
+                    "- {} category={} opportunity={}",
+                    at,
+                    run.category.as_deref().unwrap_or("-"),
+                    run.opportunity_key.as_deref().unwrap_or("-")
+                )
+            })
+            .collect();
+        if ws_runs.is_empty() {
+            "None in the last 72h.".into()
+        } else {
+            ws_runs.join("\n")
+        }
+    };
 
     format!(
         "[AUTONOMOUS_CYCLE]\n\
@@ -727,11 +823,16 @@ fn build_autonomous_dossier(
          Adaptive intensity hint: {:.2} (gain={:.2}, cost={:.2}; scale effort smoothly to this signal).\n\n\
          Primary selected opportunity:\n\
          - Category: {}\n\
+         - Opportunity key: {}\n\
          - Workspace: {}\n\
          - Summary: {}\n\
          - Dormant project: {}\n\n\
          Top ranked candidate pool (active & dormant workspaces):\n\
          {candidate_block}\n\n\
+         Existing active Launchpad items in this workspace (do NOT duplicate):\n\
+         {active_items_block}\n\n\
+         Recent autonomous cycles in this workspace (last 72h):\n\
+         {recent_runs_block}\n\n\
          Objective provider billing & usage facts:\n\
          {provider_block}\n\n\
          Host context:\n\
@@ -740,6 +841,7 @@ fn build_autonomous_dossier(
          {feedback_block}\n\n\
          Execution guidance:\n\
          - Follow user memory and preferences; never clobber uncommitted dirty files in the working tree.\n\
+         - Do NOT re-investigate or re-publish work that is already covered by an existing active Launchpad card or a recent patrol cycle unless there is concrete new evidence.\n\
          - Use `autonomous_publish_item` to surface valuable outcomes on Launchpad (`preview` with interactive `preview_html` when a choice is helpful, `done` with `commit_sha` if verified work was safely landed, `topic` for thoughtful suggestions on active or dormant projects, or `ask` if a boundary needs clarification).\n\
          - Whenever a `preview`, `topic`, or `ask` card offers multiple plans or choices, ALWAYS populate `quick_replies` with concise, self-contained option labels (e.g. `[\"方案 A：...\", \"方案 B：...\"]`), and in `preview_html` mark selectable option elements with `data-polaris-choice=\"...\"` (or call `window.polarisPreview?.select(choice, detail)`) so the user's chosen option on Launchpad is faithfully sent back to you without needing to open the chat.\n\
          - If inspecting the workspace shows nothing worthwhile right now, finish concisely without noisy interruptions.",
@@ -747,6 +849,7 @@ fn build_autonomous_dossier(
         decision.gain,
         decision.cost,
         selected.category,
+        selected.opportunity_key(),
         selected.workspace,
         selected.summary,
         selected.is_dormant,
@@ -758,6 +861,7 @@ pub struct AutonomousService {
     state: AppState,
     tick_interval: Duration,
     telemetry_interval: Duration,
+    cycle_lock: Mutex<()>,
 }
 
 impl AutonomousService {
@@ -766,6 +870,7 @@ impl AutonomousService {
             state,
             tick_interval: DEFAULT_TICK_INTERVAL,
             telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
+            cycle_lock: Mutex::new(()),
         })
     }
 
@@ -778,6 +883,7 @@ impl AutonomousService {
             state: self.state.clone(),
             tick_interval,
             telemetry_interval,
+            cycle_lock: Mutex::new(()),
         })
     }
 
@@ -797,6 +903,7 @@ impl AutonomousService {
 
     /// Run one adaptive autonomous evaluation cycle immediately.
     pub async fn run_cycle(&self) -> Result<AutonomousDecision> {
+        let _cycle_guard = self.cycle_lock.lock().await;
         let phase = self.state.pool.maintenance.admission().await;
         if *phase != Phase::Open {
             return Ok(AutonomousDecision {
@@ -847,11 +954,16 @@ impl AutonomousService {
         let today_autonomous_tokens = self.state.store.today_autonomous_tokens().await?;
         let active_workspaces = self.state.store.active_task_workspaces().await?;
         let active_autonomous_tasks = self.state.store.count_active_autonomous_tasks().await?;
-        let since_24h = (now - chrono::Duration::hours(24)).to_rfc3339();
+        let active_items = self
+            .state
+            .store
+            .list_active_autonomous_item_records()
+            .await?;
+        let since_72h = (now - chrono::Duration::hours(72)).to_rfc3339();
         let recent_autonomous_runs = self
             .state
             .store
-            .list_recent_autonomous_runs(&since_24h, 64)
+            .list_recent_autonomous_runs(&since_72h, 128)
             .await?;
         let since_30d = (now - chrono::Duration::days(30)).timestamp();
         let recent_feedback = self
@@ -869,14 +981,16 @@ impl AutonomousService {
             today_autonomous_tokens,
             active_workspaces,
             active_autonomous_tasks,
+            active_items: active_items.clone(),
             recent_feedback: recent_feedback.clone(),
             candidates,
-            recent_autonomous_runs,
+            recent_autonomous_runs: recent_autonomous_runs.clone(),
         };
 
         let decision = evaluate(&input);
         if decision.should_act {
             if let Some(selected) = &decision.selected {
+                let opportunity_key = selected.opportunity_key();
                 let host_patterns = if settings.host_telemetry_enabled {
                     let patterns = self.state.store.host_telemetry_patterns().await?;
                     format_host_telemetry_patterns(&patterns)
@@ -890,6 +1004,8 @@ impl AutonomousService {
                     host.as_ref(),
                     &host_patterns,
                     &recent_feedback,
+                    &active_items,
+                    &recent_autonomous_runs,
                 );
                 let request_id = Uuid::new_v4();
                 let signature = serde_json::to_string(&(
@@ -897,6 +1013,7 @@ impl AutonomousService {
                     request_id,
                     &selected.workspace,
                     &selected.category,
+                    &opportunity_key,
                 ))?;
                 match crate::ws::start_autonomous_task_with_options(
                     &self.state,
@@ -908,6 +1025,7 @@ impl AutonomousService {
                     polaris_runtime::autonomous::AutonomousTaskOptions {
                         kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
                         category: Some(selected.category.as_str()),
+                        opportunity_key: Some(opportunity_key.as_str()),
                         initial_title: None,
                         display_goal: Some(""),
                     },
@@ -919,6 +1037,7 @@ impl AutonomousService {
                             %task_id,
                             workspace = %selected.workspace,
                             category = %selected.category,
+                            opportunity_key = %opportunity_key,
                             intensity = decision.intensity,
                             "spawned autonomous assistance task"
                         );
@@ -1130,5 +1249,75 @@ mod tests {
         std::fs::remove_file(dir.path().join("dirty.txt")).unwrap();
         run_safe_git_revert(ws, &sha).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "v1\n");
+    }
+
+    #[test]
+    fn dossier_includes_existing_workspace_launchpad_items_and_recent_runs() {
+        let todo_id = Uuid::new_v4();
+        let selected = CandidateOpportunity {
+            kind: polaris_runtime::autonomous::OpportunityKind::OpenTodo {
+                todo_id,
+                title: "优化质检日志".into(),
+                description: "精简输出".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: 1_700_000_000,
+            summary: "Open todo: 优化质检日志".into(),
+            is_dormant: false,
+        };
+        let decision = AutonomousDecision {
+            should_act: true,
+            intensity: 0.42,
+            gain: 2.4,
+            cost: 1.4,
+            reason: "selected".into(),
+            selected: Some(selected.clone()),
+            ranked_candidates: vec![(selected.clone(), 0.42)],
+        };
+        let active_items = vec![
+            ActiveAutonomousItemRecord {
+                item_id: Uuid::new_v4(),
+                kind: AutonomousItemKind::Preview,
+                workspace: Some("/repo/polaris".into()),
+                task_id: Some(TaskId::new()),
+                opportunity_key: Some("open_todo:wait-status".into()),
+                title: "等待状态方案预览".into(),
+                summary: "已有等待状态 A/B/C 方案".into(),
+                created_at: 1_700_000_000,
+            },
+            ActiveAutonomousItemRecord {
+                item_id: Uuid::new_v4(),
+                kind: AutonomousItemKind::Topic,
+                workspace: Some("/repo/other".into()),
+                task_id: None,
+                opportunity_key: Some("scout:/repo/other".into()),
+                title: "其他仓库话题".into(),
+                summary: "不应出现在 polaris dossier 中".into(),
+                created_at: 1_700_000_000,
+            },
+        ];
+        let recent_runs = vec![AutonomousRunRecord {
+            workspace: "/repo/polaris".into(),
+            category: Some("open_todo".into()),
+            opportunity_key: Some("open_todo:wait-status".into()),
+            created_at: 1_699_999_000,
+            updated_at: 1_699_999_500,
+        }];
+
+        let dossier = build_autonomous_dossier(
+            &selected,
+            &decision,
+            &[],
+            None,
+            "",
+            &[],
+            &active_items,
+            &recent_runs,
+        );
+        assert!(dossier.contains(&format!("Opportunity key: open_todo:{todo_id}")));
+        assert!(dossier.contains("等待状态方案预览"));
+        assert!(dossier.contains("open_todo:wait-status"));
+        assert!(!dossier.contains("其他仓库话题"));
     }
 }

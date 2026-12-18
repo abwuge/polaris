@@ -29,6 +29,7 @@ pub const DEFAULT_CYCLE_TITLE: &str = "Autonomous assistance cycle";
 pub struct AutonomousTaskOptions<'a> {
     pub kind: Option<&'a str>,
     pub category: Option<&'a str>,
+    pub opportunity_key: Option<&'a str>,
     pub initial_title: Option<&'a str>,
     pub display_goal: Option<&'a str>,
 }
@@ -51,8 +52,21 @@ pub fn is_background_autonomous(
 pub struct AutonomousRunRecord {
     pub workspace: String,
     pub category: Option<String>,
+    pub opportunity_key: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveAutonomousItemRecord {
+    pub item_id: Uuid,
+    pub kind: AutonomousItemKind,
+    pub workspace: Option<String>,
+    pub task_id: Option<TaskId>,
+    pub opportunity_key: Option<String>,
+    pub title: String,
+    pub summary: String,
+    pub created_at: i64,
 }
 
 pub fn detect_autonomous_kind(
@@ -135,6 +149,8 @@ pub struct AutonomousFeedbackRecord {
     pub kind: AutonomousFeedbackKind,
     pub category: String,
     pub workspace: Option<String>,
+    #[serde(default)]
+    pub opportunity_key: Option<String>,
     pub created_at: i64,
 }
 
@@ -335,15 +351,27 @@ impl Store {
                 .execute(&self.pool)
                 .await?;
         }
+        let has_autonomous_opportunity_key = columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "autonomous_opportunity_key")
+        });
+        if !has_autonomous_opportunity_key {
+            sqlx::query("ALTER TABLE tasks ADD COLUMN autonomous_opportunity_key TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
 
         let stmts = [
             "CREATE INDEX IF NOT EXISTS idx_tasks_autonomous ON tasks(autonomous, updated_at)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_autonomous_opp
+             ON tasks(autonomous_opportunity_key, updated_at DESC)",
             "CREATE TABLE IF NOT EXISTS autonomous_items (
                 id TEXT PRIMARY KEY,
                 kind TEXT NOT NULL,
                 status TEXT NOT NULL,
                 workspace TEXT,
                 task_id TEXT,
+                opportunity_key TEXT,
                 unread INTEGER NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
@@ -359,6 +387,7 @@ impl Store {
                 kind TEXT NOT NULL,
                 category TEXT NOT NULL,
                 workspace TEXT,
+                opportunity_key TEXT,
                 created_at INTEGER NOT NULL
             )",
             "CREATE INDEX IF NOT EXISTS idx_autonomous_feedback_created
@@ -379,6 +408,36 @@ impl Store {
         ];
         for stmt in stmts {
             sqlx::query(stmt).execute(&self.pool).await?;
+        }
+        let item_columns = sqlx::query("PRAGMA table_info(autonomous_items)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_item_opp = item_columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "opportunity_key")
+        });
+        if !has_item_opp {
+            sqlx::query("ALTER TABLE autonomous_items ADD COLUMN opportunity_key TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_autonomous_items_status_opp
+             ON autonomous_items(status, opportunity_key)",
+        )
+        .execute(&self.pool)
+        .await?;
+        let feedback_columns = sqlx::query("PRAGMA table_info(autonomous_feedback)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_feedback_opp = feedback_columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "opportunity_key")
+        });
+        if !has_feedback_opp {
+            sqlx::query("ALTER TABLE autonomous_feedback ADD COLUMN opportunity_key TEXT")
+                .execute(&self.pool)
+                .await?;
         }
         // Promote onboarding chats, user-accepted fallback tasks, and any patrol task
         // where the user already replied so only untouched background cycles stay isolated.
@@ -519,17 +578,61 @@ impl Store {
         Ok(verified)
     }
 
+    pub async fn task_autonomous_opportunity_key(&self, task_id: TaskId) -> Result<Option<String>> {
+        let key: Option<Option<String>> =
+            sqlx::query_scalar("SELECT autonomous_opportunity_key FROM tasks WHERE id = ?")
+                .bind(task_id.to_string())
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(key
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()))
+    }
+
+    pub async fn autonomous_item_opportunity_key(&self, item_id: Uuid) -> Result<Option<String>> {
+        let key: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT COALESCE(i.opportunity_key, t.autonomous_opportunity_key)
+             FROM autonomous_items i
+             LEFT JOIN tasks t ON t.id = i.task_id
+             WHERE i.id = ?",
+        )
+        .bind(item_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(key
+            .flatten()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty()))
+    }
+
     pub async fn put_autonomous_item(&self, item: &AutonomousItem) -> Result<()> {
+        self.put_autonomous_item_with_opportunity(item, None).await
+    }
+
+    pub async fn put_autonomous_item_with_opportunity(
+        &self,
+        item: &AutonomousItem,
+        opportunity_key: Option<&str>,
+    ) -> Result<()> {
+        let resolved_opp = match opportunity_key.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(key) => Some(key.to_owned()),
+            None => match item.task_id {
+                Some(tid) => self.task_autonomous_opportunity_key(tid).await?,
+                None => None,
+            },
+        };
         let body = serde_json::to_string(item)?;
         sqlx::query(
             "INSERT INTO autonomous_items(
-                id, kind, status, workspace, task_id, unread, created_at, updated_at, body
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                id, kind, status, workspace, task_id, opportunity_key, unread, created_at, updated_at, body
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(id) DO UPDATE SET
                 kind = excluded.kind,
                 status = excluded.status,
                 workspace = excluded.workspace,
                 task_id = excluded.task_id,
+                opportunity_key = COALESCE(excluded.opportunity_key, autonomous_items.opportunity_key),
                 unread = excluded.unread,
                 updated_at = excluded.updated_at,
                 body = excluded.body",
@@ -539,6 +642,7 @@ impl Store {
         .bind(status_str(item.status))
         .bind(item.workspace.as_deref())
         .bind(item.task_id.map(|t| t.to_string()))
+        .bind(resolved_opp.as_deref())
         .bind(i32::from(item.unread))
         .bind(item.created_at.to_rfc3339())
         .bind(item.updated_at.to_rfc3339())
@@ -547,6 +651,160 @@ impl Store {
         .await?;
         self.notify_autonomous_changed();
         Ok(())
+    }
+
+    pub async fn find_active_autonomous_item_by_opportunity(
+        &self,
+        opportunity_key: &str,
+        exclude_task: Option<TaskId>,
+    ) -> Result<Option<AutonomousItem>> {
+        let key = opportunity_key.trim();
+        if key.is_empty() {
+            return Ok(None);
+        }
+        let body: Option<String> = match exclude_task {
+            Some(tid) => {
+                sqlx::query_scalar(
+                    "SELECT i.body
+                     FROM autonomous_items i
+                     LEFT JOIN tasks t ON t.id = i.task_id
+                     WHERE i.status = 'active'
+                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
+                       AND (i.task_id IS NULL OR i.task_id != ?)
+                     ORDER BY i.updated_at DESC, i.created_at DESC
+                     LIMIT 1",
+                )
+                .bind(key)
+                .bind(tid.to_string())
+                .fetch_optional(&self.pool)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT i.body
+                     FROM autonomous_items i
+                     LEFT JOIN tasks t ON t.id = i.task_id
+                     WHERE i.status = 'active'
+                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
+                     ORDER BY i.updated_at DESC, i.created_at DESC
+                     LIMIT 1",
+                )
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?
+            }
+        };
+        body.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .transpose()
+    }
+
+    pub async fn list_active_autonomous_item_records(
+        &self,
+    ) -> Result<Vec<ActiveAutonomousItemRecord>> {
+        let rows = sqlx::query(
+            "SELECT i.body, COALESCE(i.opportunity_key, t.autonomous_opportunity_key) AS opportunity_key
+             FROM autonomous_items i
+             LEFT JOIN tasks t ON t.id = i.task_id
+             WHERE i.status = 'active'
+             ORDER BY i.updated_at DESC, i.created_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw: String = row.try_get("body")?;
+            let item: AutonomousItem = serde_json::from_str(&raw)?;
+            let opportunity_key = row
+                .try_get::<Option<String>, _>("opportunity_key")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            out.push(ActiveAutonomousItemRecord {
+                item_id: item.id,
+                kind: item.kind,
+                workspace: item.workspace,
+                task_id: item.task_id,
+                opportunity_key,
+                title: item.title,
+                summary: item.summary,
+                created_at: item.created_at.timestamp(),
+            });
+        }
+        Ok(out)
+    }
+
+    pub async fn resolve_active_autonomous_items_for_opportunity(
+        &self,
+        opportunity_key: &str,
+        exclude_item: Option<Uuid>,
+        status: AutonomousItemStatus,
+    ) -> Result<Vec<AutonomousItem>> {
+        let key = opportunity_key.trim();
+        if key.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows: Vec<String> = match exclude_item {
+            Some(excluded) => {
+                sqlx::query_scalar(
+                    "SELECT i.body
+                     FROM autonomous_items i
+                     LEFT JOIN tasks t ON t.id = i.task_id
+                     WHERE i.status = 'active'
+                       AND i.id != ?
+                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
+                     ORDER BY i.updated_at DESC, i.created_at DESC",
+                )
+                .bind(excluded.to_string())
+                .bind(key)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+            None => {
+                sqlx::query_scalar(
+                    "SELECT i.body
+                     FROM autonomous_items i
+                     LEFT JOIN tasks t ON t.id = i.task_id
+                     WHERE i.status = 'active'
+                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
+                     ORDER BY i.updated_at DESC, i.created_at DESC",
+                )
+                .bind(key)
+                .fetch_all(&mut *tx)
+                .await?
+            }
+        };
+        if rows.is_empty() {
+            tx.commit().await?;
+            return Ok(Vec::new());
+        }
+        let now = Utc::now();
+        let now_rfc3339 = now.to_rfc3339();
+        let next_status = status_str(status);
+        let mut resolved = Vec::with_capacity(rows.len());
+        for raw in rows {
+            let mut item: AutonomousItem = serde_json::from_str(&raw)?;
+            item.status = status;
+            item.unread = false;
+            item.updated_at = now;
+            let body = serde_json::to_string(&item)?;
+            sqlx::query(
+                "UPDATE autonomous_items
+                 SET status = ?, unread = 0, updated_at = ?, body = ?
+                 WHERE id = ?",
+            )
+            .bind(next_status)
+            .bind(&now_rfc3339)
+            .bind(&body)
+            .bind(item.id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            resolved.push(item);
+        }
+        tx.commit().await?;
+        if !resolved.is_empty() {
+            self.notify_autonomous_changed();
+        }
+        Ok(resolved)
     }
 
     pub async fn get_autonomous_item(&self, id: Uuid) -> Result<Option<AutonomousItem>> {
@@ -800,14 +1058,19 @@ impl Store {
         workspace: Option<&str>,
         created_at: i64,
     ) -> Result<()> {
+        let opportunity_key = match item_id {
+            Some(id) => self.autonomous_item_opportunity_key(id).await?,
+            None => None,
+        };
         sqlx::query(
-            "INSERT INTO autonomous_feedback(item_id, kind, category, workspace, created_at)
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT INTO autonomous_feedback(item_id, kind, category, workspace, opportunity_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
         .bind(item_id.map(|u| u.to_string()))
         .bind(feedback_str(kind))
         .bind(category)
         .bind(workspace)
+        .bind(opportunity_key.as_deref())
         .bind(created_at)
         .execute(&self.pool)
         .await?;
@@ -820,7 +1083,7 @@ impl Store {
         limit: usize,
     ) -> Result<Vec<AutonomousFeedbackRecord>> {
         let rows = sqlx::query(
-            "SELECT id, item_id, kind, category, workspace, created_at
+            "SELECT id, item_id, kind, category, workspace, opportunity_key, created_at
              FROM autonomous_feedback
              WHERE created_at >= ?
              ORDER BY created_at DESC, id DESC
@@ -839,12 +1102,17 @@ impl Store {
                 .transpose()
                 .map_err(|e| StoreError::Invalid(format!("invalid feedback item_id: {e}")))?;
             let kind_raw: String = row.try_get("kind")?;
+            let opportunity_key = row
+                .try_get::<Option<String>, _>("opportunity_key")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             out.push(AutonomousFeedbackRecord {
                 id: row.try_get("id")?,
                 item_id,
                 kind: parse_feedback_kind(&kind_raw)?,
                 category: row.try_get("category")?,
                 workspace: row.try_get("workspace")?,
+                opportunity_key,
                 created_at: row.try_get("created_at")?,
             });
         }
@@ -885,14 +1153,14 @@ impl Store {
     }
 
     /// List recent autonomous patrol cycle runs (timestamped) for smooth decaying cadence
-    /// and per-workspace / per-category rotation.
+    /// and per-workspace / per-category / per-opportunity rotation.
     pub async fn list_recent_autonomous_runs(
         &self,
         since_rfc3339: &str,
         limit: usize,
     ) -> Result<Vec<AutonomousRunRecord>> {
         let rows = sqlx::query(
-            "SELECT workspace, autonomous_category, created_at, updated_at
+            "SELECT workspace, autonomous_category, autonomous_opportunity_key, created_at, updated_at
              FROM tasks
              WHERE autonomous = 1
                AND COALESCE(autonomous_kind, 'cycle') = 'cycle'
@@ -910,6 +1178,10 @@ impl Store {
         for row in rows {
             let workspace: String = row.try_get("workspace")?;
             let category: Option<String> = row.try_get("autonomous_category")?;
+            let opportunity_key = row
+                .try_get::<Option<String>, _>("autonomous_opportunity_key")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             let created_raw: String = row.try_get("created_at")?;
             let updated_raw: String = row.try_get("updated_at")?;
             let created_at = DateTime::parse_from_rfc3339(&created_raw)
@@ -921,6 +1193,7 @@ impl Store {
             out.push(AutonomousRunRecord {
                 workspace,
                 category,
+                opportunity_key,
                 created_at,
                 updated_at,
             });
@@ -1649,6 +1922,7 @@ mod tests {
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
                     category: None,
+                    opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
                 },
@@ -1671,6 +1945,7 @@ mod tests {
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
                     category: None,
+                    opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some("帮我先出预览"),
                 },
@@ -1756,6 +2031,7 @@ mod tests {
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
                     category: None,
+                    opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
                 },
@@ -1979,6 +2255,7 @@ mod tests {
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_CYCLE),
                     category: Some("open_todo"),
+                    opportunity_key: Some("open_todo:audit-cache"),
                     initial_title: None,
                     display_goal: Some(""),
                 },
@@ -2016,6 +2293,7 @@ mod tests {
                 AutonomousTaskOptions {
                     kind: Some(AUTONOMOUS_KIND_ONBOARDING),
                     category: None,
+                    opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
                 },
@@ -2051,6 +2329,10 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].workspace, ws);
         assert_eq!(runs[0].category.as_deref(), Some("open_todo"));
+        assert_eq!(
+            runs[0].opportunity_key.as_deref(),
+            Some("open_todo:audit-cache")
+        );
 
         // 3. Sending a user message automatically promotes the background cycle into main sidebar.
         store
@@ -2071,5 +2353,124 @@ mod tests {
         let promoted_row = promoted_summaries.iter().find(|t| t.id == cycle_id).unwrap();
         assert!(promoted_row.autonomous);
         assert!(!promoted_row.autonomous_background);
+    }
+
+    #[tokio::test]
+    async fn opportunity_key_propagates_across_tasks_items_feedback_and_sibling_resolution() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("opp.db")).await.unwrap();
+        let ws = dir.path().to_string_lossy().into_owned();
+        let opp_key = "open_todo:wait-reason";
+
+        let t1 = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-opp-1",
+                "[AUTONOMOUS_CYCLE]\nInspect wait reason".into(),
+                &ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    opportunity_key: Some(opp_key),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            store.task_autonomous_opportunity_key(t1).await.unwrap().as_deref(),
+            Some(opp_key)
+        );
+
+        let now = Utc::now();
+        let item1 = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(ws.clone()),
+            task_id: Some(t1),
+            title: "等待状态预览 1".into(),
+            summary: "方案 A/B".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec![],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        // put_autonomous_item automatically inherits opportunity_key from task t1.
+        store.put_autonomous_item(&item1).await.unwrap();
+        assert_eq!(
+            store.autonomous_item_opportunity_key(item1.id).await.unwrap().as_deref(),
+            Some(opp_key)
+        );
+
+        let active_records = store.list_active_autonomous_item_records().await.unwrap();
+        assert_eq!(active_records.len(), 1);
+        assert_eq!(active_records[0].opportunity_key.as_deref(), Some(opp_key));
+
+        // Cross-task lookup finds item1 when queried from another task, but excludes t1 itself.
+        let other_task = TaskId::new();
+        assert!(store
+            .find_active_autonomous_item_by_opportunity(opp_key, Some(t1))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            store
+                .find_active_autonomous_item_by_opportunity(opp_key, Some(other_task))
+                .await
+                .unwrap()
+                .map(|i| i.id),
+            Some(item1.id)
+        );
+
+        // Feedback automatically records the item's opportunity_key.
+        store
+            .record_autonomous_feedback(
+                Some(item1.id),
+                AutonomousFeedbackKind::Dismiss,
+                "preview",
+                Some(&ws),
+            )
+            .await
+            .unwrap();
+        let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].opportunity_key.as_deref(), Some(opp_key));
+
+        // Sibling active item for the same opportunity_key gets resolved together.
+        let item2 = AutonomousItem {
+            id: Uuid::new_v4(),
+            task_id: None,
+            title: "等待状态预览 2".into(),
+            ..item1.clone()
+        };
+        store
+            .put_autonomous_item_with_opportunity(&item2, Some(opp_key))
+            .await
+            .unwrap();
+        let resolved = store
+            .resolve_active_autonomous_items_for_opportunity(
+                opp_key,
+                Some(item1.id),
+                AutonomousItemStatus::Dismissed,
+            )
+            .await
+            .unwrap();
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, item2.id);
+        assert_eq!(
+            store.get_autonomous_item(item2.id).await.unwrap().unwrap().status,
+            AutonomousItemStatus::Dismissed
+        );
     }
 }

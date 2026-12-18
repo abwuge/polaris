@@ -312,6 +312,25 @@ impl ConversationAccess<'_> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
+                let opportunity_key = self
+                    .store
+                    .task_autonomous_opportunity_key(self.current)
+                    .await?;
+                if let Some(ref key) = opportunity_key {
+                    if let Some(existing) = self
+                        .store
+                        .find_active_autonomous_item_by_opportunity(key, Some(self.current))
+                        .await?
+                    {
+                        return Ok(json!({
+                            "status": "duplicate_skipped",
+                            "existing_item": existing,
+                            "opportunity_key": key,
+                            "message": "已有针对同一工作项的活跃 Launchpad 卡片，已跳过重复发布",
+                            "verified": true
+                        }));
+                    }
+                }
                 let now = chrono::Utc::now();
                 let item = polaris_core::AutonomousItem {
                     id: uuid::Uuid::new_v4(),
@@ -330,7 +349,9 @@ impl ConversationAccess<'_> {
                     created_at: now,
                     updated_at: now,
                 };
-                self.store.put_autonomous_item(&item).await?;
+                self.store
+                    .put_autonomous_item_with_opportunity(&item, opportunity_key.as_deref())
+                    .await?;
                 let readback = self
                     .store
                     .get_autonomous_item(item.id)
@@ -1355,5 +1376,109 @@ mod offset_wire_tests {
         let active = store.list_active_autonomous_items().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].title, "Cleaner CI pipeline");
+    }
+
+    #[tokio::test]
+    async fn autonomous_publish_item_skips_duplicate_active_card_for_same_opportunity() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_str().unwrap().to_owned();
+        let store = Store::open(dir.path().join("dedup.db")).await.unwrap();
+        let opp_key = "open_todo:wait-status";
+
+        let cycle_1 = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-c1",
+                "[AUTONOMOUS_CYCLE]\nCycle 1".into(),
+                &workspace,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions {
+                    kind: Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    opportunity_key: Some(opp_key),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        let agent_1 = store.agents(cycle_1).await.unwrap()[0].id;
+        let access_1 = ConversationAccess {
+            store: &store,
+            current: cycle_1,
+            agent: agent_1,
+            dispatch: None,
+        };
+
+        let cycle_2 = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-c2",
+                "[AUTONOMOUS_CYCLE]\nCycle 2".into(),
+                &workspace,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions {
+                    kind: Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    opportunity_key: Some(opp_key),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        let agent_2 = store.agents(cycle_2).await.unwrap()[0].id;
+        let access_2 = ConversationAccess {
+            store: &store,
+            current: cycle_2,
+            agent: agent_2,
+            dispatch: None,
+        };
+
+        let first = access_1
+            .execute(&ConversationAction::AutonomousPublishItem {
+                kind: polaris_core::AutonomousItemKind::Preview,
+                title: "等待状态方案预览".into(),
+                summary: "方案 A/B/C".into(),
+                workspace: None,
+                cost_summary: None,
+                preview_artifact_id: None,
+                preview_html: None,
+                quick_replies: vec!["方案 A".into()],
+                commit_sha: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(first["status"], "published");
+
+        let duplicate = access_2
+            .execute(&ConversationAction::AutonomousPublishItem {
+                kind: polaris_core::AutonomousItemKind::Preview,
+                title: "重复的等待状态预览".into(),
+                summary: "重复内容".into(),
+                workspace: None,
+                cost_summary: None,
+                preview_artifact_id: None,
+                preview_html: None,
+                quick_replies: vec!["方案 A".into()],
+                commit_sha: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(duplicate["status"], "duplicate_skipped");
+        assert_eq!(duplicate["opportunity_key"], opp_key);
+        assert_eq!(duplicate["existing_item"]["id"], first["item"]["id"]);
+
+        let active = store.list_active_autonomous_items().await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].title, "等待状态方案预览");
     }
 }
