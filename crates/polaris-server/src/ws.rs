@@ -5117,4 +5117,229 @@ mod memory_protocol_tests {
 
         webhook_server.abort();
     }
+
+    #[tokio::test]
+    async fn autonomous_preview_choice_and_workspace_topic_reply_reach_model() {
+        use polaris_core::{
+            AppSettings, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
+            AutonomousItemStatus, ProviderProfile,
+        };
+        use polaris_runtime::llm::{models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse};
+
+        #[derive(Clone, Default)]
+        struct RecordingModel {
+            seen_prompts: Arc<tokio::sync::Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for RecordingModel {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(self.clone()))
+            }
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for RecordingModel {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let joined: String = request
+                    .messages
+                    .iter()
+                    .map(|m| m.content.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                self.seen_prompts.lock().await.push(joined);
+                Ok(LlmResponse {
+                    text: r#"{"step":"done","summary":"Handled selected plan."}"#.into(),
+                    tool_calls: Vec::new(),
+                    usage: Default::default(),
+                    replay: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws_str = workspace.canonicalize().unwrap().to_string_lossy().into_owned();
+
+        let store = Arc::new(Store::open(dir.path().join("test.db")).await.unwrap());
+        let profile = ProviderProfile {
+            id: "local-test".into(),
+            name: "Local Test".into(),
+            protocol: "test".into(),
+            endpoint: "http://127.0.0.1:11434/v1".into(),
+            model_catalog_url: None,
+            default_model: "mock-model".into(),
+        };
+        store.put_provider(&profile).await.unwrap();
+        let mut settings = AppSettings::default();
+        settings.primary_provider = profile.id.clone();
+        store.save_app_settings(&settings).await.unwrap();
+
+        let model = RecordingModel::default();
+        let models = Arc::new(polaris_runtime::llm::models::Models::new(
+            store.clone(),
+            vec![Arc::new(model.clone())],
+        ));
+        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into())
+            .with_models(models.clone());
+        let (global_tx, _) = broadcast::channel(64);
+        let state = AppState {
+            plugins: None,
+            models,
+            store: store.clone(),
+            login: Arc::new(tokio::sync::Mutex::new(None)),
+            memory,
+            pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            global_tx,
+            token: "test-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+
+        // Seed a completed backing task for the preview item.
+        let backing_id = start_task(
+            &state,
+            (TaskId::new(), "seed"),
+            "Draft options".into(),
+            workspace.clone(),
+            false,
+            false,
+            InitialImages::Pasted(&[]),
+            None,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (task, _) = store.get_task(backing_id).await.unwrap();
+                if task.status != TaskStatus::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // 1. Accepting a Preview card with a chosen plan forwards the exact choice + note to the model.
+        let now = chrono::Utc::now();
+        let preview_item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(ws_str.clone()),
+            task_id: Some(backing_id),
+            title: "Reconnect self-healing options".into(),
+            summary: "Choose between Plan A and Plan B.".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: Some("<div data-polaris-choice='Plan B'>Plan B</div>".into()),
+            quick_replies: vec!["Plan A: Minimal".into(), "Plan B: Full self-healing".into()],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&preview_item).await.unwrap();
+
+        let ServerEvent::TaskStarted { task_id: resumed } = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::ActOnAutonomousItem {
+                id: preview_item.id,
+                action: AutonomousFeedbackKind::Accept,
+                note: Some("Plan B: Full self-healing\nRun unit tests first".into()),
+                request_id: Some(Uuid::new_v4()),
+            },
+        )
+        .await
+        else {
+            panic!("expected TaskStarted when accepting preview with choice");
+        };
+        assert_eq!(resumed, backing_id);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let prompts = model.seen_prompts.lock().await;
+                if prompts.iter().any(|p| {
+                    p.contains("Plan B: Full self-healing") && p.contains("Run unit tests first")
+                }) {
+                    break;
+                }
+                drop(prompts);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let accepted_preview = store.get_autonomous_item(preview_item.id).await.unwrap().unwrap();
+        assert_eq!(accepted_preview.status, AutonomousItemStatus::Accepted);
+        assert!(!accepted_preview.unread);
+
+        // 2. Replying to a workspace-only Topic card (task_id = None) starts a task with the reply.
+        let topic_item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Topic,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(ws_str),
+            task_id: None,
+            title: "Audit retry coverage".into(),
+            summary: "Several reconnect paths lack regression tests.".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec!["Add tests first".into(), "Audit code only".into()],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&topic_item).await.unwrap();
+
+        let ServerEvent::TaskStarted { task_id: topic_task } = roundtrip(
+            &tx,
+            &mut rx,
+            3,
+            Command::ActOnAutonomousItem {
+                id: topic_item.id,
+                action: AutonomousFeedbackKind::Reply,
+                note: Some("Add tests first".into()),
+                request_id: Some(Uuid::new_v4()),
+            },
+        )
+        .await
+        else {
+            panic!("expected TaskStarted when replying to workspace-only topic card");
+        };
+        assert_ne!(topic_task, backing_id);
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let prompts = model.seen_prompts.lock().await;
+                if prompts
+                    .iter()
+                    .any(|p| p.contains("Add tests first") && p.contains("Audit retry coverage"))
+                {
+                    break;
+                }
+                drop(prompts);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let accepted_topic = store.get_autonomous_item(topic_item.id).await.unwrap().unwrap();
+        assert_eq!(accepted_topic.status, AutonomousItemStatus::Accepted);
+        assert!(!accepted_topic.unread);
+
+        drop(tx);
+        connection.await.unwrap();
+    }
 }

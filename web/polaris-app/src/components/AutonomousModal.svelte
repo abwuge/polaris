@@ -11,6 +11,13 @@
   import type { AutonomousItem } from "../lib/protocol/generated";
   import { assistantMainMessages, rootAssistant } from "../lib/chat";
   import { t } from "../lib/i18n";
+  import {
+    composeAutonomousSubmission,
+    injectPreviewBridge,
+    matchQuickReply,
+    parsePreviewBridgeMessage,
+    type PreviewSelection,
+  } from "../lib/preview-choice-bridge";
   import type { Session } from "../lib/session.svelte";
   import { workspaceShortName } from "../lib/sidebar-tasks";
   import Markdown from "./Markdown.svelte";
@@ -35,10 +42,15 @@
 
   let busy = $state(false);
   let inputText = $state("");
+  let decisionNote = $state("");
+  let selectedChoice = $state<PreviewSelection | null>(null);
+  let userInteractedChoice = $state(false);
+  let bridgeToken = $state(crypto.randomUUID());
   let overrideTaskId = $state<string | null>(null);
   let handedOff = false;
   let chatViewport = $state<HTMLDivElement>();
   let chatInput = $state<HTMLTextAreaElement>();
+  let previewFrame = $state<HTMLIFrameElement>();
 
   let artifactHtml = $state<string | null>(null);
   let artifactLoading = $state(false);
@@ -54,6 +66,12 @@
   );
 
   const isPreviewMode = $derived(liveItem?.kind === "preview");
+
+  const supportsDecisionBar = $derived(
+    liveItem?.kind === "preview" || liveItem?.kind === "topic",
+  );
+
+  const quickReplies = $derived(liveItem?.quick_replies ?? []);
 
   const activeTaskId = $derived(
     target.mode === "onboarding"
@@ -120,12 +138,87 @@
       : (artifactHtml ?? ""),
   );
 
+  const bridgedPreviewHtml = $derived(
+    resolvedPreviewHtml ? injectPreviewBridge(resolvedPreviewHtml, bridgeToken) : "",
+  );
+
+  const matchedQuickReply = $derived(
+    selectedChoice ? matchQuickReply(selectedChoice.choice, quickReplies) : null,
+  );
+
+  const effectiveChoice = $derived.by(() => {
+    if (!selectedChoice) return null;
+    if (selectedChoice.source === "chip") return selectedChoice.choice;
+    if (matchedQuickReply && matchedQuickReply.length >= selectedChoice.choice.length) {
+      return matchedQuickReply;
+    }
+    return selectedChoice.choice;
+  });
+
+  const submissionPreview = $derived(
+    composeAutonomousSubmission({
+      choice: effectiveChoice,
+      detail: selectedChoice?.detail,
+      note: decisionNote,
+    }),
+  );
+
+  const showIframeSelectionPill = $derived(
+    Boolean(selectedChoice && !matchedQuickReply),
+  );
+
+  const hasCustomNoteOnly = $derived(
+    Boolean(!effectiveChoice && decisionNote.trim()),
+  );
+
+  const decisionPlaceholder = $derived(
+    liveItem?.kind === "topic"
+      ? t("autonomous.topic.replyPlaceholder")
+      : effectiveChoice
+        ? t("autonomous.preview.noteWithChoicePlaceholder")
+        : t("autonomous.preview.notePlaceholder"),
+  );
+
   $effect(() => {
     target;
     overrideTaskId = null;
     inputText = "";
+    decisionNote = "";
+    selectedChoice = null;
+    userInteractedChoice = false;
+    bridgeToken = crypto.randomUUID();
     busy = false;
     handedOff = false;
+  });
+
+  $effect(() => {
+    if (!isPreviewMode) return;
+    const expectedToken = bridgeToken;
+    const onMessage = (event: MessageEvent) => {
+      if (!previewFrame?.contentWindow || event.source !== previewFrame.contentWindow) {
+        return;
+      }
+      const parsed = parsePreviewBridgeMessage(event.data, expectedToken);
+      if (!parsed) return;
+      if (parsed.kind === "clear") {
+        if (selectedChoice?.source !== "chip") {
+          selectedChoice = null;
+        }
+        return;
+      }
+      if (
+        parsed.selection.source === "iframe_initial" &&
+        (userInteractedChoice || selectedChoice)
+      ) {
+        return;
+      }
+      if (parsed.selection.source === "iframe") {
+        userInteractedChoice = true;
+      }
+      selectedChoice = parsed.selection;
+    };
+    window.addEventListener("message", onMessage);
+    return () => window.removeEventListener("message", onMessage);
   });
 
   $effect(() => {
@@ -238,6 +331,20 @@
     onOpen(taskId);
   }
 
+  function toggleChoiceChip(reply: string): void {
+    userInteractedChoice = true;
+    if (matchedQuickReply === reply || selectedChoice?.choice === reply) {
+      selectedChoice = null;
+      return;
+    }
+    selectedChoice = { choice: reply, source: "chip" };
+  }
+
+  function clearSelectedChoice(): void {
+    userInteractedChoice = true;
+    selectedChoice = null;
+  }
+
   async function sendChat(textOverride?: string): Promise<void> {
     const text = (textOverride ?? inputText).trim();
     if (!text || busy || miniChat?.sending) return;
@@ -271,20 +378,46 @@
     }
   }
 
-  async function handleAccept(): Promise<void> {
+  async function handleDecisionSubmit(): Promise<void> {
     if (!liveItem || busy) return;
-    busy = true;
-    try {
-      const started = await session.actOnAutonomousItem(
-        liveItem.id,
-        "accept",
-        undefined,
-        crypto.randomUUID(),
-      );
-      onClose();
-      if (started) onOpen(started);
-    } finally {
-      busy = false;
+    const submission = submissionPreview;
+
+    if (liveItem.kind === "preview") {
+      busy = true;
+      try {
+        const action = hasCustomNoteOnly ? "reply" : "accept";
+        const started = await session.actOnAutonomousItem(
+          liveItem.id,
+          action,
+          submission,
+          crypto.randomUUID(),
+        );
+        onClose();
+        if (started) onOpen(started);
+      } finally {
+        busy = false;
+      }
+      return;
+    }
+
+    if (liveItem.kind === "topic") {
+      if (!submission) {
+        await handleOpenItem();
+        return;
+      }
+      busy = true;
+      try {
+        const started = await session.actOnAutonomousItem(
+          liveItem.id,
+          "reply",
+          submission,
+          crypto.randomUUID(),
+        );
+        onClose();
+        if (started) onOpen(started);
+      } finally {
+        busy = false;
+      }
     }
   }
 
@@ -332,6 +465,7 @@
   }
 
   function handleWindowKeyDown(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
@@ -343,6 +477,16 @@
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void sendChat();
+    }
+  }
+
+  function handleDecisionKeyDown(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      if (submissionPreview) {
+        void handleDecisionSubmit();
+      }
     }
   }
 </script>
@@ -374,7 +518,7 @@
         {/if}
       </div>
       <div class="auto-modal-head-actions">
-        {#if isChatMode && activeTaskId}
+        {#if activeTaskId}
           <button
             type="button"
             class="icon-btn"
@@ -503,12 +647,13 @@
               </div>
             {:else if artifactError}
               <div class="preview-placeholder is-error">{artifactError}</div>
-            {:else if resolvedPreviewHtml}
+            {:else if bridgedPreviewHtml}
               <iframe
+                bind:this={previewFrame}
                 class="preview-frame"
                 sandbox="allow-scripts"
                 title={t("autonomous.preview.frameTitle", { title: liveItem.title })}
-                srcdoc={resolvedPreviewHtml}
+                srcdoc={bridgedPreviewHtml}
               ></iframe>
             {/if}
           </div>
@@ -536,34 +681,141 @@
         {/if}
       </div>
 
-      <footer class="auto-modal-foot">
-        <button
-          type="button"
-          class="ghost sm"
-          disabled={busy}
-          onclick={() => void handleDismiss()}
-        >
-          {t("autonomous.action.dismiss")}
-        </button>
-
-        <div class="foot-right">
-          {#if liveItem.kind === "done" && liveItem.commit_sha}
-            <button
-              type="button"
-              class="danger sm"
-              disabled={busy}
-              onclick={() => void handleRevert()}
-            >
-              <RotateCcw size={13} />
-              <span>{t("autonomous.action.revert")}</span>
-            </button>
-          {/if}
-
-          {#if liveItem.kind === "preview"}
-            {#if liveItem.task_id}
+      <footer class="auto-modal-foot" class:has-decision={supportsDecisionBar}>
+        {#if supportsDecisionBar && (quickReplies.length > 0 || showIframeSelectionPill)}
+          <div
+            class="decision-options"
+            role="group"
+            aria-label={t("autonomous.preview.optionsLabel")}
+          >
+            {#each quickReplies as reply (reply)}
+              {@const selected =
+                matchedQuickReply === reply || selectedChoice?.choice === reply}
               <button
                 type="button"
-                class="sm"
+                class="choice-chip"
+                class:is-selected={selected}
+                aria-pressed={selected}
+                disabled={busy}
+                onclick={() => toggleChoiceChip(reply)}
+              >
+                {#if selected}
+                  <Check size={12} aria-hidden="true" />
+                {/if}
+                <span>{reply}</span>
+              </button>
+            {/each}
+
+            {#if showIframeSelectionPill && selectedChoice}
+              <div
+                class="selected-choice-pill"
+                data-selected-choice={selectedChoice.choice}
+                title={selectedChoice.detail
+                  ? `${selectedChoice.choice}\n${selectedChoice.detail}`
+                  : selectedChoice.choice}
+              >
+                <Check size={12} aria-hidden="true" />
+                <span class="selected-choice-text">
+                  {t("autonomous.preview.selectedLabel", { choice: selectedChoice.choice })}
+                </span>
+                <button
+                  type="button"
+                  class="selected-choice-clear"
+                  aria-label={t("autonomous.preview.clearSelection")}
+                  title={t("autonomous.preview.clearSelection")}
+                  disabled={busy}
+                  onclick={clearSelectedChoice}
+                >
+                  <X size={11} />
+                </button>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <div class="foot-bar">
+          <button
+            type="button"
+            class="ghost sm"
+            disabled={busy}
+            onclick={() => void handleDismiss()}
+          >
+            {t("autonomous.action.dismiss")}
+          </button>
+
+          {#if supportsDecisionBar}
+            <input
+              type="text"
+              class="decision-note-input"
+              bind:value={decisionNote}
+              placeholder={decisionPlaceholder}
+              aria-label={decisionPlaceholder}
+              disabled={busy || !session.connected}
+              onkeydown={handleDecisionKeyDown}
+            />
+          {/if}
+
+          <div class="foot-right">
+            {#if liveItem.kind === "done" && liveItem.commit_sha}
+              <button
+                type="button"
+                class="danger sm"
+                disabled={busy}
+                onclick={() => void handleRevert()}
+              >
+                <RotateCcw size={13} />
+                <span>{t("autonomous.action.revert")}</span>
+              </button>
+            {/if}
+
+            {#if liveItem.kind === "preview"}
+              <button
+                type="button"
+                class="primary sm"
+                disabled={busy || !session.connected}
+                title={submissionPreview || t("autonomous.action.accept")}
+                onclick={() => void handleDecisionSubmit()}
+              >
+                {#if busy}
+                  <LoaderCircle size={13} class="spin" />
+                {:else if hasCustomNoteOnly}
+                  <ArrowUp size={14} />
+                {:else}
+                  <Check size={14} />
+                {/if}
+                <span>
+                  {effectiveChoice
+                    ? t("autonomous.action.acceptSelected")
+                    : hasCustomNoteOnly
+                      ? t("autonomous.action.send")
+                      : t("autonomous.action.accept")}
+                </span>
+              </button>
+            {:else if liveItem.kind === "topic"}
+              <button
+                type="button"
+                class="primary sm"
+                disabled={busy || (Boolean(submissionPreview) && !session.connected)}
+                title={submissionPreview || t("autonomous.action.open")}
+                onclick={() => void handleDecisionSubmit()}
+              >
+                {#if busy}
+                  <LoaderCircle size={13} class="spin" />
+                {:else if submissionPreview}
+                  <ArrowUp size={14} />
+                {:else}
+                  <ArrowUpRight size={13} />
+                {/if}
+                <span>
+                  {submissionPreview
+                    ? t("autonomous.action.send")
+                    : t("autonomous.action.open")}
+                </span>
+              </button>
+            {:else if liveItem.task_id}
+              <button
+                type="button"
+                class="primary sm"
                 disabled={busy}
                 onclick={() => void handleOpenItem()}
               >
@@ -571,36 +823,7 @@
                 <span>{t("autonomous.action.open")}</span>
               </button>
             {/if}
-            <button
-              type="button"
-              class="primary sm"
-              disabled={busy}
-              onclick={() => void handleAccept()}
-            >
-              <Check size={14} />
-              <span>{t("autonomous.action.accept")}</span>
-            </button>
-          {:else if liveItem.kind === "topic"}
-            <button
-              type="button"
-              class="primary sm"
-              disabled={busy}
-              onclick={() => void handleOpenItem()}
-            >
-              <ArrowUpRight size={13} />
-              <span>{t("autonomous.action.open")}</span>
-            </button>
-          {:else if liveItem.task_id}
-            <button
-              type="button"
-              class="primary sm"
-              disabled={busy}
-              onclick={() => void handleOpenItem()}
-            >
-              <ArrowUpRight size={13} />
-              <span>{t("autonomous.action.open")}</span>
-            </button>
-          {/if}
+          </div>
         </div>
       </footer>
     {/if}
@@ -776,19 +999,127 @@
 
   .auto-modal-foot {
     display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding: 12px 16px;
+    flex-direction: column;
+    gap: 9px;
+    padding: 11px 16px;
     border-top: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);
     flex-shrink: 0;
+  }
+
+  .decision-options {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .choice-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-width: 100%;
+    padding: 4px 11px;
+    border-radius: var(--radius-pill);
+    font-size: 12px;
+    line-height: 1.35;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+    transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  }
+
+  .choice-chip:hover:not(:disabled) {
+    border-color: var(--border-strong);
+    background: var(--bg-elevated);
+  }
+
+  .choice-chip.is-selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+    font-weight: 520;
+  }
+
+  .selected-choice-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    max-width: 100%;
+    padding: 4px 6px 4px 10px;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    border: 1px solid var(--accent-border);
+    color: var(--text-primary);
+    font-size: 12px;
+    line-height: 1.35;
+  }
+
+  .selected-choice-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .selected-choice-clear {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: 0;
+    border-radius: 50%;
+    background: transparent;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .selected-choice-clear:hover:not(:disabled) {
+    background: var(--bg-surface);
+    color: var(--text-primary);
+  }
+
+  .foot-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .decision-note-input {
+    flex: 1;
+    min-width: 0;
+    height: 32px;
+    padding: 0 11px;
+    border-radius: var(--radius-md);
+    font-size: 12.5px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    color: var(--text-primary);
+  }
+
+  .decision-note-input:focus {
+    border-color: var(--accent-border);
+    outline: none;
   }
 
   .foot-right {
     display: flex;
     align-items: center;
     gap: 8px;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 600px) {
+    .foot-bar {
+      flex-wrap: wrap;
+    }
+
+    .decision-note-input {
+      order: -1;
+      flex: 1 1 100%;
+    }
   }
 
   /* Mini-Chat Mode */

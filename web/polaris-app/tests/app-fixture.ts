@@ -22,6 +22,7 @@ const tasks: TaskRow[] = Array.from({ length: 5 }, (_, index) => ({
 export function respond(command: Command, seq: number): ServerEvent {
   switch (command.type) {
     case 'hello': return { type: 'hello_accepted', server_version: 'fixture', server_id: 'layout' };
+    case 'ping': return { type: 'pong' };
     case 'list_tasks': return { type: 'task_list', tasks };
     case 'get_settings': return { type: 'settings', settings: fixtureSettings() };
     case 'list_plugins': return { type: 'plugin_list', plugins: [] };
@@ -69,6 +70,7 @@ export async function openFixtureApp(page: Page, hooks?: {
     });
   });
   await page.addInitScript((address) => {
+    if (window !== window.top) return;
     localStorage.setItem('polaris.profiles', JSON.stringify([{
       id: 'layout', label: 'Layout fixture', url: address, ws: address, token: 'fixture', transport: 'websocket',
     }]));

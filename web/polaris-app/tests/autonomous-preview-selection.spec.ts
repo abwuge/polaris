@@ -1,0 +1,335 @@
+import { expect, test } from '@playwright/test';
+import type { AutonomousItem, AutonomousSnapshot, Command, ServerEvent } from '../src/lib/protocol/generated';
+import { fixtureSettings, openFixtureApp } from './app-fixture';
+
+test.use({ reducedMotion: 'reduce' });
+
+function makeItem(overrides: Partial<AutonomousItem> = {}): AutonomousItem {
+  return {
+    id: overrides.id ?? 'preview-item-1',
+    kind: overrides.kind ?? 'preview',
+    status: overrides.status ?? 'active',
+    workspace: overrides.workspace ?? '/workspace/polaris',
+    task_id: overrides.task_id === undefined ? 'patrol-task-1' : overrides.task_id,
+    title: overrides.title ?? 'Reconnect recovery options',
+    summary: overrides.summary ?? 'Pick a strategy to land.',
+    cost_summary: overrides.cost_summary ?? null,
+    preview_artifact_id: overrides.preview_artifact_id ?? null,
+    preview_html: overrides.preview_html ?? null,
+    quick_replies: overrides.quick_replies ?? [],
+    commit_sha: overrides.commit_sha ?? null,
+    unread: overrides.unread ?? true,
+    created_at: '2026-12-18T02:00:00Z',
+    updated_at: '2026-12-18T02:00:00Z',
+  };
+}
+
+function makeSnapshot(items: AutonomousItem[]): AutonomousSnapshot {
+  return {
+    settings: {
+      ...fixtureSettings().autonomous,
+      enabled: true,
+      onboarding_dismissed: true,
+    },
+    items,
+    needs_onboarding: false,
+    onboarding_task_id: null,
+    host: null,
+    providers: [],
+    today_autonomous_tokens: 0,
+  };
+}
+
+function makeTaskSnapshot(taskId: string, title: string): ServerEvent {
+  return {
+    type: 'task_snapshot',
+    title,
+    task_id: taskId,
+    recent_events: [],
+    models: [],
+    agents: [],
+    messages: [],
+    use_memory: true,
+    initial_images: [],
+    can_resume: false,
+    decisions: [],
+    status: 'running',
+    goal_text: '',
+    progress: {
+      steps: 0,
+      tokens_used: 0,
+      wall_clock_secs: 0,
+      pct_used: 0,
+      recorded_usage: {
+        metered_events: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        input_tokens_without_cache_breakdown: 0,
+      },
+      subtree_usage: {
+        metered_events: 0,
+        input_tokens: 0,
+        output_tokens: 0,
+        cached_input_tokens: 0,
+        input_tokens_without_cache_breakdown: 0,
+      },
+    },
+  };
+}
+
+test('syncs explicit iframe option selection with quick-reply chips and forwards choice + note on Accept', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
+  const item = makeItem({
+    id: 'preview-bridge-1',
+    title: 'Reconnect self-healing',
+    quick_replies: ['Plan A: Minimal patch', 'Plan B: Full self-healing'],
+    preview_html: `<!doctype html>
+      <html><body>
+        <div class="plans">
+          <button type="button" id="opt-a" data-polaris-choice="Plan A: Minimal patch"
+            onclick="window.polarisPreview && window.polarisPreview.select('Plan A: Minimal patch', 'Small reconnect tweak')">
+            Plan A
+          </button>
+          <button type="button" id="opt-b" data-polaris-choice="Plan B: Full self-healing"
+            onclick="window.polarisPreview && window.polarisPreview.select('Plan B: Full self-healing', 'Heartbeat + backoff reconnect')">
+            Plan B
+          </button>
+        </div>
+      </body></html>`,
+  });
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
+      }
+      if (command.type === 'act_on_autonomous_item') {
+        actions.push(command);
+        return { type: 'task_started', task_id: 'patrol-task-1' };
+      }
+      if (command.type === 'subscribe_task' && command.task_id === 'patrol-task-1') {
+        return makeTaskSnapshot('patrol-task-1', 'Reconnect self-healing');
+      }
+    },
+  });
+
+  await page.locator('.orbit-bubble').first().click();
+  const dialog = page.getByRole('dialog', { name: 'Reconnect self-healing' });
+  await expect(dialog).toBeVisible();
+
+  // Select Plan B inside the sandboxed preview iframe.
+  const frame = dialog.frameLocator('iframe.preview-frame');
+  await frame.locator('#opt-b').click();
+
+  const planBChip = dialog.getByRole('button', { name: 'Plan B: Full self-healing' });
+  await expect(planBChip).toHaveAttribute('aria-pressed', 'true');
+
+  const acceptBtn = dialog.getByRole('button', { name: 'Accept selected' });
+  await expect(acceptBtn).toBeVisible();
+
+  // Add an optional inline note and confirm without entering chat.
+  await dialog.locator('.decision-note-input').fill('Keep commits small');
+  await acceptBtn.click();
+
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toMatchObject({
+    type: 'act_on_autonomous_item',
+    id: 'preview-bridge-1',
+    action: 'accept',
+    note: 'Plan B: Full self-healing — Heartbeat + backoff reconnect\nKeep commits small',
+  });
+  expect(pageErrors).toEqual([]);
+});
+
+test('auto-detects plain HTML radio selections and lets the user clear or switch options without Polaris JS', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
+  const item = makeItem({
+    id: 'preview-radio-1',
+    title: 'Cache eviction policy',
+    quick_replies: [],
+    preview_html: `<!doctype html>
+      <html><body>
+        <form>
+          <label class="card">
+            <input type="radio" name="policy" value="a" checked />
+            <h3>Plan A: LRU cap</h3>
+            <p>Bounded memory</p>
+          </label>
+          <label class="card">
+            <input type="radio" name="policy" value="b" />
+            <h3>Plan B: TTL + LRU</h3>
+            <p>Expires stale keys</p>
+          </label>
+        </form>
+      </body></html>`,
+  });
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
+      }
+      if (command.type === 'act_on_autonomous_item') {
+        actions.push(command);
+        return { type: 'task_started', task_id: 'patrol-task-1' };
+      }
+      if (command.type === 'subscribe_task') {
+        return makeTaskSnapshot('patrol-task-1', 'Cache eviction policy');
+      }
+    },
+  });
+
+  await page.locator('.orbit-bubble').first().click();
+  const dialog = page.getByRole('dialog', { name: 'Cache eviction policy' });
+  await expect(dialog).toBeVisible();
+
+  // Initial checked radio is automatically detected and reflected in the selected pill.
+  const selectedPill = dialog.locator('[data-selected-choice]');
+  await expect(selectedPill).toHaveAttribute('data-selected-choice', 'Plan A: LRU cap');
+
+  // Switching to Plan B updates the reflected selection.
+  const frame = dialog.frameLocator('iframe.preview-frame');
+  await frame.locator('input[value="b"]').check();
+  await expect(selectedPill).toHaveAttribute('data-selected-choice', 'Plan B: TTL + LRU');
+
+  // Clearing removes the selection and restores plain Accept; clicking Plan B again restores it.
+  await dialog.getByRole('button', { name: 'Clear selection' }).click();
+  await expect(selectedPill).toHaveCount(0);
+  await expect(dialog.getByRole('button', { name: 'Accept', exact: true })).toBeVisible();
+
+  await frame.locator('label', { hasText: 'Plan B: TTL + LRU' }).click();
+  await expect(selectedPill).toHaveAttribute('data-selected-choice', 'Plan B: TTL + LRU');
+
+  await dialog.getByRole('button', { name: 'Accept selected' }).click();
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toMatchObject({
+    action: 'accept',
+    note: 'Plan B: TTL + LRU — Expires stale keys',
+  });
+  expect(pageErrors).toEqual([]);
+});
+
+test('auto-detects clickable option cards toggling .active class without radio inputs', async ({ page }) => {
+  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
+  const item = makeItem({
+    id: 'preview-cards-1',
+    title: 'Reload strategy',
+    quick_replies: [],
+    preview_html: `<!doctype html>
+      <html><body>
+        <div class="cards">
+          <div class="card active" id="c1" onclick="pick(this)"><h3>Option A: Restart on idle</h3></div>
+          <div class="card" id="c2" onclick="pick(this)"><h3>Option B: Zero-downtime handoff</h3></div>
+        </div>
+        <script>
+          function pick(el) {
+            document.querySelectorAll('.card').forEach(c => c.classList.remove('active'));
+            el.classList.add('active');
+          }
+        </script>
+      </body></html>`,
+  });
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
+      }
+      if (command.type === 'act_on_autonomous_item') {
+        actions.push(command);
+        return { type: 'task_started', task_id: 'patrol-task-1' };
+      }
+      if (command.type === 'subscribe_task') {
+        return makeTaskSnapshot('patrol-task-1', 'Reload strategy');
+      }
+    },
+  });
+
+  await page.locator('.orbit-bubble').first().click();
+  const dialog = page.getByRole('dialog', { name: 'Reload strategy' });
+  const frame = dialog.frameLocator('iframe.preview-frame');
+  const pill = dialog.locator('[data-selected-choice]');
+  await expect(pill).toHaveAttribute('data-selected-choice', 'Option A: Restart on idle');
+
+  await frame.locator('#c2').click();
+  await expect(pill).toHaveAttribute('data-selected-choice', 'Option B: Zero-downtime handoff');
+
+  await dialog.getByRole('button', { name: 'Accept selected' }).click();
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toMatchObject({
+    action: 'accept',
+    note: 'Option B: Zero-downtime handoff',
+  });
+});
+
+test('supports direct inline reply on preview cards and quick-reply choices on topic cards', async ({ page }) => {
+  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
+  const previewItem = makeItem({
+    id: 'preview-reply-1',
+    title: 'Refactor logging',
+    preview_html: '<div><p>Static preview</p></div>',
+    quick_replies: [],
+  });
+  const topicItem = makeItem({
+    id: 'topic-choice-1',
+    kind: 'topic',
+    task_id: null,
+    title: 'Improve retry test coverage',
+    summary: 'Several offline paths are untested.',
+    quick_replies: ['Add unit tests', 'Save as todo'],
+  });
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([previewItem, topicItem]) };
+      }
+      if (command.type === 'act_on_autonomous_item') {
+        actions.push(command);
+        return { type: 'task_started', task_id: 'started-task-1' };
+      }
+      if (command.type === 'subscribe_task') {
+        return makeTaskSnapshot('started-task-1', 'Follow-up');
+      }
+    },
+  });
+
+  // 1. Typing a custom reply on a Preview without choosing an option sends action="reply".
+  await page.locator('.orbit-bubble', { hasText: 'Refactor logging' }).click();
+  const previewDialog = page.getByRole('dialog', { name: 'Refactor logging' });
+  const previewInput = previewDialog.locator('.decision-note-input');
+  await previewInput.fill('Only update the structured error fields');
+  await expect(previewDialog.getByRole('button', { name: 'Send' })).toBeVisible();
+  await previewInput.press('Enter');
+
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toMatchObject({
+    id: 'preview-reply-1',
+    action: 'reply',
+    note: 'Only update the structured error fields',
+  });
+
+  // Navigate back to Launchpad and test the Topic card with quick_replies.
+  await page.locator('.new-task-cta').click();
+  await page.locator('.orbit-bubble', { hasText: 'Improve retry test coverage' }).click();
+  const topicDialog = page.getByRole('dialog', { name: 'Improve retry test coverage' });
+  await expect(topicDialog.getByRole('button', { name: 'Open', exact: true })).toBeVisible();
+
+  await topicDialog.getByRole('button', { name: 'Add unit tests' }).click();
+  await expect(topicDialog.getByRole('button', { name: 'Add unit tests' })).toHaveAttribute('aria-pressed', 'true');
+  await topicDialog.getByRole('button', { name: 'Send' }).click();
+
+  await expect.poll(() => actions.length).toBe(2);
+  expect(actions[1]).toMatchObject({
+    id: 'topic-choice-1',
+    action: 'reply',
+    note: 'Add unit tests',
+  });
+});

@@ -451,7 +451,7 @@ pub async fn act_on_autonomous_item(
             if item.kind == AutonomousItemKind::Preview {
                 let instruction = match clean_note {
                     Some(n) => format!(
-                        "用户已接受预览方案「{}」，附言：{n}\n请按该方案继续落地实现并验证。",
+                        "用户已在预览卡片「{}」中选择以下方案并确认：\n{n}\n\n请严格按用户的上述选择与说明继续落地实现并验证。",
                         item.title
                     ),
                     None => format!(
@@ -568,42 +568,51 @@ pub async fn act_on_autonomous_item(
                         .await?;
                     crate::ws::dispatch_chat(state.clone(), tid);
                     started_task = Some(tid);
-                    let updated = state
-                        .store
-                        .update_autonomous_item_status(
-                            item.id,
-                            AutonomousItemStatus::Accepted,
-                            Some(false),
-                        )
-                        .await?;
-                    let _ = state
-                        .store
-                        .resolve_active_autonomous_items_for_task(
-                            tid,
-                            AutonomousItemStatus::Accepted,
-                        )
-                        .await;
-                    updated
-                } else {
-                    state
-                        .store
-                        .update_autonomous_item_status(
-                            item.id,
-                            AutonomousItemStatus::Accepted,
-                            Some(false),
-                        )
-                        .await?
                 }
-            } else {
-                state
-                    .store
-                    .update_autonomous_item_status(
-                        item.id,
-                        AutonomousItemStatus::Accepted,
-                        Some(false),
-                    )
-                    .await?
             }
+            if started_task.is_none() {
+                if let Some(ws) = item.workspace.as_deref().filter(|w| Path::new(w).is_dir()) {
+                    let req = request_id.unwrap_or_else(Uuid::new_v4);
+                    let sig = serde_json::to_string(&("reply_item", item.id, req))?;
+                    let goal = format!(
+                        "用户在卡片「{}」中回复：\n{reply_text}\n\n卡片摘要：\n{}",
+                        item.title, item.summary
+                    );
+                    let tid = crate::ws::start_autonomous_task_with_options(
+                        state,
+                        (TaskId(req), &sig),
+                        goal,
+                        PathBuf::from(ws),
+                        true,
+                        false,
+                        polaris_runtime::autonomous::AutonomousTaskOptions {
+                            initial_title: Some(item.title.as_str()),
+                            display_goal: Some(reply_text),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                    started_task = Some(tid);
+                }
+            }
+            let updated = state
+                .store
+                .update_autonomous_item_status(
+                    item.id,
+                    AutonomousItemStatus::Accepted,
+                    Some(false),
+                )
+                .await?;
+            if let Some(tid) = started_task.or(item.task_id) {
+                let _ = state
+                    .store
+                    .resolve_active_autonomous_items_for_task(
+                        tid,
+                        AutonomousItemStatus::Accepted,
+                    )
+                    .await;
+            }
+            updated
         }
         AutonomousFeedbackKind::Revert => {
             let sha = item
@@ -729,6 +738,7 @@ fn build_autonomous_dossier(
          Execution guidance:\n\
          - Follow user memory and preferences; never clobber uncommitted dirty files in the working tree.\n\
          - Use `autonomous_publish_item` to surface valuable outcomes on Launchpad (`preview` with interactive `preview_html` when a choice is helpful, `done` with `commit_sha` if verified work was safely landed, `topic` for thoughtful suggestions on active or dormant projects, or `ask` if a boundary needs clarification).\n\
+         - Whenever a `preview`, `topic`, or `ask` card offers multiple plans or choices, ALWAYS populate `quick_replies` with concise, self-contained option labels (e.g. `[\"方案 A：...\", \"方案 B：...\"]`), and in `preview_html` mark selectable option elements with `data-polaris-choice=\"...\"` (or call `window.polarisPreview?.select(choice, detail)`) so the user's chosen option on Launchpad is faithfully sent back to you without needing to open the chat.\n\
          - If inspecting the workspace shows nothing worthwhile right now, finish concisely without noisy interruptions.",
         decision.intensity,
         decision.gain,

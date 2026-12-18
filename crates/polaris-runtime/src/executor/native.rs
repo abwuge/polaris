@@ -271,7 +271,7 @@ pub(super) fn tools(
         if root {
             add(
                 "autonomous_publish_item",
-                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task.",
+                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task. When offering multiple plans or choices on preview/topic/ask cards, populate quick_replies with concise option labels and annotate interactive preview_html options with data-polaris-choice=\"...\" or window.polarisPreview?.select(choice, detail) so Launchpad forwards the user's exact selection.",
                 json!({
                     "kind":{"type":"string","enum":["ask","preview","topic","done"]},
                     "title":string(),
