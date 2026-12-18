@@ -1243,6 +1243,7 @@ mod tests {
         run(&["config", "user.email", "test@example.com"]);
         run(&["config", "user.name", "Test"]);
         run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "core.autocrlf", "false"]);
         std::fs::write(dir.path().join("a.txt"), "v1\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-m", "initial"]);

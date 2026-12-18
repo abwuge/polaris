@@ -35,7 +35,9 @@ static WEB_ASSETS: include_dir::Dir<'_> =
     include_dir::include_dir!("$CARGO_MANIFEST_DIR/../polaris-web/web");
 
 enum DesktopEvent {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     ShowWindow,
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
     QuitApp,
     GracefulRestartExit,
     #[cfg(target_os = "macos")]
@@ -213,11 +215,17 @@ fn main() -> Result<()> {
             *control_flow = ControlFlow::Wait;
         }
         match event {
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Event::Reopen { .. } | Event::UserEvent(DesktopEvent::ShowWindow) => {
                 show_window(&window, &window_visible);
                 #[cfg(target_os = "macos")]
                 status_bar.set_window_visible(true);
             }
+            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+            Event::Reopen { .. } => {
+                show_window(&window, &window_visible);
+            }
+            #[cfg(any(target_os = "macos", target_os = "windows"))]
             Event::UserEvent(DesktopEvent::QuitApp) => {
                 info!("explicit desktop quit requested");
                 exiting_for_restart.store(false, Ordering::Release);

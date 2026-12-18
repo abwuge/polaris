@@ -4201,14 +4201,19 @@ mod memory_protocol_tests {
                     let action=match turn {
                         0 => {
                             assert!(!wire.contains(HISTORICAL), "recalled before there was a decision witness");
-                            json!({"step":"run","command":"test \"$(cat packaged)\" = 5","required":true,
+                            let check_cmd = if cfg!(windows) {
+                                "findstr 5 packaged"
+                            } else {
+                                r#"test "$(cat packaged)" = 5"#
+                            };
+                            json!({"step":"run","command":check_cmd,"required":true,
                                 "intent":"验证隔离产物内容"})
                         }
                         1 => {
                             assert_eq!(wire.contains(HISTORICAL),self.expect_recall);
                             assert_eq!(wire.contains(DISTRACTOR),self.expect_recall);
                             if self.expect_recall {
-                                json!({"step":"run","command":"printf 5 > loaded","intent":"模拟加载产物"})
+                                json!({"step":"run","command":"echo 5 > loaded","intent":"模拟加载产物"})
                             } else {
                                 json!({"step":"read","file":"loaded","intent":"确认旧运行值未改变"})
                             }
@@ -4285,7 +4290,7 @@ mod memory_protocol_tests {
             }).await.unwrap();
             assert_eq!(store.get_task(task_id).await.unwrap().0.status,TaskStatus::Succeeded);
             let live=std::fs::read_to_string(ws.join("loaded")).unwrap();
-            assert_eq!(live,if enable{"5"}else{"3"});
+            assert_eq!(live.trim(),if enable{"5"}else{"3"});
             assert_eq!(model.main.load(SeqCst),3);
             connection.abort();
             println!("ws_memory_enabled={enable} simulated_value={live} main_calls=3");
@@ -4790,6 +4795,20 @@ mod memory_protocol_tests {
                     && goal_text == "Please only preview changes first."
         ));
 
+        // Wait for the first onboarding task to finish before starting a second one so
+        // its terminal status update cannot race ahead of proactive_id's updated_at.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let (task, _) = store.get_task(onboard_id).await.unwrap();
+                if task.status != TaskStatus::Running {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
         // Proactive onboarding without initial_message hides goal_text completely so Polaris opens first.
         let proactive_req = Uuid::new_v4();
         let ServerEvent::TaskStarted { task_id: proactive_id } = roundtrip(
@@ -4816,19 +4835,6 @@ mod memory_protocol_tests {
             store.latest_onboarding_task_id().await.unwrap(),
             Some(proactive_id)
         );
-
-        // Wait for onboarding task to finish.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                let (task, _) = store.get_task(onboard_id).await.unwrap();
-                if task.status != TaskStatus::Running {
-                    break;
-                }
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        })
-        .await
-        .unwrap();
         let goals = model.seen_goals.lock().await.clone();
         assert!(goals.iter().any(|g| g.contains("Local Test") && g.contains("Please only preview changes first.")));
 

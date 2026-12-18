@@ -1416,7 +1416,7 @@ impl Store {
         let item_task: Option<String> = sqlx::query_scalar(
             "SELECT task_id FROM autonomous_items
              WHERE kind = 'ask' AND status = 'active' AND task_id IS NOT NULL
-             ORDER BY updated_at DESC LIMIT 1",
+             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await?;
@@ -1430,7 +1430,7 @@ impl Store {
              JOIN goals g ON g.id = t.goal_id
              WHERE t.autonomous_kind = 'onboarding'
                 OR (t.autonomous = 1 AND g.text LIKE '%[AUTONOMOUS_ONBOARDING]%')
-             ORDER BY t.updated_at DESC LIMIT 1",
+             ORDER BY t.updated_at DESC, t.rowid DESC LIMIT 1",
         )
         .fetch_optional(&self.pool)
         .await?;
