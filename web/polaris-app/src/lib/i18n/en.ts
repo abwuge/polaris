@@ -1372,6 +1372,7 @@ export const enMessages = {
   "autonomous.action.open": "Open",
   "autonomous.action.revert": "Revert",
   "autonomous.action.dismiss": "Dismiss",
+  "autonomous.card.closed": "This card is no longer active.",
   "autonomous.action.openTask": "Open full task",
   "autonomous.action.send": "Send",
   "autonomous.done.stripLabel": "Background completions",

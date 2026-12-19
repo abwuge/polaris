@@ -24,8 +24,9 @@ Autonomous cycles publish typed items linked to their background task (`autonomo
 | `topic` | Conversation starter for active or dormant workspaces |
 | `done` | Completed, verified autonomous work (with optional `commit_sha` for one-click revert) |
 
-- **Interactive choice capture**: Preview and topic cards can expose `quick_replies` chips and mark selectable HTML elements with `data-polaris-choice="..."` (or call `window.polarisPreview?.select(choice, detail)`). Selections and inline replies forward straight back into the linked task.
-- **Auto-resolution & history**: Active items resolve automatically when accepted, replied to, dismissed, reverted, or when their linked task is deleted. Past items remain inspectable in the Launchpad history drawer.
+- Preview and topic cards can expose `quick_replies` and mark options with `data-polaris-choice="..."` or call `window.polarisPreview?.select(choice, detail)`. Polaris sends the latest selection, text details and your note. A note alone starts a conversation. Accepting a project preview from the hub starts a task in that project.
+- A response closes the card and any duplicates for that opportunity when Polaris saves the message or task. Other topics from the same patrol stay open. A public reply to the assistant in a project conversation can also answer its only open card. Private messages and general hub conversations leave cards alone.
+- If submission fails, the dialog keeps your input. Retrying an unchanged response reuses its request ID, including after a reconnect. Dismissed cards and cards for deleted tasks leave the active list.
 - **Safe Git revert**: For completed autonomous work that recorded a `commit_sha`, Launchpad offers a safe revert that refuses to run on a dirty working tree so uncommitted user edits are never overwritten.
 
 ## Scheduling, Deduplication & Feedback

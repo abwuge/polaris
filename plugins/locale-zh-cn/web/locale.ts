@@ -1372,6 +1372,7 @@ const messages: Record<string, string> = {
   "autonomous.action.open": "打开",
   "autonomous.action.revert": "撤回",
   "autonomous.action.dismiss": "忽略",
+  "autonomous.card.closed": "这张卡片已处理或撤回。",
   "autonomous.action.openTask": "打开完整任务",
   "autonomous.action.send": "发送",
   "autonomous.done.stripLabel": "后台静默完成",

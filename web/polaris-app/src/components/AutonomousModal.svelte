@@ -8,7 +8,7 @@
     RotateCcw,
     X,
   } from "@lucide/svelte";
-  import type { AutonomousItem } from "../lib/protocol/generated";
+  import type { AutonomousFeedbackKind, AutonomousItem } from "../lib/protocol/generated";
   import { assistantMainMessages, rootAssistant } from "../lib/chat";
   import { t } from "../lib/i18n";
   import {
@@ -41,6 +41,8 @@
   const MAX_PREVIEW_BYTES = 8 * 1024 * 1024;
 
   let busy = $state(false);
+  let actionError = $state("");
+  let pending: { id: string; action: AutonomousFeedbackKind; note?: string; requestId: string } | null = null;
   let inputText = $state("");
   let decisionNote = $state("");
   let selectedChoice = $state<PreviewSelection | null>(null);
@@ -56,10 +58,15 @@
   let artifactLoading = $state(false);
   let artifactError = $state("");
 
-  const liveItem = $derived.by(() => {
+  const snapshotItem = $derived.by(() => {
     if (target.mode !== "item") return null;
-    return session.autonomous?.items.find((item) => item.id === target.item.id) ?? target.item;
+    return session.autonomous?.items.find((item) => item.id === target.item.id);
   });
+  const liveItem = $derived(target.mode === "item" ? snapshotItem ?? target.item : null);
+  const noLongerActive = $derived(
+    target.mode === "item" && target.item.status === "active" && !overrideTaskId &&
+    !busy && session.autonomous != null && snapshotItem?.status !== "active",
+  );
 
   const isChatMode = $derived(
     target.mode === "onboarding" || liveItem?.kind === "ask",
@@ -182,6 +189,8 @@
   $effect(() => {
     target;
     overrideTaskId = null;
+    pending = null;
+    actionError = "";
     inputText = "";
     decisionNote = "";
     selectedChoice = null;
@@ -195,6 +204,7 @@
     if (!isPreviewMode) return;
     const expectedToken = bridgeToken;
     const onMessage = (event: MessageEvent) => {
+      if (busy || noLongerActive) return;
       if (!previewFrame?.contentWindow || event.source !== previewFrame.contentWindow) {
         return;
       }
@@ -326,9 +336,6 @@
   });
 
   function openFullTask(taskId: string): void {
-    if (liveItem?.unread) {
-      void session.actOnAutonomousItem(liveItem.id, "open");
-    }
     handedOff = true;
     onClose();
     onOpen(taskId);
@@ -355,142 +362,79 @@
     void tick().then(() => chatInput?.focus());
   }
 
-  async function sendChat(textOverride?: string): Promise<void> {
-    const text = (textOverride ?? inputText).trim();
-    if (!text || busy || miniChat?.sending) return;
-    if (!textOverride) inputText = "";
-    busy = true;
-    try {
-      if (activeTaskId) {
-        await session.sendMiniChatMessage(activeTaskId, text);
-      } else if (liveItem) {
-        const started = await session.actOnAutonomousItem(liveItem.id, "reply", text);
-        if (started) overrideTaskId = started;
-      }
-    } finally {
-      busy = false;
-      void tick().then(() => chatInput?.focus());
-    }
-  }
-
-  async function sendQuickReply(reply: string): Promise<void> {
-    if (!liveItem || busy || miniChat?.sending) return;
-    busy = true;
-    try {
-      const started = await session.actOnAutonomousItem(liveItem.id, "reply", reply);
-      if (started) {
-        overrideTaskId = started;
-      } else if (!activeTaskId) {
-        onClose();
-      }
-    } finally {
-      busy = false;
-    }
-  }
-
   let destroyed = false;
   onDestroy(() => {
     destroyed = true;
   });
 
+  async function submitCard(action: AutonomousFeedbackKind, note?: string) {
+    if (!liveItem || busy || noLongerActive) return null;
+    const id = liveItem.id;
+    const submitsWork = action === "reply" || (action === "accept" && liveItem.kind === "preview");
+    if (submitsWork && (pending?.id !== id || pending.action !== action || pending.note !== note)) {
+      pending = { id, action, note, requestId: crypto.randomUUID() };
+    }
+    busy = true;
+    actionError = "";
+    try {
+      const result = await session.actOnAutonomousItem(
+        id, action, note, submitsWork ? pending?.requestId : undefined,
+      );
+      if (destroyed || liveItem?.id !== id) return null;
+      if ("error" in result) {
+        actionError = result.error;
+        return null;
+      }
+      pending = null;
+      return result;
+    } finally {
+      if (!destroyed && liveItem?.id === id) busy = false;
+    }
+  }
+
+  async function sendChat(textOverride?: string): Promise<void> {
+    const text = (textOverride ?? inputText).trim();
+    if (!text || busy || miniChat?.sending) return;
+    let sent = false;
+    if (target.mode === "item" && target.item.status === "active" && !overrideTaskId) {
+      const result = await submitCard("reply", text);
+      if (result?.taskId) {
+        overrideTaskId = result.taskId;
+        sent = true;
+      }
+    } else if (activeTaskId) {
+      sent = await session.sendMiniChatMessage(activeTaskId, text);
+    }
+    if (sent && !textOverride) inputText = "";
+    void tick().then(() => chatInput?.focus());
+  }
+
   async function handleDecisionSubmit(): Promise<void> {
     if (!liveItem || busy) return;
     const submission = submissionPreview;
-
-    if (liveItem.kind === "preview") {
-      busy = true;
-      const nav = session.navigationRevision;
-      try {
-        const action = hasCustomNoteOnly ? "reply" : "accept";
-        const started = await session.actOnAutonomousItem(
-          liveItem.id,
-          action,
-          submission,
-          crypto.randomUUID(),
-        );
-        if (!destroyed) onClose();
-        if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
-      } finally {
-        busy = false;
-      }
+    if (liveItem.kind === "topic" && !submission) {
+      await handleOpenItem();
       return;
     }
-
-    if (liveItem.kind === "topic") {
-      if (!submission) {
-        await handleOpenItem();
-        return;
-      }
-      busy = true;
-      const nav = session.navigationRevision;
-      try {
-        const started = await session.actOnAutonomousItem(
-          liveItem.id,
-          "reply",
-          submission,
-          crypto.randomUUID(),
-        );
-        if (!destroyed) onClose();
-        if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
-      } finally {
-        busy = false;
-      }
-    }
+    const nav = session.navigationRevision;
+    const action = liveItem.kind === "preview" && !hasCustomNoteOnly ? "accept" : "reply";
+    const result = await submitCard(action, submission);
+    if (!result) return;
+    onClose();
+    if (result.taskId && session.navigationRevision === nav) onOpen(result.taskId);
   }
 
   async function handleOpenItem(): Promise<void> {
     if (!liveItem || busy) return;
     if (liveItem.task_id) {
       openFullTask(liveItem.task_id);
-      return;
-    }
-    busy = true;
-    const nav = session.navigationRevision;
-    try {
-      const started = await session.actOnAutonomousItem(
-        liveItem.id,
-        "open",
-        undefined,
-        crypto.randomUUID(),
-      );
-      if (!destroyed) onClose();
-      if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
-    } finally {
-      busy = false;
+    } else if (await submitCard("open")) {
+      onClose();
     }
   }
 
-  async function handleAcknowledge(): Promise<void> {
-    if (!liveItem || busy) return;
-    busy = true;
-    try {
-      await session.actOnAutonomousItem(liveItem.id, "accept");
-      onClose();
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function handleRevert(): Promise<void> {
-    if (!liveItem || busy) return;
-    busy = true;
-    try {
-      await session.actOnAutonomousItem(liveItem.id, "revert");
-      onClose();
-    } finally {
-      busy = false;
-    }
-  }
-
-  async function handleDismiss(): Promise<void> {
-    if (!liveItem || busy) return;
-    busy = true;
-    try {
-      await session.actOnAutonomousItem(liveItem.id, "dismiss");
-      onClose();
-    } finally {
-      busy = false;
-    }
+  async function finishCard(action: "accept" | "revert" | "dismiss"): Promise<void> {
+    if (await submitCard(action)) onClose();
   }
 
   function handleWindowKeyDown(event: KeyboardEvent): void {
@@ -634,20 +578,22 @@
           {/if}
         {/if}
 
-        {#if miniChat?.error}
-          <div class="chat-error" role="alert">{miniChat.error}</div>
+        {#if noLongerActive}
+          <div class="card-ended" role="status">{t("autonomous.card.closed")}</div>
+        {:else if actionError || miniChat?.error}
+          <div class="chat-error" role="alert">{actionError || miniChat?.error}</div>
         {/if}
       </div>
 
       <footer class="mini-chat-foot">
-        {#if liveItem && liveItem.quick_replies.length > 0 && visibleMessages.every((m) => m.sender.type !== "user")}
+        {#if liveItem && !noLongerActive && !overrideTaskId && liveItem.status === "active" && liveItem.quick_replies.length > 0 && visibleMessages.every((m) => m.sender.type !== "user")}
           <div class="quick-replies">
             {#each liveItem.quick_replies as reply (reply)}
               <button
                 type="button"
                 class="quick-chip"
                 disabled={busy || Boolean(miniChat?.sending)}
-                onclick={() => void sendQuickReply(reply)}
+                onclick={() => void sendChat(reply)}
               >
                 {reply}
               </button>
@@ -666,6 +612,7 @@
             class="mini-chat-input"
             rows="1"
             bind:value={inputText}
+            readonly={noLongerActive}
             placeholder={t("autonomous.chat.placeholder")}
             disabled={busy || Boolean(miniChat?.sending) || !session.connected}
             onkeydown={handleInputKeyDown}
@@ -675,7 +622,7 @@
             class="primary mini-send-btn"
             aria-label={t("autonomous.action.send")}
             title={t("autonomous.action.send")}
-            disabled={!inputText.trim() || busy || Boolean(miniChat?.sending) || !session.connected}
+            disabled={!inputText.trim() || noLongerActive || busy || Boolean(miniChat?.sending) || !session.connected}
           >
             {#if busy || miniChat?.sending}
               <LoaderCircle size={14} class="spin" />
@@ -731,6 +678,11 @@
       </div>
 
       <footer class="auto-modal-foot" class:has-decision={supportsDecisionBar}>
+        {#if noLongerActive}
+          <div class="card-ended" role="status">{t("autonomous.card.closed")}</div>
+        {:else if actionError}
+          <div class="chat-error" role="alert">{actionError}</div>
+        {/if}
         {#if supportsDecisionBar && (quickReplies.length > 0 || showIframeSelectionPill)}
           <div
             class="decision-options"
@@ -745,7 +697,7 @@
                 class="choice-chip"
                 class:is-selected={selected}
                 aria-pressed={selected}
-                disabled={busy}
+                disabled={busy || noLongerActive}
                 onclick={() => toggleChoiceChip(reply)}
               >
                 {#if selected}
@@ -772,7 +724,7 @@
                   class="selected-choice-clear"
                   aria-label={t("autonomous.preview.clearSelection")}
                   title={t("autonomous.preview.clearSelection")}
-                  disabled={busy}
+                  disabled={busy || noLongerActive}
                   onclick={clearSelectedChoice}
                 >
                   <X size={11} />
@@ -788,8 +740,8 @@
               <button
                 type="button"
                 class="danger sm"
-                disabled={busy}
-                onclick={() => void handleRevert()}
+                disabled={busy || noLongerActive}
+                onclick={() => void finishCard("revert")}
               >
                 <RotateCcw size={13} />
                 <span>{t("autonomous.action.revert")}</span>
@@ -801,8 +753,8 @@
             <button
               type="button"
               class="ghost sm"
-              disabled={busy}
-              onclick={() => void handleDismiss()}
+              disabled={busy || noLongerActive}
+              onclick={() => void finishCard("dismiss")}
             >
               {t("autonomous.action.dismiss")}
             </button>
@@ -813,6 +765,7 @@
               type="text"
               class="decision-note-input"
               bind:value={decisionNote}
+              readonly={noLongerActive}
               placeholder={decisionPlaceholder}
               aria-label={decisionPlaceholder}
               disabled={busy || !session.connected}
@@ -825,7 +778,7 @@
               <button
                 type="button"
                 class="primary sm"
-                disabled={busy || !session.connected}
+                disabled={busy || noLongerActive || !session.connected}
                 title={submissionPreview || t("autonomous.action.accept")}
                 onclick={() => void handleDecisionSubmit()}
               >
@@ -848,7 +801,7 @@
               <button
                 type="button"
                 class="primary sm"
-                disabled={busy || (Boolean(submissionPreview) && !session.connected)}
+                disabled={busy || noLongerActive || (Boolean(submissionPreview) && !session.connected)}
                 title={submissionPreview || t("autonomous.action.open")}
                 onclick={() => void handleDecisionSubmit()}
               >
@@ -880,8 +833,8 @@
               <button
                 type="button"
                 class="primary sm"
-                disabled={busy}
-                onclick={() => void handleAcknowledge()}
+                disabled={busy || noLongerActive}
+                onclick={() => void finishCard("accept")}
               >
                 {#if busy}
                   <LoaderCircle size={13} class="spin" />
@@ -1263,7 +1216,15 @@
     padding: 18px 8px;
   }
 
+  .card-ended {
+    color: var(--text-muted);
+    font-size: 13px;
+  }
+
   .chat-error {
+    overflow: auto;
+    max-height: 6em;
+    overflow-wrap: anywhere;
     font-size: 12.5px;
     color: var(--status-danger);
     padding: 8px 10px;

@@ -122,6 +122,7 @@ test('expanding an ask card opens mini-chat without infinite subscribe loop, sup
   let subscribeCount = 0;
   let unsubscribeCount = 0;
   const sentMessages: string[] = [];
+  const replyRequests: string[] = [];
   const item = makeAskItem();
 
   await openFixtureApp(page, {
@@ -144,19 +145,30 @@ test('expanding an ask card opens mini-chat without infinite subscribe loop, sup
         unsubscribeCount++;
         return { type: 'ok', correlation: 0 };
       }
-      if (command.type === 'send_message' && command.task_id === 'ask-task-1') {
-        sentMessages.push(command.content);
+      if ((command.type === 'act_on_autonomous_item' && command.action === 'reply') ||
+          (command.type === 'send_message' && command.task_id === 'ask-task-1')) {
+        const card = command.type === 'act_on_autonomous_item';
+        const content = card ? command.note! : command.content;
+        const id = card ? command.request_id! : command.message_id;
+        if (card) {
+          expect(command.id).toBe(item.id);
+          replyRequests.push(id);
+          if (replyRequests.length === 1) {
+            return { type: 'err', message: 'Server is updating', correlation: 0 };
+          }
+        }
+        sentMessages.push(content);
         push(socket, seq++, {
           type: 'task_chat',
           task_id: 'ask-task-1',
           messages: [
             {
-              id: command.message_id,
+              id,
               task_id: 'ask-task-1',
-              seq: 2,
+              seq: sentMessages.length + 1,
               sender: { type: 'user' },
               kind: 'message',
-              content: command.content,
+              content,
               private: false,
               reply_to: null,
               quote: null,
@@ -166,7 +178,7 @@ test('expanding an ask card opens mini-chat without infinite subscribe loop, sup
             },
           ],
         });
-        return { type: 'ok', correlation: 0 };
+        return card ? { type: 'task_started', task_id: 'ask-task-1' } : { type: 'ok', correlation: 0 };
       }
     },
   });
@@ -190,8 +202,19 @@ test('expanding an ask card opens mini-chat without infinite subscribe loop, sup
   const input = dialog.locator('.mini-chat-input');
   await input.fill('Go ahead and deploy');
   await dialog.locator('.mini-send-btn').click();
+  await expect(dialog.getByRole('alert')).toContainText('Server is updating');
+  await expect(input).toHaveValue('Go ahead and deploy');
+  await dialog.locator('.mini-send-btn').click();
   await expect(dialog).toContainText('Go ahead and deploy');
-  expect(sentMessages).toEqual(['Go ahead and deploy']);
+  await expect(input).toHaveValue('');
+  await expect(dialog.getByRole('alert')).toHaveCount(0);
+  await input.fill('Check the logs');
+  await input.press('Enter');
+  await expect(dialog).toContainText('Check the logs');
+  expect(sentMessages).toEqual(['Go ahead and deploy', 'Check the logs']);
+  expect(replyRequests).toHaveLength(2);
+  expect(replyRequests[0]).toBeTruthy();
+  expect(replyRequests[1]).toBe(replyRequests[0]);
 
   // Close via the X button.
   await dialog.getByRole('button', { name: 'Close' }).click();

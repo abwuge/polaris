@@ -78,10 +78,10 @@ function makeTaskSnapshot(taskId: string, title: string): ServerEvent {
   };
 }
 
-async function openPreview(page: Page, item: AutonomousItem) {
+async function openPreview(page: Page, item: AutonomousItem, failures = 0) {
   const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
   await openFixtureApp(page, {
-    command(command) {
+    command(command, _attempt, _socket, seq) {
       if (command.type === 'get_autonomous_snapshot') {
         return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
       }
@@ -90,6 +90,9 @@ async function openPreview(page: Page, item: AutonomousItem) {
           return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
         }
         actions.push(command);
+        if (actions.length <= failures) {
+          return { type: 'err', correlation: seq, message: 'The project is unavailable. Try again.' };
+        }
         return { type: 'task_started', task_id: 'patrol-task-1' };
       }
       if (command.type === 'subscribe_task' && command.task_id === 'patrol-task-1') {
@@ -102,6 +105,159 @@ async function openPreview(page: Page, item: AutonomousItem) {
   const dialog = page.getByRole('dialog', { name: item.title });
   await expect(dialog).toBeVisible();
   return { dialog, actions };
+}
+
+test('keeps failed decisions editable and reuses a request only for an unchanged retry', async ({ page }) => {
+  const item = makeItem({ quick_replies: ['Keep the draft', 'Publish'] });
+  const { dialog, actions } = await openPreview(page, item, 2);
+  const choice = dialog.getByRole('button', { name: 'Keep the draft' });
+  const input = dialog.locator('.decision-note-input');
+  const submit = dialog.getByRole('button', { name: 'Accept selected' });
+  await choice.click();
+  await input.fill('Keep my edits');
+  await submit.click();
+  await expect(dialog.getByRole('alert')).toContainText('project is unavailable');
+  await expect(input).toHaveValue('Keep my edits');
+  await expect(choice).toHaveAttribute('aria-pressed', 'true');
+  await submit.click();
+  await expect.poll(() => actions.length).toBe(2);
+  expect(actions[0].request_id).toBeTruthy();
+  expect(actions[1]).toEqual(actions[0]);
+  await input.fill('Keep my edits and verify');
+  await input.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  expect(actions).toHaveLength(3);
+  expect(actions[2].request_id).not.toBe(actions[0].request_id);
+  expect(actions[2].note).toBe('Keep the draft\nKeep my edits and verify');
+});
+
+test('keeps a failed topic reply in the dialog without navigating away', async ({ page }) => {
+  const { dialog, actions } = await openPreview(page, makeItem({ kind: 'topic' }), 1);
+  const input = dialog.locator('.decision-note-input');
+  await input.fill('Check the first failure');
+  await input.press('Enter');
+  await expect(dialog.getByRole('alert')).toContainText('project is unavailable');
+  await expect(input).toHaveValue('Check the first failure');
+  await input.press('Enter');
+  await expect(dialog).toHaveCount(0);
+  expect(actions[1]).toEqual(actions[0]);
+});
+
+test('keeps the note available to copy when another window handles this card', async ({ page }) => {
+  const item = makeItem({ unread: false, quick_replies: ['Proceed'] });
+  let withdraw!: () => void;
+  let actions = 0;
+  await openFixtureApp(page, {
+    connect(socket) {
+      withdraw = () => socket.send(JSON.stringify({
+        seq: 1024, correlation: null,
+        payload: { type: 'autonomous_snapshot', snapshot: makeSnapshot([]) },
+      }));
+    },
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
+      }
+      if (command.type === 'act_on_autonomous_item') actions++;
+    },
+  });
+  await page.locator('.orbit-bubble').first().click();
+  const dialog = page.getByRole('dialog', { name: item.title });
+  const input = dialog.locator('.decision-note-input');
+  await dialog.getByRole('button', { name: 'Proceed' }).click();
+  await input.fill('Keep this note');
+  withdraw();
+  await expect(dialog.getByRole('status')).toContainText('no longer active');
+  await expect(input).toHaveValue('Keep this note');
+  await expect(input).not.toBeEditable();
+  await expect(dialog.getByRole('button', { name: 'Accept selected' })).toBeDisabled();
+  await input.press('Enter');
+  await page.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  expect(actions).toBe(0);
+});
+
+test('recovers an acknowledged decision after its connection drops before the reply', async ({ page }) => {
+  const item = makeItem({ task_id: 'layout-task-0', quick_replies: ['Use the smaller patch'] });
+  const attempts: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
+  let received = false;
+  await openFixtureApp(page, {
+    command(command, _attempt, socket) {
+      if (command.type === 'get_settings') {
+        const settings = fixtureSettings();
+        settings.tuning.reconnect_delay_ms = 80;
+        settings.tuning.reconnect_cap_ms = 120;
+        return { type: 'settings', settings };
+      }
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot(received ? [] : [item]) };
+      }
+      if (command.type === 'act_on_autonomous_item') {
+        if (command.action === 'open') {
+          return { type: 'autonomous_item_updated', item: { ...item, unread: false } };
+        }
+        attempts.push(command);
+        if (!received) {
+          received = true;
+          socket.close({ code: 1012 });
+          return false;
+        }
+        return { type: 'task_started', task_id: item.task_id! };
+      }
+    },
+  });
+
+  await page.locator('.orbit-bubble').first().click();
+  const dialog = page.getByRole('dialog', { name: item.title });
+  await dialog.getByRole('button', { name: 'Use the smaller patch' }).click();
+  await dialog.getByRole('button', { name: 'Accept selected' }).click();
+  await expect.poll(() => attempts.length).toBe(2);
+  expect(attempts[0].request_id).toBeTruthy();
+  expect(attempts[1]).toEqual(attempts[0]);
+  await expect(dialog).toHaveCount(0);
+  await expect(page.locator('#chat-message-goal')).toBeVisible();
+});
+
+for (const close of [false, true]) {
+  test(`a late quick reply respects a newer ${close ? 'closed' : 'open'} preview`, async ({ page }) => {
+    const question = makeItem({
+      id: 'question', kind: 'ask', title: 'Verify results?', quick_replies: ['Verify'],
+    });
+    const preview = makeItem({ id: 'proposal', title: 'New proposal' });
+    let finish: (() => void) | undefined;
+    let refreshed = false;
+    let received = false;
+    await openFixtureApp(page, {
+      command(command, _attempt, socket, seq) {
+        if (command.type === 'get_autonomous_snapshot') {
+          if (received) refreshed = true;
+          return { type: 'autonomous_snapshot', snapshot: makeSnapshot(received ? [preview] : [question, preview]) };
+        }
+        if (command.type === 'act_on_autonomous_item') {
+          if (command.action === 'open') {
+            return { type: 'autonomous_item_updated', item: { ...preview, unread: false } };
+          }
+          finish = () => {
+            received = true;
+            socket.send(JSON.stringify({ seq, correlation: seq, payload: { type: 'task_started', task_id: 'layout-task-0' } }));
+          };
+          return false;
+        }
+      },
+    });
+    await page.getByRole('button', { name: 'Verify', exact: true }).click();
+    await expect.poll(() => !!finish).toBe(true);
+    await page.locator('.orbit-bubble', { hasText: preview.title }).click();
+    const dialog = page.getByRole('dialog', { name: preview.title });
+    const input = dialog.locator('.decision-note-input');
+    await input.fill('Keep this draft');
+    if (close) await page.keyboard.press('Escape');
+    finish!();
+    await expect.poll(() => refreshed).toBe(true);
+    await expect(page.getByRole('dialog', { name: question.title })).toHaveCount(0);
+    if (close) await expect(page.getByRole('dialog')).toHaveCount(0);
+    else await expect(input).toHaveValue('Keep this draft');
+  });
 }
 
 test('syncs explicit iframe option selection with quick-reply chips and forwards choice + note on Accept', async ({ page }) => {

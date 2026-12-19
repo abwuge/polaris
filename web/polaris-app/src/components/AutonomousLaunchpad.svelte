@@ -14,6 +14,7 @@
     X,
   } from "@lucide/svelte";
   import type {
+    AutonomousFeedbackKind,
     AutonomousItem,
     AutonomousLaunchpadStyle,
     TaskRow,
@@ -66,6 +67,7 @@
   let safeRect = $state<Rect>({ x: 190, y: 170, w: 740, h: 360 });
 
   let modalTarget = $state<AutonomousModalTarget | null>(null);
+  let modalRevision = 0;
   let speechBusy = $state(false);
   let dockExpanded = $state(false);
   let trayOpen = $state(false);
@@ -426,16 +428,32 @@
     return () => cancelAnimationFrame(frame);
   });
 
+  async function actOnItem(item: AutonomousItem, action: AutonomousFeedbackKind, note?: string) {
+    const result = await session.actOnAutonomousItem(
+      item.id, action, note, action === "reply" ? crypto.randomUUID() : undefined,
+    );
+    if ("error" in result) {
+      session.fail(result.error);
+      return null;
+    }
+    return result.taskId;
+  }
+
+  function showModal(target: AutonomousModalTarget | null): void {
+    modalRevision++;
+    modalTarget = target;
+  }
+
   function openItemModal(item: AutonomousItem): void {
-    modalTarget = { mode: "item", item };
+    showModal({ mode: "item", item });
     if (item.unread) {
-      void session.actOnAutonomousItem(item.id, "open");
+      void actOnItem(item, "open");
     }
   }
 
   async function handleAcknowledgeDone(item: AutonomousItem, event: MouseEvent): Promise<void> {
     event.stopPropagation();
-    await session.actOnAutonomousItem(item.id, "accept");
+    await actOnItem(item, "accept");
   }
 
   $effect(() => {
@@ -452,14 +470,15 @@
     if (speechBusy) return;
     const existingTaskId = session.autonomous?.onboarding_task_id;
     if (existingTaskId) {
-      modalTarget = { mode: "onboarding", taskId: existingTaskId };
+      showModal({ mode: "onboarding", taskId: existingTaskId });
       return;
     }
     speechBusy = true;
+    const revision = modalRevision;
     try {
       const taskId = await session.startAutonomousOnboarding();
-      if (taskId) {
-        modalTarget = { mode: "onboarding", taskId };
+      if (taskId && revision === modalRevision) {
+        showModal({ mode: "onboarding", taskId });
       }
     } finally {
       speechBusy = false;
@@ -479,10 +498,11 @@
   async function handleAskQuickReply(item: AutonomousItem, reply: string): Promise<void> {
     if (speechBusy) return;
     speechBusy = true;
+    const revision = modalRevision;
     try {
-      const started = await session.actOnAutonomousItem(item.id, "reply", reply);
-      if (started) {
-        modalTarget = { mode: "item", item: { ...item, task_id: started } };
+      const started = await actOnItem(item, "reply", reply);
+      if (started && revision === modalRevision) {
+        showModal({ mode: "item", item: { ...item, task_id: started, status: "accepted" } });
       }
     } finally {
       speechBusy = false;
@@ -493,7 +513,7 @@
     if (speechBusy) return;
     speechBusy = true;
     try {
-      await session.actOnAutonomousItem(item.id, "dismiss");
+      await actOnItem(item, "dismiss");
     } finally {
       speechBusy = false;
     }
@@ -1052,7 +1072,7 @@
   <AutonomousModal
     {session}
     target={modalTarget}
-    onClose={() => (modalTarget = null)}
+    onClose={() => showModal(null)}
     {onOpen}
   />
 {/if}

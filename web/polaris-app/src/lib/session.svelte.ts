@@ -102,7 +102,9 @@ export function readNotificationSupport(): BrowserNotificationSupport {
   return "default";
 }
 
-type WorkCommand = Extract<Command, { type: "start_task" | "start_project_todo" | "retry_task" | "resume_task" | "send_message" }>;
+type WorkCommand = Extract<Command, {
+  type: "start_task" | "start_project_todo" | "retry_task" | "resume_task" | "send_message" | "act_on_autonomous_item";
+}>;
 type UnconfirmedWork = {
   command: WorkCommand;
   resolve: (event: ServerEvent) => void;
@@ -998,7 +1000,9 @@ export class Session {
     }
   }
   async request(command: Command): Promise<ServerEvent> {
-    if (command.type === "start_task" || command.type === "start_project_todo" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message") {
+    const cardResponse = command.type === "act_on_autonomous_item" && command.request_id != null &&
+      (command.action === "reply" || command.action === "accept");
+    if (command.type === "start_task" || command.type === "start_project_todo" || command.type === "retry_task" || command.type === "resume_task" || command.type === "send_message" || cardResponse) {
       if (this.updating) throw new Error(t("session.error.updating"));
       if (!this.client && !this.#resuming) throw new Error(t("session.error.connectFirst"));
       return new Promise((resolve, reject) => {
@@ -1744,7 +1748,7 @@ export class Session {
     action: AutonomousFeedbackKind,
     note?: string,
     requestId?: string,
-  ): Promise<string | null> {
+  ): Promise<{ taskId: string | null } | { error: string }> {
     try {
       const result = await this.request({
         type: "act_on_autonomous_item",
@@ -1777,7 +1781,7 @@ export class Session {
           if (this.autonomousAlert?.itemId === id) {
             this.autonomousAlert = null;
           }
-        } else if (action === "dismiss" || action === "revert" || action === "accept") {
+        } else if (result.type === "task_started") {
           this.autonomous = {
             ...this.autonomous,
             items: this.autonomous.items.filter((item) => item.id !== id),
@@ -1788,10 +1792,9 @@ export class Session {
         }
       }
       void this.refreshAutonomous().catch(() => {});
-      return result.type === "task_started" ? result.task_id : null;
+      return { taskId: result.type === "task_started" ? result.task_id : null };
     } catch (error) {
-      this.fail(error);
-      return null;
+      return { error: connectionDetailLabel(error instanceof Error ? error.message : String(error)) };
     }
   }
   #subscribeMiniChat(state: MiniChatState): void {
