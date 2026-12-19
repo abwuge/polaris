@@ -5,7 +5,7 @@
 //! AC power, no pausing whenever an unrelated foreground task runs, no filtering
 //! out dormant/months-old projects).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Duration;
 
@@ -21,7 +21,7 @@ use crate::adaptive::{independent_support, Opportunity, Signal};
 use crate::autonomous::sensors::is_critical_battery;
 use crate::autonomous::store::{
     ActiveAutonomousItemRecord, AutonomousFeedbackRecord, AutonomousRunRecord,
-    AutonomousWorkspacePolicy, AutonomousWorkspaceStatus,
+    AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, GLOBAL_PATROL,
 };
 use crate::store::Result;
 use crate::Store;
@@ -221,18 +221,41 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
         .map(str::trim)
         .filter(|key| !key.is_empty())
         .collect();
-    let eligible: Vec<&CandidateOpportunity> = idle_workspace_candidates
+    let unsurfaced: Vec<&CandidateOpportunity> = idle_workspace_candidates
         .into_iter()
         .filter(|candidate| !surfaced_keys.contains(candidate.opportunity_key().as_str()))
         .collect();
-    if eligible.is_empty() {
+    if unsurfaced.is_empty() {
         return AutonomousDecision::skip("all_candidates_already_surfaced");
     }
 
+    // An independent cycle may work on a sibling, never the same active
+    // trigger or a preview already being implemented in the foreground.
+    let in_progress: HashSet<&str> = input
+        .recent_autonomous_runs
+        .iter()
+        .filter(|run| matches!(run.status, TaskStatus::Pending | TaskStatus::Running))
+        .filter_map(|run| run.opportunity_key.as_deref())
+        .collect();
+    let eligible: Vec<_> = unsurfaced
+        .into_iter()
+        .filter(|candidate| !in_progress.contains(candidate.opportunity_key().as_str()))
+        .collect();
+    if eligible.is_empty() {
+        return AutonomousDecision::skip("all_candidates_in_progress");
+    }
+
+    // Global patrols execute in the hub, not in the project whose signal woke
+    // them. Recover that signal for rotation while keeping task history intact.
+    let signals: HashMap<_, _> = input
+        .candidates
+        .iter()
+        .map(|candidate| (candidate.opportunity_key(), candidate))
+        .collect();
     let mut scored: Vec<(CandidateOpportunity, f64, f64, f64)> = eligible
         .into_iter()
         .map(|candidate| {
-            let (gain, cost) = score_candidate(input, candidate);
+            let (gain, cost) = score_candidate(input, candidate, &signals);
             let intensity = Opportunity { gain, cost }.intensity();
             (candidate.clone(), intensity, gain, cost)
         })
@@ -280,7 +303,11 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
     }
 }
 
-fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> (f64, f64) {
+fn score_candidate(
+    input: &SchedulerInput,
+    candidate: &CandidateOpportunity,
+    signals: &HashMap<String, &CandidateOpportunity>,
+) -> (f64, f64) {
     let mut gain_signals: Vec<(String, Signal)> = Vec::new();
     let mut pos_feedback_signals: Vec<(String, Signal)> = Vec::new();
     let mut cost_signals: Vec<(String, Signal)> = Vec::new();
@@ -445,6 +472,10 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         }
     }
 
+    let raw_positive_feedback = independent_support(input.now, pos_feedback_signals);
+    let bounded_positive_feedback = 0.85 * (1.0 - (-raw_positive_feedback).exp());
+    let gain = independent_support(input.now, gain_signals) + bounded_positive_feedback;
+
     // 4. Mechanical & objective cost components.
     let mut cost = 0.50_f64;
 
@@ -523,7 +554,10 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         cost_signals.push((
             "cadence:burst".into(),
             Signal {
-                weight: 4.20,
+                // After half of the ten-minute half-life the weight is
+                // divided by sqrt(2). Even a full quota and an idle host
+                // should not trigger another cycle on the very next tick.
+                weight: 4.20_f64.max(gain * std::f64::consts::SQRT_2),
                 observed_at: latest_run_at,
                 half_life: Duration::from_secs(10 * 60),
             },
@@ -552,7 +586,16 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
 
         for run in &input.recent_autonomous_runs {
             let at = run.updated_at.max(run.created_at);
-            if run.workspace == candidate.workspace {
+            let trigger = run
+                .opportunity_key
+                .as_ref()
+                .filter(|_| run.category.as_deref() == Some(GLOBAL_PATROL))
+                .and_then(|key| signals.get(key));
+            let (workspace, category) = match trigger {
+                Some(signal) => (&signal.workspace, Some(&signal.category)),
+                None => (&run.workspace, run.category.as_ref()),
+            };
+            if workspace == &candidate.workspace {
                 cost_signals.push((
                     format!("recency:ws:{}", candidate.workspace),
                     Signal {
@@ -561,7 +604,7 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                         half_life: Duration::from_secs(45 * 60),
                     },
                 ));
-                if run.category.as_deref() == Some(candidate.category.as_str()) {
+                if category == Some(&candidate.category) {
                     cost_signals.push((
                         format!("recency:ws_cat:{}:{}", candidate.workspace, candidate.category),
                         Signal {
@@ -627,9 +670,6 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         }
     }
 
-    let raw_positive_feedback = independent_support(input.now, pos_feedback_signals);
-    let bounded_positive_feedback = 0.85 * (1.0 - (-raw_positive_feedback).exp());
-    let gain = independent_support(input.now, gain_signals) + bounded_positive_feedback;
     let total_cost = cost + independent_support(input.now, cost_signals);
     (gain, total_cost)
 }
@@ -684,7 +724,9 @@ impl Store {
         let now_ts = now.timestamp();
 
         // 0. Active long-term tasks across ALL workspaces (multi-stage work or delayed effects).
-        for lt in self.list_active_long_term_tasks(None, 32).await? {
+        // Rank the full pool before limiting the dossier. Otherwise recently
+        // updated but busy or ignored tasks can starve older follow-ups.
+        for lt in self.list_active_long_term_tasks(None, usize::MAX).await? {
             if matches!(lt.status, TaskStatus::Pending | TaskStatus::Running)
                 || !Path::new(&lt.workspace).is_dir()
             {
@@ -708,7 +750,7 @@ impl Store {
                 },
                 category: "long_term_task".into(),
                 workspace: lt.workspace,
-                observed_at: lt.updated_at.timestamp(),
+                observed_at: lt.updated_at.max(lt.task_updated_at).timestamp(),
                 summary,
                 is_dormant: false,
             });
@@ -716,7 +758,9 @@ impl Store {
 
         // 1. Open ProjectTodos across ALL workspaces (never restricted to recently active projects).
         for todo in self.list_open_project_todos_all_workspaces().await? {
-            if !Path::new(&todo.workspace).is_dir() {
+            if !Path::new(&todo.workspace).is_dir()
+                || self.is_autonomous_hub_workspace(&todo.workspace)
+            {
                 continue;
             }
             candidates.push(CandidateOpportunity {
@@ -756,7 +800,9 @@ impl Store {
 
         // 3. Conflicting or tentative memories across ALL known workspaces.
         for mem in self.list_uncertain_memories(24).await? {
-            if !Path::new(&mem.workspace).is_dir() {
+            if !Path::new(&mem.workspace).is_dir()
+                || self.is_autonomous_hub_workspace(&mem.workspace)
+            {
                 continue;
             }
             candidates.push(CandidateOpportunity {
@@ -1026,6 +1072,8 @@ mod tests {
 
         // 5 minutes after a patrol run on /repo/a, anti-burst spacing prevents back-to-back spam.
         input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
             workspace: "/repo/a".into(),
             category: Some("open_todo".into()),
             opportunity_key: None,
@@ -1048,6 +1096,8 @@ mod tests {
         steady.host.as_mut().unwrap().user_idle_secs = Some(3600);
         steady.recent_autonomous_runs = (1..=10)
             .map(|i| AutonomousRunRecord {
+                title: None,
+                status: TaskStatus::Succeeded,
                 workspace: format!("/repo/ws-{i}"),
                 category: Some("project_scout".into()),
                 opportunity_key: None,
@@ -1085,6 +1135,8 @@ mod tests {
             }
         }
         input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
             workspace: "/repo/b".into(),
             category: Some("open_todo".into()),
             opportunity_key: Some("open_todo:other".into()),
@@ -1201,6 +1253,8 @@ mod tests {
         input.candidates = vec![todo_first.clone(), todo_second.clone()];
         // 3 hours ago, todo_first was already inspected (no active card left).
         input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
             workspace: "/repo/polaris".into(),
             category: Some("open_todo".into()),
             opportunity_key: Some(todo_first.opportunity_key()),
@@ -1435,6 +1489,8 @@ mod tests {
             is_dormant: false,
         }];
         input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
             workspace: "/repo/a".into(),
             category: Some("global_patrol".into()),
             opportunity_key: None,
@@ -1499,6 +1555,8 @@ mod tests {
         lt_recheck.providers.clear();
         lt_recheck.candidates = vec![lt.clone()];
         lt_recheck.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
             workspace: "/repo/a".into(),
             category: Some("long_term_task".into()),
             opportunity_key: Some(lt.opportunity_key()),
@@ -1510,6 +1568,8 @@ mod tests {
         todo_recheck.providers.clear();
         todo_recheck.candidates = vec![todo.clone()];
         todo_recheck.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
             workspace: "/repo/b".into(),
             category: Some("open_todo".into()),
             opportunity_key: Some(todo.opportunity_key()),
@@ -1526,6 +1586,107 @@ mod tests {
             lt_decision.intensity,
             todo_decision.intensity
         );
+    }
+
+    #[test]
+    fn hub_rotation_recovers_the_project_from_the_trigger() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        let trigger = input.candidates[0].opportunity_key();
+        let sibling = base_input(now).candidates.remove(0);
+        let mut other = base_input(now).candidates.remove(0);
+        other.workspace = "/repo/b".into();
+        let other_key = other.opportunity_key();
+        input.candidates.extend([sibling, other]);
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
+            workspace: "/hub".into(),
+            category: Some("global_patrol".into()),
+            opportunity_key: Some(trigger),
+            created_at: now - 3600,
+            updated_at: now - 3600,
+        });
+        // Equal-priority todos should rotate to the unvisited project rather
+        // than forever preferring the first workspace by name.
+        assert_eq!(evaluate(&input).selected.unwrap().opportunity_key(), other_key);
+    }
+
+    #[test]
+    fn a_busy_trigger_reserves_its_opportunity_only_until_the_run_finishes() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        let trigger = input.candidates[0].opportunity_key();
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Running,
+            workspace: "/hub".into(),
+            category: Some("global_patrol".into()),
+            opportunity_key: Some(trigger.clone()),
+            created_at: now - 3 * 3600,
+            updated_at: now - 3 * 3600,
+        });
+        input.active_autonomous_tasks = 1;
+        let blocked = evaluate(&input);
+        assert_eq!(blocked.reason, "all_candidates_in_progress");
+        input.candidates.push(base_input(now).candidates.remove(0));
+        let next = evaluate(&input);
+        assert_eq!(next.ranked_candidates.len(), 1);
+        assert_ne!(next.selected.unwrap().opportunity_key(), trigger);
+
+        input.active_autonomous_tasks = 0;
+        input.recent_autonomous_runs[0].status = TaskStatus::Succeeded;
+        let rotated = evaluate(&input);
+        assert_eq!(rotated.ranked_candidates.len(), 2);
+        assert_ne!(rotated.selected.unwrap().opportunity_key(), trigger);
+        input.candidates.pop();
+        assert_eq!(evaluate(&input).selected.unwrap().opportunity_key(), trigger);
+    }
+
+    #[test]
+    fn near_reset_quota_and_an_idle_host_do_not_cancel_anti_burst_spacing() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        input.providers[0].remaining_fraction = Some(1.0);
+        input.providers[0].reset_time = DateTime::from_timestamp(now + 60, 0);
+        input.host.as_mut().unwrap().user_idle_secs = Some(3600);
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            title: None,
+            status: TaskStatus::Succeeded,
+            workspace: "/repo/b".into(),
+            category: Some("global_patrol".into()),
+            opportunity_key: None,
+            created_at: now - 600,
+            updated_at: now - 300,
+        });
+        assert!(!evaluate(&input).should_act);
+        input.now += 15 * 60;
+        assert!(evaluate(&input).should_act);
+    }
+
+    #[tokio::test]
+    async fn long_term_follow_up_survives_busy_rows_and_has_only_one_opportunity() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_string_lossy();
+        let store = Store::open(dir.path().join("state.db")).await.unwrap();
+        let tracked = store
+            .queue_task("Verify after rollout".into(), &workspace, true)
+            .await
+            .unwrap();
+        store.set_task_status(tracked, TaskStatus::Failed).await.unwrap();
+        store.set_task_long_term(tracked, true, Some("Watch rollout")).await.unwrap();
+        let archived = store.queue_task("Archived".into(), &workspace, true).await.unwrap();
+        store.set_task_status(archived, TaskStatus::Failed).await.unwrap();
+        store.set_task_archived(archived, true).await.unwrap();
+        for i in 0..35 {
+            let busy = store.queue_task(format!("Running {i}"), &workspace, true).await.unwrap();
+            store.set_task_long_term(busy, true, None).await.unwrap();
+        }
+        let candidates = store.discover_autonomous_candidates(Utc::now()).await.unwrap();
+        let keys: Vec<_> = candidates.iter().map(CandidateOpportunity::opportunity_key).collect();
+        assert!(keys.contains(&format!("long_term_task:{tracked}")), "{keys:?}");
+        assert!(!keys.contains(&format!("failed_task:{tracked}")));
+        assert!(!keys.contains(&format!("failed_task:{archived}")));
     }
 
     #[tokio::test]

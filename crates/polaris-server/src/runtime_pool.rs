@@ -12,6 +12,8 @@ pub struct RuntimePool {
     tasks: Mutex<HashMap<TaskId, CancelHandle>>,
     chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
     last_autonomous_decision: RwLock<Option<AutonomousDecisionSummary>>,
+    /// Manual triggers and the background timer must serialize admission on this server.
+    pub(crate) autonomous_cycle_lock: Mutex<()>,
     pub maintenance: Arc<Maintenance>,
 }
 

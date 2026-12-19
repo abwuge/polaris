@@ -119,7 +119,10 @@ fn resolve_inside(canonical_root: &Path, relative: Option<&str>) -> std::result:
 
 async fn run_git(dir: &Path, args: &[&str]) -> Option<(bool, String)> {
     let mut cmd = tokio::process::Command::new("git");
-    cmd.arg("-C")
+    // A background status check must not refresh or lock a foreground index.
+    cmd.kill_on_drop(true)
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
         .arg(dir)
         .args(args)
         .stdin(std::process::Stdio::null())
@@ -441,6 +444,17 @@ mod tests {
         std::fs::write(dir.path().join("README.md"), "hello polaris\n").unwrap();
         run(&["add", "."]);
         run(&["commit", "-m", "initial commit"]);
+        // A stat-only change makes ordinary git status refresh the index.
+        let readme = std::fs::File::options()
+            .write(true)
+            .open(dir.path().join("README.md"))
+            .unwrap();
+        readme
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(readme);
+        let index = dir.path().join(".git/index");
+        let original_index = std::fs::read(&index).unwrap();
 
         let fixture = dir.path().join("target/audit/after-fixture-1");
         std::fs::create_dir_all(&fixture).unwrap();
@@ -478,6 +492,7 @@ mod tests {
         assert_eq!(fixture_view["git"]["is_git_repo"], true);
         assert_eq!(fixture_view["git"]["is_repo_root"], false);
         assert_eq!(fixture_view["git"]["git_ignored"], true);
+        assert_eq!(std::fs::read(index).unwrap(), original_index);
     }
 
     #[tokio::test]

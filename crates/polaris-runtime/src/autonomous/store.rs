@@ -21,6 +21,7 @@ const TELEMETRY_RETENTION_DAYS: i64 = 60;
 
 pub const AUTONOMOUS_KIND_ONBOARDING: &str = "onboarding";
 pub const AUTONOMOUS_KIND_CYCLE: &str = "cycle";
+pub(crate) const GLOBAL_PATROL: &str = "global_patrol";
 pub const AUTONOMOUS_ONBOARDING_MARKER: &str = "[AUTONOMOUS_ONBOARDING]";
 pub const AUTONOMOUS_CYCLE_MARKER: &str = "[AUTONOMOUS_CYCLE]";
 pub const AUTONOMOUS_HUB_DIR_NAME: &str = "autonomous-hub";
@@ -71,6 +72,18 @@ pub struct AutonomousTaskOptions<'a> {
     pub display_goal: Option<&'a str>,
 }
 
+impl<'a> AutonomousTaskOptions<'a> {
+    pub fn global_patrol(trigger: Option<&'a str>) -> Self {
+        Self {
+            kind: Some(AUTONOMOUS_KIND_CYCLE),
+            category: Some(GLOBAL_PATROL),
+            opportunity_key: trigger,
+            display_goal: Some(""),
+            initial_title: None,
+        }
+    }
+}
+
 /// Returns true while a task is an unpromoted background autonomous patrol cycle
 /// that should live in the Launchpad history drawer instead of the primary sidebar.
 pub fn is_background_autonomous(
@@ -87,6 +100,8 @@ pub fn is_background_autonomous(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AutonomousRunRecord {
+    pub title: Option<String>,
+    pub status: TaskStatus,
     pub workspace: String,
     pub category: Option<String>,
     pub opportunity_key: Option<String>,
@@ -657,12 +672,17 @@ impl Store {
         Ok(verified)
     }
 
+    /// The scheduler may have woken a global patrol for one signal while it
+    /// ultimately addressed others. Only a project task supplies a default key.
     pub async fn task_autonomous_opportunity_key(&self, task_id: TaskId) -> Result<Option<String>> {
-        let key: Option<Option<String>> =
-            sqlx::query_scalar("SELECT autonomous_opportunity_key FROM tasks WHERE id = ?")
-                .bind(task_id.to_string())
-                .fetch_optional(&self.pool)
-                .await?;
+        let key: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT autonomous_opportunity_key FROM tasks
+             WHERE id = ? AND autonomous_category IS NOT ?",
+        )
+        .bind(task_id.to_string())
+        .bind(GLOBAL_PATROL)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(key
             .flatten()
             .map(|s| s.trim().to_owned())
@@ -671,10 +691,7 @@ impl Store {
 
     pub async fn autonomous_item_opportunity_key(&self, item_id: Uuid) -> Result<Option<String>> {
         let key: Option<Option<String>> = sqlx::query_scalar(
-            "SELECT COALESCE(i.opportunity_key, t.autonomous_opportunity_key)
-             FROM autonomous_items i
-             LEFT JOIN tasks t ON t.id = i.task_id
-             WHERE i.id = ?",
+            "SELECT opportunity_key FROM autonomous_items WHERE id = ?",
         )
         .bind(item_id.to_string())
         .fetch_optional(&self.pool)
@@ -741,38 +758,17 @@ impl Store {
         if key.is_empty() {
             return Ok(None);
         }
-        let body: Option<String> = match exclude_task {
-            Some(tid) => {
-                sqlx::query_scalar(
-                    "SELECT i.body
-                     FROM autonomous_items i
-                     LEFT JOIN tasks t ON t.id = i.task_id
-                     WHERE i.status = 'active'
-                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
-                       AND (i.task_id IS NULL OR i.task_id != ?)
-                     ORDER BY i.updated_at DESC, i.created_at DESC
-                     LIMIT 1",
-                )
-                .bind(key)
-                .bind(tid.to_string())
-                .fetch_optional(&self.pool)
-                .await?
-            }
-            None => {
-                sqlx::query_scalar(
-                    "SELECT i.body
-                     FROM autonomous_items i
-                     LEFT JOIN tasks t ON t.id = i.task_id
-                     WHERE i.status = 'active'
-                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
-                     ORDER BY i.updated_at DESC, i.created_at DESC
-                     LIMIT 1",
-                )
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?
-            }
-        };
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM autonomous_items
+             WHERE status = 'active' AND opportunity_key = ?1
+               AND (?2 IS NULL OR task_id IS NOT ?2)
+             ORDER BY updated_at DESC, created_at DESC
+             LIMIT 1",
+        )
+        .bind(key)
+        .bind(exclude_task.map(|id| id.to_string()))
+        .fetch_optional(&self.pool)
+        .await?;
         body.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
             .transpose()
     }
@@ -781,11 +777,10 @@ impl Store {
         &self,
     ) -> Result<Vec<ActiveAutonomousItemRecord>> {
         let rows = sqlx::query(
-            "SELECT i.body, COALESCE(i.opportunity_key, t.autonomous_opportunity_key) AS opportunity_key
-             FROM autonomous_items i
-             LEFT JOIN tasks t ON t.id = i.task_id
-             WHERE i.status = 'active'
-             ORDER BY i.updated_at DESC, i.created_at DESC",
+            "SELECT body, opportunity_key
+             FROM autonomous_items
+             WHERE status = 'active'
+             ORDER BY updated_at DESC, created_at DESC",
         )
         .fetch_all(&self.pool)
         .await?;
@@ -822,36 +817,15 @@ impl Store {
             return Ok(Vec::new());
         }
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let rows: Vec<String> = match exclude_item {
-            Some(excluded) => {
-                sqlx::query_scalar(
-                    "SELECT i.body
-                     FROM autonomous_items i
-                     LEFT JOIN tasks t ON t.id = i.task_id
-                     WHERE i.status = 'active'
-                       AND i.id != ?
-                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
-                     ORDER BY i.updated_at DESC, i.created_at DESC",
-                )
-                .bind(excluded.to_string())
-                .bind(key)
-                .fetch_all(&mut *tx)
-                .await?
-            }
-            None => {
-                sqlx::query_scalar(
-                    "SELECT i.body
-                     FROM autonomous_items i
-                     LEFT JOIN tasks t ON t.id = i.task_id
-                     WHERE i.status = 'active'
-                       AND COALESCE(i.opportunity_key, t.autonomous_opportunity_key) = ?
-                     ORDER BY i.updated_at DESC, i.created_at DESC",
-                )
-                .bind(key)
-                .fetch_all(&mut *tx)
-                .await?
-            }
-        };
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM autonomous_items
+             WHERE status = 'active' AND opportunity_key = ? AND id IS NOT ?
+             ORDER BY updated_at DESC, created_at DESC",
+        )
+        .bind(key)
+        .bind(exclude_item.map(|id| id.to_string()))
+        .fetch_all(&mut *tx)
+        .await?;
         if rows.is_empty() {
             tx.commit().await?;
             return Ok(Vec::new());
@@ -1231,20 +1205,21 @@ impl Store {
         Ok(count.max(0) as u32)
     }
 
-    /// List recent autonomous patrol cycle runs (timestamped) for smooth decaying cadence
-    /// and per-workspace / per-category / per-opportunity rotation.
+    /// In-flight jobs still reserve their opportunity even outside the history window.
+    /// Completed runs drive decaying cadence and opportunity rotation.
     pub async fn list_recent_autonomous_runs(
         &self,
         since_rfc3339: &str,
         limit: usize,
     ) -> Result<Vec<AutonomousRunRecord>> {
         let rows = sqlx::query(
-            "SELECT workspace, autonomous_category, autonomous_opportunity_key, created_at, updated_at
+            "SELECT title, status, workspace, autonomous_category, autonomous_opportunity_key,
+                    created_at, updated_at
              FROM tasks
              WHERE autonomous = 1
                AND COALESCE(autonomous_kind, 'cycle') = 'cycle'
-               AND (created_at >= ? OR updated_at >= ?)
-             ORDER BY updated_at DESC, created_at DESC
+               AND (status IN ('pending', 'running') OR created_at >= ? OR updated_at >= ?)
+             ORDER BY (status IN ('pending', 'running')) DESC, updated_at DESC, created_at DESC
              LIMIT ?",
         )
         .bind(since_rfc3339)
@@ -1270,6 +1245,8 @@ impl Store {
                 .map(|dt| dt.with_timezone(&Utc).timestamp())
                 .unwrap_or(created_at);
             out.push(AutonomousRunRecord {
+                title: row.try_get("title")?,
+                status: crate::store::parse_task_status(row.try_get("status")?)?,
                 workspace,
                 category,
                 opportunity_key,
@@ -1788,13 +1765,15 @@ impl Store {
             }
         }
 
-        let mem_rows: Vec<(String, String)> = sqlx::query_as(
-            "SELECT scope, status FROM memory_records
-             WHERE status IN ('active', 'tentative', 'conflict')",
+        // Resolve each project path once, even with thousands of memories.
+        let mem_rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT scope, SUM(status IN ('tentative', 'conflict')) FROM memory_records
+             WHERE status IN ('active', 'tentative', 'conflict')
+             GROUP BY scope",
         )
         .fetch_all(&self.pool)
         .await?;
-        for (scope, status) in mem_rows {
+        for (scope, uncertain) in mem_rows {
             // Project memory scopes are stored as absolute canonical paths (unlike "global"/"user").
             if !Path::new(&scope).is_absolute() || self.is_autonomous_hub_workspace(&scope) {
                 continue;
@@ -1807,9 +1786,7 @@ impl Store {
                 uncertain_memories: 0,
                 long_term_tasks: 0,
             });
-            if matches!(status.as_str(), "tentative" | "conflict") {
-                entry.uncertain_memories += 1;
-            }
+            entry.uncertain_memories = uncertain as u32;
         }
 
         let mut out: Vec<_> = map.into_values().collect();
@@ -1937,6 +1914,8 @@ impl Store {
              LEFT JOIN goals g ON g.id = t.goal_id
              LEFT JOIN task_archives a ON a.task_id = t.id
              WHERE t.status IN ('failed', 'aborted')
+               AND a.archived_at IS NULL
+               AND t.long_term = 0
                AND COALESCE(t.autonomous, 0) = 0
                AND COALESCE(a.temporary, 0) = 0
                AND t.updated_at >= ?
@@ -1971,6 +1950,7 @@ impl Store {
         let rows = sqlx::query(
             "SELECT id, scope, status, body FROM memory_records
              WHERE status IN ('conflict', 'tentative')
+               AND scope != 'global'
              ORDER BY rowid DESC
              LIMIT ?",
         )
@@ -2864,6 +2844,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn global_trigger_rotates_independently_from_what_the_patrol_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("patrol.db")).await.unwrap();
+        let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+        let trigger = "open_todo:reported-failure";
+        let task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "global-patrol",
+                AUTONOMOUS_CYCLE_MARKER.into(),
+                &hub.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    initial_title: Some("Check stale guidance"),
+                    ..AutonomousTaskOptions::global_patrol(Some(trigger))
+                },
+            )
+            .await
+            .unwrap();
+        let after = (Utc::now() + Duration::hours(1)).to_rfc3339();
+        let runs = store.list_recent_autonomous_runs(&after, 16).await.unwrap();
+        assert_eq!(runs.len(), 1, "a running patrol reserves even an older trigger");
+        assert_eq!(runs[0].status, TaskStatus::Running);
+        assert_eq!(runs[0].title.as_deref(), Some("Check stale guidance"));
+        assert_eq!(runs[0].opportunity_key.as_deref(), Some(trigger));
+        assert_eq!(store.task_autonomous_opportunity_key(task).await.unwrap(), None);
+
+        let now = Utc::now();
+        let item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Topic,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(dir.path().to_string_lossy().into_owned()),
+            task_id: Some(task),
+            title: "Guidance".into(),
+            summary: "Verify a procedure".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec![],
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&item).await.unwrap();
+        assert_eq!(store.autonomous_item_opportunity_key(item.id).await.unwrap(), None);
+        assert!(store
+            .find_active_autonomous_item_by_opportunity(trigger, None)
+            .await
+            .unwrap()
+            .is_none());
+        let actual = "uncertain_memory:guide";
+        store.put_autonomous_item_with_opportunity(&item, Some(actual)).await.unwrap();
+        let cards = store.list_active_autonomous_item_records().await.unwrap();
+        assert_eq!(cards[0].opportunity_key.as_deref(), Some(actual));
+        store
+            .record_autonomous_feedback(
+                Some(item.id),
+                AutonomousFeedbackKind::Reply,
+                "topic",
+                item.workspace.as_deref(),
+            )
+            .await
+            .unwrap();
+        let feedback = store.list_recent_autonomous_feedback(0, 1).await.unwrap();
+        assert_eq!(feedback[0].opportunity_key.as_deref(), Some(actual));
+    }
+
+    #[tokio::test]
     async fn workspace_policies_and_hub_filtering_work() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("ws-policy.db")).await.unwrap();
@@ -2916,20 +2970,37 @@ mod tests {
                 TaskStatus::Running,
                 crate::store::InitialImages::Pasted(&[]),
                 None,
-                AutonomousTaskOptions {
-                    kind: Some(AUTONOMOUS_KIND_CYCLE),
-                    category: Some("global_patrol"),
-                    opportunity_key: None,
-                    initial_title: None,
-                    display_goal: Some(""),
-                },
+                AutonomousTaskOptions::global_patrol(None),
             )
             .await
             .unwrap();
 
+        // Global entries never displace project memory from the bounded candidate query.
+        for (id, scope, status) in [
+            ("active", real_ws.as_path(), "active"),
+            ("pending", real_ws.as_path(), "tentative"),
+            ("conflict", real_ws.as_path(), "conflict"),
+            ("global", Path::new("global"), "tentative"),
+        ] {
+            sqlx::query(
+                "INSERT INTO memory_records(id, scope, status, version, body)
+                 VALUES(?1, ?2, ?3, 1, json_object('title',?1))",
+            )
+            .bind(id)
+            .bind(scope.to_string_lossy().as_ref())
+            .bind(status)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        }
+        let pending = store.list_uncertain_memories(1).await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].title, "conflict");
+
         let known = store.list_known_workspaces().await.unwrap();
         assert_eq!(known.len(), 1);
         assert_eq!(known[0].workspace, real_ws.to_string_lossy());
+        assert_eq!(known[0].uncertain_memories, 2);
 
         // AI can mark a fixture directory ignored and later reactivate or update notes.
         let saved = store
@@ -2985,13 +3056,7 @@ mod tests {
                 TaskStatus::Running,
                 crate::store::InitialImages::Pasted(&[]),
                 None,
-                AutonomousTaskOptions {
-                    kind: Some(AUTONOMOUS_KIND_CYCLE),
-                    category: Some("global_patrol"),
-                    opportunity_key: None,
-                    initial_title: None,
-                    display_goal: Some(""),
-                },
+                AutonomousTaskOptions::global_patrol(None),
             )
             .await
             .unwrap();

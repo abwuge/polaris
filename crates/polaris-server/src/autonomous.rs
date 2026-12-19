@@ -18,10 +18,10 @@ use polaris_runtime::autonomous::{
     evaluate, is_git_workspace, sample_host_telemetry_if_enabled,
     store::format_host_telemetry_patterns, ActiveAutonomousItemRecord, AutonomousDecision,
     AutonomousRunRecord, AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, KnownWorkspace,
-    LongTermTaskRecord, RunningTaskBrief, SchedulerInput,
+    OpportunityKind, RunningTaskBrief, SchedulerInput,
 };
 use polaris_runtime::chat::UserMessage;
-use tokio::sync::{watch, Mutex};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 use url::Url;
@@ -532,6 +532,10 @@ pub async fn act_on_autonomous_item(
                     if let Some(ws) = item.workspace.as_deref().filter(|w| Path::new(w).is_dir()) {
                         let req = request_id.unwrap_or_else(Uuid::new_v4);
                         let sig = serde_json::to_string(&("accept_preview", item.id, req))?;
+                        let opportunity = state
+                            .store
+                            .autonomous_item_opportunity_key(item.id)
+                            .await?;
                         let goal = format!(
                             "{instruction}\n\n预览摘要：\n{}",
                             item.summary
@@ -546,7 +550,7 @@ pub async fn act_on_autonomous_item(
                             polaris_runtime::autonomous::AutonomousTaskOptions {
                                 kind: None,
                                 category: None,
-                                opportunity_key: None,
+                                opportunity_key: opportunity.as_deref(),
                                 initial_title: Some(item.title.as_str()),
                                 display_goal: None,
                             },
@@ -766,7 +770,6 @@ struct AutonomousDossierInput<'a> {
     workspace_policies: &'a [AutonomousWorkspacePolicy],
     active_workspaces: &'a HashSet<String>,
     running_tasks: &'a [RunningTaskBrief],
-    long_term_tasks: &'a [LongTermTaskRecord],
     decision: &'a AutonomousDecision,
     providers: &'a [ProviderUsageFact],
     host: Option<&'a HostTelemetrySample>,
@@ -794,7 +797,6 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         workspace_policies,
         active_workspaces,
         running_tasks,
-        long_term_tasks,
         decision,
         providers,
         host,
@@ -831,7 +833,10 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
     let mut ignored_ws_lines = Vec::new();
     for ws in known_workspaces {
         let policy = policy_by_ws.get(ws.workspace.as_str()).copied();
-        if policy.is_some_and(|p| p.status == AutonomousWorkspaceStatus::Ignored) {
+        if ignored_ws_keys.contains(ws.workspace.as_str())
+            || std::fs::canonicalize(&ws.workspace)
+                .is_ok_and(|p| ignored_ws_keys.contains(p.to_string_lossy().as_ref()))
+        {
             let note = policy.map(|p| p.note.as_str()).unwrap_or("");
             ignored_ws_lines.push(if note.is_empty() {
                 format!("- {}", ws.workspace)
@@ -908,70 +913,66 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         ignored_ws_lines.into_iter().take(12).collect::<Vec<_>>().join("\n")
     };
 
-    let long_term_lines: Vec<String> = long_term_tasks
+    // Reuse the ranked pool so running, surfaced and cooling tasks do not slip
+    // back into the dossier via a second query. Manual triggers can bypass pacing.
+    let eligible = decision
+        .ranked_candidates
         .iter()
-        .filter(|lt| {
-            if ignored_ws_keys.contains(lt.workspace.as_str()) {
-                return false;
-            }
-            if std::fs::canonicalize(&lt.workspace)
-                .ok()
-                .is_some_and(|c| ignored_ws_keys.contains(c.to_string_lossy().as_ref()))
-            {
-                return false;
-            }
-            Path::new(&lt.workspace).is_dir()
+        .filter(|(_, score)| *score > 0.0 || decision.selected.is_none())
+        .map(|(candidate, _)| candidate);
+    let long_term_lines: Vec<String> = eligible
+        .clone()
+        .filter_map(|candidate| {
+            let OpportunityKind::LongTermTask {
+                task_id, title, status, focus,
+            } = &candidate.kind else {
+                return None;
+            };
+            let updated = DateTime::from_timestamp(candidate.observed_at, 0)
+                .map(|at| format_relative_age(now, at))
+                .unwrap_or_else(|| "-".into());
+            Some(format!(
+                "- [{}] task={} ({status:?} | updated={updated}) key={} — {} | focus: {}",
+                candidate.workspace,
+                task_id,
+                candidate.opportunity_key(),
+                compact_snippet(title, 80),
+                compact_snippet(focus, 160)
+            ))
         })
         .take(16)
-        .map(|lt| {
-            let busy_tag = if active_workspaces.contains(&lt.workspace) {
-                " | busy:foreground"
-            } else {
-                ""
-            };
-            let focus = if lt.focus.trim().is_empty() {
-                "-".to_owned()
-            } else {
-                compact_snippet(&lt.focus, 160)
-            };
-            format!(
-                "- [{}] task={} ({:?}{} | updated={}) key=long_term_task:{} — {} | focus: {}",
-                lt.workspace,
-                lt.task_id,
-                lt.status,
-                busy_tag,
-                format_relative_age(now, lt.updated_at),
-                lt.task_id,
-                compact_snippet(&lt.title, 80),
-                focus
-            )
-        })
         .collect();
     let long_term_block = if long_term_lines.is_empty() {
-        "None.".into()
+        "None due.".into()
     } else {
         long_term_lines.join("\n")
     };
 
-    let candidate_block = if decision.ranked_candidates.is_empty() {
-        "No pending structured signals; you may still probe any workspace freely.".into()
+    let candidate_lines: Vec<String> = eligible
+        .filter(|c| !matches!(c.kind, OpportunityKind::LongTermTask { .. }))
+        .take(12)
+        .map(|c| {
+            let details = match &c.kind {
+                OpportunityKind::OpenTodo { description, .. } if !description.trim().is_empty() => {
+                    format!(" | {}", compact_snippet(description, 180))
+                }
+                _ => String::new(),
+            };
+            format!(
+                "- ({}) [{}] key={} — {}{}{}",
+                c.category,
+                c.workspace,
+                c.opportunity_key(),
+                compact_snippet(&c.summary, 160),
+                details,
+                if c.is_dormant { " [dormant]" } else { "" }
+            )
+        })
+        .collect();
+    let candidate_block = if candidate_lines.is_empty() {
+        "None due.".into()
     } else {
-        decision
-            .ranked_candidates
-            .iter()
-            .take(12)
-            .map(|(c, _)| {
-                format!(
-                    "- ({}) [{}] key={} — {}{}",
-                    c.category,
-                    c.workspace,
-                    c.opportunity_key(),
-                    c.summary,
-                    if c.is_dormant { " [dormant]" } else { "" }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        candidate_lines.join("\n")
     };
 
     let active_items_block = if active_items.is_empty() {
@@ -1012,11 +1013,13 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
                     .map(|dt| dt.to_rfc3339())
                     .unwrap_or_else(|| "-".into());
                 format!(
-                    "- {} [{}] category={} opportunity={}",
+                    "- {} [{}] {:?} category={} trigger={} — {}",
                     at,
                     run.workspace,
+                    run.status,
                     run.category.as_deref().unwrap_or("-"),
-                    run.opportunity_key.as_deref().unwrap_or("-")
+                    run.opportunity_key.as_deref().unwrap_or("-"),
+                    compact_snippet(run.title.as_deref().unwrap_or("-"), 100)
                 )
             })
             .collect::<Vec<_>>()
@@ -1070,10 +1073,9 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
             .join("\n")
     };
 
+    let guidance = include_str!("../../../prompts/autonomous.md");
     format!(
-        "[AUTONOMOUS_CYCLE]\n\
-         You are the Global Autonomous Patrol Brain. You are running in a neutral hub and are NOT locked to any single pre-selected directory.\n\
-         You have full autonomy to decide which workspace(s) or cross-project topics deserve attention right now, how deeply to act, or whether to finish quietly.\n\n\
+        "[AUTONOMOUS_CYCLE]\n{guidance}\n\
          Known active workspaces (global overview):\n\
          {workspaces_block}\n\n\
          Workspaces marked ignored by prior patrol/user policy:\n\
@@ -1084,30 +1086,16 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
          {long_term_block}\n\n\
          Open objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n\
          {candidate_block}\n\n\
-         All active Launchpad items across workspaces (do NOT duplicate):\n\
+         Active Launchpad items (most recent first, avoid duplicates):\n\
          {active_items_block}\n\n\
-         Recent autonomous cycles across all workspaces (last 72h):\n\
+         In-flight and recent autonomous cycles (72h; trigger is a scheduling hint, title describes the actual focus):\n\
          {recent_runs_block}\n\n\
          Objective provider billing & usage facts:\n\
          {provider_block}\n\n\
          Host context:\n\
          {host_block}\n\n\
          Recent user feedback:\n\
-         {feedback_block}\n\n\
-         Execution guidance:\n\
-         - Proactively check active long-term tasks first: inspect their latest conversation state (`conversation_read`) and workspace evidence (`autonomous_probe_workspace`) to see whether remaining stages can advance or delayed effects/metrics/regressions have materialized.\n\
-           * If actionable follow-up is ready (and the workspace is not `busy:foreground`), advance it via `conversation_send` into that task or a focused independent task, or surface concrete findings via `autonomous_publish_item` (using `opportunity_key: \"long_term_task:<task_id>\"`).\n\
-           * If delayed effects are still soaking/pending, update `focus` via `autonomous_set_long_term_task` when new context appears without spamming duplicate cards.\n\
-           * Once all remaining stages and delayed effects are verified, conclude tracking via `autonomous_set_long_term_task` (`task_id`, `enabled: false`).\n\
-         - Use `autonomous_probe_workspace` (modes: `overview`, `list`, `search`, `read`) to inspect one or more workspaces read-only before deciding where to invest effort.\n\
-         - Use `autonomous_set_workspace_policy` to mark non-project/ephemeral directories (e.g. build/test fixtures, scratch dirs) as `ignored` with a concise reason, or record useful project context notes on `active` workspaces.\n\
-         - Weigh value, user preferences/memory, quota surplus, and host state yourself:\n\
-           1) For deterministic bugs, CI/test failures, clear efficiency/resource/algorithm improvements without breaking behavior, or requirements already clearly known from user memory/feedback: dispatch a focused independent task into that workspace via `conversation_start_task` (`use_memory: true`), verify its completion via `conversation_await_task`, and either publish a concise `done` card (with `workspace`, `opportunity_key`, and `commit_sha` if committed) or keep subtle verified hygiene as a clean commit trace.\n\
-           2) For new feature ideas, UX/UI trade-offs, or changes where user preference is still uncertain: publish an interactive `preview` or `topic` card via `autonomous_publish_item` (always include `workspace`, optional `opportunity_key` for deduplication, `quick_replies`, and `data-polaris-choice=\"...\"` in `preview_html`).\n\
-           3) For Git repositories marked `busy:foreground (git worktree isolated)`, `conversation_start_task` automatically runs in an isolated temporary Git worktree and linearly integrates clean commits back without touching foreground edits — so foreground activity alone does not forbid starting independent work on a different topic. Never mutate a non-Git workspace marked `busy:foreground`, and never clobber uncommitted dirty files in a shared checkout.\n\
-           4) When subscription/local quota is abundant (especially approaching `resets_at`) and valuable open todos, UX/memory improvements, or verified fixes exist, prefer making concrete progress rather than exiting empty-handed.\n\
-         - Do NOT duplicate work already covered by a currently running task, an active Launchpad item, or a recent patrol unless concrete new evidence emerged.\n\
-         - If nothing worthwhile needs action right now, finish concisely without noisy interruptions."
+         {feedback_block}"
     )
 }
 
@@ -1116,7 +1104,6 @@ pub struct AutonomousService {
     state: AppState,
     tick_interval: Duration,
     telemetry_interval: Duration,
-    cycle_lock: Mutex<()>,
 }
 
 /// Human-readable Chinese explanation when an autonomous cycle cannot start.
@@ -1128,6 +1115,7 @@ pub fn explain_autonomous_skip_reason(reason: &str) -> String {
         "critical_battery_guard" => "设备电量极低（未接电源且 <5%），已保护性暂停自主巡检".into(),
         "daily_token_budget_reached" => "今日自主协作 token 已达到设置的每日上限".into(),
         "autonomous_task_already_running" => "当前已有达到上限的自主巡检正在运行中".into(),
+        "all_candidates_in_progress" => "相关巡检事项都在处理中，稍后会自动复查".into(),
         "all_workspaces_ignored" => "所有已知工作区均已被标记为忽略".into(),
         other => format!("当前无法启动自主巡检：{other}"),
     }
@@ -1139,7 +1127,6 @@ impl AutonomousService {
             state,
             tick_interval: DEFAULT_TICK_INTERVAL,
             telemetry_interval: DEFAULT_TELEMETRY_INTERVAL,
-            cycle_lock: Mutex::new(()),
         })
     }
 
@@ -1152,7 +1139,6 @@ impl AutonomousService {
             state: self.state.clone(),
             tick_interval,
             telemetry_interval,
-            cycle_lock: Mutex::new(()),
         })
     }
 
@@ -1193,7 +1179,9 @@ impl AutonomousService {
     /// Run an autonomous evaluation cycle. When `force` is true (explicit manual trigger),
     /// cadence/cooldown/score thresholds are bypassed while hard safety guards remain enforced.
     pub async fn run_cycle_with_options(&self, force: bool) -> Result<AutonomousDecision> {
-        let _cycle_guard = self.cycle_lock.lock().await;
+        // A WebSocket request creates a different service instance from the timer.
+        // Hold only through evaluation and task submission, never through execution.
+        let _cycle_guard = self.state.pool.autonomous_cycle_lock.lock().await;
         let phase = self.state.pool.maintenance.admission().await;
         if *phase != Phase::Open {
             let decision = AutonomousDecision {
@@ -1270,11 +1258,6 @@ impl AutonomousService {
             .await?;
         let known_workspaces = self.state.store.list_known_workspaces().await?;
         let workspace_policies = self.state.store.list_autonomous_workspace_policies().await?;
-        let long_term_tasks = self
-            .state
-            .store
-            .list_active_long_term_tasks(None, 32)
-            .await?;
         let candidates = self.state.store.discover_autonomous_candidates(now).await?;
 
         let input = SchedulerInput {
@@ -1301,6 +1284,7 @@ impl AutonomousService {
                     | "daily_token_budget_reached"
                     | "autonomous_task_already_running"
                     | "all_workspaces_ignored"
+                    | "all_candidates_in_progress"
             );
             if !hard_block {
                 let prior = decision.reason.clone();
@@ -1325,7 +1309,6 @@ impl AutonomousService {
                 workspace_policies: &workspace_policies,
                 active_workspaces: &active_workspaces,
                 running_tasks: &running_tasks,
-                long_term_tasks: &long_term_tasks,
                 decision: &decision,
                 providers: &providers,
                 host: host.as_ref(),
@@ -1340,6 +1323,7 @@ impl AutonomousService {
                 request_id,
                 "global_patrol",
             ))?;
+            let trigger = decision.selected.as_ref().map(|candidate| candidate.opportunity_key());
             match crate::ws::start_autonomous_task_with_options(
                 &self.state,
                 (TaskId(request_id), &signature),
@@ -1347,13 +1331,7 @@ impl AutonomousService {
                 hub_dir.clone(),
                 true,
                 false,
-                polaris_runtime::autonomous::AutonomousTaskOptions {
-                    kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
-                    category: Some("global_patrol"),
-                    opportunity_key: None,
-                    initial_title: None,
-                    display_goal: Some(""),
-                },
+                polaris_runtime::autonomous::AutonomousTaskOptions::global_patrol(trigger.as_deref()),
             )
             .await
             {
@@ -1507,6 +1485,42 @@ mod tests {
     use super::*;
     use polaris_runtime::autonomous::CandidateOpportunity;
 
+    #[tokio::test]
+    async fn timer_and_manual_triggers_share_one_admission_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(
+            polaris_runtime::Store::open(dir.path().join("test.db")).await.unwrap(),
+        );
+        let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store,
+            plugins: None,
+            login: Default::default(),
+            pool: Default::default(),
+            git_commits: Default::default(),
+            global_tx: tokio::sync::broadcast::channel(16).0,
+            token: "test".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let timer = AutonomousService::new(state.clone());
+        let manual = AutonomousService::new(state.clone());
+        // Pause at the next lock, so both calls can be inspected without sleeps.
+        let mut phase = state.pool.maintenance.admission().await;
+        *phase = Phase::Draining;
+        let mut scheduled = std::pin::pin!(timer.run_cycle());
+        let mut requested = std::pin::pin!(manual.run_cycle_with_options(true));
+        assert!(futures_util::poll!(&mut scheduled).is_pending());
+        assert!(state.pool.autonomous_cycle_lock.try_lock().is_err());
+        assert!(futures_util::poll!(&mut requested).is_pending());
+        drop(phase);
+        assert_eq!(scheduled.await.unwrap().reason, "server_updating");
+        assert!(state.pool.autonomous_cycle_lock.try_lock().is_err());
+        assert_eq!(requested.await.unwrap().reason, "server_updating");
+        assert!(state.pool.autonomous_cycle_lock.try_lock().is_ok());
+    }
+
     #[test]
     fn billing_classification_is_objective() {
         let sub = ProviderProfile {
@@ -1620,7 +1634,7 @@ mod tests {
             summary: "Open todo: 优化质检日志".into(),
             is_dormant: false,
         };
-        let decision = AutonomousDecision {
+        let mut decision = AutonomousDecision {
             should_act: true,
             intensity: 0.42,
             gain: 2.4,
@@ -1697,6 +1711,8 @@ mod tests {
             },
         ];
         let recent_runs = vec![AutonomousRunRecord {
+            status: polaris_core::TaskStatus::Succeeded,
+            title: Some("已核验等待原因".into()),
             workspace: ws_polaris_s.clone(),
             category: Some("global_patrol".into()),
             opportunity_key: Some("open_todo:wait-status".into()),
@@ -1705,27 +1721,31 @@ mod tests {
         }];
 
         let long_term_task_id = TaskId::new();
-        let ignored_long_term_id = TaskId::new();
-        let long_term_tasks = vec![
-            LongTermTaskRecord {
+        let cooling_long_term_id = TaskId::new();
+        let long_term = CandidateOpportunity {
+            kind: OpportunityKind::LongTermTask {
                 task_id: long_term_task_id,
-                workspace: ws_polaris_s.clone(),
                 title: "缓存淘汰策略灰度观察".into(),
                 status: polaris_core::TaskStatus::Succeeded,
                 focus: "持续观察命中率与内存趋势，确认无退化后再结束关注".into(),
-                updated_at: Utc::now() - chrono::Duration::hours(4),
-                task_updated_at: Utc::now() - chrono::Duration::hours(4),
             },
-            LongTermTaskRecord {
-                task_id: ignored_long_term_id,
-                workspace: ws_fixture_s.clone(),
-                title: "夹具长期任务".into(),
+            category: "long_term_task".into(),
+            workspace: ws_polaris_s.clone(),
+            observed_at: Utc::now().timestamp() - 4 * 3600,
+            summary: "Long-term summary should not be repeated".into(),
+            is_dormant: false,
+        };
+        decision.ranked_candidates.push((long_term.clone(), 0.5));
+        let cooling = CandidateOpportunity {
+            kind: OpportunityKind::LongTermTask {
+                task_id: cooling_long_term_id,
+                title: "近期已核验".into(),
                 status: polaris_core::TaskStatus::Succeeded,
-                focus: "不应出现在活跃长期任务列表中".into(),
-                updated_at: Utc::now() - chrono::Duration::hours(2),
-                task_updated_at: Utc::now() - chrono::Duration::hours(2),
+                focus: "等待新的观察数据".into(),
             },
-        ];
+            ..long_term
+        };
+        decision.ranked_candidates.push((cooling, 0.0));
 
         let dossier = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
@@ -1733,7 +1753,6 @@ mod tests {
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
             running_tasks: &[],
-            long_term_tasks: &long_term_tasks,
             decision: &decision,
             providers: &[],
             host: None,
@@ -1742,13 +1761,20 @@ mod tests {
             active_items: &active_items,
             recent_runs: &recent_runs,
         });
-        assert!(dossier.contains("Global Autonomous Patrol Brain"));
+        assert!(dossier.starts_with("[AUTONOMOUS_CYCLE]"));
+        assert!(dossier.contains(include_str!("../../../prompts/autonomous.md")));
+        assert!(dossier.contains("conflicting memories"));
+        assert!(dossier.contains("reproduce a concrete interaction problem"));
         assert!(dossier.contains(&format!("key=open_todo:{todo_id}")));
         assert!(dossier.contains("long_term=1"));
+        assert!(dossier.contains("精简输出"));
+        assert!(dossier.contains("已核验等待原因"));
+        assert!(!dossier.contains("Long-term summary should not be repeated"));
+        assert!(!dossier.contains("近期已核验"));
         assert!(dossier.contains(&format!("key=long_term_task:{long_term_task_id}")));
         assert!(dossier.contains("缓存淘汰策略灰度观察"));
         assert!(dossier.contains("持续观察命中率与内存趋势"));
-        assert!(!dossier.contains(&format!("key=long_term_task:{ignored_long_term_id}")));
+        assert!(!dossier.contains(&format!("key=long_term_task:{cooling_long_term_id}")));
         assert!(dossier.contains("autonomous_set_long_term_task"));
         assert!(dossier.contains("主项目，重点关注记忆与交互体验"));
         assert!(dossier.contains("一次性测试夹具"));
