@@ -502,6 +502,20 @@ export function createMockResponder(state: MockState) {
         }
         return { type: "ok", correlation: seq };
       }
+      case "set_task_long_term": {
+        const task = state.tasks.find((t) => t.id === command.task_id);
+        if (task) {
+          if (command.enabled) {
+            task.long_term = {
+              focus: command.focus?.trim() || task.long_term?.focus || task.title || task.goal_text,
+              updated_at: new Date().toISOString(),
+            };
+          } else {
+            delete task.long_term;
+          }
+        }
+        return { type: "ok", correlation: seq };
+      }
       case "get_settings":
         return { type: "settings", settings: state.settings };
       case "save_settings": {

@@ -33,6 +33,7 @@ fn idle_query(statement: &str) -> String {
         HAVING MIN(t.status IN ('succeeded','failed','aborted'))=1
            AND MIN(o.read_at IS NOT NULL OR o.task_id IS NULL)=1
            AND MAX({PENDING_CHAT})=0
+           AND MAX(COALESCE(t.long_term, 0))=0
     ) {statement}")
 }
 

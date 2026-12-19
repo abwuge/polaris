@@ -51,6 +51,7 @@ export * from "./ImageAttachment";
 export * from "./ImageMime";
 export * from "./InterventionLevel";
 export * from "./LocalePluginMeta";
+export * from "./LongTermTaskMeta";
 export * from "./MemoryChange";
 export * from "./MemoryEvidence";
 export * from "./MemoryJob";

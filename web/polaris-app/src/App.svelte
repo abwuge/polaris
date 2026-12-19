@@ -146,6 +146,14 @@
     );
   }
 
+  function clearLongTerm(task: TaskRow): void {
+    closeTaskMenu(true);
+    void session.perform(
+      () => session.request({ type: "set_task_long_term", task_id: task.id, enabled: false }),
+      t("app.notice.longTermCleared"),
+    );
+  }
+
   function markTaskRead(task: TaskRow): void {
     closeTaskMenu(true);
     const revision = task.unread?.revision;
@@ -869,6 +877,7 @@
     onIgnore={ignoreTaskFromMenu}
     onRename={(task) => void openRenameDialog(task)}
     onTogglePin={setPinned}
+    onClearLongTerm={clearLongTerm}
     onKeepTemporary={(task) => setArchived(task, false)}
     onToggleArchive={setArchived}
     onNewTaskInWorkspace={newTaskFromMenu}

@@ -19,7 +19,8 @@ pub use store::{
     user_visible_goal_text, ActiveAutonomousItemRecord, AutonomousFeedbackRecord,
     AutonomousRunRecord, AutonomousSettingsPatch, AutonomousTaskOptions,
     AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, HostTelemetrySlotPattern, KnownWorkspace,
-    ProviderUsageWindowStats, RunningTaskBrief, UncertainMemoryCandidate, AUTONOMOUS_CYCLE_MARKER,
+    LongTermTaskRecord, ProviderUsageWindowStats, RunningTaskBrief, UncertainMemoryCandidate,
+    AUTONOMOUS_CYCLE_MARKER,
     AUTONOMOUS_HUB_DIR_NAME, AUTONOMOUS_KIND_CYCLE, AUTONOMOUS_KIND_ONBOARDING,
     AUTONOMOUS_ONBOARDING_MARKER, DEFAULT_CYCLE_TITLE, DEFAULT_ONBOARDING_TITLE,
 };

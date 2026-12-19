@@ -22,7 +22,7 @@ pub use settings::{
     PendingModelSwitch, PluginSetting, ProviderAccount, ProviderProfile, ReasoningEffort,
     RoleSettings,
 };
-pub use task::{TaskId, TaskOwner, TaskState, TaskStatus, UnreadOutcome};
+pub use task::{LongTermTaskMeta, TaskId, TaskOwner, TaskState, TaskStatus, UnreadOutcome};
 
 pub mod chat;
 pub use chat::*;

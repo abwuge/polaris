@@ -125,6 +125,7 @@ pub struct TaskSummary {
     pub autonomous_background: bool,
     pub archived_at: Option<DateTime<Utc>>,
     pub pinned_at: Option<DateTime<Utc>>,
+    pub long_term: Option<polaris_core::LongTermTaskMeta>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<TaskOwner>,
     pub title: Option<String>,
@@ -447,6 +448,28 @@ impl Store {
             sqlx::query("ALTER TABLE tasks ADD COLUMN pinned_at TEXT")
                 .execute(&self.pool)
                 .await?;
+        }
+        for (col, ddl) in [
+            (
+                "long_term",
+                "ALTER TABLE tasks ADD COLUMN long_term INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "long_term_focus",
+                "ALTER TABLE tasks ADD COLUMN long_term_focus TEXT",
+            ),
+            (
+                "long_term_updated_at",
+                "ALTER TABLE tasks ADD COLUMN long_term_updated_at TEXT",
+            ),
+        ] {
+            let exists = task_columns.iter().any(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|name| name == col)
+            });
+            if !exists {
+                sqlx::query(ddl).execute(&self.pool).await?;
+            }
         }
         Ok(())
     }
@@ -1140,6 +1163,141 @@ impl Store {
         }))
     }
 
+    pub async fn task_long_term(&self, id: TaskId) -> Result<Option<polaris_core::LongTermTaskMeta>> {
+        let row = sqlx::query(
+            "SELECT COALESCE(long_term, 0) AS long_term, long_term_focus, long_term_updated_at, updated_at
+             FROM tasks
+             WHERE id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        if row.try_get::<i64, _>("long_term")? == 0 {
+            return Ok(None);
+        }
+        let focus = row
+            .try_get::<Option<String>, _>("long_term_focus")?
+            .unwrap_or_default();
+        let ts_raw = row
+            .try_get::<Option<String>, _>("long_term_updated_at")?
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| row.get::<String, _>("updated_at"));
+        let updated_at = DateTime::parse_from_rfc3339(&ts_raw)
+            .map(|dt| dt.with_timezone(&Utc))
+            .unwrap_or_else(|_| Utc::now());
+        Ok(Some(polaris_core::LongTermTaskMeta { focus, updated_at }))
+    }
+
+    /// Enable, update, or clear long-term patrol tracking on a task.
+    pub async fn set_task_long_term(
+        &self,
+        id: TaskId,
+        enabled: bool,
+        focus: Option<&str>,
+    ) -> Result<Option<polaris_core::LongTermTaskMeta>> {
+        let normalized_focus = focus
+            .map(|raw| raw.split_whitespace().collect::<Vec<_>>().join(" "))
+            .filter(|s| !s.is_empty());
+        if let Some(ref f) = normalized_focus {
+            if f.len() > 2048 {
+                return Err(StoreError::Invalid(
+                    "长期任务关注说明不能超过 2048 字节".into(),
+                ));
+            }
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row = sqlx::query(
+            "SELECT t.workspace, t.title, g.text AS goal_text,
+                    COALESCE(t.long_term, 0) AS long_term,
+                    t.long_term_focus,
+                    a.archived_at
+             FROM tasks t
+             LEFT JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN task_archives a ON a.task_id = t.id
+             WHERE t.id = ?",
+        )
+        .bind(id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound(format!("task {id}")));
+        };
+        let workspace: String = row.try_get("workspace")?;
+        let existing_long_term = row.try_get::<i64, _>("long_term")? != 0;
+        let existing_focus: Option<String> = row.try_get("long_term_focus")?;
+        let archived_at: Option<String> = row.try_get("archived_at")?;
+
+        let result = if enabled {
+            if self.is_autonomous_hub_workspace(&workspace) {
+                return Err(StoreError::Invalid(
+                    "中立巡查任务本身不能设为长期任务，请指定具体项目任务的 task_id".into(),
+                ));
+            }
+            if archived_at.is_some() {
+                return Err(StoreError::Invalid(
+                    "已归档任务无法设为长期任务，请先恢复对话".into(),
+                ));
+            }
+            let title: Option<String> = row.try_get("title")?;
+            let goal_text: Option<String> = row.try_get("goal_text")?;
+            let final_focus = normalized_focus
+                .or_else(|| {
+                    existing_focus
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
+                .or_else(|| {
+                    title
+                        .filter(|s| !s.trim().is_empty())
+                        .or(goal_text)
+                        .map(|s| {
+                            let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                            one_line.chars().take(160).collect::<String>()
+                        })
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| "需要后续巡查持续关注进展与滞后效果".into());
+            let now = Utc::now();
+            sqlx::query(
+                "UPDATE tasks
+                 SET long_term = 1, long_term_focus = ?, long_term_updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&final_focus)
+            .bind(now.to_rfc3339())
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            Some(polaris_core::LongTermTaskMeta {
+                focus: final_focus,
+                updated_at: now,
+            })
+        } else {
+            if existing_long_term {
+                sqlx::query(
+                    "UPDATE tasks
+                     SET long_term = 0, long_term_focus = NULL, long_term_updated_at = NULL
+                     WHERE id = ?",
+                )
+                .bind(id.to_string())
+                .execute(&mut *tx)
+                .await?;
+            }
+            None
+        };
+        tx.commit().await?;
+        self.notify_task_metadata();
+        self.notify_autonomous_changed();
+        if !enabled && existing_long_term {
+            self.notify_archive_work();
+        }
+        Ok(result)
+    }
+
     pub async fn list_task_summaries(&self) -> Result<Vec<TaskSummary>> {
         let rows = sqlx::query(
             "SELECT t.id, t.status, t.workspace, g.text AS goal_text,
@@ -1147,6 +1305,8 @@ impl Store {
                     COALESCE(t.autonomous, 0) AS autonomous,
                     COALESCE(t.autonomous_promoted, 0) AS autonomous_promoted,
                     t.autonomous_kind, t.display_goal,
+                    COALESCE(t.long_term, 0) AS long_term,
+                    t.long_term_focus, t.long_term_updated_at,
                     COALESCE(a.temporary,0) AS temporary, a.archived_at, t.pinned_at,
                     o.revision AS unread_revision, o.message_id AS unread_message_id
              FROM tasks t
@@ -1202,6 +1362,22 @@ impl Store {
             let updated_at = DateTime::parse_from_rfc3339(&updated_at_raw)
                 .map(|dt| dt.with_timezone(&Utc))
                 .map_err(|e| StoreError::Invalid(format!("invalid updated_at: {e}")))?;
+            let long_term = if r.try_get::<i64, _>("long_term")? != 0 {
+                let focus = r
+                    .try_get::<Option<String>, _>("long_term_focus")?
+                    .unwrap_or_default();
+                let lt_updated_at = r
+                    .try_get::<Option<String>, _>("long_term_updated_at")?
+                    .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+                    .map(|dt| dt.with_timezone(&Utc))
+                    .unwrap_or(updated_at);
+                Some(polaris_core::LongTermTaskMeta {
+                    focus,
+                    updated_at: lt_updated_at,
+                })
+            } else {
+                None
+            };
             out.push(TaskSummary {
                 id: TaskId(parse_uuid(r.get("id"))?),
                 temporary: r.try_get("temporary")?,
@@ -1209,6 +1385,7 @@ impl Store {
                 autonomous_background,
                 archived_at: r.try_get("archived_at")?,
                 pinned_at: r.try_get("pinned_at")?,
+                long_term,
                 unread: if autonomous_background {
                     None
                 } else {
@@ -1952,7 +2129,7 @@ fn task_status_str(s: TaskStatus) -> &'static str {
     }
 }
 
-fn parse_task_status(s: &str) -> Result<TaskStatus> {
+pub(crate) fn parse_task_status(s: &str) -> Result<TaskStatus> {
     Ok(match s {
         "pending" => TaskStatus::Pending,
         "running" => TaskStatus::Running,

@@ -45,6 +45,7 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
                 | crate::conversations::ConversationAction::AutonomousPublishItem { .. }
                 | crate::conversations::ConversationAction::AutonomousUpdateSettings { .. }
                 | crate::conversations::ConversationAction::AutonomousSetWorkspacePolicy { .. }
+                | crate::conversations::ConversationAction::AutonomousSetLongTermTask { .. }
                 | crate::conversations::ConversationAction::StartTask { .. }
                 | crate::conversations::ConversationAction::StopTask { .. },
             intent,
@@ -684,6 +685,14 @@ impl RunContext {
                 }
             } else if title.is_none() {
                 executor.request_task_title(false, None);
+            }
+        }
+        if is_root && followup.is_some() {
+            if let Ok(Some(long_term)) = self.runner.store.task_long_term(self.task).await {
+                executor.append_context(format!(
+                    "Long-term task tracking is currently active (focus: {}). Update focus with autonomous_set_long_term_task as stages progress, or set enabled: false once remaining work and delayed effects are verified.",
+                    long_term.focus
+                ));
             }
         }
         let conversations = crate::conversations::ConversationAccess {
@@ -1946,7 +1955,8 @@ impl RunContext {
                                     | ConversationAction::RecordTodo { .. }
                                     | ConversationAction::AutonomousPublishItem { .. }
                                     | ConversationAction::AutonomousUpdateSettings { .. }
-                                    | ConversationAction::AutonomousSetWorkspacePolicy { .. }, .. }]);
+                                    | ConversationAction::AutonomousSetWorkspacePolicy { .. }
+                                    | ConversationAction::AutonomousSetLongTermTask { .. }, .. }]);
                             let read_only = plan.steps.iter().all(|step| matches!(step,
                                 ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
                                 ExecutorStep::Recall { .. } | ExecutorStep::Report { .. } |

@@ -321,6 +321,16 @@ pub(super) fn tools(
                 }),
                 &["workspace", "status"],
             );
+            add(
+                "autonomous_set_long_term_task",
+                "Mark, update, or clear a task as a long-term task so background patrol proactively gives it extra attention. Use automatically when the work cannot reasonably finish in one sitting (multi-stage/ongoing) OR when its effects cannot be verified immediately after completion (delayed runtime/metric/CI/soak outcomes). Omit task_id to target the current task; supply task_id during patrol to update focus or conclude tracking (enabled: false) once verified.",
+                json!({
+                    "enabled":boolean(),
+                    "focus":optional_string(),
+                    "task_id":optional_string()
+                }),
+                &["enabled"],
+            );
         }
     }
     definitions

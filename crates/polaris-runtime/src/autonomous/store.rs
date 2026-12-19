@@ -8,6 +8,7 @@ use chrono::{DateTime, Duration, Utc};
 use polaris_core::{
     AppSettings, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
     AutonomousLaunchpadStyle, AutonomousSettings, HostTelemetrySample, ProjectTodo, TaskId,
+    TaskStatus,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
@@ -229,6 +230,18 @@ pub struct KnownWorkspace {
     pub total_tasks: u32,
     pub open_todos: u32,
     pub uncertain_memories: u32,
+    pub long_term_tasks: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LongTermTaskRecord {
+    pub task_id: TaskId,
+    pub workspace: String,
+    pub title: String,
+    pub status: TaskStatus,
+    pub focus: String,
+    pub updated_at: DateTime<Utc>,
+    pub task_updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1714,12 +1727,13 @@ impl Store {
         let mut map: HashMap<String, KnownWorkspace> = HashMap::new();
 
         let task_rows = sqlx::query(
-            "SELECT t.workspace, MAX(t.updated_at) AS last_at, COUNT(*) AS cnt
+            "SELECT t.workspace, MAX(t.updated_at) AS last_at, COUNT(*) AS cnt,
+                    SUM(CASE WHEN COALESCE(t.long_term, 0) != 0 AND a.archived_at IS NULL THEN 1 ELSE 0 END) AS long_term_cnt
              FROM tasks t
              LEFT JOIN task_archives a ON a.task_id = t.id
              WHERE t.workspace IS NOT NULL
                AND TRIM(t.workspace) != ''
-               AND COALESCE(a.temporary, 0) = 0
+               AND (COALESCE(a.temporary, 0) = 0 OR COALESCE(t.long_term, 0) != 0)
              GROUP BY t.workspace",
         )
         .fetch_all(&self.pool)
@@ -1731,6 +1745,7 @@ impl Store {
             }
             let last_at: Option<String> = row.try_get("last_at")?;
             let cnt: i64 = row.try_get("cnt")?;
+            let long_term_cnt: i64 = row.try_get("long_term_cnt")?;
             let last_activity_at = last_at.and_then(|s| {
                 DateTime::parse_from_rfc3339(&s)
                     .ok()
@@ -1744,6 +1759,7 @@ impl Store {
                     total_tasks: cnt.max(0) as u32,
                     open_todos: 0,
                     uncertain_memories: 0,
+                    long_term_tasks: long_term_cnt.max(0) as u32,
                 },
             );
         }
@@ -1765,6 +1781,7 @@ impl Store {
                 total_tasks: 0,
                 open_todos: 0,
                 uncertain_memories: 0,
+                long_term_tasks: 0,
             });
             if is_open {
                 entry.open_todos += 1;
@@ -1788,6 +1805,7 @@ impl Store {
                 total_tasks: 0,
                 open_todos: 0,
                 uncertain_memories: 0,
+                long_term_tasks: 0,
             });
             if matches!(status.as_str(), "tentative" | "conflict") {
                 entry.uncertain_memories += 1;
@@ -1796,6 +1814,99 @@ impl Store {
 
         let mut out: Vec<_> = map.into_values().collect();
         out.sort_by(|a, b| a.workspace.cmp(&b.workspace));
+        Ok(out)
+    }
+
+    /// List active (non-archived) long-term tasks across all workspaces or for one workspace.
+    pub async fn list_active_long_term_tasks(
+        &self,
+        workspace_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<LongTermTaskRecord>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.workspace, t.status, t.title, g.text AS goal_text,
+                    t.long_term_focus, t.long_term_updated_at, t.updated_at
+             FROM tasks t
+             LEFT JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN task_archives a ON a.task_id = t.id
+             WHERE COALESCE(t.long_term, 0) != 0
+               AND a.archived_at IS NULL
+             ORDER BY COALESCE(t.long_term_updated_at, t.updated_at) DESC, t.updated_at DESC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+
+        let filter_keys: Option<HashSet<String>> = workspace_filter.map(|raw| {
+            let trimmed = raw.trim().to_owned();
+            let mut keys = HashSet::new();
+            if !trimmed.is_empty() {
+                keys.insert(trimmed.clone());
+                if let Ok(canon) = std::fs::canonicalize(&trimmed) {
+                    keys.insert(canon.to_string_lossy().into_owned());
+                }
+            }
+            keys
+        });
+
+        let mut out = Vec::new();
+        for row in rows {
+            if out.len() >= limit {
+                break;
+            }
+            let workspace: String = row.try_get("workspace")?;
+            if workspace.trim().is_empty() || self.is_autonomous_hub_workspace(&workspace) {
+                continue;
+            }
+            if let Some(ref keys) = filter_keys {
+                let direct_match = keys.contains(workspace.as_str());
+                let canon_match = std::fs::canonicalize(&workspace)
+                    .ok()
+                    .is_some_and(|c| keys.contains(c.to_string_lossy().as_ref()));
+                if !direct_match && !canon_match {
+                    continue;
+                }
+            }
+            let id_raw: String = row.try_get("id")?;
+            let Ok(uuid) = Uuid::parse_str(&id_raw) else {
+                continue;
+            };
+            let status_raw: String = row.try_get("status")?;
+            let status = crate::store::parse_task_status(&status_raw)?;
+            let title = row
+                .try_get::<Option<String>, _>("title")?
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    row.try_get::<Option<String>, _>("goal_text")
+                        .ok()
+                        .flatten()
+                        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .filter(|s| !s.is_empty())
+                })
+                .unwrap_or_else(|| format!("Task {id_raw}"));
+            let focus = row
+                .try_get::<Option<String>, _>("long_term_focus")?
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_default();
+            let task_updated_raw: String = row.try_get("updated_at")?;
+            let task_updated_at = DateTime::parse_from_rfc3339(&task_updated_raw)
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now());
+            let updated_at = row
+                .try_get::<Option<String>, _>("long_term_updated_at")?
+                .and_then(|raw| DateTime::parse_from_rfc3339(&raw).ok())
+                .map(|dt| dt.with_timezone(&Utc))
+                .unwrap_or(task_updated_at);
+            out.push(LongTermTaskRecord {
+                task_id: TaskId(uuid),
+                workspace,
+                title,
+                status,
+                focus,
+                updated_at,
+                task_updated_at,
+            });
+        }
         Ok(out)
     }
 

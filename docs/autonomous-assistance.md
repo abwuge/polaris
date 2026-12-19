@@ -33,6 +33,7 @@ Autonomous cycles publish typed items linked to their background task (`autonomo
 - Background patrol cycles run in isolated tasks (`autonomous_background`) so routine patrols do not clutter the foreground task list.
 - Active workspaces with foreground tasks, critical unplugged battery levels (`< 5%`), or exhausted daily budgets are guarded mechanically.
 - Opportunities are deduplicated against active Launchpad items and recent runs per workspace so the scheduler rotates across open todos and dormant projects instead of repeating the same candidate.
+- **Long-term tasks**: Task models automatically call `autonomous_set_long_term_task` whenever work spans multiple sittings or has delayed outcomes that cannot be verified immediately. Active long-term tasks receive elevated patrol priority, shorter repeat-check cooldowns, dedicated dossier visibility, and workspace-probe surfacing until the task model, patrol brain, or user concludes tracking.
 - Positive and negative user feedback (accept, dismiss, revert) adjusts category/workspace scoring with bounded gain and cooldowns rather than permanently banning topics.
 
 ## Notifications & Webhooks

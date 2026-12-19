@@ -2,6 +2,7 @@
   import {
     Square,
     Archive,
+    Radar,
     Timer,
     Clock,
     Cpu,
@@ -383,6 +384,14 @@
         {:else if session.selectedRoot?.temporary}
           <span class="lifetime-icon" role="img" aria-label={t("app.temporaryTask")} title={session.temporaryHint}>
             <Timer size={14} />
+          </span>
+        {/if}
+        {#if !ownTask?.archived_at && ownTask?.long_term}
+          {@const ltLabel = ownTask.long_term.focus.trim()
+            ? t("sidebar.longTermTooltip", { focus: ownTask.long_term.focus.trim() })
+            : t("sidebar.longTermBadge")}
+          <span class="lifetime-icon long-term-icon" role="img" aria-label={ltLabel} title={ltLabel}>
+            <Radar size={14} />
           </span>
         {/if}
         {#if parentTask}

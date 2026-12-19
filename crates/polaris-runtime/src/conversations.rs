@@ -135,6 +135,13 @@ pub enum ConversationAction {
         #[serde(default)]
         note: String,
     },
+    AutonomousSetLongTermTask {
+        enabled: bool,
+        #[serde(default)]
+        focus: Option<String>,
+        #[serde(default)]
+        task_id: Option<TaskId>,
+    },
     StartTask {
         request_id: TaskId,
         goal: String,
@@ -454,12 +461,28 @@ impl ConversationAccess<'_> {
                 let active_ws = self.store.active_task_workspaces().await?;
                 let has_active_foreground_task = active_ws.contains(&probed_ws)
                     || active_ws.contains(workspace.as_str());
+                let long_term_tasks: Vec<Value> = self
+                    .store
+                    .list_active_long_term_tasks(Some(&probed_ws), 16)
+                    .await?
+                    .into_iter()
+                    .map(|lt| {
+                        json!({
+                            "task_id": lt.task_id,
+                            "title": lt.title,
+                            "status": lt.status,
+                            "focus": lt.focus,
+                            "updated_at": lt.updated_at,
+                        })
+                    })
+                    .collect();
                 if let Some(obj) = result.as_object_mut() {
                     obj.insert("workspace_policy".into(), serde_json::to_value(policy)?);
                     obj.insert(
                         "has_active_foreground_task".into(),
                         json!(has_active_foreground_task),
                     );
+                    obj.insert("long_term_tasks".into(), json!(long_term_tasks));
                 }
                 Ok(result)
             }
@@ -474,6 +497,32 @@ impl ConversationAccess<'_> {
                     .set_autonomous_workspace_policy(workspace, *status, &clean_note, "ai")
                     .await?;
                 Ok(json!({"status": "updated", "policy": saved, "verified": true}))
+            }
+            ConversationAction::AutonomousSetLongTermTask {
+                enabled,
+                focus,
+                task_id,
+            } => {
+                let target = task_id.unwrap_or(self.current);
+                let clean_focus = match focus {
+                    Some(raw) => Some(self.store.redact(raw).await),
+                    None => None,
+                };
+                let saved = self
+                    .store
+                    .set_task_long_term(target, *enabled, clean_focus.as_deref())
+                    .await?;
+                let readback = self.store.task_long_term(target).await?;
+                if readback != saved {
+                    return Err(StoreError::Invalid("长期任务状态回读不一致".into()));
+                }
+                Ok(json!({
+                    "status": "updated",
+                    "task_id": target,
+                    "enabled": *enabled,
+                    "long_term": readback,
+                    "verified": true,
+                }))
             }
             ConversationAction::StartTask { request_id, goal, workspace, use_memory } => {
                 let dispatch = self.dispatch.ok_or_else(|| StoreError::Invalid("当前环境无法启动独立子任务".into()))?;
@@ -1733,5 +1782,148 @@ mod offset_wire_tests {
             .unwrap();
         assert_eq!(promoted_res["status"], "skipped_sidebar_task");
         assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn autonomous_set_long_term_task_and_probe_workspace_surface_long_term_lifecycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("project-alpha");
+        std::fs::create_dir_all(&ws).unwrap();
+        let workspace = ws.canonicalize().unwrap().to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("state.db")).await.unwrap();
+
+        let task = store
+            .create_submitted_task(
+                TaskId::new(),
+                "digest-lt-self",
+                "灰度优化记忆召回评分并观察长期效果".into(),
+                &workspace,
+                true,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+        let agent = store.agents(task).await.unwrap()[0].id;
+        let access = ConversationAccess {
+            store: &store,
+            current: task,
+            agent,
+            dispatch: None,
+        };
+
+        // 1. Task model automatically triggers long-term tracking on its own task (task_id omitted).
+        let enabled = access
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: true,
+                focus: Some("已上线召回权重调整，巡查时需跟踪 3 天内的命中率与反馈变化".into()),
+                task_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(enabled["status"], "updated");
+        assert_eq!(enabled["enabled"], true);
+        assert_eq!(enabled["verified"], true);
+        assert_eq!(
+            enabled["long_term"]["focus"],
+            "已上线召回权重调整，巡查时需跟踪 3 天内的命中率与反馈变化"
+        );
+
+        let summaries = store.list_task_summaries().await.unwrap();
+        let row = summaries.iter().find(|r| r.id == task).unwrap();
+        assert_eq!(
+            row.long_term.as_ref().map(|lt| lt.focus.as_str()),
+            Some("已上线召回权重调整，巡查时需跟踪 3 天内的命中率与反馈变化")
+        );
+
+        // 2. Global patrol hub cycle probes workspace and sees the active long-term task.
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+        let hub_ws = hub_dir.to_string_lossy().into_owned();
+        let patrol_task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-lt-patrol",
+                "[AUTONOMOUS_CYCLE]\nGlobal patrol".into(),
+                &hub_ws,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions {
+                    kind: Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("global_patrol"),
+                    opportunity_key: None,
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        let patrol_agent = store.agents(patrol_task).await.unwrap()[0].id;
+        let patrol_access = ConversationAccess {
+            store: &store,
+            current: patrol_task,
+            agent: patrol_agent,
+            dispatch: None,
+        };
+
+        // Hub cycle itself cannot be marked long-term.
+        let hub_err = patrol_access
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: true,
+                focus: Some("不应允许巡查自身设为长期任务".into()),
+                task_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(hub_err.to_string().contains("中立巡查任务本身不能设为长期任务"));
+
+        // Workspace probe surfaces the long-term task details.
+        let probe = patrol_access
+            .execute(&ConversationAction::AutonomousProbeWorkspace {
+                workspace: workspace.clone(),
+                mode: crate::autonomous::WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        let lt_list = probe["long_term_tasks"].as_array().unwrap();
+        assert_eq!(lt_list.len(), 1);
+        assert_eq!(lt_list[0]["task_id"], task.to_string());
+        assert_eq!(
+            lt_list[0]["focus"],
+            "已上线召回权重调整，巡查时需跟踪 3 天内的命中率与反馈变化"
+        );
+
+        // 3. Patrol updates focus and later concludes tracking on the target task via task_id.
+        let updated = patrol_access
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: true,
+                focus: Some("第 2 天巡查：命中率提升 8%，再观察 24 小时确认稳定".into()),
+                task_id: Some(task),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            updated["long_term"]["focus"],
+            "第 2 天巡查：命中率提升 8%，再观察 24 小时确认稳定"
+        );
+
+        let cleared = patrol_access
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: false,
+                focus: None,
+                task_id: Some(task),
+            })
+            .await
+            .unwrap();
+        assert_eq!(cleared["enabled"], false);
+        assert!(cleared["long_term"].is_null());
+        assert!(store.task_long_term(task).await.unwrap().is_none());
     }
 }

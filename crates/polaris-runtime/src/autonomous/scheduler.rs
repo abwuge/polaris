@@ -12,7 +12,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use polaris_core::{
     AutonomousFeedbackKind, AutonomousSettings, BillingKind, HostTelemetrySample,
-    ProviderUsageFact, TaskId,
+    ProviderUsageFact, TaskId, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -29,6 +29,12 @@ use crate::Store;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum OpportunityKind {
+    LongTermTask {
+        task_id: TaskId,
+        title: String,
+        focus: String,
+        status: TaskStatus,
+    },
     OpenTodo {
         todo_id: Uuid,
         title: String,
@@ -63,6 +69,7 @@ impl CandidateOpportunity {
     /// active Launchpad items, and targeted feedback.
     pub fn opportunity_key(&self) -> String {
         match &self.kind {
+            OpportunityKind::LongTermTask { task_id, .. } => format!("long_term_task:{task_id}"),
             OpportunityKind::OpenTodo { todo_id, .. } => format!("open_todo:{todo_id}"),
             OpportunityKind::FailedTask { task_id, .. } => format!("failed_task:{task_id}"),
             OpportunityKind::UncertainMemory { memory_id, .. } => {
@@ -281,6 +288,11 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
 
     // 1. Primary objective evidence signal for this candidate.
     let (evidence_weight, evidence_half_life, evidence_time) = match &candidate.kind {
+        OpportunityKind::LongTermTask { .. } => {
+            // Long-term tasks span multiple sessions or have delayed effects;
+            // keep them elevated above routine candidates so patrol proactively checks back.
+            (1.90, Duration::from_secs(30 * 86_400), input.now)
+        }
         OpportunityKind::OpenTodo { .. } => (1.55, Duration::from_secs(30 * 86_400), candidate.observed_at),
         OpportunityKind::FailedTask { .. } => (1.40, Duration::from_secs(3 * 86_400), candidate.observed_at),
         OpportunityKind::UncertainMemory { status, .. } => {
@@ -562,6 +574,7 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
             }
             if run.opportunity_key.as_deref() == Some(candidate_key.as_str()) {
                 let (opp_weight, opp_half_life) = match candidate.kind {
+                    OpportunityKind::LongTermTask { .. } => (0.90, Duration::from_secs(2 * 3600)),
                     OpportunityKind::DormantProjectScout { .. } => {
                         (0.95, Duration::from_secs(2 * 3600))
                     }
@@ -577,16 +590,27 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                 ));
                 opp_repeat_count += 1;
                 if opp_repeat_count > 1 {
+                    let (extra_weight, extra_half_life) = match candidate.kind {
+                        OpportunityKind::LongTermTask { .. } => {
+                            (0.15, Duration::from_secs(6 * 3600))
+                        }
+                        _ => (0.25, Duration::from_secs(12 * 3600)),
+                    };
                     opp_repeat_extra += Signal {
-                        weight: 0.25,
+                        weight: extra_weight,
                         observed_at: at,
-                        half_life: Duration::from_secs(12 * 3600),
+                        half_life: extra_half_life,
                     }
                     .at(input.now);
                 }
             }
         }
-        cost += opp_repeat_extra.min(0.75);
+        let repeat_cap = if matches!(candidate.kind, OpportunityKind::LongTermTask { .. }) {
+            0.45
+        } else {
+            0.75
+        };
+        cost += opp_repeat_extra.min(repeat_cap);
     }
 
     // Mild objective host resource pressure (only if telemetry is enabled & present; never requires AC power!).
@@ -658,6 +682,37 @@ impl Store {
     ) -> Result<Vec<CandidateOpportunity>> {
         let mut candidates = Vec::new();
         let now_ts = now.timestamp();
+
+        // 0. Active long-term tasks across ALL workspaces (multi-stage work or delayed effects).
+        for lt in self.list_active_long_term_tasks(None, 32).await? {
+            if matches!(lt.status, TaskStatus::Pending | TaskStatus::Running)
+                || !Path::new(&lt.workspace).is_dir()
+            {
+                continue;
+            }
+            let focus_excerpt: String = lt.focus.chars().take(120).collect();
+            let summary = if focus_excerpt.is_empty() {
+                format!("Long-term task [{:?}]: {}", lt.status, lt.title)
+            } else {
+                format!(
+                    "Long-term task [{:?}]: {} — {}",
+                    lt.status, lt.title, focus_excerpt
+                )
+            };
+            candidates.push(CandidateOpportunity {
+                kind: OpportunityKind::LongTermTask {
+                    task_id: lt.task_id,
+                    title: lt.title,
+                    focus: lt.focus,
+                    status: lt.status,
+                },
+                category: "long_term_task".into(),
+                workspace: lt.workspace,
+                observed_at: lt.updated_at.timestamp(),
+                summary,
+                is_dormant: false,
+            });
+        }
 
         // 1. Open ProjectTodos across ALL workspaces (never restricted to recently active projects).
         for todo in self.list_open_project_todos_all_workspaces().await? {
@@ -1396,5 +1451,141 @@ mod tests {
             after_20m.gain,
             after_20m.cost
         );
+    }
+
+    #[test]
+    fn long_term_tasks_outrank_routine_candidates_and_recheck_sooner() {
+        let now = 1_700_000_000;
+        let lt_id = TaskId::new();
+        let todo_id = Uuid::new_v4();
+        let lt = CandidateOpportunity {
+            kind: OpportunityKind::LongTermTask {
+                task_id: lt_id,
+                title: "缓存淘汰策略灰度观察".into(),
+                focus: "观察 24h 命中率与内存趋势".into(),
+                status: TaskStatus::Succeeded,
+            },
+            category: "long_term_task".into(),
+            workspace: "/repo/a".into(),
+            observed_at: now - 10 * 86_400, // Even older long-term tasks stay prominently prioritized
+            summary: "Long-term task [Succeeded]: 缓存淘汰策略灰度观察".into(),
+            is_dormant: false,
+        };
+        let todo = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id,
+                title: "顺手清理旧注释".into(),
+                description: "minor cleanup".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/b".into(),
+            observed_at: now,
+            summary: "Open todo: 顺手清理旧注释".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![todo.clone(), lt.clone()];
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert_eq!(
+            decision.selected.as_ref().unwrap().opportunity_key(),
+            format!("long_term_task:{lt_id}")
+        );
+
+        // After 5 hours since checking both opportunities, the long-term task recovers eligibility
+        // sooner than a routine open_todo with a 12-hour repeat half-life.
+        let mut lt_recheck = base_input(now);
+        lt_recheck.providers.clear();
+        lt_recheck.candidates = vec![lt.clone()];
+        lt_recheck.recent_autonomous_runs.push(AutonomousRunRecord {
+            workspace: "/repo/a".into(),
+            category: Some("long_term_task".into()),
+            opportunity_key: Some(lt.opportunity_key()),
+            created_at: now - 5 * 3600,
+            updated_at: now - 5 * 3600,
+        });
+
+        let mut todo_recheck = base_input(now);
+        todo_recheck.providers.clear();
+        todo_recheck.candidates = vec![todo.clone()];
+        todo_recheck.recent_autonomous_runs.push(AutonomousRunRecord {
+            workspace: "/repo/b".into(),
+            category: Some("open_todo".into()),
+            opportunity_key: Some(todo.opportunity_key()),
+            created_at: now - 5 * 3600,
+            updated_at: now - 5 * 3600,
+        });
+
+        let lt_decision = evaluate(&lt_recheck);
+        let todo_decision = evaluate(&todo_recheck);
+        assert!(lt_decision.should_act);
+        assert!(
+            lt_decision.intensity > todo_decision.intensity,
+            "long-term task ({}) should outscore routine todo ({}) after repeat check",
+            lt_decision.intensity,
+            todo_decision.intensity
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_autonomous_candidates_surfaces_active_non_running_long_term_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("state.db")).await.unwrap();
+
+        let done_lt = store
+            .queue_task("观察缓存调整后的延迟表现".into(), &ws_str, true)
+            .await
+            .unwrap();
+        store
+            .set_task_status(done_lt, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        store
+            .set_task_long_term(done_lt, true, Some("观察 24h P99 延迟与内存占用"))
+            .await
+            .unwrap();
+
+        let running_lt = store
+            .queue_task("正在执行中的长期任务".into(), &ws_str, true)
+            .await
+            .unwrap();
+        store
+            .set_task_status(running_lt, TaskStatus::Running)
+            .await
+            .unwrap();
+        store
+            .set_task_long_term(running_lt, true, Some("仍在执行阶段一"))
+            .await
+            .unwrap();
+
+        let archived_lt = store
+            .queue_task("已归档长期任务".into(), &ws_str, true)
+            .await
+            .unwrap();
+        store
+            .set_task_status(archived_lt, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        store
+            .set_task_long_term(archived_lt, true, Some("归档后不应再被巡查"))
+            .await
+            .unwrap();
+        store.set_task_archived(archived_lt, true).await.unwrap();
+
+        let known = store.list_known_workspaces().await.unwrap();
+        let ws_entry = known.iter().find(|w| w.workspace == ws_str).unwrap();
+        assert_eq!(ws_entry.long_term_tasks, 2);
+
+        let candidates = store.discover_autonomous_candidates(Utc::now()).await.unwrap();
+        let lt_keys: Vec<String> = candidates
+            .iter()
+            .filter(|c| c.category == "long_term_task")
+            .map(CandidateOpportunity::opportunity_key)
+            .collect();
+        assert_eq!(lt_keys, vec![format!("long_term_task:{done_lt}")]);
     }
 }

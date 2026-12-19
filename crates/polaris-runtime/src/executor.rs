@@ -1639,7 +1639,8 @@ impl Executor {
                 | ConversationAction::RecordTodo { .. }
                 | ConversationAction::AutonomousPublishItem { .. }
                 | ConversationAction::AutonomousUpdateSettings { .. }
-                | ConversationAction::AutonomousSetWorkspacePolicy { .. }, .. })
+                | ConversationAction::AutonomousSetWorkspacePolicy { .. }
+                | ConversationAction::AutonomousSetLongTermTask { .. }, .. })
             && serde_json::from_str::<serde_json::Value>(&entry.observation)
                 .is_ok_and(|receipt|receipt["verified"] == true))
     }
@@ -1760,6 +1761,11 @@ impl Executor {
                 ConversationAction::AutonomousUpdateSettings { .. } => format!("更新自主协作设置\n{}", h.observation),
                 ConversationAction::AutonomousProbeWorkspace { workspace, .. } => format!("跨工作区侦察 {workspace}\n{}", h.observation),
                 ConversationAction::AutonomousSetWorkspacePolicy { workspace, .. } => format!("更新工作区巡检策略 {workspace}\n{}", h.observation),
+                ConversationAction::AutonomousSetLongTermTask { enabled, .. } => format!(
+                    "{}\n{}",
+                    if *enabled { "标记为长期任务并记录巡查关注点" } else { "结束长期任务巡查关注" },
+                    h.observation
+                ),
                 ConversationAction::Read { task_id, .. } => format!("读取对话 {task_id}"),
                 ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
                 ConversationAction::StartTask { .. } => format!("创建独立子任务\n{}", h.observation),
@@ -2292,6 +2298,7 @@ impl Executor {
                                 | ConversationAction::AutonomousUpdateSettings { .. }
                                 | ConversationAction::AutonomousProbeWorkspace { .. }
                                 | ConversationAction::AutonomousSetWorkspacePolicy { .. }
+                                | ConversationAction::AutonomousSetLongTermTask { .. }
                         ) =>
                         Err("只有根助理可以执行自主协作操作".into()),
                     Some(access) => access.execute_with_room(action,self.tool_room()).await.map_err(|error| error.to_string()),
@@ -2646,6 +2653,13 @@ fn conversation_step_label(action: &ConversationAction) -> String {
         ConversationAction::AutonomousUpdateSettings { .. } => "自主协作设置".into(),
         ConversationAction::AutonomousProbeWorkspace { workspace, .. } => format!("侦察工作区 · {workspace}"),
         ConversationAction::AutonomousSetWorkspacePolicy { workspace, .. } => format!("巡检策略 · {workspace}"),
+        ConversationAction::AutonomousSetLongTermTask { enabled, .. } => {
+            if *enabled {
+                "长期任务 · 开启关注".into()
+            } else {
+                "长期任务 · 结束关注".into()
+            }
+        }
         ConversationAction::Read { task_id, .. } => format!("对话 {task_id}"),
         ConversationAction::Send { task_id, .. } => format!("投递 {task_id}"),
         ConversationAction::StartTask { goal, .. } => format!("子任务 · {}", truncate(goal, 32)),

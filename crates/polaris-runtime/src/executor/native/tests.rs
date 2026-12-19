@@ -113,6 +113,14 @@ fn advertised_calls_match_executor_operations() {
             }),
         ),
         (
+            "autonomous_set_long_term_task",
+            json!({
+                "enabled":true,
+                "focus":"Monitor cache hit rate after rollout",
+                "task_id":null
+            }),
+        ),
+        (
             "handoff",
             json!({"reply":"Assigned","handoffs":[{"recipients":[id],"content":"Test"}]}),
         ),
@@ -194,6 +202,7 @@ fn native_tools_are_scoped_to_available_capabilities() {
         assert_ne!(tool["name"], "autonomous_update_settings");
         assert_ne!(tool["name"], "autonomous_probe_workspace");
         assert_ne!(tool["name"], "autonomous_set_workspace_policy");
+        assert_ne!(tool["name"], "autonomous_set_long_term_task");
         let fields = &tool["parameters"]["properties"];
         assert!(fields.get("task_title").is_none());
         assert!(fields.get("project_rules").is_none());

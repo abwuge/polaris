@@ -18,7 +18,7 @@ use polaris_runtime::autonomous::{
     evaluate, is_git_workspace, sample_host_telemetry_if_enabled,
     store::format_host_telemetry_patterns, ActiveAutonomousItemRecord, AutonomousDecision,
     AutonomousRunRecord, AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, KnownWorkspace,
-    RunningTaskBrief, SchedulerInput,
+    LongTermTaskRecord, RunningTaskBrief, SchedulerInput,
 };
 use polaris_runtime::chat::UserMessage;
 use tokio::sync::{watch, Mutex};
@@ -766,6 +766,7 @@ struct AutonomousDossierInput<'a> {
     workspace_policies: &'a [AutonomousWorkspacePolicy],
     active_workspaces: &'a HashSet<String>,
     running_tasks: &'a [RunningTaskBrief],
+    long_term_tasks: &'a [LongTermTaskRecord],
     decision: &'a AutonomousDecision,
     providers: &'a [ProviderUsageFact],
     host: Option<&'a HostTelemetrySample>,
@@ -775,6 +776,17 @@ struct AutonomousDossierInput<'a> {
     recent_runs: &'a [AutonomousRunRecord],
 }
 
+fn format_relative_age(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
+    let secs = (now - at).num_seconds().max(0);
+    if secs < 3600 {
+        format!("{}m ago", (secs / 60).max(1))
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
 fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
     let AutonomousDossierInput {
         now,
@@ -782,6 +794,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         workspace_policies,
         active_workspaces,
         running_tasks,
+        long_term_tasks,
         decision,
         providers,
         host,
@@ -794,6 +807,18 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
     let policy_by_ws: HashMap<&str, &AutonomousWorkspacePolicy> = workspace_policies
         .iter()
         .map(|p| (p.workspace.as_str(), p))
+        .collect();
+    let ignored_ws_keys: HashSet<String> = workspace_policies
+        .iter()
+        .filter(|p| p.status == AutonomousWorkspaceStatus::Ignored)
+        .flat_map(|p| {
+            let raw = p.workspace.trim().to_owned();
+            let mut keys = vec![raw.clone()];
+            if let Ok(canon) = std::fs::canonicalize(&raw) {
+                keys.push(canon.to_string_lossy().into_owned());
+            }
+            keys
+        })
         .collect();
     let mut active_item_counts: HashMap<&str, usize> = HashMap::new();
     for item in active_items {
@@ -843,11 +868,12 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
             .map(|n| format!(" | note: {}", compact_snippet(n, 100)))
             .unwrap_or_default();
         active_ws_lines.push(format!(
-            "- {} [{} | last_active={} | tasks={} | open_todos={} | uncertain_mem={} | active_cards={}]{}",
+            "- {} [{} | last_active={} | tasks={} | long_term={} | open_todos={} | uncertain_mem={} | active_cards={}]{}",
             ws.workspace,
             busy_label,
             days_str,
             ws.total_tasks,
+            ws.long_term_tasks,
             ws.open_todos,
             ws.uncertain_memories,
             cards,
@@ -880,6 +906,51 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         "None.".into()
     } else {
         ignored_ws_lines.into_iter().take(12).collect::<Vec<_>>().join("\n")
+    };
+
+    let long_term_lines: Vec<String> = long_term_tasks
+        .iter()
+        .filter(|lt| {
+            if ignored_ws_keys.contains(lt.workspace.as_str()) {
+                return false;
+            }
+            if std::fs::canonicalize(&lt.workspace)
+                .ok()
+                .is_some_and(|c| ignored_ws_keys.contains(c.to_string_lossy().as_ref()))
+            {
+                return false;
+            }
+            Path::new(&lt.workspace).is_dir()
+        })
+        .take(16)
+        .map(|lt| {
+            let busy_tag = if active_workspaces.contains(&lt.workspace) {
+                " | busy:foreground"
+            } else {
+                ""
+            };
+            let focus = if lt.focus.trim().is_empty() {
+                "-".to_owned()
+            } else {
+                compact_snippet(&lt.focus, 160)
+            };
+            format!(
+                "- [{}] task={} ({:?}{} | updated={}) key=long_term_task:{} — {} | focus: {}",
+                lt.workspace,
+                lt.task_id,
+                lt.status,
+                busy_tag,
+                format_relative_age(now, lt.updated_at),
+                lt.task_id,
+                compact_snippet(&lt.title, 80),
+                focus
+            )
+        })
+        .collect();
+    let long_term_block = if long_term_lines.is_empty() {
+        "None.".into()
+    } else {
+        long_term_lines.join("\n")
     };
 
     let candidate_block = if decision.ranked_candidates.is_empty() {
@@ -1009,6 +1080,8 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
          {ignored_block}\n\n\
          Currently running tasks across workspaces (do NOT duplicate in-flight work):\n\
          {running_tasks_block}\n\n\
+         Active long-term tasks requiring proactive patrol attention (multi-stage work or delayed outcomes):\n\
+         {long_term_block}\n\n\
          Open objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n\
          {candidate_block}\n\n\
          All active Launchpad items across workspaces (do NOT duplicate):\n\
@@ -1022,6 +1095,10 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
          Recent user feedback:\n\
          {feedback_block}\n\n\
          Execution guidance:\n\
+         - Proactively check active long-term tasks first: inspect their latest conversation state (`conversation_read`) and workspace evidence (`autonomous_probe_workspace`) to see whether remaining stages can advance or delayed effects/metrics/regressions have materialized.\n\
+           * If actionable follow-up is ready (and the workspace is not `busy:foreground`), advance it via `conversation_send` into that task or a focused independent task, or surface concrete findings via `autonomous_publish_item` (using `opportunity_key: \"long_term_task:<task_id>\"`).\n\
+           * If delayed effects are still soaking/pending, update `focus` via `autonomous_set_long_term_task` when new context appears without spamming duplicate cards.\n\
+           * Once all remaining stages and delayed effects are verified, conclude tracking via `autonomous_set_long_term_task` (`task_id`, `enabled: false`).\n\
          - Use `autonomous_probe_workspace` (modes: `overview`, `list`, `search`, `read`) to inspect one or more workspaces read-only before deciding where to invest effort.\n\
          - Use `autonomous_set_workspace_policy` to mark non-project/ephemeral directories (e.g. build/test fixtures, scratch dirs) as `ignored` with a concise reason, or record useful project context notes on `active` workspaces.\n\
          - Weigh value, user preferences/memory, quota surplus, and host state yourself:\n\
@@ -1193,6 +1270,11 @@ impl AutonomousService {
             .await?;
         let known_workspaces = self.state.store.list_known_workspaces().await?;
         let workspace_policies = self.state.store.list_autonomous_workspace_policies().await?;
+        let long_term_tasks = self
+            .state
+            .store
+            .list_active_long_term_tasks(None, 32)
+            .await?;
         let candidates = self.state.store.discover_autonomous_candidates(now).await?;
 
         let input = SchedulerInput {
@@ -1243,6 +1325,7 @@ impl AutonomousService {
                 workspace_policies: &workspace_policies,
                 active_workspaces: &active_workspaces,
                 running_tasks: &running_tasks,
+                long_term_tasks: &long_term_tasks,
                 decision: &decision,
                 providers: &providers,
                 host: host.as_ref(),
@@ -1553,6 +1636,7 @@ mod tests {
                 total_tasks: 12,
                 open_todos: 2,
                 uncertain_memories: 1,
+                long_term_tasks: 1,
             },
             KnownWorkspace {
                 workspace: ws_other_s.clone(),
@@ -1560,6 +1644,7 @@ mod tests {
                 total_tasks: 3,
                 open_todos: 0,
                 uncertain_memories: 0,
+                long_term_tasks: 0,
             },
             KnownWorkspace {
                 workspace: ws_fixture_s.clone(),
@@ -1567,6 +1652,7 @@ mod tests {
                 total_tasks: 1,
                 open_todos: 0,
                 uncertain_memories: 0,
+                long_term_tasks: 1,
             },
         ];
         let policies = vec![
@@ -1618,12 +1704,36 @@ mod tests {
             updated_at: 1_699_999_500,
         }];
 
+        let long_term_task_id = TaskId::new();
+        let ignored_long_term_id = TaskId::new();
+        let long_term_tasks = vec![
+            LongTermTaskRecord {
+                task_id: long_term_task_id,
+                workspace: ws_polaris_s.clone(),
+                title: "缓存淘汰策略灰度观察".into(),
+                status: polaris_core::TaskStatus::Succeeded,
+                focus: "持续观察命中率与内存趋势，确认无退化后再结束关注".into(),
+                updated_at: Utc::now() - chrono::Duration::hours(4),
+                task_updated_at: Utc::now() - chrono::Duration::hours(4),
+            },
+            LongTermTaskRecord {
+                task_id: ignored_long_term_id,
+                workspace: ws_fixture_s.clone(),
+                title: "夹具长期任务".into(),
+                status: polaris_core::TaskStatus::Succeeded,
+                focus: "不应出现在活跃长期任务列表中".into(),
+                updated_at: Utc::now() - chrono::Duration::hours(2),
+                task_updated_at: Utc::now() - chrono::Duration::hours(2),
+            },
+        ];
+
         let dossier = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
             known_workspaces: &known_workspaces,
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
             running_tasks: &[],
+            long_term_tasks: &long_term_tasks,
             decision: &decision,
             providers: &[],
             host: None,
@@ -1634,6 +1744,12 @@ mod tests {
         });
         assert!(dossier.contains("Global Autonomous Patrol Brain"));
         assert!(dossier.contains(&format!("key=open_todo:{todo_id}")));
+        assert!(dossier.contains("long_term=1"));
+        assert!(dossier.contains(&format!("key=long_term_task:{long_term_task_id}")));
+        assert!(dossier.contains("缓存淘汰策略灰度观察"));
+        assert!(dossier.contains("持续观察命中率与内存趋势"));
+        assert!(!dossier.contains(&format!("key=long_term_task:{ignored_long_term_id}")));
+        assert!(dossier.contains("autonomous_set_long_term_task"));
         assert!(dossier.contains("主项目，重点关注记忆与交互体验"));
         assert!(dossier.contains("一次性测试夹具"));
         assert!(dossier.contains("busy:foreground"));

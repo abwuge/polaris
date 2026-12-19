@@ -1,6 +1,18 @@
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
+
+/// Active long-term tracking metadata attached to a task.
+/// Long-term tasks either cannot finish in a single sitting or have delayed
+/// outcomes that require proactive follow-up during autonomous patrol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct LongTermTaskMeta {
+    /// Concise summary of remaining work or delayed signals/effects to check during patrol.
+    pub focus: String,
+    /// Timestamp when long-term tracking was enabled or last updated.
+    pub updated_at: DateTime<Utc>,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
 #[serde(transparent)]

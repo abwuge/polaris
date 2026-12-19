@@ -270,3 +270,58 @@ test('isolates unpromoted autonomous patrol tasks out of sidebar into Launchpad 
   await expect(drawer).toHaveCount(0);
   await expect.poll(() => opened).toContain('auto-bg-done');
 });
+
+test('shows subtle long-term mark with focus tooltip and allows opt-out from context menu', async ({ page }) => {
+  const cleared: Array<{ task_id: string; enabled: boolean }> = [];
+  let refresh: (() => void) | undefined;
+
+  const longTermTask: TaskRow = {
+    ...makeTask('lt-task', 'Cache rollout soak', 'succeeded', '/workspace/polaris', 12),
+    long_term: {
+      focus: 'Monitor hit rate and memory stability over 48h',
+      updated_at: new Date(Date.now() - 60_000).toISOString(),
+    },
+  };
+  const normalTask: TaskRow = makeTask('normal-task', 'Quick typo fix', 'succeeded', '/workspace/polaris', 5);
+  const tasks: TaskRow[] = [normalTask, longTermTask];
+
+  await openFixtureApp(page, {
+    command(command, _, socket) {
+      if (command.type === 'list_tasks') {
+        refresh = () =>
+          socket.send(
+            JSON.stringify({ seq: 901, correlation: null, payload: { type: 'tasks_changed' } }),
+          );
+        return { type: 'task_list', tasks };
+      }
+      if (command.type === 'set_task_long_term') {
+        cleared.push({ task_id: command.task_id, enabled: command.enabled });
+        if (!command.enabled) delete longTermTask.long_term;
+        setTimeout(() => refresh?.(), 0);
+        return { type: 'ok', correlation: 0 };
+      }
+    },
+  });
+
+  const recent = page.locator('[data-section="recent"]');
+  const ltRow = recent.locator('.task-row', { hasText: 'Cache rollout soak' });
+  const normalRow = recent.locator('.task-row', { hasText: 'Quick typo fix' });
+
+  await expect(ltRow.locator('.long-term-mark')).toHaveCount(1);
+  await expect(ltRow.locator('.long-term-mark')).toHaveAttribute(
+    'title',
+    'Long-term task · Monitor hit rate and memory stability over 48h',
+  );
+  await expect(normalRow.locator('.long-term-mark')).toHaveCount(0);
+
+  // Normal task stays quiet in context menu (no long-term toggle clutter).
+  await normalRow.locator('.task-item').click({ button: 'right' });
+  await expect(page.getByRole('menuitem', { name: 'Stop Long-Term Watch' })).toHaveCount(0);
+  await page.keyboard.press('Escape');
+
+  // Long-term task offers 1-click opt-out in context menu.
+  await ltRow.locator('.task-item').click({ button: 'right' });
+  await page.getByRole('menuitem', { name: 'Stop Long-Term Watch' }).click();
+  expect(cleared).toEqual([{ task_id: 'lt-task', enabled: false }]);
+  await expect(ltRow.locator('.long-term-mark')).toHaveCount(0);
+});

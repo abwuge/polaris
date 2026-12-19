@@ -93,6 +93,14 @@ pub enum Command {
         task_id: TaskId,
         pinned: bool,
     },
+    /// Enable, update, or clear long-term patrol tracking on a task.
+    SetTaskLongTerm {
+        task_id: TaskId,
+        enabled: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        focus: Option<String>,
+    },
     DeleteTask {
         task_id: TaskId,
     },
@@ -285,6 +293,11 @@ pub struct TaskRow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub pinned_at: Option<chrono::DateTime<chrono::Utc>>,
+    /// Active long-term tracking metadata when this task spans multiple rounds
+    /// or has delayed effects requiring proactive patrol attention.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub long_term: Option<polaris_core::LongTermTaskMeta>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<polaris_core::TaskOwner>,
     pub title: Option<String>,

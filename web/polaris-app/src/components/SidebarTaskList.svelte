@@ -7,6 +7,7 @@
     Folder,
     GitFork,
     Pin,
+    Radar,
     Sparkles,
     Timer,
     Plus,
@@ -104,7 +105,12 @@
     selectedRootId === task.id &&
     hasChildren}
   {@const timeText = formatRelativeTime(task.archived_at ?? task.updated_at, nowMs)}
-  {@const tooltip = `${title}\n${taskStatusLabel(task.status)} · ${workspaceShortName(task.workspace)}${task.autonomous ? ` · ${t("autonomous.sidebar.badge")}` : ""}`}
+  {@const longTermLabel = !archived && task.long_term
+    ? (task.long_term.focus.trim()
+      ? t("sidebar.longTermTooltip", { focus: task.long_term.focus.trim() })
+      : t("sidebar.longTermBadge"))
+    : ""}
+  {@const tooltip = `${title}\n${taskStatusLabel(task.status)} · ${workspaceShortName(task.workspace)}${task.autonomous ? ` · ${t("autonomous.sidebar.badge")}` : ""}${longTermLabel ? `\n${longTermLabel}` : ""}`}
 
   <div class="task-tree-entry" role="listitem">
     <div
@@ -132,6 +138,7 @@
         ></span>
         <span class="task-item-title"><span>{title}</span></span>
         {#if !archived && task.pinned_at}<span class="pinned-mark" title={t("sidebar.pinnedBadge")} aria-label={t("sidebar.pinnedBadge")}><Pin size={11} strokeWidth={1.8} /></span>{/if}
+        {#if !archived && task.long_term}<span class="long-term-mark" title={longTermLabel} aria-label={longTermLabel}><Radar size={11} strokeWidth={1.8} /></span>{/if}
         {#if task.autonomous}<span class="autonomous-mark" title={t("autonomous.sidebar.badge")} aria-label={t("autonomous.sidebar.badge")}><Sparkles size={11} /></span>{/if}
         {#if task.temporary && !archived}<Timer size={12} aria-label={t("app.temporaryTask")} />{/if}
       </button>
@@ -626,6 +633,14 @@
     align-items: center;
     flex-shrink: 0;
     color: var(--text-muted);
+    opacity: 0.85;
+  }
+
+  .long-term-mark {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--accent, var(--status-director));
     opacity: 0.85;
   }
 

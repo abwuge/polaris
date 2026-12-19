@@ -790,6 +790,24 @@ pub async fn handle_text_connection(
                     Err(error) => reply.error(error),
                 }
             }
+            Command::SetTaskLongTerm {
+                task_id,
+                enabled,
+                focus,
+            } => {
+                let clean_focus = match focus {
+                    Some(raw) => Some(state.store.redact(&raw).await),
+                    None => None,
+                };
+                match state
+                    .store
+                    .set_task_long_term(task_id, enabled, clean_focus.as_deref())
+                    .await
+                {
+                    Ok(_) => reply.ok(),
+                    Err(error) => reply.error(error),
+                }
+            }
             Command::DeleteTask { task_id } => {
                 let result = async {
                     let lock = state.pool.chat_lock(task_id).await;
@@ -1184,6 +1202,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
             autonomous_background: row.autonomous_background,
             archived_at: row.archived_at,
             pinned_at: row.pinned_at,
+            long_term: row.long_term,
             unread: row.unread,
             owner: row.owner,
             title: row.title,
@@ -4625,6 +4644,36 @@ mod memory_protocol_tests {
                     && tasks[0].pinned_at.is_some() == pinned
             ));
         }
+
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 7, Command::SetTaskLongTerm {
+                task_id,
+                enabled: true,
+                focus: Some("观察异步指标变化".into()),
+            }).await,
+            ServerEvent::Ok { .. }
+        ));
+        assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
+        assert!(matches!(
+            roundtrip(&other, &mut updates, 8, Command::ListTasks).await,
+            ServerEvent::TaskList { tasks } if tasks.len() == 1
+                && tasks[0].long_term.as_ref().map(|lt| lt.focus.as_str()) == Some("观察异步指标变化")
+        ));
+
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 9, Command::SetTaskLongTerm {
+                task_id,
+                enabled: false,
+                focus: None,
+            }).await,
+            ServerEvent::Ok { .. }
+        ));
+        assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
+        assert!(matches!(
+            roundtrip(&other, &mut updates, 10, Command::ListTasks).await,
+            ServerEvent::TaskList { tasks } if tasks.len() == 1
+                && tasks[0].long_term.is_none()
+        ));
 
         drop(tx);
         drop(other);

@@ -10,6 +10,7 @@
     Pin,
     PinOff,
     Plus,
+    Radar,
     RotateCcw,
     RotateCw,
     Square,
@@ -32,6 +33,7 @@
     onIgnore,
     onRename,
     onTogglePin,
+    onClearLongTerm,
     onKeepTemporary,
     onToggleArchive,
     onNewTaskInWorkspace,
@@ -50,6 +52,7 @@
     onIgnore: (task: TaskRow) => void;
     onRename: (task: TaskRow) => void;
     onTogglePin: (task: TaskRow, pinned: boolean) => void;
+    onClearLongTerm?: (task: TaskRow) => void;
     onKeepTemporary: (task: TaskRow) => void;
     onToggleArchive: (task: TaskRow, archived: boolean) => void;
     onNewTaskInWorkspace: (task: TaskRow) => void;
@@ -242,6 +245,21 @@
         <span class="task-menu-label">
           {isPinned ? t("app.unpinConversation") : t("app.pinConversation")}
         </span>
+      </button>
+    {/if}
+
+    {#if !isArchived && task.long_term && onClearLongTerm}
+      <button
+        type="button"
+        class="task-menu-item"
+        role="menuitem"
+        title={task.long_term.focus || undefined}
+        onclick={() => onClearLongTerm(task)}
+      >
+        <span class="task-menu-icon" aria-hidden="true">
+          <Radar size={ICON_SIZE} strokeWidth={ICON_STROKE} />
+        </span>
+        <span class="task-menu-label">{t("app.clearLongTerm")}</span>
       </button>
     {/if}
 
