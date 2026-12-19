@@ -196,11 +196,29 @@ impl Store {
     }
     pub async fn set_memory_task_enabled(&self, id: TaskId, enabled: bool) -> Result<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("UPDATE tasks SET memory_enabled=? WHERE id=?")
-            .bind(enabled)
+        let update = sqlx::query(
+            "UPDATE tasks SET memory_enabled=? WHERE id=? AND memory_enabled<>?",
+        )
+        .bind(enabled)
+        .bind(id.to_string())
+        .bind(enabled)
+        .execute(&mut *tx)
+        .await?;
+        if update.rows_affected() != 0 {
+            // An empty continuation can reuse its candidate page. Invalidate
+            // exactly the scopes containing evidence from this task, even if
+            // its workspace has since moved.
+            sqlx::query(
+                "INSERT INTO memory_recall_epochs(scope, revision)
+                 SELECT DISTINCT r.scope, 1 FROM memory_evidence e
+                 JOIN memory_sources s ON s.source_id=e.id
+                 JOIN memory_records r ON r.id=s.memory_id WHERE e.task_id=?
+                 ON CONFLICT(scope) DO UPDATE SET revision=revision+1",
+            )
             .bind(id.to_string())
             .execute(&mut *tx)
             .await?;
+        }
         if enabled {
             Self::enqueue_reflection(&mut tx, Some(id), true).await?;
         }

@@ -342,3 +342,83 @@ async fn delivery_feedback_follows_the_stage_even_without_a_shared_keyword_or_en
         assert!(page(&review).is_none());
     }
 }
+
+#[tokio::test]
+async fn delivery_feedback_rechecks_source_opt_out_on_empty_continuations() {
+    let (tmp, service, current) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let project_scope = scope(project);
+    let store = &service.store;
+    let origin = store
+        .queue_task("earlier work".into(), project, true)
+        .await
+        .unwrap();
+    let root = store.agents(origin).await.unwrap()[0].id;
+    store
+        .role_message(
+            origin,
+            root,
+            vec![],
+            ChatKind::Delivery,
+            "Previous result".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .send_user_message(
+            origin,
+            Uuid::new_v4(),
+            "项目纠正：务必重启并验证实例".into(),
+            vec![root],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .set_task_status(origin, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+
+    let mut input = request();
+    input.prompt_cache_key = Some("delivery-continuations".into());
+    input.messages.clear();
+    let frame = crate::acquisition::Frame {
+        workspace: tmp.path().to_owned(),
+        need: "align toolbar".into(),
+        delivery: true,
+        ..Default::default()
+    };
+    for kind in [AgentRole::Assistant, AgentRole::QualityGate] {
+        let role = MemoryEnricher::new(service.clone(), current, kind, AgentId::new());
+        let mut cursor = BTreeMap::new();
+        for enabled in [true, false, true, false, true] {
+            store
+                .set_memory_task_enabled(origin, enabled)
+                .await
+                .unwrap();
+            let (next, updated, _) = send(&role, input.clone(), &cursor, frame.clone()).await;
+            assert_eq!(page(&next).is_some(), enabled);
+            let wire = serde_json::to_string(&next.response_input()).unwrap();
+            assert_eq!(wire.contains("务必重启并验证实例"), enabled);
+            assert_eq!(
+                wire.contains("candidate page is no longer active"),
+                !enabled
+            );
+            let epoch = service.recall_epoch(&project_scope).await.unwrap();
+            store
+                .set_memory_task_enabled(origin, enabled)
+                .await
+                .unwrap();
+            assert_eq!(service.recall_epoch(&project_scope).await.unwrap(), epoch);
+            let (repeated, unchanged, _) =
+                send(&role, input.clone(), &updated, frame.clone()).await;
+            assert!(
+                repeated.messages.is_empty(),
+                "unchanged continuation replayed evidence"
+            );
+            cursor = unchanged;
+        }
+    }
+}

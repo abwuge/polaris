@@ -270,6 +270,8 @@ impl MemoryService {
             // A source can lose visibility while its local encoder is running.
             let live = self.store.source_cues(records).await?;
             out.retain(|id,_| live.get(id).is_some_and(|c| c.revision == cues[id].revision));
+            views.delivery_feedback.retain(|id| live.get(id)
+                .is_some_and(|c| c.antecedent == cues[id].antecedent));
         }
         if space != self.embeddings.key(settings) { out.clear(); }
         let antecedents = cues.into_iter()

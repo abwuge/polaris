@@ -121,7 +121,9 @@ async fn old_source_cannot_reattach_to_a_rewritten_claim_or_survive_opt_out() {
     let a=s.pair("source","Keep the report local.").await;
     let rows=[a.clone()];
     *s.encoder.revoke.lock().unwrap()=Some((s.m.store.clone(),s.task));
-    assert!(s.cues(&rows).await.is_empty());
+    let settings=EmbeddingSettings{provider:Some(LOCAL.into()),..Default::default()};
+    let views=s.m.source_views(Some(&settings),&rows,Some(TaskId::new())).await.unwrap();
+    assert!(views.vectors.is_empty() && views.delivery_feedback.is_empty());
     assert!(s.cues(&rows).await.is_empty());
     s.m.store.set_memory_task_enabled(s.task,true).await.unwrap();
     assert_eq!(s.cues(&rows).await.len(),1);

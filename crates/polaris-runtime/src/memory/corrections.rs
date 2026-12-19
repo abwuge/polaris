@@ -274,6 +274,7 @@ impl Store {
             "SELECT s.memory_id,e.id,e.kind FROM json_each(?) i
              JOIN memory_sources s ON s.memory_id=i.value
              JOIN memory_evidence e ON e.id=s.source_id AND s.memory_id=? || e.id
+             JOIN tasks origin ON origin.id=e.task_id AND origin.memory_enabled=1
              WHERE e.kind IN (?,?) AND CASE WHEN json_valid(e.body) THEN
                  json_extract(e.body,'$.project')=?
                  AND json_extract(e.body,'$.id')=e.id
