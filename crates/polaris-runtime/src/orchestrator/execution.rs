@@ -702,10 +702,26 @@ impl RunContext {
             &mut executor,
         )
         .await;
+        if is_root {
+            let _ = self
+                .runner
+                .store
+                .clear_worktree_pending_integration(self.task)
+                .await;
+            if let Ok(Some(conflict_notice)) = self
+                .runner
+                .store
+                .take_worktree_conflict_notice(self.task)
+                .await
+            {
+                executor.inject_intervention(conflict_notice);
+            }
+        }
         executor.checkpoint(Some(&control), None).await?;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = crate::project_peers::ProjectPeers::default();
         let mut pending_review = None;
+        let mut deferred_worktree_cleanup: Option<Option<crate::worktree::IntegrationOutcome>> = None;
         let result = async {
             loop {
                 // Only the next pass following a committed independent check
@@ -1410,34 +1426,47 @@ impl RunContext {
                                         continue;
                                     }
                                     Ok(crate::worktree::IntegrationOutcome::MainDirtyConflict {
-                                        target_branch,
                                         files,
                                         detail,
+                                        ..
                                     }) => {
-                                        let branch_desc = target_branch
-                                            .as_deref()
-                                            .unwrap_or("HEAD");
-                                        let files_desc = if files.is_empty() {
-                                            "(见下方 git 输出)".to_owned()
-                                        } else {
-                                            files.join(", ")
+                                        self.runner.store.store_artifact_blobs(&artifacts).await?;
+                                        let pending = crate::worktree::PendingWorktreeIntegration {
+                                            subject: subject.to_owned(),
+                                            files,
+                                            detail: detail.clone(),
+                                            user_seq,
+                                            role_id: node.id,
+                                            summary: summary.clone(),
+                                            artifacts: artifacts
+                                                .iter()
+                                                .map(|a| a.reference.clone())
+                                                .collect(),
+                                            published_message,
+                                            supersede_ids: supersede_ids.clone(),
+                                            queued_at: chrono::Utc::now(),
                                         };
-                                        let reason = format!(
-                                            "自动线性合入主线受阻：主工作区（`{}`，分支 `{branch_desc}`）存在未提交的本地改动，与本次待合入文件重叠：{files_desc}。为保护主工作区未提交内容，本次合入未改动主工作区，你的临时工作区及提交已保留。如主工作区正由并行任务占用，请与对方协调合入顺序并在其提交/清理后重试完成；否则请说明待用户处理主工作区冲突后再合入。\n详情：{detail}",
-                                            wt.project_workspace.display(),
-                                        );
                                         if let Some(published) = control.review.published_reply.as_ref() {
-                                            let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
+                                            let _ = self
+                                                .runner
+                                                .store
+                                                .set_message_review_status(
+                                                    self.task,
+                                                    &[published.message_id],
+                                                    None,
+                                                )
+                                                .await;
                                         }
+                                        self.runner
+                                            .store
+                                            .mark_worktree_pending_integration(self.task, &pending)
+                                            .await?;
                                         executor.clear_preview();
                                         control.review.clear_proposal();
-                                        executor.inject_intervention(reason);
                                         executor.checkpoint(Some(&control), None).await?;
-                                        if node.status == AgentStatus::Waiting {
-                                            node.clear_waiting(AgentStatus::Running);
-                                            self.save_node(node).await?;
-                                        }
-                                        continue;
+                                        return Err(OrchestratorError::AwaitingWorktreeIntegration(
+                                            detail,
+                                        ));
                                     }
                                     Err(error) => {
                                         let reason = format!(
@@ -1465,22 +1494,11 @@ impl RunContext {
                                 published_message, &supersede_ids,
                             ).await?
                         {
-                            if node.parent_id.is_none() {
-                                if let Some(wt) = self.active_worktree.as_ref() {
-                                    if let Some(outcome) = integrated_worktree.as_ref() {
-                                        crate::worktree::finalize_integrated_worktree(
-                                            &self.runner.store,
-                                            wt,
-                                            outcome,
-                                        )
-                                        .await;
-                                    } else if answer_status == Some(TaskStatus::Succeeded) {
-                                        crate::worktree::cleanup_if_unchanged(
-                                            &self.runner.store,
-                                            wt,
-                                        )
-                                        .await;
-                                    }
+                            if node.parent_id.is_none() && self.active_worktree.is_some() {
+                                if let Some(outcome) = integrated_worktree {
+                                    deferred_worktree_cleanup = Some(Some(outcome));
+                                } else if answer_status == Some(TaskStatus::Succeeded) {
+                                    deferred_worktree_cleanup = Some(None);
                                 }
                             }
                             control.review.superseded_replies.clear();
@@ -1590,6 +1608,7 @@ impl RunContext {
             Err(OrchestratorError::Cancelled) => "cancelled",
             Err(OrchestratorError::BudgetExhausted) => "budget_exhausted",
             Err(OrchestratorError::Blocked(_)) => "blocked",
+            Err(OrchestratorError::AwaitingWorktreeIntegration(_)) => "awaiting_worktree_integration",
             Err(OrchestratorError::Incomplete(_)) => "incomplete",
             Err(_) => "failed",
         };
@@ -1602,6 +1621,21 @@ impl RunContext {
             &executor,
         )
         .await;
+        if let (Some(wt), Some(cleanup)) = (self.active_worktree.as_ref(), deferred_worktree_cleanup) {
+            match cleanup {
+                Some(outcome) => {
+                    crate::worktree::finalize_integrated_worktree(
+                        &self.runner.store,
+                        wt,
+                        &outcome,
+                    )
+                    .await;
+                }
+                None => {
+                    crate::worktree::cleanup_if_unchanged(&self.runner.store, wt).await;
+                }
+            }
+        }
         result
     }
     async fn delegate_with_chat(

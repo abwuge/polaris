@@ -1355,6 +1355,7 @@ async fn start_task_with_autonomous(
             run_task_round(&state, task_id, orchestrator, TaskRound::Prepared).await;
         }
         state.pool.prune_chat_lock(task_id).await;
+        state.store.notify_worktree_pending_if_present(task_id).await;
     });
 
     Ok(task_id)
@@ -1380,6 +1381,7 @@ pub async fn restore_queued_work(state: &AppState) -> anyhow::Result<()> {
 async fn run_queued_task(state: &AppState, task: TaskId) {
     let result = execute_queued_task(state, task).await;
     state.pool.prune_chat_lock(task).await;
+    state.store.notify_worktree_pending_if_present(task).await;
     if let Err(error) = result {
         let admission = state.pool.maintenance.admission().await;
         if *admission != Phase::Open {
@@ -1682,7 +1684,15 @@ async fn run_task_round(
     state.broadcast_global(ServerEvent::TasksChanged);
     if let Ok((row, _)) = state.store.get_task(task).await {
         state.store.publish_status(task, row.status);
-        emit_task_completion_notifications(state, task, row.status).await;
+        let awaiting_worktree = row.status == TaskStatus::Halted
+            && state
+                .store
+                .has_pending_worktree_integration(task)
+                .await
+                .unwrap_or(false);
+        if !awaiting_worktree {
+            emit_task_completion_notifications(state, task, row.status).await;
+        }
         // Failed/cancelled parents may not leave independent executions running.
         // A Pending round is a graceful-update handoff, not a cancellation.
         if matches!(row.status, TaskStatus::Aborted | TaskStatus::Failed) {
@@ -1735,7 +1745,7 @@ fn task_notification_title(meta: Option<&polaris_runtime::store::TaskNotificatio
         .collect()
 }
 
-async fn emit_task_completion_notifications(
+pub(crate) async fn emit_task_completion_notifications(
     state: &AppState,
     task: TaskId,
     status: TaskStatus,
@@ -1826,6 +1836,48 @@ async fn resume_task(state: &AppState, request: (TaskId, &str), task: TaskId) ->
     recover_task(state, request, task, true).await
 }
 
+/// Automatically resume a halted task when event-driven worktree integration
+/// clears a dirty-tree blocker and encounters a real Git rebase conflict that
+/// requires the assistant to resolve and re-verify in its worktree.
+pub(crate) async fn spawn_auto_resume_worktree_task(
+    state: &AppState,
+    task: TaskId,
+    chat_guard: tokio::sync::OwnedMutexGuard<()>,
+) -> anyhow::Result<()> {
+    let admission = state.pool.maintenance.admission().await;
+    anyhow::ensure!(*admission == Phase::Open, "服务正在更新，暂时无法自动续跑");
+    let (row, workspace) = state.store.get_task(task).await?;
+    anyhow::ensure!(
+        row.status == TaskStatus::Halted,
+        "任务已不再处于等待合入暂停状态"
+    );
+    let workspace = std::fs::canonicalize(workspace)?;
+    let use_memory = state.store.memory_task_enabled(task).await?;
+    let selected = state.store.task_model_plan(task).await?;
+    let (runner, plan) =
+        task_runner(state, workspace, use_memory, selected.as_ref(), selected.is_some()).await?;
+    if selected.is_none() {
+        state.store.save_task_model_plan(task, &plan).await?;
+    }
+    if !state.store.resume_halted_task_for_worktree(task).await? {
+        return Ok(());
+    }
+    state.pool.set_cancel(task, runner.cancel_handle()).await;
+    let activity = state.pool.maintenance.activity();
+    drop(admission);
+    let state = state.clone();
+    tokio::spawn(async move {
+        let _activity = activity;
+        {
+            let _chat = chat_guard;
+            run_task_round(&state, task, runner, TaskRound::Continue).await;
+        }
+        state.pool.prune_chat_lock(task).await;
+        state.store.notify_worktree_pending_if_present(task).await;
+    });
+    Ok(())
+}
+
 async fn retry_task(state: &AppState, request: (TaskId, &str), task: TaskId) -> anyhow::Result<TaskId> {
     recover_task(state, request, task, false).await
 }
@@ -1878,6 +1930,7 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
             run_task_round(&state, task, runner, round).await;
         }
         state.pool.prune_chat_lock(task).await;
+        state.store.notify_worktree_pending_if_present(task).await;
     });
     Ok(task)
 }
@@ -1971,6 +2024,7 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
     drop(_guard);
     drop(lock);
     state.pool.prune_chat_lock(task_id).await;
+    state.store.notify_worktree_pending_if_present(task_id).await;
 }
 
 async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<()> {

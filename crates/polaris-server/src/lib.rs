@@ -9,6 +9,7 @@ pub mod autonomous_notify;
 pub mod maintenance;
 pub mod paths;
 pub mod runtime_pool;
+pub mod worktree_coordinator;
 pub mod ws;
 
 mod model_plugin;

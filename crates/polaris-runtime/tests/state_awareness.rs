@@ -161,13 +161,20 @@ async fn resumed_task_receives_state_delta_after_external_changes_and_preserves_
     let first = runner.run_prepared(task).await.unwrap();
     assert_eq!(first.status, TaskStatus::Halted);
 
+    let exec_ws = store
+        .active_task_worktree(task)
+        .await
+        .unwrap()
+        .map(|wt| wt.execution_workspace)
+        .unwrap_or_else(|| work.path().to_path_buf());
+
     // Simulate external activity while task was paused:
     // 1) modify previously read README.md and commit it
-    std::fs::write(work.path().join("README.md"), "version 2 modified externally\n").unwrap();
-    git(work.path(), &["add", "README.md"]);
-    git(work.path(), &["commit", "-m", "feat: external update"]);
+    std::fs::write(exec_ws.join("README.md"), "version 2 modified externally\n").unwrap();
+    git(&exec_ws, &["add", "README.md"]);
+    git(&exec_ws, &["commit", "-m", "feat: external update"]);
     // 2) leave an untracked dirty file in the working tree
-    std::fs::write(work.path().join("extra.txt"), "untracked note\n").unwrap();
+    std::fs::write(exec_ws.join("extra.txt"), "untracked note\n").unwrap();
     // 3) another peer task in the same workspace finishes during pause
     let peer_goal = Goal {
         id: Default::default(),

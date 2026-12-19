@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use std::process::Output;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
-use chrono::Utc;
-use polaris_core::TaskId;
+use chrono::{DateTime, Utc};
+use polaris_core::{AgentId, ArtifactRef, TaskId};
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
 use tokio::process::Command;
@@ -109,6 +109,41 @@ pub enum IntegrationOutcome {
     },
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorktreeEvent {
+    /// A task finished in its worktree and is queued for automatic event-driven
+    /// linear integration as soon as overlapping dirty files on `repo_root` clear.
+    IntegrationPending {
+        task_id: TaskId,
+        repo_root: PathBuf,
+    },
+    /// A worktree landed onto `repo_root` (or was finalized cleanly), allowing
+    /// any other waiting worktrees targeting the same repo to retry immediately.
+    Integrated {
+        task_id: TaskId,
+        repo_root: PathBuf,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingWorktreeIntegration {
+    pub subject: String,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub detail: String,
+    pub user_seq: u64,
+    pub role_id: AgentId,
+    pub summary: String,
+    #[serde(default)]
+    pub artifacts: Vec<ArtifactRef>,
+    #[serde(default)]
+    pub published_message: Option<Uuid>,
+    #[serde(default)]
+    pub supersede_ids: Vec<Uuid>,
+    pub queued_at: DateTime<Utc>,
+}
+
 #[derive(Clone, Debug)]
 struct GitRepoInfo {
     common_dir: PathBuf,
@@ -131,6 +166,8 @@ impl Store {
                 base_commit TEXT NOT NULL,
                 status TEXT NOT NULL,
                 integrated_commits_json TEXT,
+                pending_integration_json TEXT,
+                pending_conflict_notice TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )",
@@ -138,6 +175,26 @@ impl Store {
              ON task_worktrees(repo_root, status) WHERE status = 'active'",
         ] {
             sqlx::query(stmt).execute(&self.pool).await?;
+        }
+        // Safe migration for existing databases created before event-driven wakeup.
+        let columns = sqlx::query("PRAGMA table_info(task_worktrees)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_col = |name: &str| {
+            columns.iter().any(|row| {
+                row.try_get::<String, _>("name")
+                    .is_ok_and(|col| col == name)
+            })
+        };
+        if !has_col("pending_integration_json") {
+            sqlx::query("ALTER TABLE task_worktrees ADD COLUMN pending_integration_json TEXT")
+                .execute(&self.pool)
+                .await?;
+        }
+        if !has_col("pending_conflict_notice") {
+            sqlx::query("ALTER TABLE task_worktrees ADD COLUMN pending_conflict_notice TEXT")
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -220,6 +277,189 @@ impl Store {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn mark_worktree_pending_integration(
+        &self,
+        task: TaskId,
+        pending: &PendingWorktreeIntegration,
+    ) -> StoreResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(pending)?;
+        let repo_root: Option<String> = sqlx::query_scalar(
+            "UPDATE task_worktrees
+             SET pending_integration_json = ?, pending_conflict_notice = NULL, updated_at = ?
+             WHERE task_id = ? AND status = 'active'
+             RETURNING repo_root",
+        )
+        .bind(&json)
+        .bind(&now)
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        if let Some(repo_root) = repo_root {
+            self.notify_worktree_event(WorktreeEvent::IntegrationPending {
+                task_id: task,
+                repo_root: PathBuf::from(repo_root),
+            });
+        }
+        Ok(())
+    }
+
+    /// Re-persist a pending worktree integration and clear any stale conflict
+    /// notice without emitting an immediate `WorktreeEvent::IntegrationPending`
+    /// broadcast, avoiding a 0ms busy loop if auto-resume fails transiently.
+    pub async fn requeue_worktree_pending_integration_quiet(
+        &self,
+        task: TaskId,
+        pending: &PendingWorktreeIntegration,
+    ) -> StoreResult<()> {
+        let now = Utc::now().to_rfc3339();
+        let json = serde_json::to_string(pending)?;
+        sqlx::query(
+            "UPDATE task_worktrees
+             SET pending_integration_json = ?, pending_conflict_notice = NULL, updated_at = ?
+             WHERE task_id = ? AND status = 'active'",
+        )
+        .bind(&json)
+        .bind(&now)
+        .bind(task.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Emit `WorktreeEvent::IntegrationPending` if `task` currently has an active
+    /// pending worktree integration. Callers invoke this immediately after
+    /// releasing `chat_lock` so an unblock during the lock-release window can
+    /// never be missed.
+    pub async fn notify_worktree_pending_if_present(&self, task: TaskId) {
+        let repo_root: Option<String> = sqlx::query_scalar(
+            "SELECT repo_root FROM task_worktrees
+             WHERE task_id = ? AND status = 'active' AND pending_integration_json IS NOT NULL",
+        )
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await
+        .ok()
+        .flatten();
+        if let Some(repo_root) = repo_root {
+            self.notify_worktree_event(WorktreeEvent::IntegrationPending {
+                task_id: task,
+                repo_root: PathBuf::from(repo_root),
+            });
+        }
+    }
+
+    pub async fn clear_worktree_pending_integration(&self, task: TaskId) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE task_worktrees
+             SET pending_integration_json = NULL, updated_at = ?
+             WHERE task_id = ? AND pending_integration_json IS NOT NULL",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn has_pending_worktree_integration(&self, task: TaskId) -> StoreResult<bool> {
+        let present: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM task_worktrees
+             WHERE task_id = ? AND status = 'active' AND pending_integration_json IS NOT NULL",
+        )
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(present.is_some())
+    }
+
+    pub async fn pending_worktree_integration(
+        &self,
+        task: TaskId,
+    ) -> StoreResult<Option<(TaskWorktree, PendingWorktreeIntegration)>> {
+        let row = sqlx::query(
+            "SELECT task_id, project_workspace, repo_root, worktree_root, execution_workspace,
+                    base_branch, base_commit, status, integrated_commits_json,
+                    pending_integration_json
+             FROM task_worktrees
+             WHERE task_id = ? AND status = 'active' AND pending_integration_json IS NOT NULL",
+        )
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(row) = row else {
+            return Ok(None);
+        };
+        let raw_pending: String = row.try_get("pending_integration_json")?;
+        let wt = parse_worktree_row(row)?;
+        let pending: PendingWorktreeIntegration = serde_json::from_str(&raw_pending)?;
+        Ok(Some((wt, pending)))
+    }
+
+    /// List all active worktrees awaiting event-driven integration, ordered
+    /// FIFO by completion time so whoever finished first integrates first.
+    pub async fn list_pending_worktree_integrations(
+        &self,
+    ) -> StoreResult<Vec<(TaskWorktree, PendingWorktreeIntegration)>> {
+        let rows = sqlx::query(
+            "SELECT task_id, project_workspace, repo_root, worktree_root, execution_workspace,
+                    base_branch, base_commit, status, integrated_commits_json,
+                    pending_integration_json
+             FROM task_worktrees
+             WHERE status = 'active' AND pending_integration_json IS NOT NULL
+             ORDER BY updated_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let raw_pending: String = row.try_get("pending_integration_json")?;
+            let wt = parse_worktree_row(row)?;
+            let pending: PendingWorktreeIntegration = serde_json::from_str(&raw_pending)?;
+            items.push((wt, pending));
+        }
+        items.sort_by_key(|(_, pending)| pending.queued_at);
+        Ok(items)
+    }
+
+    pub async fn set_worktree_conflict_notice(
+        &self,
+        task: TaskId,
+        notice: Option<&str>,
+    ) -> StoreResult<()> {
+        sqlx::query(
+            "UPDATE task_worktrees SET pending_conflict_notice = ?, updated_at = ? WHERE task_id = ?",
+        )
+        .bind(notice)
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn take_worktree_conflict_notice(&self, task: TaskId) -> StoreResult<Option<String>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let notice: Option<Option<String>> = sqlx::query_scalar(
+            "SELECT pending_conflict_notice FROM task_worktrees WHERE task_id = ?",
+        )
+        .bind(task.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        let notice = notice.flatten();
+        if notice.is_some() {
+            sqlx::query(
+                "UPDATE task_worktrees SET pending_conflict_notice = NULL, updated_at = ? WHERE task_id = ?",
+            )
+            .bind(Utc::now().to_rfc3339())
+            .bind(task.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(notice)
     }
 }
 
@@ -423,9 +663,36 @@ async fn has_workspace_contention(
     Ok(false)
 }
 
-/// Resolve or allocate a temporary Git worktree for `task` when multiple tasks
-/// contend for the same repository checkout. Returns `None` when the workspace
-/// is not a Git repository with commits, or when no other task contends for it.
+async fn is_repo_working_tree_clean(repo_root: &Path) -> bool {
+    run_git(repo_root, &["status", "--porcelain=v1", "-unormal"])
+        .await
+        .is_ok_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty()
+        })
+}
+
+/// Compute a lightweight fingerprint of `repo_root`'s `HEAD` and dirty working
+/// tree state so the event-driven integration coordinator can detect external
+/// git commits/stashes/checkouts without running full integrations on idle repos.
+pub async fn repo_conflict_fingerprint(repo_root: &Path) -> Option<String> {
+    let head = run_git_stdout(repo_root, &["rev-parse", "--verify", "HEAD"]).await?;
+    let status = run_git(repo_root, &["status", "--porcelain=v1", "-unormal"])
+        .await
+        .ok()?;
+    if !status.status.success() {
+        return None;
+    }
+    let porcelain = String::from_utf8_lossy(&status.stdout);
+    Some(format!("{head}\n{porcelain}"))
+}
+
+/// Resolve or allocate a temporary Git worktree for `task`.
+///
+/// To guarantee "whoever finishes first lands first" without a slower task
+/// holding the main checkout hostage, any clean Git repository with commits
+/// proactively allocates an isolated worktree even for the first task. Only a
+/// pre-existing dirty repository with no peer contention stays in-place so the
+/// user's uncommitted Git state remains untouched.
 pub(crate) async fn prepare_task_workspace(
     store: &Store,
     task: TaskId,
@@ -456,16 +723,21 @@ pub(crate) async fn prepare_task_workspace(
     let lock = repo_lock(&info.common_dir);
     let _guard = lock.lock().await;
 
-    // 3. Only allocate a worktree when there is actual peer contention.
-    let contended = match has_workspace_contention(store, task, &info).await {
-        Ok(contended) => contended,
-        Err(error) => {
-            tracing::warn!(task_id = %task, %error, "failed to check workspace contention");
+    // 3. Proactively isolate whenever the main checkout is clean (so a slow
+    //    first task never dirties `main` and blocks a faster task), or when
+    //    another task already contends for this repository checkout.
+    let clean_main = is_repo_working_tree_clean(&info.repo_root).await;
+    if !clean_main {
+        let contended = match has_workspace_contention(store, task, &info).await {
+            Ok(contended) => contended,
+            Err(error) => {
+                tracing::warn!(task_id = %task, %error, "failed to check workspace contention");
+                return None;
+            }
+        };
+        if !contended {
             return None;
         }
-    };
-    if !contended {
-        return None;
     }
 
     // 4. Create an isolated detached worktree under Polaris data dir.
@@ -634,9 +906,18 @@ pub(crate) async fn integrate_task_worktree_deferred(
     integrate_task_worktree_inner(store, wt, commit_subject, false).await
 }
 
+/// Public entry point for server-side event-driven pending worktree integration.
+pub async fn integrate_pending_worktree(
+    store: &Store,
+    wt: &TaskWorktree,
+    commit_subject: &str,
+) -> io::Result<IntegrationOutcome> {
+    integrate_task_worktree_inner(store, wt, commit_subject, false).await
+}
+
 /// Remove the worktree directory and finalize its DB status after the turn's
 /// completion commit has succeeded.
-pub(crate) async fn finalize_integrated_worktree(
+pub async fn finalize_integrated_worktree(
     store: &Store,
     wt: &TaskWorktree,
     outcome: &IntegrationOutcome,
@@ -667,7 +948,13 @@ pub(crate) async fn finalize_integrated_worktree(
         }
     }
     let _ = store.upsert_task_worktree(&record).await;
+    let _ = store.clear_worktree_pending_integration(wt.task_id).await;
+    let _ = store.set_worktree_conflict_notice(wt.task_id, None).await;
     remove_worktree_best_effort(&record).await;
+    store.notify_worktree_event(WorktreeEvent::Integrated {
+        task_id: record.task_id,
+        repo_root: record.repo_root,
+    });
 }
 
 async fn integrate_task_worktree_inner(
@@ -935,7 +1222,7 @@ pub(crate) fn worktree_context_notice(wt: &TaskWorktree) -> String {
         .map(|b| format!(" (branch `{b}` @ {})", &wt.base_commit[..wt.base_commit.len().min(7)]))
         .unwrap_or_else(|| format!(" (@ {})", &wt.base_commit[..wt.base_commit.len().min(7)]));
     format!(
-        "Isolated task worktree active: your edits and commands run in temporary Git worktree `{}` for project `{}`{branch_note}. Because concurrent tasks are isolated in separate worktrees, do not waste turns negotiating file ownership with peers; focus peer coordination only on shared global decisions (such as whether to rebuild/package/restart separately or batch a single rebuild based on each task's progress, shared runtime services/ports, or cross-task contracts). When you complete this task, Polaris will automatically integrate your changes linearly onto the main branch as commit(s) (never a merge commit) and clean up the worktree; if a conflict occurs during integration, you will be notified to resolve it here.",
+        "Isolated task worktree active: your edits and commands run in temporary Git worktree `{}` for project `{}`{branch_note}. Because concurrent tasks are isolated in separate worktrees, do not waste turns negotiating file ownership with peers; focus peer coordination only on shared global decisions (such as whether to rebuild/package/restart separately or batch a single rebuild based on each task's progress, shared runtime services/ports, or cross-task contracts). Whoever finishes first integrates linearly onto the main branch as commit(s) (never a merge commit) and cleans up the worktree automatically—never wait for slower peers, never ask another conversation to notify you to merge, and never rely on the user to resume integration. If a rebase conflict occurs, resolve it here; if main has temporary overlapping dirty files, Polaris handles event-driven wakeup and automatic retry on its own.",
         wt.execution_workspace.display(),
         wt.project_workspace.display(),
     )
@@ -1000,40 +1287,139 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_task_uses_main_workspace_and_concurrent_task_gets_isolated_worktree() {
+    async fn clean_repo_isolates_first_task_while_dirty_solo_repo_preserves_user_edits() {
         let temp = tempfile::tempdir().unwrap();
         let repo = temp.path().join("repo");
         init_repo(&repo);
         let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
 
-        let task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
-        assert!(prepare_task_workspace(&store, task_a, &repo).await.is_none());
+        // Clean Git repo: even the very first task gets an isolated worktree so
+        // `main` stays clean and a faster second task can land first.
+        let task_a = create_task(&store, &repo, TaskStatus::Running, "Slow Task A").await;
+        let wt_a = prepare_task_workspace(&store, task_a, &repo)
+            .await
+            .expect("first task on clean repo should receive isolated worktree");
+        assert_ne!(wt_a.execution_workspace, std::fs::canonicalize(&repo).unwrap());
+        assert!(wt_a.execution_workspace.join("base.txt").is_file());
+        assert_eq!(wt_a.base_branch.as_deref(), Some("main"));
 
-        let task_b = create_task(&store, &repo, TaskStatus::Running, "Task B").await;
+        let task_b = create_task(&store, &repo, TaskStatus::Running, "Fast Task B").await;
         let wt_b = prepare_task_workspace(&store, task_b, &repo)
             .await
-            .expect("concurrent task should receive isolated worktree");
-        assert_ne!(wt_b.execution_workspace, std::fs::canonicalize(&repo).unwrap());
-        assert!(wt_b.execution_workspace.join("base.txt").is_file());
-        assert_eq!(wt_b.base_branch.as_deref(), Some("main"));
+            .expect("concurrent task should receive its own isolated worktree");
+        assert_ne!(wt_b.worktree_root, wt_a.worktree_root);
 
-        // Re-preparing the same task reuses the existing active worktree.
+        // Re-preparing the same task reuses its existing active worktree.
         let reopened = prepare_task_workspace(&store, task_b, &repo)
             .await
             .expect("should reopen active worktree");
         assert_eq!(reopened.worktree_root, wt_b.worktree_root);
 
-        // Even if Task A finishes, a third task starting while wt_b is active
-        // also gets its own isolated worktree so main stays clean for integration.
-        store.set_task_status(task_a, TaskStatus::Succeeded).await.unwrap();
-        let task_c = create_task(&store, &repo, TaskStatus::Running, "Task C").await;
-        let wt_c = prepare_task_workspace(&store, task_c, &repo)
+        // Slow Task A edits base.txt in its worktree without finishing; Fast Task B
+        // finishes first and lands linearly onto main without being blocked by Task A.
+        std::fs::write(wt_a.execution_workspace.join("slow.txt"), "slow\n").unwrap();
+        std::fs::write(wt_b.execution_workspace.join("fast.txt"), "fast\n").unwrap();
+        let out_b = integrate_task_worktree(&store, &wt_b, "feat: fast B lands first")
             .await
-            .expect("task starting while another worktree is active should also isolate");
-        assert_ne!(wt_c.worktree_root, wt_b.worktree_root);
+            .unwrap();
+        assert!(matches!(out_b, IntegrationOutcome::Integrated { .. }));
+        assert_eq!(std::fs::read_to_string(repo.join("fast.txt")).unwrap(), "fast\n");
 
-        remove_worktree_best_effort(&wt_b).await;
-        remove_worktree_best_effort(&wt_c).await;
+        // Slow Task A finishes later and rebases linearly onto Fast Task B.
+        let out_a = integrate_task_worktree(&store, &wt_a, "feat: slow A lands second")
+            .await
+            .unwrap();
+        assert!(matches!(out_a, IntegrationOutcome::Integrated { .. }));
+        assert_eq!(std::fs::read_to_string(repo.join("slow.txt")).unwrap(), "slow\n");
+        assert!(git(&repo, &["rev-list", "--merges", "HEAD"]).is_empty());
+
+        // Pre-existing dirty repo with NO peer contention stays in-place so the
+        // user's uncommitted local edits remain untouched.
+        store.set_task_status(task_a, TaskStatus::Succeeded).await.unwrap();
+        store.set_task_status(task_b, TaskStatus::Succeeded).await.unwrap();
+        std::fs::write(repo.join("base.txt"), "user dirty draft\n").unwrap();
+        let solo_dirty = create_task(&store, &repo, TaskStatus::Running, "Solo Dirty").await;
+        assert!(
+            prepare_task_workspace(&store, solo_dirty, &repo).await.is_none(),
+            "solo task on pre-existing dirty repo should stay in-place"
+        );
+
+        // A second concurrent task on that dirty repo still gets an isolated worktree.
+        let peer_dirty = create_task(&store, &repo, TaskStatus::Running, "Peer Dirty").await;
+        let wt_peer = prepare_task_workspace(&store, peer_dirty, &repo)
+            .await
+            .expect("concurrent task on dirty repo should still isolate");
+        assert_ne!(wt_peer.execution_workspace, std::fs::canonicalize(&repo).unwrap());
+        remove_worktree_best_effort(&wt_peer).await;
+    }
+
+    #[tokio::test]
+    async fn pending_integration_fifo_queue_events_and_conflict_notice_roundtrip() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+        let mut rx = store.subscribe_worktree_events();
+
+        let task_1 = create_task(&store, &repo, TaskStatus::Halted, "Task 1").await;
+        let task_2 = create_task(&store, &repo, TaskStatus::Halted, "Task 2").await;
+        let wt_1 = prepare_task_workspace(&store, task_1, &repo).await.unwrap();
+        let wt_2 = prepare_task_workspace(&store, task_2, &repo).await.unwrap();
+
+        let now = Utc::now();
+        let p2 = PendingWorktreeIntegration {
+            subject: "second".into(),
+            files: vec!["base.txt".into()],
+            detail: "dirty".into(),
+            user_seq: 1,
+            role_id: AgentId::new(),
+            summary: "summary 2".into(),
+            artifacts: Vec::new(),
+            published_message: None,
+            supersede_ids: Vec::new(),
+            queued_at: now + chrono::Duration::seconds(5),
+        };
+        let p1 = PendingWorktreeIntegration {
+            subject: "first".into(),
+            files: vec!["base.txt".into()],
+            detail: "dirty".into(),
+            user_seq: 1,
+            role_id: AgentId::new(),
+            summary: "summary 1".into(),
+            artifacts: Vec::new(),
+            published_message: None,
+            supersede_ids: Vec::new(),
+            queued_at: now,
+        };
+        store.mark_worktree_pending_integration(task_2, &p2).await.unwrap();
+        store.mark_worktree_pending_integration(task_1, &p1).await.unwrap();
+
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            WorktreeEvent::IntegrationPending { task_id, .. } if task_id == task_2
+        ));
+        assert!(matches!(
+            rx.recv().await.unwrap(),
+            WorktreeEvent::IntegrationPending { task_id, .. } if task_id == task_1
+        ));
+
+        let queued = store.list_pending_worktree_integrations().await.unwrap();
+        assert_eq!(queued.len(), 2);
+        assert_eq!(queued[0].0.task_id, task_1);
+        assert_eq!(queued[1].0.task_id, task_2);
+
+        store
+            .set_worktree_conflict_notice(task_1, Some("rebase conflict detail"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.take_worktree_conflict_notice(task_1).await.unwrap().as_deref(),
+            Some("rebase conflict detail")
+        );
+        assert!(store.take_worktree_conflict_notice(task_1).await.unwrap().is_none());
+
+        remove_worktree_best_effort(&wt_1).await;
+        remove_worktree_best_effort(&wt_2).await;
     }
 
     #[tokio::test]

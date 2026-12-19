@@ -44,6 +44,8 @@ pub enum OrchestratorError {
     BudgetExhausted,
     #[error("任务暂停：{0}")]
     Blocked(String),
+    #[error("等待事件驱动自动合入主线：{0}")]
+    AwaitingWorktreeIntegration(String),
     #[error("node could not complete: {0}")]
     Incomplete(String),
 }
@@ -528,7 +530,11 @@ impl Orchestrator {
                 Err(OrchestratorError::Cancelled) => TaskStatus::Aborted,
                 Err(OrchestratorError::PausedForUpdate) => TaskStatus::Pending,
                 Err(OrchestratorError::Role(error)) if error.budget_blocked => TaskStatus::Halted,
-                Err(OrchestratorError::BudgetExhausted | OrchestratorError::Blocked(_)) => TaskStatus::Halted,
+                Err(
+                    OrchestratorError::BudgetExhausted
+                    | OrchestratorError::Blocked(_)
+                    | OrchestratorError::AwaitingWorktreeIntegration(_),
+                ) => TaskStatus::Halted,
                 Err(_) => TaskStatus::Failed,
             };
             match status {

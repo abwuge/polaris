@@ -300,6 +300,12 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     let mut autonomous_job = autonomous.start_until(autonomous_rx);
     polaris_server::autonomous::spawn_autonomous_watcher(state.clone());
 
+    let (_worktree_stop, worktree_rx) = watch::channel(false);
+    let _worktree_coordinator = polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(
+        state.clone(),
+    )
+    .start_until(worktree_rx);
+
     if let Some(plugins) = state.plugins.clone() {
         let events = state.global_tx.clone();
         let changed = plugins.changed();

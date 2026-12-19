@@ -156,6 +156,7 @@ pub struct Store {
     memory_changed: tokio::sync::watch::Sender<()>,
     memory_work: Arc<Notify>,
     autonomous_changed: tokio::sync::watch::Sender<()>,
+    worktree_events: broadcast::Sender<crate::worktree::WorktreeEvent>,
 }
 
 pub(crate) const CHECK_STREAM: &str = "acceptance-checks";
@@ -211,6 +212,7 @@ impl Store {
             memory_changed: tokio::sync::watch::channel(()).0,
             memory_work: Arc::new(Notify::new()),
             autonomous_changed: tokio::sync::watch::channel(()).0,
+            worktree_events: broadcast::channel(64).0,
         };
         store.initialize_schema().await?;
         store.initialize_chat_schema().await?;
@@ -220,6 +222,16 @@ impl Store {
         store.initialize_autonomous_schema().await?;
         store.initialize_worktree_schema().await?;
         Ok(store)
+    }
+
+    pub fn subscribe_worktree_events(
+        &self,
+    ) -> broadcast::Receiver<crate::worktree::WorktreeEvent> {
+        self.worktree_events.subscribe()
+    }
+
+    pub(crate) fn notify_worktree_event(&self, event: crate::worktree::WorktreeEvent) {
+        let _ = self.worktree_events.send(event);
     }
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<TaskUpdate> {
@@ -901,6 +913,30 @@ impl Store {
         }
         if promoted {
             self.notify_autonomous_changed();
+        }
+        Ok(true)
+    }
+
+    /// Reopen a halted task exclusively for event-driven worktree conflict
+    /// resolution without recording a user submission or promoting background
+    /// autonomous state.
+    pub async fn resume_halted_task_for_worktree(&self, task: TaskId) -> Result<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status = 'halted'",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.to_string())
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() != 1 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let reopened = Self::reopen_archive(&mut tx, task).await?;
+        tx.commit().await?;
+        if reopened {
+            self.notify_task_metadata();
         }
         Ok(true)
     }

@@ -1511,6 +1511,199 @@ impl Store {
         Ok(true)
     }
 
+    pub(crate) async fn store_artifact_blobs(
+        &self,
+        artifacts: &[crate::artifacts::PreparedArtifact],
+    ) -> Result<()> {
+        if artifacts.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        for artifact in artifacts {
+            sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
+                .bind(&artifact.reference.sha256)
+                .bind(&artifact.bytes)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Atomically transition a task that was halted solely while awaiting
+    /// event-driven worktree integration to `Succeeded` once its worktree has
+    /// landed cleanly onto the main checkout, promoting or publishing its
+    /// already-verified delivery without requiring peer chats or user action.
+    pub async fn complete_pending_worktree_integration(
+        &self,
+        task: TaskId,
+        pending: &crate::worktree::PendingWorktreeIntegration,
+    ) -> Result<bool> {
+        let content = self.redact(&pending.summary).await;
+        let recipient = serde_json::to_string(&pending.role_id)?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let updated = sqlx::query(
+            "UPDATE tasks SET status='succeeded', updated_at=?, round_json=NULL
+             WHERE id=? AND status='halted'
+               AND NOT EXISTS(
+                   SELECT 1 FROM chat_messages m WHERE m.task_id=? AND m.seq>?
+                     AND m.sender_type IN ('user','conversation')
+               )",
+        )
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.0.to_string())
+        .bind(task.0.to_string())
+        .bind(pending.user_seq as i64)
+        .execute(&mut *tx)
+        .await?;
+        if updated.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        let ids: Vec<String> = sqlx::query_scalar(
+            "UPDATE chat_deliveries SET status='delivered', error=NULL
+             WHERE role=? AND status IN ('interrupted','pending','processing')
+               AND message_id IN (SELECT id FROM chat_messages WHERE task_id=? AND seq<=?)
+             RETURNING message_id",
+        )
+        .bind(&recipient)
+        .bind(task.0.to_string())
+        .bind(pending.user_seq as i64)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let saved_node: Option<String> = sqlx::query_scalar(
+            "SELECT body FROM agent_nodes WHERE task_id=? AND id=?",
+        )
+        .bind(task.to_string())
+        .bind(pending.role_id.to_string())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(saved_node) = saved_node {
+            let mut node: AgentNode = serde_json::from_str(&saved_node)?;
+            node.clear_waiting(AgentStatus::Succeeded);
+            node.result = content.clone();
+            node.wait_reason = None;
+            node.wait_target = None;
+            sqlx::query(
+                "UPDATE agent_nodes SET parent_id=?, role=?, status=?, body=? WHERE task_id=? AND id=?",
+            )
+            .bind(node.parent_id.map(|id| id.to_string()))
+            .bind(crate::store::agent_role_str(node.role))
+            .bind(crate::store::agent_status_str(node.status))
+            .bind(serde_json::to_string(&node)?)
+            .bind(task.to_string())
+            .bind(pending.role_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
+
+        let mut promoted = None;
+        let mut reuse_existing_artifacts = false;
+        if let Some(existing_id) = pending.published_message {
+            let existing_body: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM chat_messages WHERE id=? AND task_id=?",
+            )
+            .bind(existing_id.to_string())
+            .bind(task.0.to_string())
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(body) = existing_body {
+                let mut existing: ChatMessage = serde_json::from_str(&body)?;
+                reuse_existing_artifacts = existing.artifacts.len() == pending.artifacts.len()
+                    && existing
+                        .artifacts
+                        .iter()
+                        .zip(pending.artifacts.iter())
+                        .all(|(a, b)| {
+                            a.name == b.name
+                                && a.mime == b.mime
+                                && a.size_bytes == b.size_bytes
+                                && a.sha256 == b.sha256
+                        });
+                existing.kind = ChatKind::Delivery;
+                existing.content = content.clone();
+                existing.review_status = None;
+                if !reuse_existing_artifacts {
+                    existing.artifacts = pending.artifacts.clone();
+                }
+                sqlx::query(
+                    "UPDATE chat_messages SET kind=?, body=? WHERE id=? AND task_id=?",
+                )
+                .bind(chat_kind_str(existing.kind))
+                .bind(serde_json::to_string(&existing)?)
+                .bind(existing.id.to_string())
+                .bind(task.0.to_string())
+                .execute(&mut *tx)
+                .await?;
+                if !reuse_existing_artifacts {
+                    sqlx::query("DELETE FROM chat_artifacts WHERE task_id=? AND message_id=?")
+                        .bind(task.to_string())
+                        .bind(existing.id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                promoted = Some(existing.id);
+            }
+        }
+        let message_id = match promoted {
+            Some(id) => id,
+            None => insert_message(
+                &mut tx,
+                ChatMessage {
+                    id: Uuid::new_v4(),
+                    seq: 0,
+                    task_id: task,
+                    timestamp: Utc::now(),
+                    sender: ChatSender::Role(pending.role_id),
+                    recipients: vec![],
+                    kind: ChatKind::Delivery,
+                    content,
+                    tool: None,
+                    reply_to: None,
+                    quote: None,
+                    images: Vec::new(),
+                    private: false,
+                    artifacts: pending.artifacts.clone(),
+                    review_status: None,
+                    deliveries: vec![],
+                },
+            )
+            .await?
+            .id,
+        };
+        if !reuse_existing_artifacts {
+            for artifact in &pending.artifacts {
+                sqlx::query(
+                    "INSERT INTO chat_artifacts(id,task_id,message_id,sha256,metadata) VALUES(?,?,?,?,?)",
+                )
+                .bind(artifact.id.to_string())
+                .bind(task.to_string())
+                .bind(message_id.to_string())
+                .bind(&artifact.sha256)
+                .bind(serde_json::to_string(artifact)?)
+                .execute(&mut *tx)
+                .await?;
+            }
+        }
+        let superseded = Self::update_review_status_tx(
+            &mut tx,
+            task,
+            &pending.supersede_ids,
+            Some(ChatReviewStatus::Superseded),
+            Some(message_id),
+        )
+        .await?;
+        let mut ids = chat_ids(ids)?;
+        ids.extend(superseded);
+        ids.push(message_id);
+        Self::record_outcome(&mut tx, task, Some(message_id)).await?;
+        tx.commit().await?;
+        self.publish_chat(task, ids);
+        self.notify_archive_work();
+        Ok(true)
+    }
+
     /// Only addressed guidance invalidates a child's own proposal. The root
     /// still observes the full conversation revision before closing the task.
     pub(crate) async fn latest_role_request(&self, task: TaskId, role: AgentId) -> Result<u64> {

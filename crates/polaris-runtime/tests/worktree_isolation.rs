@@ -364,3 +364,177 @@ async fn orchestrator_feeds_back_rebase_conflict_and_lands_linear_commit_after_r
         ]
     );
 }
+
+#[tokio::test]
+async fn faster_second_task_lands_first_without_waiting_for_slower_first_task() {
+    let ws = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    init_repo(ws.path());
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+
+    // Slow Task A starts FIRST on a clean repo, modifies files, and stays paused/in-flight.
+    let slow_script = Script::new(vec![
+        json!({
+            "step": "edit",
+            "file": "slow_feature.txt",
+            "contents": "slow work\n",
+            "intent": "修改慢任务文件",
+            "task_title": "feat: slow task A"
+        }),
+        json!({
+            "step": "blocked",
+            "reason": "still working slowly"
+        }),
+        json!({
+            "step": "done",
+            "summary": "慢任务收尾完成"
+        }),
+    ]);
+    let slow_runner = orchestrator_for(store.clone(), ws.path(), slow_script);
+    let slow_task = slow_runner.prepare("实现慢任务 A".into()).await.unwrap();
+    let slow_first = slow_runner.run_prepared(slow_task).await.unwrap();
+    assert_eq!(slow_first.status, TaskStatus::Halted);
+    // Slow Task A MUST have been isolated into its own worktree, keeping main 100% clean.
+    assert!(store.active_task_worktree(slow_task).await.unwrap().is_some());
+    assert!(
+        git(ws.path(), &["status", "--porcelain"]).is_empty(),
+        "slow first task must not dirty the main checkout"
+    );
+
+    // Fast Task B starts SECOND, finishes FIRST, and immediately lands linearly onto main!
+    let fast_script = Script::new(vec![
+        json!({
+            "step": "edit",
+            "file": "shared.txt",
+            "contents": "fast B landed first\n",
+            "intent": "快速任务修改 shared.txt",
+            "task_title": "feat: fast task B"
+        }),
+        json!({
+            "step": "done",
+            "summary": "快任务先收尾完成"
+        }),
+    ]);
+    let fast_runner = orchestrator_for(store.clone(), ws.path(), fast_script);
+    let fast_report = fast_runner.run("实现快任务 B".into()).await.unwrap();
+    assert_eq!(fast_report.status, TaskStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("shared.txt")).unwrap(),
+        "fast B landed first\n"
+    );
+
+    // Slow Task A finishes LATER and rebases linearly on top of Fast Task B with zero merge commits.
+    store.set_task_status(slow_task, TaskStatus::Running).await.unwrap();
+    let slow_second = slow_runner.run_continued(slow_task).await.unwrap();
+    assert_eq!(slow_second.status, TaskStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("slow_feature.txt")).unwrap(),
+        "slow work\n"
+    );
+    assert!(git(ws.path(), &["rev-list", "--merges", "HEAD"]).is_empty());
+    let subjects: Vec<String> = git(ws.path(), &["log", "--format=%s"])
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert_eq!(
+        subjects,
+        vec!["feat: slow task A", "feat: fast task B", "initial commit"]
+    );
+}
+
+#[tokio::test]
+async fn main_dirty_conflict_queues_event_driven_wakeup_without_peer_or_user_dependency() {
+    let ws = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    init_repo(ws.path());
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+
+    // Pre-existing overlapping dirty edit on main + active peer forces worktree isolation
+    // and triggers MainDirtyConflict when Task B tries to land.
+    let peer_goal = Goal {
+        id: GoalId::new(),
+        text: "Legacy peer holding main".into(),
+    };
+    store.put_goal(&peer_goal).await.unwrap();
+    store
+        .put_task(
+            &TaskState {
+                id: TaskId::new(),
+                goal_id: peer_goal.id,
+                status: TaskStatus::Running,
+            },
+            ws.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+    std::fs::write(ws.path().join("shared.txt"), "dirty main edit\n").unwrap();
+
+    let mut worktree_rx = store.subscribe_worktree_events();
+    let script = Script::new(vec![
+        json!({
+            "step": "edit",
+            "file": "shared.txt",
+            "contents": "task B verified change\n",
+            "intent": "修改 shared.txt",
+            "task_title": "feat: task B queued integration"
+        }),
+        json!({
+            "step": "done",
+            "summary": "已完成 shared.txt 修复"
+        }),
+    ]);
+    let runner = orchestrator_for(store.clone(), ws.path(), script.clone());
+    let report = runner.run("修复 shared.txt".into()).await.unwrap();
+
+    // Task halts cleanly awaiting event-driven integration WITHOUT spending another
+    // LLM turn asking peers or the user to intervene.
+    assert_eq!(report.status, TaskStatus::Halted);
+    assert_eq!(script.calls.lock().unwrap().len(), 2);
+    assert!(store.has_pending_worktree_integration(report.task_id).await.unwrap());
+    let ev = worktree_rx.recv().await.unwrap();
+    assert!(matches!(
+        ev,
+        polaris_runtime::worktree::WorktreeEvent::IntegrationPending { task_id, .. }
+            if task_id == report.task_id
+    ));
+    // Main dirty file is completely protected.
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("shared.txt")).unwrap(),
+        "dirty main edit\n"
+    );
+
+    // Clear the overlapping dirty file and run headless event-driven integration.
+    git(ws.path(), &["checkout", "--", "shared.txt"]);
+    let (wt, pending) = store
+        .pending_worktree_integration(report.task_id)
+        .await
+        .unwrap()
+        .expect("pending integration must be persisted");
+    let outcome = polaris_runtime::worktree::integrate_pending_worktree(
+        &store,
+        &wt,
+        &pending.subject,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        outcome,
+        polaris_runtime::worktree::IntegrationOutcome::Integrated { .. }
+    ));
+    assert!(store
+        .complete_pending_worktree_integration(report.task_id, &pending)
+        .await
+        .unwrap());
+    polaris_runtime::worktree::finalize_integrated_worktree(&store, &wt, &outcome).await;
+
+    assert_eq!(
+        store.get_task(report.task_id).await.unwrap().0.status,
+        TaskStatus::Succeeded
+    );
+    assert!(!store.has_pending_worktree_integration(report.task_id).await.unwrap());
+    assert!(!wt.worktree_root.exists());
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("shared.txt")).unwrap(),
+        "task B verified change\n"
+    );
+}
