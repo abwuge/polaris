@@ -32,6 +32,7 @@ Autonomous cycles publish typed items linked to their background task (`autonomo
 ## Scheduling, Deduplication & Feedback
 
 - A patrol starts in a separate hub. The scheduler records which project and opportunity prompted the check. Each card carries the key of the work it actually addresses, so feedback follows the right topic even if the patrol changes focus.
+- Concurrent publications for one opportunity return the same active card. Without a key, only an identical publication from the same task counts as a replay. Replaying a card keeps its read state and sends no new notification.
 - Automatic checks skip ignored projects, busy non-Git workspaces, active cards and work already in progress. Independent tasks in a busy Git repository can run in isolated worktrees. A critical battery level or an exhausted daily budget blocks new cycles.
 - Scheduled and manual checks share a concurrency limit. A manual check can bypass the usual pacing. Recent activity and feedback influence how soon a topic comes up again.
 - For work that spans sessions or depends on a delayed result, `autonomous_set_long_term_task` keeps the task under review. Polaris ranks eligible tasks before limiting how many appear in each patrol. A patrol checks the remaining step, respects pauses and ends tracking when it verifies the outcome.

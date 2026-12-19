@@ -356,29 +356,7 @@ impl ConversationAccess<'_> {
                         "verified": true
                     }));
                 }
-                let opportunity_key = match explicit_opportunity_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    Some(key) => Some(key.to_owned()),
-                    None => self.store.task_autonomous_opportunity_key(self.current).await?,
-                };
-                if let Some(ref key) = opportunity_key {
-                    if let Some(existing) = self
-                        .store
-                        .find_active_autonomous_item_by_opportunity(key, Some(self.current))
-                        .await?
-                    {
-                        return Ok(json!({
-                            "status": "duplicate_skipped",
-                            "existing_item": existing,
-                            "opportunity_key": key,
-                            "message": "已有针对同一工作项的活跃 Launchpad 卡片，已跳过重复发布",
-                            "verified": true
-                        }));
-                    }
-                }
+
                 let now = chrono::Utc::now();
                 let item = polaris_core::AutonomousItem {
                     id: uuid::Uuid::new_v4(),
@@ -397,18 +375,19 @@ impl ConversationAccess<'_> {
                     created_at: now,
                     updated_at: now,
                 };
-                self.store
-                    .put_autonomous_item_with_opportunity(&item, opportunity_key.as_deref())
-                    .await?;
-                let readback = self
-                    .store
-                    .get_autonomous_item(item.id)
+                if let Some(existing) = self.store
+                    .publish_autonomous_item(&item, explicit_opportunity_key.as_deref())
                     .await?
-                    .ok_or_else(|| StoreError::Invalid("自主协作卡片回读失败".into()))?;
-                if readback != item {
-                    return Err(StoreError::Invalid("自主协作卡片回读不一致".into()));
+                {
+                    return Ok(json!({
+                        "status": "duplicate_skipped",
+                        "existing_item": existing.item,
+                        "opportunity_key": existing.key,
+                        "message": "已有针对同一工作项的活跃 Launchpad 卡片，已跳过重复发布",
+                        "verified": true
+                    }));
                 }
-                Ok(json!({"status": "published", "item": readback, "verified": true}))
+                Ok(json!({"status": "published", "item": item, "verified": true}))
             }
             ConversationAction::AutonomousUpdateSettings {
                 enabled,
@@ -1498,21 +1477,19 @@ mod offset_wire_tests {
         assert!(cleared["settings"]["daily_token_budget"].is_null());
 
         // Publish item via native tool.
-        let published = access
-            .execute(&ConversationAction::AutonomousPublishItem {
-                kind: polaris_core::AutonomousItemKind::Preview,
-                title: "Cleaner CI pipeline".into(),
-                summary: "Ready for review".into(),
-                workspace: None,
-                opportunity_key: None,
-                cost_summary: Some("900 tokens".into()),
-                preview_artifact_id: None,
-                preview_html: Some("<section>Diff preview</section>".into()),
-                quick_replies: vec!["Accept".into(), "Dismiss".into()],
-                commit_sha: None,
-            })
-            .await
-            .unwrap();
+        let mut proposal = ConversationAction::AutonomousPublishItem {
+            kind: polaris_core::AutonomousItemKind::Preview,
+            title: "Cleaner CI pipeline".into(),
+            summary: "Ready for review".into(),
+            workspace: None,
+            opportunity_key: None,
+            cost_summary: Some("900 tokens".into()),
+            preview_artifact_id: None,
+            preview_html: Some("<section>Diff preview</section>".into()),
+            quick_replies: vec!["Accept".into(), "Dismiss".into()],
+            commit_sha: None,
+        };
+        let published = access.execute(&proposal).await.unwrap();
         assert_eq!(published["verified"], true);
         assert_eq!(published["item"]["task_id"], task_id.to_string());
         assert_eq!(published["item"]["workspace"], workspace);
@@ -1522,6 +1499,23 @@ mod offset_wire_tests {
         let active = store.list_active_autonomous_items().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].title, "Cleaner CI pipeline");
+
+        store.act_on_card(active[0].id, polaris_core::AutonomousFeedbackKind::Open).await.unwrap();
+        rx.borrow_and_update();
+        let replay = access.execute(&proposal).await.unwrap();
+        assert_eq!(replay["status"], "duplicate_skipped");
+        assert_eq!(replay["existing_item"]["id"], published["item"]["id"]);
+        assert_eq!(replay["existing_item"]["unread"], false);
+        assert!(!rx.has_changed().unwrap());
+
+        // Two questions can have the same title. A different set of choices
+        // is distinct when the tool did not supply an opportunity key.
+        if let ConversationAction::AutonomousPublishItem { quick_replies, .. } = &mut proposal {
+            quick_replies.push("Explain".into());
+        }
+        let separate = access.execute(&proposal).await.unwrap();
+        assert_eq!(separate["status"], "published");
+        assert_ne!(separate["item"]["id"], published["item"]["id"]);
 
         // Probe another directory read-only and set its workspace policy.
         let other_dir = tempfile::tempdir().unwrap();
@@ -1640,45 +1634,53 @@ mod offset_wire_tests {
             dispatch: None,
         };
 
-        let first = access_1
-            .execute(&ConversationAction::AutonomousPublishItem {
-                kind: polaris_core::AutonomousItemKind::Preview,
-                title: "等待状态方案预览".into(),
-                summary: "方案 A/B/C".into(),
-                workspace: None,
-                opportunity_key: None,
-                cost_summary: None,
-                preview_artifact_id: None,
-                preview_html: None,
-                quick_replies: vec!["方案 A".into()],
-                commit_sha: None,
-            })
-            .await
-            .unwrap();
+        let proposal = |key: Option<&str>, title: &str| ConversationAction::AutonomousPublishItem {
+            kind: polaris_core::AutonomousItemKind::Preview,
+            title: title.to_owned(),
+            summary: "方案 A/B/C".into(),
+            workspace: None,
+            opportunity_key: key.map(str::to_owned),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec!["方案 A".into()],
+            commit_sha: None,
+        };
+        let first = access_1.execute(&proposal(None, "等待状态方案预览")).await.unwrap();
         assert_eq!(first["status"], "published");
-
-        let duplicate = access_2
-            .execute(&ConversationAction::AutonomousPublishItem {
-                kind: polaris_core::AutonomousItemKind::Preview,
-                title: "重复的等待状态预览".into(),
-                summary: "重复内容".into(),
-                workspace: None,
-                opportunity_key: None,
-                cost_summary: None,
-                preview_artifact_id: None,
-                preview_html: None,
-                quick_replies: vec!["方案 A".into()],
-                commit_sha: None,
-            })
-            .await
-            .unwrap();
-        assert_eq!(duplicate["status"], "duplicate_skipped");
-        assert_eq!(duplicate["opportunity_key"], opp_key);
-        assert_eq!(duplicate["existing_item"]["id"], first["item"]["id"]);
-
+        for access in [&access_2, &access_1] {
+            let duplicate = access.execute(&proposal(None, "同一工作项")).await.unwrap();
+            assert_eq!(duplicate["status"], "duplicate_skipped");
+            assert_eq!(duplicate["opportunity_key"], opp_key);
+            assert_eq!(duplicate["existing_item"]["id"], first["item"]["id"]);
+        }
         let active = store.list_active_autonomous_items().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].title, "等待状态方案预览");
+
+        let left = proposal(Some("open_todo:other"), "另一个议题");
+        let right = proposal(Some(" open_todo:other "), "同一议题的另一个标题");
+        let (left, right) = tokio::join!(access_1.execute(&left), access_2.execute(&right));
+        let (left, right) = (left.unwrap(), right.unwrap());
+        let (published, skipped) = if left["status"] == "published" {
+            (left, right)
+        } else {
+            (right, left)
+        };
+        assert_eq!(published["status"], "published");
+        assert_eq!(skipped["status"], "duplicate_skipped");
+        assert_eq!(skipped["existing_item"], published["item"]);
+        assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 2);
+
+        // Verification must see the initial write, before another reader can
+        // acknowledge it. Failed verification must not leave a visible card.
+        sqlx::query(
+            "CREATE TRIGGER corrupt_publication AFTER INSERT ON autonomous_items
+             BEGIN UPDATE autonomous_items SET body=json_set(body,'$.title','changed') WHERE id=NEW.id; END",
+        ).execute(&store.pool).await.unwrap();
+        let failed = access_1.execute(&proposal(Some("open_todo:third"), "写入校验")).await;
+        assert!(failed.is_err());
+        assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

@@ -114,6 +114,11 @@ pub struct AutonomousRunRecord {
     pub updated_at: i64,
 }
 
+pub(crate) struct DuplicateCard {
+    pub key: Option<String>,
+    pub item: AutonomousItem,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActiveAutonomousItemRecord {
     pub item_id: Uuid,
@@ -711,18 +716,100 @@ impl Store {
         self.put_autonomous_item_with_opportunity(item, None).await
     }
 
+    async fn item_opportunity_key(
+        &self,
+        item: &AutonomousItem,
+        explicit_key: Option<&str>,
+    ) -> Result<Option<String>> {
+        match explicit_key.map(str::trim).filter(|key| !key.is_empty()) {
+            Some(key) => Ok(Some(key.to_owned())),
+            None => match item.task_id {
+                Some(task) => self.task_autonomous_opportunity_key(task).await,
+                None => Ok(None),
+            },
+        }
+    }
+
     pub async fn put_autonomous_item_with_opportunity(
         &self,
         item: &AutonomousItem,
         opportunity_key: Option<&str>,
     ) -> Result<()> {
-        let resolved_opp = match opportunity_key.map(str::trim).filter(|s| !s.is_empty()) {
-            Some(key) => Some(key.to_owned()),
-            None => match item.task_id {
-                Some(tid) => self.task_autonomous_opportunity_key(tid).await?,
-                None => None,
-            },
-        };
+        let key = self.item_opportunity_key(item, opportunity_key).await?;
+        let mut conn = self.pool.acquire().await?;
+        Self::write_autonomous_item(&mut conn, item, key.as_deref()).await?;
+        self.notify_autonomous_changed();
+        Ok(())
+    }
+
+    /// Returns the existing card for a replay or competing publication.
+    /// Serialize the lookup, write and readback with acknowledgements.
+    pub(crate) async fn publish_autonomous_item(
+        &self,
+        item: &AutonomousItem,
+        opportunity_key: Option<&str>,
+    ) -> Result<Option<DuplicateCard>> {
+        let key = self.item_opportunity_key(item, opportunity_key).await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if let Some(ref key) = key {
+            let existing: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM autonomous_items
+                 WHERE status = 'active' AND opportunity_key = ?
+                 ORDER BY updated_at DESC, rowid DESC LIMIT 1",
+            )
+            .bind(key)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(body) = existing {
+                tx.commit().await?;
+                return Ok(Some(DuplicateCard {
+                    key: Some(key.clone()),
+                    item: serde_json::from_str(&body)?,
+                }));
+            }
+        } else if let Some(task) = item.task_id {
+            // Onboarding and open questions can have no key. Suppress only
+            // identical replays within that task, including after a read.
+            let candidates: Vec<String> = sqlx::query_scalar(
+                "SELECT body FROM autonomous_items
+                 WHERE task_id = ? AND status = 'active' AND opportunity_key IS NULL
+                   AND kind = ? AND workspace IS ? AND json_extract(body,'$.title') = ?",
+            )
+            .bind(task.to_string())
+            .bind(kind_str(item.kind))
+            .bind(item.workspace.as_deref())
+            .bind(&item.title)
+            .fetch_all(&mut *tx)
+            .await?;
+            for body in candidates {
+                let active: AutonomousItem = serde_json::from_str(&body)?;
+                if active.summary == item.summary
+                    && active.preview_artifact_id == item.preview_artifact_id
+                    && active.preview_html == item.preview_html
+                    && active.quick_replies == item.quick_replies
+                    && active.commit_sha == item.commit_sha
+                    && active.cost_summary == item.cost_summary
+                {
+                    tx.commit().await?;
+                    return Ok(Some(DuplicateCard { key: None, item: active }));
+                }
+            }
+        }
+
+        Self::write_autonomous_item(&mut tx, item, key.as_deref()).await?;
+        if Self::read_autonomous_item(&mut tx, item.id).await?.as_ref() != Some(item) {
+            return Err(StoreError::Invalid("自主协作卡片回读不一致".into()));
+        }
+        tx.commit().await?;
+        self.notify_autonomous_changed();
+        Ok(None)
+    }
+
+    async fn write_autonomous_item(
+        conn: &mut SqliteConnection,
+        item: &AutonomousItem,
+        key: Option<&str>,
+    ) -> Result<()> {
         let body = serde_json::to_string(item)?;
         sqlx::query(
             "INSERT INTO autonomous_items(
@@ -743,39 +830,14 @@ impl Store {
         .bind(status_str(item.status))
         .bind(item.workspace.as_deref())
         .bind(item.task_id.map(|t| t.to_string()))
-        .bind(resolved_opp.as_deref())
+        .bind(key)
         .bind(i32::from(item.unread))
         .bind(item.created_at.to_rfc3339())
         .bind(item.updated_at.to_rfc3339())
         .bind(&body)
-        .execute(&self.pool)
+        .execute(conn)
         .await?;
-        self.notify_autonomous_changed();
         Ok(())
-    }
-
-    pub async fn find_active_autonomous_item_by_opportunity(
-        &self,
-        opportunity_key: &str,
-        exclude_task: Option<TaskId>,
-    ) -> Result<Option<AutonomousItem>> {
-        let key = opportunity_key.trim();
-        if key.is_empty() {
-            return Ok(None);
-        }
-        let body: Option<String> = sqlx::query_scalar(
-            "SELECT body FROM autonomous_items
-             WHERE status = 'active' AND opportunity_key = ?1
-               AND (?2 IS NULL OR task_id IS NOT ?2)
-             ORDER BY updated_at DESC, created_at DESC
-             LIMIT 1",
-        )
-        .bind(key)
-        .bind(exclude_task.map(|id| id.to_string()))
-        .fetch_optional(&self.pool)
-        .await?;
-        body.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
-            .transpose()
     }
 
     pub async fn list_active_autonomous_item_records(
@@ -812,10 +874,18 @@ impl Store {
     }
 
     pub async fn get_autonomous_item(&self, id: Uuid) -> Result<Option<AutonomousItem>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::read_autonomous_item(&mut conn, id).await
+    }
+
+    async fn read_autonomous_item(
+        conn: &mut SqliteConnection,
+        id: Uuid,
+    ) -> Result<Option<AutonomousItem>> {
         let body: Option<String> =
             sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
                 .bind(id.to_string())
-                .fetch_optional(&self.pool)
+                .fetch_optional(conn)
                 .await?;
         body.map(|raw| serde_json::from_str(&raw).map_err(Into::into))
             .transpose()
@@ -2475,21 +2545,10 @@ mod tests {
         assert_eq!(active_records.len(), 1);
         assert_eq!(active_records[0].opportunity_key.as_deref(), Some(opp_key));
 
-        // Cross-task lookup finds item1 when queried from another task, but excludes t1 itself.
-        let other_task = TaskId::new();
-        assert!(store
-            .find_active_autonomous_item_by_opportunity(opp_key, Some(t1))
-            .await
-            .unwrap()
-            .is_none());
-        assert_eq!(
-            store
-                .find_active_autonomous_item_by_opportunity(opp_key, Some(other_task))
-                .await
-                .unwrap()
-                .map(|i| i.id),
-            Some(item1.id)
-        );
+        // An explicit retry returns the original card without replacing it.
+        let replay = store.publish_autonomous_item(&item1, None).await.unwrap().unwrap();
+        assert_eq!(replay.key.as_deref(), Some(opp_key));
+        assert_eq!(replay.item, item1);
 
         // Sibling active item for the same opportunity_key gets resolved together.
         let item2 = AutonomousItem {
@@ -2564,11 +2623,7 @@ mod tests {
         };
         store.put_autonomous_item(&item).await.unwrap();
         assert_eq!(store.autonomous_item_opportunity_key(item.id).await.unwrap(), None);
-        assert!(store
-            .find_active_autonomous_item_by_opportunity(trigger, None)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(store.list_active_autonomous_item_records().await.unwrap()[0].opportunity_key.is_none());
         let actual = "uncertain_memory:guide";
         store.put_autonomous_item_with_opportunity(&item, Some(actual)).await.unwrap();
         let cards = store.list_active_autonomous_item_records().await.unwrap();
