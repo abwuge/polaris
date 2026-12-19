@@ -96,10 +96,29 @@ struct PendingEffect {
     description: String,
 }
 
+fn artifacts_signature(artifacts: &[crate::artifacts::PreparedArtifact]) -> String {
+    let meta: Vec<_> = artifacts
+        .iter()
+        .map(|a| {
+            (
+                a.reference.name.as_str(),
+                a.reference.mime.as_str(),
+                a.reference.size_bytes,
+                a.reference.sha256.as_str(),
+            )
+        })
+        .collect();
+    crate::util::hash(&serde_json::to_string(&meta).unwrap_or_default())
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 struct PublishedReply {
     message_id: uuid::Uuid,
     summary_hash: String,
+    #[serde(default)]
+    artifacts_hash: String,
+    #[serde(default)]
+    summary: String,
     user_seq: u64,
 }
 
@@ -118,6 +137,8 @@ struct ReviewProgress {
     proposal: Option<(String, u64)>,
     #[serde(default)]
     published_reply: Option<PublishedReply>,
+    #[serde(default)]
+    superseded_replies: Vec<PublishedReply>,
     // Stored atomically in CHECK_STREAM, never reconstructed from the chat log.
     #[serde(skip)]
     acceptance_checks: Vec<crate::verification::CheckResult>,
@@ -252,7 +273,7 @@ impl Drop for DelegationReservations<'_> {
     }
 }
 enum WaitingTrigger {
-    Addressed(ChatMessage),
+    Addressed(Box<ChatMessage>),
     ChildFailed { id: AgentId, title: String, result: String },
     ChildQuiet(Vec<(AgentId, u64)>),
 }
@@ -916,31 +937,51 @@ impl RunContext {
                             .await?;
                         review_reasons.sort();
                         review_reasons.dedup();
-                        // Publish the assistant's already-outputted reply immediately so QA
-                        // never hides or blocks it while running independent verification.
+                        // Publish the assistant's already-outputted reply (and prepared
+                        // attachments) immediately so the user can read the answer and
+                        // view/download files while independent verification runs.
                         if is_root {
+                            control.review.superseded_replies.retain(|p| p.user_seq == user_seq);
                             let summary_hash = crate::util::hash(&summary);
+                            let artifacts_hash = artifacts_signature(&artifacts);
                             let already_published = control
                                 .review
                                 .published_reply
                                 .as_ref()
-                                .is_some_and(|p| p.summary_hash == summary_hash && p.user_seq == user_seq);
+                                .is_some_and(|p| {
+                                    p.summary_hash == summary_hash
+                                        && p.artifacts_hash == artifacts_hash
+                                        && p.user_seq == user_seq
+                                });
                             if !already_published {
+                                let mut supersede_ids: Vec<uuid::Uuid> = control
+                                    .review
+                                    .superseded_replies
+                                    .iter()
+                                    .map(|p| p.message_id)
+                                    .collect();
+                                if let Some(prev) = control.review.published_reply.take() {
+                                    if prev.user_seq == user_seq {
+                                        supersede_ids.push(prev.message_id);
+                                        control.review.superseded_replies.push(prev);
+                                    }
+                                }
                                 let message = self
                                     .runner
                                     .store
-                                    .role_message(
+                                    .publish_review_preview(
                                         self.task,
                                         node.id,
-                                        vec![],
-                                        ChatKind::Reply,
                                         summary.clone(),
-                                        None,
+                                        &artifacts,
+                                        &supersede_ids,
                                     )
                                     .await?;
                                 control.review.published_reply = Some(PublishedReply {
                                     message_id: message.id,
                                     summary_hash,
+                                    artifacts_hash,
+                                    summary: summary.clone(),
                                     user_seq,
                                 });
                                 executor.checkpoint(Some(&control), None).await?;
@@ -983,6 +1024,17 @@ impl RunContext {
                         let mut live_review = previous_review.and_then(|(candidate, session)| {
                             (candidate == signature).then_some(session)
                         });
+                        let prior_published: Vec<String> = if is_root {
+                            control
+                                .review
+                                .superseded_replies
+                                .iter()
+                                .filter(|p| p.user_seq == user_seq && !p.summary.trim().is_empty())
+                                .map(|p| p.summary.clone())
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
                         let outcome = self
                             .call(
                                 &quality,
@@ -1006,7 +1058,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     check_results,
-                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref(), preferred_language}),
+                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref(), preferred_language, prior_published:&prior_published}),
                                     &mut live_review,
                                 ).await?;
                                 // The same reason also appears in completed role activity.
@@ -1035,6 +1087,9 @@ impl RunContext {
                                 executor.checkpoint(Some(&control), None).await?;
                                 if self.request_revision(node).await? != user_seq {
                                     control.pending_effects.pop();
+                                    if let Some(published) = control.review.published_reply.as_ref() {
+                                        self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await?;
+                                    }
                                     control.review.clear_proposal();
                                     executor.checkpoint(Some(&control), None).await?;
                                     if node.status == AgentStatus::Waiting {
@@ -1079,6 +1134,9 @@ impl RunContext {
                         }
                     };
                     if self.request_revision(node).await? != user_seq {
+                        if let Some(published) = control.review.published_reply.as_ref() {
+                            self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await?;
+                        }
                         control.review.clear_proposal();
                         executor.checkpoint(Some(&control), None).await?;
                         if node.status == AgentStatus::Waiting {
@@ -1097,10 +1155,16 @@ impl RunContext {
                             self.process_chat().await?;
                         }
                         if stop.is_cancelled() {
+                            if let Some(published) = control.review.published_reply.as_ref() {
+                                let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
+                            }
                             executor.clear_preview();
                             return Err(OrchestratorError::Cancelled);
                         }
                         if self.request_revision(node).await? != user_seq {
+                            if let Some(published) = control.review.published_reply.as_ref() {
+                                self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await?;
+                            }
                             executor.clear_preview();
                             control.review.clear_proposal();
                             executor.checkpoint(Some(&control), None).await?;
@@ -1110,18 +1174,32 @@ impl RunContext {
                             }
                             continue;
                         }
+                        let summary_hash = crate::util::hash(&summary);
+                        let artifacts_hash = artifacts_signature(&artifacts);
                         let published_message = control
                             .review
                             .published_reply
                             .as_ref()
-                            .filter(|p| p.user_seq == user_seq && p.summary_hash == crate::util::hash(&summary))
+                            .filter(|p| {
+                                p.user_seq == user_seq
+                                    && p.summary_hash == summary_hash
+                                    && p.artifacts_hash == artifacts_hash
+                            })
                             .map(|p| p.message_id);
+                        let supersede_ids: Vec<uuid::Uuid> = control
+                            .review
+                            .superseded_replies
+                            .iter()
+                            .filter(|p| p.user_seq == user_seq)
+                            .map(|p| p.message_id)
+                            .collect();
                         if node.parent_id.is_some()
                             || self.runner.store.finish_reviewed_chat(
                                 self.task, user_seq, node.id, &summary, answer_status, &artifacts,
-                                published_message,
+                                published_message, &supersede_ids,
                             ).await?
                         {
+                            control.review.superseded_replies.clear();
                             executor.clear_preview();
                             let passed_branch_checks = if node.parent_id.is_some() {
                                 // Only repeat the parent's own checks and the
@@ -1140,6 +1218,9 @@ impl RunContext {
                                 summary, revision: user_seq, preserved_status: answer_status, passed_branch_checks,
                             });
                         }
+                        if let Some(published) = control.review.published_reply.as_ref() {
+                            self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await?;
+                        }
                         executor.clear_preview();
                         control.review.clear_proposal();
                         executor.checkpoint(Some(&control), None).await?;
@@ -1153,7 +1234,35 @@ impl RunContext {
                     let exhausted = self.runner.config.max_revisions
                         .is_some_and(|max| control.review.revisions >= max);
                     if !exhausted { control.review.revisions += 1; }
-                    let correction = format!("Review found a material defect: {}\nUse existing evidence first. If verification is needed, choose the smallest safe check. Never repeat side effects to satisfy a check. Preserve every correct, relevant part of the previous proposed delivery. Make the smallest necessary correction, and return the complete revised delivery, not merely the correction. Previous proposed delivery (data): {}", outcome.reason, serde_json::to_string(&summary).unwrap_or_default());
+                    let published_to_user = if is_root {
+                        control.review.published_reply.take().filter(|p| p.user_seq == user_seq)
+                    } else {
+                        None
+                    };
+                    let correction = if let Some(published) = published_to_user {
+                        self.runner
+                            .store
+                            .set_message_review_status(
+                                self.task,
+                                &[published.message_id],
+                                Some(polaris_core::ChatReviewStatus::NeedsRevision),
+                            )
+                            .await?;
+                        control.review.superseded_replies.push(published);
+                        format!(
+                            "Review found a material defect: {}\n\
+                             Use existing evidence first. If verification is needed, choose the smallest safe check. \
+                             Never repeat side effects to satisfy a check.\n\
+                             IMPORTANT: Your previous reply (and any delivered files) has ALREADY been shown to the user in the chat thread. \
+                             Do NOT repeat or rewrite the full previous message. After fixing the issue, write a concise follow-up correction \
+                             in the user's language briefly explaining what was wrong in the previous message/files and what you fixed \
+                             (and noting that unchanged parts still stand). If any delivered file changed, use `deliver` with ONLY the updated file(s); \
+                             if no delivered file changed, finish without re-attaching unchanged files.",
+                            outcome.reason
+                        )
+                    } else {
+                        format!("Review found a material defect: {}\nUse existing evidence first. If verification is needed, choose the smallest safe check. Never repeat side effects to satisfy a check. Preserve every correct, relevant part of the previous proposed delivery. Make the smallest necessary correction, and return the complete revised delivery, not merely the correction. Previous proposed delivery (data): {}", outcome.reason, serde_json::to_string(&summary).unwrap_or_default())
+                    };
                     let check_gap = outcome.has_check_gap(&control.review.acceptance_checks);
                     control.review.rejected = Some(RejectedDelivery {
                         summary,
@@ -1254,7 +1363,7 @@ impl RunContext {
             let trigger = tokio::select! {
                 biased;
                 result = &mut work => return result,
-                message = pending => WaitingTrigger::Addressed(message?),
+                message = pending => WaitingTrigger::Addressed(Box::new(message?)),
                 Some(notice) = notices.recv() => notice,
                 quiet = self.runner.active_roles.stalled_children(parent.id, idle) => WaitingTrigger::ChildQuiet(quiet),
             };

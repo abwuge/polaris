@@ -291,6 +291,7 @@ impl Store {
             images,
             private,
             artifacts: Vec::new(),
+            review_status: None,
             deliveries,
         };
         self.persist_chat(message, true).await
@@ -336,6 +337,7 @@ impl Store {
             images: Vec::new(),
             private,
             artifacts: Vec::new(),
+            review_status: None,
             deliveries: vec![ChatDelivery {
                 role,
                 status: DeliveryStatus::Pending,
@@ -358,6 +360,125 @@ impl Store {
         self.append_chat(message).await
     }
 
+    /// Publish the root assistant's candidate reply together with any prepared
+    /// attachments before independent quality review finishes, so the user can
+    /// read the answer and inspect/download files immediately while QA runs.
+    /// Any previously rejected preview messages listed in `supersede_ids` are
+    /// atomically marked `Superseded`.
+    pub(crate) async fn publish_review_preview(
+        &self,
+        task: TaskId,
+        role: AgentId,
+        content: String,
+        artifacts: &[crate::artifacts::PreparedArtifact],
+        supersede_ids: &[Uuid],
+    ) -> Result<ChatMessage> {
+        let content = self.redact(&content).await;
+        let artifact_refs: Vec<_> = artifacts.iter().map(|file| file.reference.clone()).collect();
+        let draft = ChatMessage {
+            id: Uuid::new_v4(),
+            seq: 0,
+            task_id: task,
+            timestamp: Utc::now(),
+            sender: ChatSender::Role(role),
+            recipients: vec![],
+            kind: ChatKind::Reply,
+            content,
+            tool: None,
+            reply_to: None,
+            quote: None,
+            images: vec![],
+            private: false,
+            artifacts: artifact_refs,
+            review_status: Some(ChatReviewStatus::Reviewing),
+            deliveries: vec![],
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let message = insert_message(&mut tx, draft).await?;
+        for artifact in artifacts {
+            sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
+                .bind(&artifact.reference.sha256)
+                .bind(&artifact.bytes)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,sha256,metadata) VALUES(?,?,?,?,?)")
+                .bind(artifact.reference.id.to_string())
+                .bind(task.to_string())
+                .bind(message.id.to_string())
+                .bind(&artifact.reference.sha256)
+                .bind(serde_json::to_string(&artifact.reference)?)
+                .execute(&mut *tx)
+                .await?;
+        }
+        let mut changed = Self::update_review_status_tx(
+            &mut tx,
+            task,
+            supersede_ids,
+            Some(ChatReviewStatus::Superseded),
+            Some(message.id),
+        )
+        .await?;
+        changed.push(message.id);
+        tx.commit().await?;
+        self.publish_chat(task, changed);
+        Ok(message)
+    }
+
+    /// Update the lightweight review status badge on existing messages.
+    pub(crate) async fn set_message_review_status(
+        &self,
+        task: TaskId,
+        message_ids: &[Uuid],
+        status: Option<ChatReviewStatus>,
+    ) -> Result<()> {
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let changed = Self::update_review_status_tx(&mut tx, task, message_ids, status, None).await?;
+        tx.commit().await?;
+        if !changed.is_empty() {
+            self.publish_chat(task, changed);
+        }
+        Ok(())
+    }
+
+    async fn update_review_status_tx(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        task: TaskId,
+        message_ids: &[Uuid],
+        status: Option<ChatReviewStatus>,
+        exclude: Option<Uuid>,
+    ) -> Result<Vec<Uuid>> {
+        let mut changed = Vec::new();
+        for &id in message_ids {
+            if exclude == Some(id) || changed.contains(&id) {
+                continue;
+            }
+            let existing_body: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM chat_messages WHERE id=? AND task_id=?",
+            )
+            .bind(id.to_string())
+            .bind(task.0.to_string())
+            .fetch_optional(&mut **tx)
+            .await?;
+            let Some(body) = existing_body else { continue };
+            let mut existing: ChatMessage = serde_json::from_str(&body)?;
+            if existing.review_status == status {
+                continue;
+            }
+            existing.review_status = status;
+            sqlx::query("UPDATE chat_messages SET body=? WHERE id=? AND task_id=?")
+                .bind(serde_json::to_string(&existing)?)
+                .bind(id.to_string())
+                .bind(task.0.to_string())
+                .execute(&mut **tx)
+                .await?;
+            changed.push(id);
+        }
+        Ok(changed)
+    }
+
     pub(crate) async fn role_draft(
         &self, task: TaskId, role: AgentId, recipients: Vec<AgentId>,
         kind: ChatKind, content: String, reply_to: Option<Uuid>,
@@ -365,7 +486,8 @@ impl Store {
         ChatMessage {
             id: Uuid::new_v4(), seq: 0, task_id: task, timestamp: Utc::now(),
             sender: ChatSender::Role(role), recipients, kind, content: self.redact(&content).await,
-            tool: None, reply_to, quote: None, images: vec![], private: false, artifacts: vec![], deliveries: vec![],
+            tool: None, reply_to, quote: None, images: vec![], private: false, artifacts: vec![],
+            review_status: None, deliveries: vec![],
         }
     }
 
@@ -399,6 +521,7 @@ impl Store {
             deliveries: recipients.iter().copied().collect::<std::collections::HashSet<_>>()
                 .into_iter().map(|role| ChatDelivery { role, status: DeliveryStatus::Pending, error: None }).collect(),
             recipients, quote: None, images: vec![], private: false, artifacts: vec![],
+            review_status: None,
         }
     }
 
@@ -871,6 +994,7 @@ impl Store {
             images: Vec::new(),
             private: false,
             artifacts: Vec::new(),
+            review_status: None,
             deliveries: vec![],
         }];
         if running {
@@ -1115,7 +1239,22 @@ impl Store {
             .await?;
         let ids: Vec<String> = sqlx::query_scalar("UPDATE chat_deliveries SET status='interrupted',error='执行中断；继续原任务或原角色时恢复' WHERE status IN ('pending','processing') AND message_id IN (SELECT id FROM chat_messages WHERE task_id=?) RETURNING message_id")
             .bind(task.0.to_string()).fetch_all(&mut *tx).await?;
-        let ids = chat_ids(ids)?;
+        let mut ids = chat_ids(ids)?;
+        let reviewing_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM chat_messages WHERE task_id=? AND json_extract(body, '$.review_status') = 'reviewing'",
+        )
+        .bind(task.0.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let cleared = Self::update_review_status_tx(
+            &mut tx,
+            task,
+            &chat_ids(reviewing_ids)?,
+            None,
+            None,
+        )
+        .await?;
+        ids.extend(cleared);
         Self::record_outcome(&mut tx, task, None).await?;
         tx.commit().await?;
         self.publish_chat(task, ids);
@@ -1145,7 +1284,7 @@ impl Store {
         role: AgentId,
         summary: &str,
     ) -> Result<bool> {
-        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, &[], None).await
+        self.finish_reviewed_chat(task, reviewed_user_seq, role, summary, None, &[], None, &[]).await
     }
 
     /// An answer to a follow-up is not evidence that unfinished work passed.
@@ -1159,6 +1298,7 @@ impl Store {
         prior_status: Option<TaskStatus>,
         artifacts: &[crate::artifacts::PreparedArtifact],
         published_message: Option<Uuid>,
+        supersede_ids: &[Uuid],
     ) -> Result<bool> {
         let content = self.redact(summary).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -1265,6 +1405,7 @@ impl Store {
         let target_kind = if prior_status.is_some() { ChatKind::Reply } else { ChatKind::Delivery };
         let artifact_refs: Vec<_> = artifacts.iter().map(|file| file.reference.clone()).collect();
         let mut promoted = None;
+        let mut reuse_existing_artifacts = false;
         if let Some(existing_id) = published_message {
             let existing_body: Option<String> = sqlx::query_scalar(
                 "SELECT body FROM chat_messages WHERE id=? AND task_id=?",
@@ -1275,10 +1416,20 @@ impl Store {
             .await?;
             if let Some(body) = existing_body {
                 let mut existing: ChatMessage = serde_json::from_str(&body)?;
+                reuse_existing_artifacts = existing.artifacts.len() == artifact_refs.len()
+                    && existing.artifacts.iter().zip(artifact_refs.iter()).all(|(a, b)| {
+                        a.name == b.name
+                            && a.mime == b.mime
+                            && a.size_bytes == b.size_bytes
+                            && a.sha256 == b.sha256
+                    });
                 existing.kind = target_kind;
                 existing.content = content.clone();
                 existing.reply_to = reply_to;
-                existing.artifacts = artifact_refs.clone();
+                existing.review_status = None;
+                if !reuse_existing_artifacts {
+                    existing.artifacts = artifact_refs.clone();
+                }
                 sqlx::query(
                     "UPDATE chat_messages SET kind=?, reply_to=?, body=? WHERE id=? AND task_id=?",
                 )
@@ -1289,6 +1440,13 @@ impl Store {
                 .bind(task.0.to_string())
                 .execute(&mut *tx)
                 .await?;
+                if !reuse_existing_artifacts {
+                    sqlx::query("DELETE FROM chat_artifacts WHERE task_id=? AND message_id=?")
+                        .bind(task.to_string())
+                        .bind(existing.id.to_string())
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 promoted = Some(existing.id);
             }
         }
@@ -1311,28 +1469,40 @@ impl Store {
                     images: Vec::new(),
                     private: false,
                     artifacts: artifact_refs,
+                    review_status: None,
                     deliveries: vec![],
                 },
             )
             .await?
             .id,
         };
-        for artifact in artifacts {
-            sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
-                .bind(&artifact.reference.sha256)
-                .bind(&artifact.bytes)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,sha256,metadata) VALUES(?,?,?,?,?)")
-                .bind(artifact.reference.id.to_string())
-                .bind(task.to_string())
-                .bind(message_id.to_string())
-                .bind(&artifact.reference.sha256)
-                .bind(serde_json::to_string(&artifact.reference)?)
-                .execute(&mut *tx)
-                .await?;
+        if !reuse_existing_artifacts {
+            for artifact in artifacts {
+                sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
+                    .bind(&artifact.reference.sha256)
+                    .bind(&artifact.bytes)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("INSERT INTO chat_artifacts(id,task_id,message_id,sha256,metadata) VALUES(?,?,?,?,?)")
+                    .bind(artifact.reference.id.to_string())
+                    .bind(task.to_string())
+                    .bind(message_id.to_string())
+                    .bind(&artifact.reference.sha256)
+                    .bind(serde_json::to_string(&artifact.reference)?)
+                    .execute(&mut *tx)
+                    .await?;
+            }
         }
+        let superseded = Self::update_review_status_tx(
+            &mut tx,
+            task,
+            supersede_ids,
+            Some(ChatReviewStatus::Superseded),
+            Some(message_id),
+        )
+        .await?;
         let mut ids = chat_ids(ids)?;
+        ids.extend(superseded);
         ids.push(message_id);
         Self::record_outcome(&mut tx, task, Some(message_id)).await?;
         tx.commit().await?;
@@ -2662,7 +2832,7 @@ mod tests {
         // While QA's DM is still pending, root cannot close yet.
         assert!(
             !store
-                .finish_reviewed_chat(task, initial_rev, root.id, "final delivery", None, &[], None)
+                .finish_reviewed_chat(task, initial_rev, root.id, "final delivery", None, &[], None, &[])
                 .await
                 .unwrap()
         );
@@ -2682,7 +2852,7 @@ mod tests {
         assert_eq!(store.latest_root_request(task, root.id).await.unwrap(), initial_rev);
         assert!(
             store
-                .finish_reviewed_chat(task, initial_rev, root.id, "final delivery", None, &[], None)
+                .finish_reviewed_chat(task, initial_rev, root.id, "final delivery", None, &[], None, &[])
                 .await
                 .unwrap()
         );

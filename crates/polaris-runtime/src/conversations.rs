@@ -1192,6 +1192,7 @@ mod tests {
                 ImageAttachment { mime: ImageMime::Webp, data: img2_data },
             ],
             artifacts: vec![],
+            review_status: None,
             deliveries: vec![],
         };
         let image_only_id = image_only.id;
@@ -1216,6 +1217,7 @@ mod tests {
             private: false,
             images: vec![],
             artifacts: vec![],
+            review_status: None,
             deliveries: vec![],
         };
         let quoted_id = quoted_msg.id;

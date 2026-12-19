@@ -4,9 +4,10 @@ import type { ArtifactRef } from "./ArtifactRef";
 import type { ChatDelivery } from "./ChatDelivery";
 import type { ChatKind } from "./ChatKind";
 import type { ChatQuote } from "./ChatQuote";
+import type { ChatReviewStatus } from "./ChatReviewStatus";
 import type { ChatSender } from "./ChatSender";
 import type { ImageAttachment } from "./ImageAttachment";
 import type { TaskId } from "./TaskId";
 import type { ToolStep } from "./ToolStep";
 
-export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, tool?: ToolStep, reply_to: string | null, quote: ChatQuote | null, private: boolean, images?: Array<ImageAttachment>, artifacts?: Array<ArtifactRef>, deliveries: Array<ChatDelivery>, };
+export type ChatMessage = { id: string, seq: number, task_id: TaskId, timestamp: string, sender: ChatSender, recipients: Array<AgentId>, kind: ChatKind, content: string, tool?: ToolStep, reply_to: string | null, quote: ChatQuote | null, private: boolean, images?: Array<ImageAttachment>, artifacts?: Array<ArtifactRef>, review_status?: ChatReviewStatus, deliveries: Array<ChatDelivery>, };

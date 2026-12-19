@@ -4154,3 +4154,233 @@ async fn autonomous_cycle_defers_title_until_post_inspection_and_falls_back_to_p
         );
     }
 }
+
+#[tokio::test]
+async fn delivered_files_are_viewable_during_quality_review_and_reused_on_approval() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    struct PausedQa {
+        entered: Notify,
+        release: Notify,
+    }
+    #[async_trait]
+    impl LlmClient for PausedQa {
+        async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            Ok(response(json!({
+                "passed": true,
+                "reason": "Verified report.txt contents and delivered attachment."
+            })))
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let qa = Arc::new(PausedQa {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let root = Script::new(vec![
+        edit("report.txt", "final measurement = 42 ms\n"),
+        json!({
+            "step": "deliver",
+            "summary": "已完成测量并生成报告文件。",
+            "files": ["report.txt"]
+        }),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root,
+        Script::new(vec![]),
+        Script::new(vec![]),
+        qa.clone(),
+    )
+    .await;
+    let runner = Arc::new(runner);
+    let task = runner
+        .prepare("Write report.txt and deliver it".into())
+        .await
+        .unwrap();
+    let run = {
+        let runner = runner.clone();
+        tokio::spawn(async move { runner.run_prepared(task).await })
+    };
+
+    tokio::time::timeout(Duration::from_secs(5), qa.entered.notified())
+        .await
+        .unwrap();
+
+    // While QA is still running, the preview reply already carries the file
+    // attachment with a Reviewing badge, and clients can download its bytes.
+    let during = store.chat_messages(task).await.unwrap();
+    let preview = during
+        .iter()
+        .find(|m| m.kind == ChatKind::Reply && m.content.contains("已完成测量"))
+        .expect("preview reply published before QA finishes");
+    assert_eq!(preview.review_status, Some(ChatReviewStatus::Reviewing));
+    assert_eq!(preview.artifacts.len(), 1);
+    let preview_artifact = &preview.artifacts[0];
+    assert_eq!(preview_artifact.name, "report.txt");
+    let (chunk, eof) = store
+        .artifact_chunk(task, preview_artifact.id, 0)
+        .await
+        .unwrap();
+    assert!(eof);
+    assert_eq!(
+        STANDARD.decode(chunk).unwrap(),
+        b"final measurement = 42 ms\n"
+    );
+
+    qa.release.notify_one();
+    let report = run.await.unwrap().unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    // After QA approves, the exact same message and ArtifactRef ID are promoted
+    // in place without duplicating the message or breaking open previews.
+    let after = store.chat_messages(task).await.unwrap();
+    let replies: Vec<_> = after
+        .iter()
+        .filter(|m| matches!(m.kind, ChatKind::Reply | ChatKind::Delivery))
+        .collect();
+    assert_eq!(replies.len(), 1);
+    let final_msg = replies[0];
+    assert_eq!(final_msg.id, preview.id);
+    assert_eq!(final_msg.kind, ChatKind::Delivery);
+    assert_eq!(final_msg.review_status, None);
+    assert_eq!(final_msg.artifacts.len(), 1);
+    assert_eq!(final_msg.artifacts[0].id, preview_artifact.id);
+    let (chunk_after, eof_after) = store
+        .artifact_chunk(task, final_msg.artifacts[0].id, 0)
+        .await
+        .unwrap();
+    assert!(eof_after);
+    assert_eq!(
+        STANDARD.decode(chunk_after).unwrap(),
+        b"final measurement = 42 ms\n"
+    );
+}
+
+#[tokio::test]
+async fn rejected_root_delivery_prompts_incremental_correction_and_marks_prior_superseded() {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let first_summary = "完整分析报告：结论一稳定、结论二达标、结论三已归档。";
+    let second_summary = "刚才的报告缺少单位标注（ms），现已补全并更新文件，其余结论不变。";
+    let root = Script::new(vec![
+        edit("report.txt", "latency = 42\n"),
+        json!({
+            "step": "deliver",
+            "summary": first_summary,
+            "files": ["report.txt"]
+        }),
+        edit("report.txt", "latency = 42 ms\n"),
+        json!({
+            "step": "deliver",
+            "summary": second_summary,
+            "files": ["report.txt"]
+        }),
+    ]);
+    let quality = Script::new(vec![
+        json!({
+            "passed": false,
+            "reason": "report.txt 缺少单位标注（ms）"
+        }),
+        json!({
+            "passed": true,
+            "reason": "已补全单位标注并重新核实交付文件"
+        }),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        Script::new(vec![]),
+        Script::new(vec![]),
+        quality.clone(),
+    )
+    .await;
+    let task = runner
+        .prepare("生成带单位标注的报告并交付".into())
+        .await
+        .unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    // 1) After QA rejects an already-published root reply, the intervention tells
+    // the model NOT to repeat the full previous message.
+    {
+        let root_calls = root.calls.lock().unwrap();
+        assert_eq!(root_calls.len(), 4);
+        let rejection_prompt = root_calls[2]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            rejection_prompt.contains("Do NOT repeat or rewrite the full previous message"),
+            "expected incremental correction guidance, got: {rejection_prompt}"
+        );
+        assert!(
+            !rejection_prompt.contains("return the complete revised delivery"),
+            "should not force full message repetition for already-published root reply: {rejection_prompt}"
+        );
+    }
+
+    // 2) On the second review, QA receives prior_published_replies containing the
+    // first published reply plus incremental_correction_mode so it evaluates the
+    // combined user-visible response without demanding repetition.
+    {
+        let qa_calls = quality.calls.lock().unwrap();
+        assert_eq!(qa_calls.len(), 2);
+        let second_qa_payload: Value = qa_calls[1]
+            .messages
+            .iter()
+            .rev()
+            .find_map(|m| {
+                serde_json::from_str::<Value>(&m.content)
+                    .ok()
+                    .filter(|v| v.get("executor_summary").is_some())
+            })
+            .expect("second QA submission payload");
+        assert_eq!(second_qa_payload["executor_summary"], second_summary);
+        assert_eq!(
+            second_qa_payload["prior_published_replies"],
+            json!([first_summary])
+        );
+        assert!(second_qa_payload["incremental_correction_mode"].is_string());
+    }
+
+    // 3) Chat history shows the earlier reply marked Superseded (with its v1
+    // attachment still readable) followed by the concise accepted Delivery (with v2).
+    let messages = store.chat_messages(task).await.unwrap();
+    let first_msg = messages
+        .iter()
+        .find(|m| m.content == first_summary)
+        .expect("first published reply");
+    assert_eq!(first_msg.kind, ChatKind::Reply);
+    assert_eq!(first_msg.review_status, Some(ChatReviewStatus::Superseded));
+    assert_eq!(first_msg.artifacts.len(), 1);
+    let (v1_bytes, _) = store
+        .artifact_chunk(task, first_msg.artifacts[0].id, 0)
+        .await
+        .unwrap();
+    assert_eq!(STANDARD.decode(v1_bytes).unwrap(), b"latency = 42\n");
+
+    let second_msg = messages
+        .iter()
+        .find(|m| m.content == second_summary)
+        .expect("incremental correction delivery");
+    assert_eq!(second_msg.kind, ChatKind::Delivery);
+    assert_eq!(second_msg.review_status, None);
+    assert_eq!(second_msg.artifacts.len(), 1);
+    let (v2_bytes, _) = store
+        .artifact_chunk(task, second_msg.artifacts[0].id, 0)
+        .await
+        .unwrap();
+    assert_eq!(STANDARD.decode(v2_bytes).unwrap(), b"latency = 42 ms\n");
+}

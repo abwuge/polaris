@@ -153,6 +153,25 @@
   </button>
 {/snippet}
 
+{#snippet reviewStatusBadge()}
+  {#if message.review_status === "reviewing"}
+    <span class="meta-tag reviewing" data-review-status="reviewing">
+      <ShieldCheck size={11} />
+      <span>{t("msg.reviewingTag")}</span>
+    </span>
+  {:else if message.review_status === "needs_revision"}
+    <span class="meta-tag needs-revision" data-review-status="needs_revision">
+      <Clock size={11} />
+      <span>{t("msg.needsRevisionTag")}</span>
+    </span>
+  {:else if message.review_status === "superseded"}
+    <span class="meta-tag superseded" data-review-status="superseded">
+      <RotateCcw size={11} />
+      <span>{t("msg.supersededTag")}</span>
+    </span>
+  {/if}
+{/snippet}
+
 {#if isCompactDelegation && delegationTarget}
   <div class="delegation-wrap">
     <article
@@ -193,6 +212,7 @@
     class:grouped
     class:is-handoff={message.kind === "handoff"}
     class:is-delivery={message.kind === "delivery"}
+    class:is-superseded={message.review_status === "superseded"}
     oncontextmenu={handleMenu}
   >
     <div class="msg-gutter">
@@ -241,9 +261,14 @@
               <CheckCircle2 size={13} />
             </span>
           {/if}
+          {@render reviewStatusBadge()}
           <time class="msg-time tabular" datetime={message.timestamp}>
             {formatShortTime(message.timestamp)}
           </time>
+        </div>
+      {:else if message.review_status}
+        <div class="msg-grouped-status">
+          {@render reviewStatusBadge()}
         </div>
       {/if}
 
@@ -551,6 +576,35 @@
     background: var(--role-director-soft);
     color: var(--role-director);
     border-color: color-mix(in srgb, var(--role-director) 26%, transparent);
+  }
+
+  .meta-tag.reviewing {
+    background: var(--status-info-soft);
+    color: var(--status-info);
+    border-color: color-mix(in srgb, var(--status-info) 28%, transparent);
+  }
+
+  .meta-tag.needs-revision,
+  .meta-tag.superseded {
+    background: var(--status-warn-soft);
+    color: var(--status-warn);
+    border-color: color-mix(in srgb, var(--status-warn) 30%, transparent);
+  }
+
+  .msg-grouped-status {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .msg.is-superseded .msg-body {
+    opacity: 0.78;
+    transition: opacity 0.15s ease;
+  }
+
+  .msg.is-superseded:hover .msg-body,
+  .msg.is-superseded:focus-within .msg-body {
+    opacity: 1;
   }
 
   .delivery-mark {

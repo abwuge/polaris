@@ -183,6 +183,7 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
             information_need: "review", review_reasons: &[],
             accepted: None,
             preferred_language: None,
+            prior_published: &[],
         })
     };
     let err = gate
@@ -317,6 +318,7 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
             model: &model, workspace: dir.path(), task_tokens_left: None,
             information_need: "validate existing result", review_reasons: &[], accepted: None,
             preferred_language: None,
+            prior_published: &[],
         }), &mut pending).await.unwrap();
         if pass == 0 {
             assert!(matches!(step, ReviewStep::Check(_)));
@@ -380,6 +382,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
                     information_need: "actual request", review_reasons: &[],
                     accepted: None,
                     preferred_language: None,
+                    prior_published: &[],
                 }),
                 &mut pending,
             )
@@ -475,6 +478,7 @@ async fn agent_discards_pending_review_when_scope_or_receipts_change() {
                     information_need: "request", review_reasons: &[],
                     accepted: None,
                     preferred_language: None,
+                    prior_published: &[],
                 }),
                 &mut pending,
             )

@@ -34,6 +34,7 @@ pub(crate) struct ReviewContext<'a> {
     pub review_reasons: &'a [String],
     pub accepted: Option<&'a polaris_core::ChatMessage>,
     pub preferred_language: Option<&'a str>,
+    pub prior_published: &'a [String],
 }
 
 impl ReviewContext<'_> {
@@ -171,11 +172,13 @@ impl QualityGate {
         // An independent check adds a reason for review, not a new assignment.
         let review_reasons = execution.as_ref().map_or(&[][..], |context| context.review_reasons);
         let preferred_language = execution.as_ref().and_then(|context| context.preferred_language);
+        let prior_published = execution.as_ref().map_or(&[][..], |context| context.prior_published);
         // Hash directly from borrowed inputs. A review can contain megabytes of
         // receipts, which do not need a second JSON tree and a temporary string.
         let scope = signature((
             task_id, evidence.subject, boundary, model, dod, evidence.goal, evidence.proposal,
-            evidence.workspace_changes, evidence.events, preferred_language, execution.as_ref().map(|context|
+            evidence.workspace_changes, evidence.events, preferred_language, prior_published,
+            execution.as_ref().map(|context|
                 (context.workspace.as_os_str().as_encoded_bytes(), context.information_need)),
         ));
         let evidence_signature = signature((
@@ -253,7 +256,7 @@ impl QualityGate {
             let from_history = recovered.is_some();
             let submission = || history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted,
                 SubmissionOptions {
-                    tuning: &tuning, review_reasons, preferred_language,
+                    tuning: &tuning, review_reasons, preferred_language, prior_published,
                     by_reference, workspace: execution.is_some(), unconfirmed,
                     fresh_session: reviewer.is_some() && !continuing,
                     known_checks: continuing.then_some(&known_checks),
@@ -280,6 +283,7 @@ impl QualityGate {
                                 tuning: &tuning,
                                 review_reasons,
                                 preferred_language,
+                                prior_published,
                                 by_reference,
                                 workspace: execution.is_some(),
                                 unconfirmed,
@@ -508,6 +512,7 @@ struct SubmissionOptions<'a> {
     tuning: &'a polaris_core::RuntimeTuning,
     review_reasons: &'a [String],
     preferred_language: Option<&'a str>,
+    prior_published: &'a [String],
     by_reference: bool,
     workspace: bool,
     unconfirmed: bool,
@@ -630,6 +635,14 @@ impl ReviewHistory {
         }
         if let Some(lang) = options.preferred_language {
             update["preferred_language"] = lang.into();
+        }
+        if !options.prior_published.is_empty() {
+            update["prior_published_replies"] = serde_json::json!(options.prior_published);
+            update["incremental_correction_mode"] = serde_json::json!(
+                "The earlier reply/replies in prior_published_replies are already visible to the user in the chat thread. \
+                 executor_summary is a follow-up correction stating what was wrong and what was fixed; \
+                 evaluate the combined user-visible answer and do not require repeating unchanged parts."
+            );
         }
         if options.known_checks.is_some() {
             update["review"] = "Continue the same review with updated check results. The proposal, criteria and workspace snapshot are unchanged.".into();

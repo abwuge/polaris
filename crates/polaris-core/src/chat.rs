@@ -174,6 +174,17 @@ pub struct ToolStep {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatReviewStatus {
+    /// Published to the user while independent quality review is still running.
+    Reviewing,
+    /// Independent quality review rejected this reply and a revision is pending.
+    NeedsRevision,
+    /// Superseded by a subsequent correction message in the same turn.
+    Superseded,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct ChatMessage {
     pub id: Uuid,
@@ -196,6 +207,9 @@ pub struct ChatMessage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(optional, as = "Option<_>")]
     pub artifacts: Vec<ArtifactRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub review_status: Option<ChatReviewStatus>,
     pub deliveries: Vec<ChatDelivery>,
 }
 
