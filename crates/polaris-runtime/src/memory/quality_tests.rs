@@ -91,7 +91,7 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
                     events: &[],
                 },
                 &[],
-                Some(crate::qa::ReviewContext{model:&model, workspace:&workspace, task_tokens_left:Some(40000), information_need:"popover layout", review_reasons:&[], accepted:None, preferred_language:None, prior_published:&[]}),
+                Some(crate::qa::ReviewContext{root_delivery: false, model:&model, workspace:&workspace, task_tokens_left:Some(40000), information_need:"popover layout", review_reasons:&[], accepted:None, preferred_language:None, prior_published:&[]}),
                 &mut None,
             )
             .await
@@ -353,6 +353,7 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
             },
             &[],
             Some(ReviewContext {
+                root_delivery: false,
                 model: &model,
                 workspace: dir.path(),
                 task_tokens_left: None,
@@ -429,6 +430,7 @@ async fn pending_review_revalidates_memory_before_sending_a_check_result() {
         events: &[],
     };
     let context = || Some(ReviewContext {
+        root_delivery: false,
         model: &model, workspace: dir.path(), task_tokens_left: None,
         information_need: "rust memory recall", review_reasons: &[], accepted: None,
         preferred_language: None,

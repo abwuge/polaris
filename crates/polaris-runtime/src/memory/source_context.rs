@@ -39,7 +39,7 @@ WITH linked AS (
     AND (e.kind='project_chat_correction' OR (e.kind IN ('user_statement','tool_observation','acceptance_result')
       AND EXISTS(SELECT 1 FROM memory_claim_witnesses w WHERE w.memory_id=r.id AND w.source_id=e.id)))
 )
-SELECT l.*, p.id AS witness, json_extract(u.body,'$.content') AS original,
+SELECT l.*, p.id AS witness, p.kind AS response_kind, json_extract(u.body,'$.content') AS original,
   json_extract(p.body,'$.content') AS response,
   CASE WHEN p.reply_to IS NULL
     AND NOT EXISTS(SELECT 1 FROM chat_recipients actual WHERE actual.message_id=p.id)
@@ -79,7 +79,7 @@ WHERE u.sender_type='user' AND u.kind='message' AND u.private=0
   AND json_extract(a.body,'$.task_id')=l.task_id AND json_extract(a.body,'$.role')='assistant'
   AND json_type(a.body,'$.parent_id')='null'
 UNION ALL
-SELECT l.*, NULL, NULL, NULL, NULL, w.start_char, w.end_char
+SELECT l.*, NULL, NULL, NULL, NULL, NULL, w.start_char, w.end_char
 FROM linked l JOIN memory_claim_witnesses w ON w.source_id=l.src
   AND w.memory_id=l.memory_id
 WHERE l.kind IN ('user_statement','tool_observation','acceptance_result')
@@ -93,6 +93,7 @@ pub(super) type Cache = Arc<Mutex<HashMap<String, (String, Slot)>>>;
 
 #[derive(Clone, PartialEq, Eq)]
 struct Antecedent {
+    delivery: bool,
     owner: polaris_core::TaskId,
     id: String,
     seq: i64,
@@ -110,6 +111,7 @@ pub(super) struct Situation {
 #[derive(Default)]
 pub(super) struct SourceViews {
     pub vectors: retrieval::Vectors,
+    pub delivery_feedback: HashSet<String>,
     antecedents: HashMap<String, Antecedent>,
 }
 
@@ -164,7 +166,7 @@ impl crate::Store {
                 let response = clean(response);
                 let digest = hash(&response);
                 if let Some(seq)=row.get::<Option<i64>,_>("witness_seq") {
-                    antecedents.insert(i, Antecedent { owner:e.task_id, id:id.into(), seq, digest:digest.clone() });
+                    antecedents.insert(i, Antecedent { delivery:row.get::<&str,_>("response_kind")=="delivery", owner:e.task_id, id:id.into(), seq, digest:digest.clone() });
                 }
                 (format!("{id}:{digest}"), tail(&response).to_owned())
             } else {
@@ -200,13 +202,28 @@ impl MemoryService {
     /// Caller passes only records eligible for the current task and role.
     /// Never export additional source text to a remote embedding service.
     pub(super) async fn source_views(
-        &self, settings: &EmbeddingSettings, records: &[MemoryRecord],
+        &self, settings: Option<&EmbeddingSettings>, records: &[MemoryRecord],
+        delivery_task: Option<polaris_core::TaskId>,
     ) -> Result<SourceViews> {
-        if settings.provider.as_deref() != Some(LOCAL) || !self.embeddings.available(settings) {
+        let local = settings.filter(|s| s.provider.as_deref() == Some(LOCAL) && self.embeddings.available(s));
+        if local.is_none() && delivery_task.is_none() {
             return Ok(SourceViews::default());
         }
+        // A public correction immediately following a root delivery is
+        // feedback on that stage. Use the verified relationship for discovery
+        // even offline. Without a local encoder no prior answer is disclosed.
+        let cues = self.store.source_cues(records.iter().filter(|r|
+            local.is_some() || r.id.starts_with(store::CHAT_CORRECTION_PREFIX)
+        )).await?;
+        let mut views = SourceViews::default();
+        if let Some(task) = delivery_task {
+            views.delivery_feedback = cues.iter().filter_map(|(id, cue)| {
+                let link = cue.antecedent.as_ref()?;
+                (link.delivery && link.owner != task).then(|| id.clone())
+            }).collect();
+        }
+        let Some(settings) = local else { return Ok(views) };
         let space = self.embeddings.key(settings);
-        let cues = self.store.source_cues(records).await?;
         let mut slots = {
             let mut cache = self.source_cache.lock().await;
             // Drop revoked links, but a narrower eligible set (another task
@@ -258,14 +275,16 @@ impl MemoryService {
         let antecedents = cues.into_iter()
             .filter_map(|(id,c)|out.contains_key(&id).then_some((id,c.antecedent?)))
             .collect();
-        Ok(SourceViews { vectors:out, antecedents })
+        views.vectors = out;
+        views.antecedents = antecedents;
+        Ok(views)
     }
 
     #[cfg(test)]
     pub(super) async fn source_cue_vectors(
         &self, settings: &EmbeddingSettings, records: &[MemoryRecord],
     ) -> Result<retrieval::Vectors> {
-        Ok(self.source_views(settings,records).await?.vectors)
+        Ok(self.source_views(Some(settings),records,None).await?.vectors)
     }
 
     async fn encode_source_views(

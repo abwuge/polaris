@@ -494,6 +494,7 @@ async fn root_return_distinguishes_integrated_children_from_success_of_the_paren
             frame.decision_topic.unwrap().contains("根角色恢复"),
             merged == 1
         );
+        assert_eq!(frame.delivery, merged == 1);
         let facts = frame.decision_facts.unwrap();
         assert!(facts.contains(&format!("合并 {merged}/1")));
         assert!(facts.contains("不代表父任务") && facts.contains("不能证明合并后状态"));

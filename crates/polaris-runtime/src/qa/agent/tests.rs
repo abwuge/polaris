@@ -174,6 +174,7 @@ async fn only_a_fresh_check_decision_reaches_the_orchestrator() {
     let model = ModelId::new("assigned").with_effort(ReasoningEffort::new("custom-extra").unwrap());
     let context = |left| {
         Some(ReviewContext {
+            root_delivery: false,
             model: &model,
             workspace: dir.path(),
             task_tokens_left: left,
@@ -312,6 +313,7 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
             subject, goal: "validate existing result", dod: &dod, proposal: "ready",
             workspace_changes: None, tool_output: &[], events: &[],
         }, &results, Some(ReviewContext {
+            root_delivery: false,
             model: &model, workspace: dir.path(), task_tokens_left: None,
             information_need: "validate existing result", review_reasons: &[], accepted: None,
             preferred_language: None,
@@ -370,6 +372,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
                 },
                 &checks[..index],
                 Some(ReviewContext {
+                    root_delivery: false,
                     model: &model,
                     workspace: dir.path(),
                     task_tokens_left: None,
@@ -466,6 +469,7 @@ async fn agent_discards_pending_review_when_scope_or_receipts_change() {
                 },
                 if revised && !changed("missing check") { &checks } else { &[] },
                 Some(ReviewContext {
+                    root_delivery: false,
                     model: if changed("model") { &other } else { &model },
                     workspace: dir.path(),
                     task_tokens_left: None,

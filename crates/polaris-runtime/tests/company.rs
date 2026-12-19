@@ -14,6 +14,8 @@ use tokio::sync::{Barrier, Notify};
 mod shared_context;
 #[path = "company/native_discovery.rs"]
 mod native_discovery;
+#[path = "company/delivery_feedback.rs"]
+mod delivery_feedback;
 
 fn response(value: Value) -> LlmResponse {
     LlmResponse { tool_calls: vec![], replay: None,

@@ -1240,7 +1240,7 @@ impl RunContext {
                                         events: &execution_events,
                                     },
                                     check_results,
-                                    Some(crate::qa::ReviewContext{model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref(), preferred_language, prior_published:&prior_published}),
+                                    Some(crate::qa::ReviewContext{root_delivery:is_root && evidence.is_some(), model:&binding.model, workspace:&workspace, task_tokens_left:review_tokens_left, information_need:&information_need, review_reasons:&review_reasons, accepted:accepted.as_ref(), preferred_language, prior_published:&prior_published}),
                                     &mut live_review,
                                 ).await?;
                                 // The same reason also appears in completed role activity.

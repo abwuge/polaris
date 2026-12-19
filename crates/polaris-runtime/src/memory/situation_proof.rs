@@ -11,11 +11,12 @@ async fn reader(s: &Scene) -> (TaskId, AgentId) {
 
 async fn views(s: &Scene, records: &[MemoryRecord]) -> SourceViews {
     s.m.source_views(
-        &EmbeddingSettings {
+        Some(&EmbeddingSettings {
             provider: Some(LOCAL.into()),
             ..Default::default()
-        },
+        }),
         records,
+        None,
     )
     .await
     .unwrap()

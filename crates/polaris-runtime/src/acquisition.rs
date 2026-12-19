@@ -55,6 +55,8 @@ pub(crate) struct Frame {
     pub decision_facts: Option<String>,
     /// The decision includes an ordinary workspace read, eligible only for the local encoder.
     pub local_read_decision: bool,
+    /// Root acceptance of concrete changes, independent of the task wording.
+    pub delivery: bool,
     pub task_tokens_left: Option<u64>,
     pub seen: Arc<BTreeSet<String>>,
     pub follows_delivery: bool,

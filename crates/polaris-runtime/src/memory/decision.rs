@@ -60,6 +60,9 @@ impl Current {
         for r in candidates {
             let mut item = json!({"slot":offered.len(),"version":r.version,"title":r.title,
                 "quotation":r.content,"source_ids":r.source_ids});
+            if r.id.starts_with(store::CHAT_CORRECTION_PREFIX) {
+                item["user_correction_record"] = json!(true);
+            }
             if r.status != "active" {
                 item["status"] = json!(r.status);
             }

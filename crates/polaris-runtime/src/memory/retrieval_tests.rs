@@ -972,13 +972,13 @@ async fn recall_revision_tracks_changes_to_global_and_project_evidence() {
     let project = scope(workspace.path().to_str().unwrap());
     let enricher = MemoryEnricher::new(service.clone(), task, AgentRole::Executor, AgentId::new());
     let settings = service.store.load_app_settings().await.unwrap();
-    let stamp = || enricher.recall_revision("model", &settings, &project, Room::default(), "need", None);
+    let stamp = || enricher.recall_revision("model", &settings, &project, Room::default(), "need", (None, false));
     let initial = stamp().await.unwrap();
     let mut changed = settings.clone();
     changed.tuning.client_write_secs += 1;
-    assert_eq!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need", None).await.unwrap());
+    assert_eq!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need", (None, false)).await.unwrap());
     changed.tuning.recall_min_pct += 1;
-    assert_ne!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need", None).await.unwrap());
+    assert_ne!(initial, enricher.recall_revision("model", &changed, &project, Room::default(), "need", (None, false)).await.unwrap());
     let source = service.store.memory_evidence(task, "user_statement", "fixture").await.unwrap();
     let stored = service.store.memory_commit(record("global", source.id), 0, "user", "fixture").await.unwrap().after;
     let created = stamp().await.unwrap();

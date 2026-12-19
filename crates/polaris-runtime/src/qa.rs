@@ -31,6 +31,7 @@ pub(crate) struct ReviewContext<'a> {
     pub workspace: &'a Path,
     pub task_tokens_left: Option<u64>,
     pub information_need: &'a str,
+    pub root_delivery: bool,
     pub review_reasons: &'a [String],
     pub accepted: Option<&'a polaris_core::ChatMessage>,
     pub preferred_language: Option<&'a str>,
@@ -45,6 +46,7 @@ impl ReviewContext<'_> {
             .collect::<Vec<_>>().join("\n");
         crate::acquisition::Frame {
             workspace: self.workspace.to_owned(),
+            delivery: self.root_delivery,
             need,
             task_tokens_left: self.task_tokens_left.map(|left| left.saturating_sub(u64::from(spent.total()))),
             ..Default::default()

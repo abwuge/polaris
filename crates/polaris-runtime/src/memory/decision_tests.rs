@@ -286,3 +286,59 @@ fn candidate_identity_ignores_ranking_but_not_revisions() {
     assert!(!history.active(&make(&[&revised, &second])));
     assert!(!history.active(&make(&[&second])));
 }
+
+#[tokio::test]
+async fn delivery_feedback_follows_the_stage_even_without_a_shared_keyword_or_encoder() {
+    let (tmp, service, _) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let store = &service.store;
+    let origin = store.queue_task("earlier work".into(), project, true).await.unwrap();
+    let root = store.agents(origin).await.unwrap()[0].id;
+    let correction = "我每条对话都纠正你重启，你的记忆呢？";
+    let source = Uuid::new_v4();
+    store.role_message(origin, root, vec![], ChatKind::Delivery,
+        "PRIVATE_FIXTURE_NOT_FOR_REPLAY".into(), None).await.unwrap();
+    store.send_user_message(origin, source, correction.into(), vec![root], false, None).await.unwrap();
+    store.send_user_message(origin, Uuid::new_v4(), "Project correction: unrelated convention".into(),
+        vec![root], false, None).await.unwrap();
+    store.set_task_status(origin, TaskStatus::Succeeded).await.unwrap();
+    let current = store.queue_task("align toolbar".into(), project, true).await.unwrap();
+    let mut input = request();
+    input.prompt_cache_key = Some("delivery-fixture".into());
+    input.messages[0].content = "align toolbar".into();
+    let frame = crate::acquisition::Frame {
+        workspace: tmp.path().to_owned(),
+        need: "align toolbar".into(),
+        decision_topic: Some("verify current result".into()),
+        decision_facts: Some("reviewing the patch".into()),
+        delivery: true,
+        ..Default::default()
+    };
+    for kind in [AgentRole::Assistant, AgentRole::QualityGate, AgentRole::Executor] {
+        let role = MemoryEnricher::new(service.clone(), current, kind, AgentId::new());
+        let mut ordinary = frame.clone();
+        ordinary.delivery = false;
+        let (first, cursor, _) = send(&role, input.clone(), &BTreeMap::new(), ordinary).await;
+        assert!(page(&first).is_none());
+        let (review, cursor, _) = send(&role, input.clone(), &cursor, frame.clone()).await;
+        let wire = serde_json::to_string(&review.response_input()).unwrap();
+        assert_eq!(wire.contains(correction), kind != AgentRole::Executor, "{kind:?}");
+        assert!(!wire.contains("unrelated convention"));
+        assert!(!wire.contains("PRIVATE_FIXTURE_NOT_FOR_REPLAY"));
+        if kind != AgentRole::Executor {
+            assert_eq!(page(&review).unwrap()["candidates"][0]["source_ids"][0], source.to_string());
+        }
+        let (continued, _, _) = send(&role, input.clone(), &cursor, frame.clone()).await;
+        assert!(page(&continued).is_none(), "unchanged page was sent twice");
+    }
+    let other = tempfile::tempdir().unwrap();
+    let foreign = task(&service, other.path().to_str().unwrap()).await;
+    for disabled in [foreign, current] {
+        if disabled == current {
+            store.set_memory_task_enabled(origin, false).await.unwrap();
+        }
+        let role = MemoryEnricher::new(service.clone(), disabled, AgentRole::Assistant, AgentId::new());
+        let (review, _, _) = send(&role, input.clone(), &BTreeMap::new(), frame.clone()).await;
+        assert!(page(&review).is_none());
+    }
+}

@@ -311,6 +311,15 @@ impl Executor {
             ),
             _ => return None,
         };
+        // A check by itself may be a read-only investigation. Only a verified
+        // edit or a completed merge opens the root's delivery decision.
+        let delivery = self.role == AgentRole::Assistant && waiting.is_none()
+            && match (witness, step) {
+                (Witness::Check(0), _) => focus.verified_write,
+                (Witness::Delegation { merged, .. }, ExecutorStep::Delegate { tasks, .. }) =>
+                    merged > 0 && merged == tasks.len(),
+                _ => false,
+            };
         let topic = match &self.durable {
             Some((store, ..)) => store.redact(&topic).await,
             None => topic,
@@ -329,6 +338,7 @@ impl Executor {
                 facts = store.redact(&facts).await;
             }
         }
+        frame.delivery = delivery;
         frame.local_read_decision = matches!(witness, Witness::OrdinaryRead);
         frame.decision_topic = Some(topic);
         frame.decision_facts = Some(facts);
