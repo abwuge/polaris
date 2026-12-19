@@ -28,6 +28,8 @@ pub enum ChatKind {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatQuoteSource {
     Message { message_id: Uuid },
+    /// Server-generated only, on an explicit response to a Launchpad card.
+    AutonomousItem { item_id: Uuid },
     Goal,
     Result,
 }

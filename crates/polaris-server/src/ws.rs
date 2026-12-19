@@ -5931,6 +5931,8 @@ mod memory_protocol_tests {
                 let prompts = model.seen_prompts.lock().await;
                 if prompts.iter().any(|p| {
                     p.contains("Plan B: Full self-healing") && p.contains("Run unit tests first")
+                        && p.contains(&preview_item.id.to_string()) && p.contains(&preview_item.title)
+                        && !p.contains("data-polaris-choice")
                 }) {
                     break;
                 }
@@ -5950,7 +5952,7 @@ mod memory_protocol_tests {
             id: Uuid::new_v4(),
             kind: AutonomousItemKind::Topic,
             status: AutonomousItemStatus::Active,
-            workspace: Some(ws_str),
+            workspace: Some(ws_str.clone()),
             task_id: None,
             title: "Audit retry coverage".into(),
             summary: "Several reconnect paths lack regression tests.".into(),
@@ -5987,7 +5989,8 @@ mod memory_protocol_tests {
                 let prompts = model.seen_prompts.lock().await;
                 if prompts
                     .iter()
-                    .any(|p| p.contains("Add tests first") && p.contains("Audit retry coverage"))
+                    .any(|p| p.contains("Add tests first") && p.contains("Audit retry coverage")
+                        && p.contains(&topic_item.id.to_string()) && !p.contains(&preview_item.id.to_string()))
                 {
                     break;
                 }
@@ -6001,6 +6004,54 @@ mod memory_protocol_tests {
         let accepted_topic = store.get_autonomous_item(topic_item.id).await.unwrap().unwrap();
         assert_eq!(accepted_topic.status, AutonomousItemStatus::Accepted);
         assert!(!accepted_topic.unread);
+
+        // A project preview from the hub starts a separate task. A reconnect
+        // must return its original receipt, without copying the hub transcript.
+        let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+        let owner = store.queue_task("OTHER_HUB_CONTEXT".into(), hub.to_str().unwrap(), false).await.unwrap();
+        store.set_task_status(owner, TaskStatus::Succeeded).await.unwrap();
+        let project_preview = AutonomousItem {
+            id: Uuid::new_v4(),
+            task_id: Some(owner),
+            title: "Choose project plan".into(),
+            ..preview_item
+        };
+        store.put_autonomous_item(&project_preview).await.unwrap();
+        let request = Uuid::new_v4();
+        let mut created = None;
+        for correlation in [4, 5] {
+            let ServerEvent::TaskStarted { task_id } = roundtrip(
+                &tx, &mut rx, correlation,
+                Command::ActOnAutonomousItem {
+                    id: project_preview.id,
+                    action: AutonomousFeedbackKind::Accept,
+                    note: Some("Use option C".into()),
+                    request_id: Some(request),
+                },
+            ).await else { panic!("expected a project task") };
+            assert_ne!(task_id, owner);
+            assert_eq!(*created.get_or_insert(task_id), task_id);
+        }
+        let created = created.unwrap();
+        let (task, actual) = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let state = store.get_task(created).await.unwrap();
+                if !matches!(state.0.status, TaskStatus::Running | TaskStatus::Pending) {
+                    break state;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(actual, ws_str);
+        let goal = store.get_goal(task.goal_id).await.unwrap().text;
+        assert!(goal.contains("Use option C") && goal.contains(&project_preview.id.to_string()));
+        assert!(!goal.contains("data-polaris-choice") && !goal.contains("OTHER_HUB_CONTEXT"));
+        assert!(!goal.contains(&ws_str));
+        let display = store.task_autonomous_display(created).await.unwrap().2.unwrap();
+        assert!(display.contains("Use option C") && !display.contains(&project_preview.id.to_string()));
+        assert!(model.seen_prompts.lock().await.iter().any(|p|
+            p.contains("Use option C") && p.contains(&project_preview.id.to_string())));
+        assert!(store.chat_messages(owner).await.unwrap().is_empty());
 
         drop(tx);
         connection.await.unwrap();

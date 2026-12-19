@@ -279,11 +279,12 @@
   function resolveQuoteSender(source: ChatQuoteSource): string {
     if (source.type === "goal") return t("common.you");
     if (source.type === "result") return t("role.assistant");
+    if (source.type === "autonomous_item") return t("msg.launchpadCard");
     const found = session.messages.find((m) => m.id === source.message_id);
     return found ? senderLabel(found.sender, session.agents) : "";
   }
 
-  function jumpToQuote(source: ChatQuoteSource): void {
+  function jumpToQuote(source: Exclude<ChatQuoteSource, { type: "autonomous_item" }>): void {
     const domId =
       source.type === "goal"
         ? "chat-message-goal"

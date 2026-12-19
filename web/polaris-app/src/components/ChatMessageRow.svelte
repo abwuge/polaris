@@ -26,6 +26,7 @@
   import { agentStatusDetail, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
   import { formatConversationLinksPlainText } from "../lib/conversation-link";
+  import AutonomousCardQuote from "./AutonomousCardQuote.svelte";
   import Markdown from "./Markdown.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import ArtifactAttachment from "./ArtifactAttachment.svelte";
@@ -67,7 +68,7 @@
       },
     ) => void;
     onresend: (message: ChatMessage, recipient: AgentId) => void;
-    onjumpQuote: (source: ChatQuoteSource) => void;
+    onjumpQuote: (source: Exclude<ChatQuoteSource, { type: "autonomous_item" }>) => void;
     onselectAgent?: (id: AgentId) => void;
     onSelectChoice?: (choice: string, detail?: string) => void;
   } = $props();
@@ -140,20 +141,25 @@
 </script>
 
 {#snippet quoteBlock(quote: ChatQuote)}
-  {@const quoteSender = resolveQuoteSender(quote.source)}
-  <button
-    type="button"
-    class="quote-jump"
-    onclick={() => onjumpQuote(quote.source)}
-    title={t("msg.jumpToOriginal")}
-  >
-    {#if quoteSender}
-      <span class="quote-sender">{quoteSender}</span>
-    {/if}
-    <blockquote class="message-quote">
-      {formatConversationLinksPlainText(quote.text, window.location, (id) => session.conversationTitle(id))}
-    </blockquote>
-  </button>
+  {@const source = quote.source}
+  {#if source.type === "autonomous_item"}
+    <AutonomousCardQuote text={quote.text} {session} />
+  {:else}
+    {@const quoteSender = resolveQuoteSender(source)}
+    <button
+      type="button"
+      class="quote-jump"
+      onclick={() => onjumpQuote(source)}
+      title={t("msg.jumpToOriginal")}
+    >
+      {#if quoteSender}
+        <span class="quote-sender">{quoteSender}</span>
+      {/if}
+      <blockquote class="message-quote">
+        {formatConversationLinksPlainText(quote.text, window.location, (id) => session.conversationTitle(id))}
+      </blockquote>
+    </button>
+  {/if}
 {/snippet}
 
 {#snippet reviewStatusBadge()}

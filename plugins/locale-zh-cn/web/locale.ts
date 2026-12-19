@@ -350,6 +350,7 @@ const messages: Record<string, string> = {
   "msg.delivery.failed": "{who} · {error}",
   "msg.replyFailed": "回复失败",
   "msg.jumpToOriginal": "点击定位原消息",
+  "msg.launchpadCard": "启动台卡片",
   "msg.delegatedTo": "委派给 {who}",
   "msg.privateTag": "私聊",
   "msg.handoffTag": "工作指令",

@@ -350,6 +350,7 @@ export const enMessages = {
   "msg.delivery.failed": "{who} · {error}",
   "msg.replyFailed": "Reply failed",
   "msg.jumpToOriginal": "Jump to original message",
+  "msg.launchpadCard": "Launchpad card",
   "msg.delegatedTo": "Delegated to {who}",
   "msg.privateTag": "Direct",
   "msg.handoffTag": "Handoff",

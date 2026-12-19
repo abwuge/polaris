@@ -3,7 +3,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use polaris_core::{
     AgentId, AgentNode, AgentRole, AgentStatus, AutonomousFeedbackKind as Action, AutonomousItem,
-    AutonomousItemKind as Kind, AutonomousItemStatus as Status, TaskId, TaskStatus,
+    AutonomousItemKind as Kind, AutonomousItemStatus as Status, ChatQuoteSource, TaskId,
+    TaskStatus,
 };
 use polaris_runtime::{
     autonomous::{AutonomousTaskOptions, CardResponse},
@@ -228,6 +229,10 @@ async fn simultaneous_replies_only_consume_their_own_opportunity_once() {
     let messages = reopened.chat_messages(f.task).await.unwrap();
     assert_eq!(messages.len(), 1);
     assert_eq!(messages[0].content, note);
+    assert_eq!(
+        messages[0].quote.as_ref().unwrap().source,
+        ChatQuoteSource::AutonomousItem { item_id: id }
+    );
     reopened
         .send_user_message(
             f.task,
@@ -266,6 +271,157 @@ async fn simultaneous_replies_only_consume_their_own_opportunity_once() {
 }
 
 #[tokio::test]
+async fn identical_hub_answers_keep_the_clicked_card_and_project_after_reopening() {
+    let f = Fixture::in_workspace(true).await;
+    let store = &f.state.store;
+    let _pending = f.state.pool.chat_lock(f.task).await.lock_owned().await;
+    let first = f.card(Kind::Ask, Some(f.task), "first").await;
+    let second = f.card(Kind::Ask, Some(f.task), "second").await;
+    let requests = [Uuid::new_v4(), Uuid::new_v4()];
+    for (id, project) in [(first, "alpha"), (second, "beta")] {
+        let mut item = store.get_autonomous_item(id).await.unwrap().unwrap();
+        let workspace = f.dir.path().join("private-dir").join(project);
+        item.workspace = Some(workspace.to_string_lossy().into_owned());
+        item.title = "核对回归结果？".into();
+        item.summary = format!(
+            "请核对 {} 的失败项。{}\nPRIVATE_INSTRUCTION",
+            workspace.display(),
+            "测".repeat(800)
+        );
+        item.preview_html = Some("<p>PRIVATE_MARKUP</p>".into());
+        store.put_autonomous_item(&item).await.unwrap();
+    }
+    for (id, request) in [(first, requests[0]), (second, requests[1])] {
+        assert_eq!(
+            f.act(id, Action::Reply, "好", request).await.unwrap(),
+            Some(f.task)
+        );
+    }
+    let reopened = f.reopen().await;
+    let messages = reopened.chat_messages(f.task).await.unwrap();
+    assert_eq!(messages.len(), 2);
+    for (index, (card, project)) in [(first, "alpha"), (second, "beta")].into_iter().enumerate() {
+        let message = &messages[index];
+        assert_eq!(message.content, "好");
+        let quote = message.quote.as_ref().unwrap();
+        assert_eq!(
+            quote.source,
+            ChatQuoteSource::AutonomousItem { item_id: card }
+        );
+        assert!(quote
+            .text
+            .starts_with(&format!("核对回归结果？ · {project}\n请核对 {project}")));
+        assert!(quote.text.ends_with('…'));
+        assert_eq!(
+            quote.text.chars().count(),
+            reopened.tuning().match_excerpt_chars as usize
+        );
+        assert!(!quote.text.contains("private-dir") && !quote.text.contains("PRIVATE_"));
+        let replay = reopened
+            .submit_card_message(
+                CardResponse::Reply(card),
+                f.task,
+                requests[index],
+                "好".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.quote, message.quote);
+    }
+    // Reusing a receipt must fail even if the other card is also accepted.
+    for response in [CardResponse::Reply(second), CardResponse::Accept(first)] {
+        assert!(reopened
+            .submit_card_message(response, f.task, requests[0], "好".into())
+            .await
+            .is_err());
+    }
+    assert_eq!(reopened.chat_messages(f.task).await.unwrap().len(), 2);
+    assert_eq!(
+        reopened
+            .list_recent_autonomous_feedback(0, 10)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn card_redelivery_requires_the_failed_original_and_leaves_other_cards_open() {
+    let f = Fixture::new().await;
+    let store = &f.state.store;
+    let first = f.card(Kind::Ask, Some(f.task), "first").await;
+    let second = f.card(Kind::Ask, Some(f.task), "second").await;
+    let other = store
+        .queue_task("Other".into(), f.dir.path().to_str().unwrap(), true)
+        .await
+        .unwrap();
+    let original = Uuid::new_v4();
+    assert!(store
+        .submit_card_message(CardResponse::Reply(first), other, original, "yes".into())
+        .await
+        .is_err());
+    assert!(store.chat_messages(other).await.unwrap().is_empty());
+    let message = store
+        .submit_card_message(CardResponse::Reply(first), f.task, original, "yes".into())
+        .await
+        .unwrap();
+    let retry = |task, text: &str, private, quote| UserMessage {
+        task,
+        id: Uuid::new_v4(),
+        content: text.into(),
+        recipients: message.recipients.clone(),
+        broadcast: false,
+        confirmation: None,
+        private,
+        quote,
+        images: vec![],
+    };
+    let exact = || retry(f.task, "yes", false, message.quote.clone());
+    assert!(store.submit_user_message(exact()).await.is_err());
+    store
+        .finish_delivery(
+            original,
+            message.recipients[0],
+            Some("interrupted connection"),
+        )
+        .await
+        .unwrap();
+    let mut forged = message.quote.clone();
+    forged.as_mut().unwrap().text = "Other instructions".into();
+    for bad in [
+        retry(f.task, "yes", false, forged),
+        retry(f.task, "yes", true, message.quote.clone()),
+        retry(f.task, "no", false, message.quote.clone()),
+        retry(other, "yes", false, message.quote.clone()),
+    ] {
+        assert!(store.submit_user_message(bad).await.is_err());
+    }
+    assert_eq!(
+        store.submit_user_message(exact()).await.unwrap().quote,
+        message.quote
+    );
+    assert!(store.submit_user_message(exact()).await.is_err());
+    assert_eq!(
+        store
+            .get_autonomous_item(second)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Active
+    );
+    assert_eq!(
+        store
+            .list_recent_autonomous_feedback(0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn private_chat_and_ambiguous_public_replies_leave_questions_open() {
     let f = Fixture::new().await;
     let store = &f.state.store;
@@ -299,6 +455,12 @@ async fn private_chat_and_ambiguous_public_replies_leave_questions_open() {
         .await
         .unwrap();
     let reopened = f.reopen().await;
+    assert!(reopened
+        .chat_messages(f.task)
+        .await
+        .unwrap()
+        .iter()
+        .all(|m| m.quote.is_none()));
     assert_eq!(
         reopened.list_unread_autonomous_items().await.unwrap().len(),
         2

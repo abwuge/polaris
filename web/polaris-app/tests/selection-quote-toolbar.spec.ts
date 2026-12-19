@@ -20,6 +20,52 @@ function makeMessage(
   };
 }
 
+test("a card reply keeps its question separate from the user's words", async ({ page }) => {
+  const messages = [
+    makeMessage({
+      id: "answer",
+      seq: 1,
+      sender: { type: "user" },
+      recipients: ["root-assistant"],
+      kind: "message",
+      content: "Yes",
+      reply_to: null,
+      private: false,
+      quote: {
+        source: { type: "autonomous_item", item_id: "card-alpha" },
+        text: "Review failed checks? · alpha\nOnly check <main> and the release branch.",
+      },
+    }),
+  ];
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === "subscribe_task") {
+        const base = respond(command, 0);
+        if (base.type !== "task_snapshot") throw new Error("expected task snapshot");
+        return { ...base, messages };
+      }
+      if (command.type === "get_task_chat") {
+        return { type: "task_chat", task_id: command.task_id, messages };
+      }
+    },
+  });
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  const reply = page.locator("#chat-message-answer");
+  await expect(reply.locator(".msg-content")).toHaveText("Yes");
+  const heading = reply.locator("summary");
+  await expect(heading).toHaveText("Review failed checks? · alpha");
+  await expect(reply.getByTitle("Jump to original message")).toHaveCount(0);
+  const excerpt = reply.locator("blockquote");
+  await expect(excerpt).toBeHidden();
+  await heading.focus();
+  await page.keyboard.press("Enter");
+  await expect(excerpt).toBeVisible();
+  await expect(excerpt).toHaveText("Only check <main> and the release branch.");
+  await expect(excerpt.locator("main")).toHaveCount(0);
+  await heading.click();
+  await expect(excerpt).toBeHidden();
+});
+
 async function selectSubstring(locator: Locator, substring: string): Promise<void> {
   const matched = await locator.evaluate((el, target) => {
     const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);

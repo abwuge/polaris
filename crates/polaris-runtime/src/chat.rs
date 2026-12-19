@@ -158,7 +158,7 @@ impl Store {
 
     async fn persist_chat(
         &self,
-        message: ChatMessage,
+        mut message: ChatMessage,
         submission: Submission,
     ) -> Result<ChatMessage> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -171,12 +171,16 @@ impl Store {
         if let Some((seq, body)) = existing {
             let mut prior: ChatMessage = serde_json::from_str(&body)?;
             prior.seq = seq as u64;
+            let same_quote = match submission {
+                Submission::Card(response) => response.matches_receipt(&mut tx, prior.quote.as_ref()).await?,
+                _ => prior.quote == message.quote,
+            };
             if prior.task_id != message.task_id
                 || prior.content != message.content
                 || prior.recipients != message.recipients
                 || prior.sender != message.sender
                 || prior.private != message.private
-                || prior.quote != message.quote
+                || !same_quote
                 || prior.images != message.images
                 || prior.artifacts != message.artifacts
             {
@@ -195,18 +199,19 @@ impl Store {
         if let Some(quote) = &message.quote {
             validate_user_quote(&mut tx, &message, quote).await?;
         }
-        let message = insert_message_with_deliveries(&mut tx, message).await?;
-        if !matches!(submission, Submission::Internal) {
-            self.ingest_chat_correction(&mut tx, &message).await?;
-        }
         let card_changed = match submission {
             Submission::Card(response) => {
-                response.record(&mut tx, Some(message.task_id)).await?;
+                let item = response.record(&mut tx, Some(message.task_id)).await?;
+                message.quote = Some(self.autonomous_card_quote(&item));
                 true
             }
             Submission::DirectReply => self.resolve_direct_card_reply(&mut tx, message.task_id).await?,
             _ => false,
         };
+        let message = insert_message_with_deliveries(&mut tx, message).await?;
+        if !matches!(submission, Submission::Internal) {
+            self.ingest_chat_correction(&mut tx, &message).await?;
+        }
         let reopened = matches!(message.sender, ChatSender::User | ChatSender::Conversation { .. })
             && Self::reopen_archive(&mut tx, message.task_id).await?;
         let promoted = matches!(message.sender, ChatSender::User)
@@ -312,6 +317,10 @@ impl Store {
             .map_err(|s| StoreError::Invalid(s.into()))?;
         let submission = match response {
             Some(response) => Submission::Card(response),
+            // A redelivery belongs to the already answered card. It cannot
+            // answer a different question that happens to be open now.
+            None if matches!(quote.as_ref().map(|q| &q.source), Some(ChatQuoteSource::AutonomousItem { .. })) =>
+                Submission::User,
             None if !private && recipients.contains(&root) => Submission::DirectReply,
             None => Submission::User,
         };
@@ -2561,6 +2570,32 @@ async fn validate_user_quote(
          AND role='assistant' AND parent_id IS NULL AND status='succeeded'
          AND json_extract(body, '$.result')<>''";
     match quote.source {
+        ChatQuoteSource::AutonomousItem { item_id } => {
+            // Only the card transaction can mint a quote. The chat retry
+            // control can repeat a failed delivery with a fresh message ID.
+            let [recipient] = message.recipients.as_slice() else { return Err(invalid()) };
+            if message.private || !message.images.is_empty() || message.sender != ChatSender::User {
+                return Err(invalid());
+            }
+            let previous: Option<(String, String)> = sqlx::query_as(
+                "SELECT m.body,d.status FROM chat_messages m
+                 JOIN chat_deliveries d ON d.message_id=m.id AND d.role=?
+                 WHERE m.task_id=? AND m.sender_type='user' AND m.kind='message' AND m.private=0
+                   AND json_extract(m.body,'$.quote.source.item_id')=?
+                 ORDER BY m.seq DESC LIMIT 1",
+            )
+            .bind(serde_json::to_string(recipient)?)
+            .bind(&task)
+            .bind(item_id.to_string())
+            .fetch_optional(conn)
+            .await?;
+            let (body, status) = previous.ok_or_else(invalid)?;
+            let prior: ChatMessage = serde_json::from_str(&body)?;
+            if status != "failed" || prior.quote.as_ref() != Some(quote)
+                || prior.content != message.content || prior.recipients != message.recipients {
+                return Err(invalid());
+            }
+        }
         ChatQuoteSource::Goal => {
             let goal: String = sqlx::query_scalar(
                 "SELECT g.text FROM goals g JOIN tasks t ON g.id=t.goal_id WHERE t.id=?",

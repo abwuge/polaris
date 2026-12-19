@@ -20,6 +20,7 @@
   } from "../lib/preview-choice-bridge";
   import type { Session } from "../lib/session.svelte";
   import { workspaceShortName } from "../lib/sidebar-tasks";
+  import AutonomousCardQuote from "./AutonomousCardQuote.svelte";
   import Markdown from "./Markdown.svelte";
 
   export type AutonomousModalTarget =
@@ -104,9 +105,16 @@
 
   const assistantNode = $derived(miniChat ? rootAssistant(miniChat.agents) : undefined);
 
+  const privatePosts = $derived(
+    new Set(miniChat?.messages.filter((m) => m.private).map((m) => m.id)),
+  );
+
   const visibleMessages = $derived.by(() => {
     if (!miniChat) return [];
-    const main = assistantMainMessages(miniChat.messages, assistantNode?.id);
+    const main = assistantMainMessages(
+      miniChat.messages.filter((m) => !m.private && (!m.reply_to || !privatePosts.has(m.reply_to))),
+      assistantNode?.id,
+    );
     return main.filter(
       (msg) =>
         (msg.kind === "message" || msg.kind === "reply" || msg.kind === "delivery") &&
@@ -114,19 +122,36 @@
     );
   });
 
+  // A shared patrol conversation may contain answers to several other cards.
+  const openQuestion = $derived.by(() => {
+    const item = liveItem;
+    if (item?.kind !== "ask" || item.status !== "active" || noLongerActive || overrideTaskId) return null;
+    const answered = visibleMessages.some(({ quote }) =>
+      quote?.source.type === "autonomous_item" && quote.source.item_id === item.id,
+    );
+    return answered ? null : item;
+  });
+
+  // Drafts and the raw result have no reply target. In a mixed conversation
+  // show only attributed public messages in this shared view.
   const fallbackAssistantResult = $derived(
     assistantNode?.status === "succeeded" &&
       assistantNode.result.trim() &&
+      privatePosts.size === 0 &&
       !visibleMessages.some((m) => m.sender.type === "role")
       ? assistantNode.result.trim()
       : "",
   );
 
-  const liveGeneration = $derived.by(() => {
-    if (!miniChat) return undefined;
-    if (assistantNode) return miniChat.generations.get(assistantNode.id);
-    for (const gen of miniChat.generations.values()) return gen;
-    return undefined;
+  const liveGeneration = $derived(
+    assistantNode && privatePosts.size === 0 ? miniChat?.generations.get(assistantNode.id) : undefined,
+  );
+
+  const pendingSummary = $derived.by(() => {
+    const question = openQuestion?.summary.trim();
+    if (!question || liveGeneration?.text || fallbackAssistantResult === question) return "";
+    const last = visibleMessages.at(-1);
+    return last?.sender.type === "role" && last.content.trim() === question ? "" : question;
   });
 
   const isAssistantThinking = $derived(
@@ -246,6 +271,7 @@
     liveGeneration?.text;
     liveGeneration?.status;
     fallbackAssistantResult;
+    pendingSummary;
     void tick().then(() => {
       if (chatViewport) chatViewport.scrollTop = chatViewport.scrollHeight;
     });
@@ -516,17 +542,6 @@
 
     {#if isChatMode}
       <div class="mini-chat-body" bind:this={chatViewport}>
-        {#if liveItem?.summary && visibleMessages.length === 0 && !liveGeneration?.text}
-          <div class="chat-bubble is-assistant">
-            <Markdown
-              text={liveItem.summary}
-              rich
-              workspace={liveItem.workspace ?? undefined}
-              onSelectChoice={applyInlineChoice}
-            />
-          </div>
-        {/if}
-
         {#if miniChat?.loading && visibleMessages.length === 0}
           <div class="chat-status-row">
             <LoaderCircle size={13} class="spin" />
@@ -539,6 +554,9 @@
               class:is-user={msg.sender.type === "user"}
               class:is-assistant={msg.sender.type !== "user"}
             >
+              {#if msg.quote?.source.type === "autonomous_item"}
+                <AutonomousCardQuote text={msg.quote.text} {session} />
+              {/if}
               <Markdown
                 text={msg.content}
                 mode={msg.sender.type === "user" ? "user" : "document"}
@@ -578,6 +596,17 @@
           {/if}
         {/if}
 
+        {#if pendingSummary}
+          <div class="chat-bubble is-assistant">
+            <Markdown
+              text={pendingSummary}
+              rich
+              workspace={openQuestion?.workspace ?? undefined}
+              onSelectChoice={applyInlineChoice}
+            />
+          </div>
+        {/if}
+
         {#if noLongerActive}
           <div class="card-ended" role="status">{t("autonomous.card.closed")}</div>
         {:else if actionError || miniChat?.error}
@@ -586,9 +615,9 @@
       </div>
 
       <footer class="mini-chat-foot">
-        {#if liveItem && !noLongerActive && !overrideTaskId && liveItem.status === "active" && liveItem.quick_replies.length > 0 && visibleMessages.every((m) => m.sender.type !== "user")}
+        {#if openQuestion && openQuestion.quick_replies.length > 0}
           <div class="quick-replies">
-            {#each liveItem.quick_replies as reply (reply)}
+            {#each openQuestion.quick_replies as reply (reply)}
               <button
                 type="button"
                 class="quick-chip"

@@ -113,6 +113,85 @@ function push(socket: WebSocketRoute, seq: number, payload: ServerEvent) {
   socket.send(JSON.stringify({ seq, correlation: null, payload }));
 }
 
+test('a second question keeps its own prompt and quick replies in the shared mini-chat', async ({ page }) => {
+  const item = makeAskItem({
+    id: 'second-card',
+    title: 'Check beta',
+    summary: 'Review failed checks for beta?',
+    quick_replies: ['Yes', 'Later'],
+  });
+  const answers: Array<[string, string | undefined]> = [];
+  let socket!: WebSocketRoute;
+  await openFixtureApp(page, {
+    connect(ws) {
+      socket = ws;
+    },
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
+      }
+      if (command.type === 'subscribe_task' && command.task_id === item.task_id) {
+        const snapshot = makeTaskSnapshot(command.task_id, item.title, '');
+        if (snapshot.type !== 'task_snapshot') throw new Error('expected task snapshot');
+        const original = {
+          id: 'first-answer', task_id: command.task_id, seq: 1,
+          timestamp: '2026-12-18T01:00:00Z', sender: { type: 'user' as const },
+          kind: 'message' as const, content: 'Yes', recipients: ['agent-root'],
+          reply_to: null, quote: null, private: false, deliveries: [],
+        };
+        return {
+          ...snapshot,
+          agents: snapshot.agents.map((agent) => ({
+            ...agent, parent_id: null, status: 'succeeded', result: 'Private response',
+          })),
+          messages: [
+            {
+              ...original, quote: {
+                source: { type: 'autonomous_item', item_id: 'first-card' },
+                text: 'Check alpha · alpha\nReview failed checks for alpha?',
+              },
+            },
+            { ...original, seq: 2, id: 'dm', private: true, content: 'Private question' },
+            {
+              ...original, seq: 3, id: 'dm-response', sender: { type: 'role', role: 'agent-root' },
+              kind: 'reply', content: 'Private response', recipients: [], reply_to: 'dm',
+            },
+            {
+              ...original, seq: 4, id: 'dm-delivery', sender: { type: 'role', role: 'agent-root' },
+              kind: 'delivery', content: 'Private delivery', recipients: [], reply_to: 'dm',
+            },
+          ],
+        };
+      }
+      if (command.type === 'act_on_autonomous_item' && command.action === 'reply') {
+        answers.push([command.id, command.note]);
+        return { type: 'task_started', task_id: item.task_id! };
+      }
+    },
+  });
+  await page.locator('.speech-bubble .speech-tools button').first().click();
+  const dialog = page.getByRole('dialog', { name: 'Check beta' });
+  await expect(dialog.locator('.card-quote summary')).toHaveText('Check alpha · alpha');
+  push(socket, 500, {
+    type: 'task_generation', task_id: item.task_id!, agent_id: 'agent-root',
+    status: 'Generating response', text: 'Private draft', detail: '',
+  });
+  push(socket, 501, {
+    type: 'task_chat', task_id: item.task_id!, messages: [{
+      id: 'public', seq: 5, task_id: item.task_id!, timestamp: '2026-12-18T01:01:00Z',
+      sender: { type: 'role', role: 'agent-root' }, kind: 'reply', content: 'Public reply',
+      recipients: [], reply_to: 'first-answer', quote: null, private: false, deliveries: [],
+    }],
+  });
+  await expect(dialog).toContainText('Public reply');
+  await expect(dialog).not.toContainText('Private');
+  await expect(dialog.locator('.chat-bubble').last()).toHaveText(item.summary);
+  const answer = dialog.getByRole('button', { name: 'Yes', exact: true });
+  await answer.click();
+  await expect(answer).toHaveCount(0);
+  expect(answers).toEqual([[item.id, 'Yes']]);
+});
+
 test('expanding an ask card opens mini-chat without infinite subscribe loop, supports replying, and closes cleanly', async ({ page }) => {
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
