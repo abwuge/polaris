@@ -303,7 +303,11 @@ async fn measured_read_and_delegation_do_not_need_a_check() {
     .unwrap();
     let position = ex.begin_delegation();
     ex.decide_step(None).await.unwrap();
-    ex.finish_delegation(position, "CHILD_BODY".into(), 0);
+    ex.finish_delegation(position, DelegationResult {
+        observations: "CHILD_BODY".into(),
+        merged: 0,
+        workspace_changed: false,
+    });
     ex.decide_step(None).await.unwrap();
     let requests = probe.requests.lock().unwrap();
     assert!(requests[0].decision_topic.is_none());
@@ -477,7 +481,13 @@ async fn durable_guidance_is_actor_scoped_and_private_input_stays_on_the_origina
 }
 #[tokio::test]
 async fn root_return_distinguishes_integrated_children_from_success_of_the_parent() {
-    for merged in [0, 1] {
+    use crate::workspace::{ChildWorkspace, Snapshot};
+    for (merged, child_edit, already_applied) in [
+        (0, false, false),
+        (1, false, false),
+        (1, true, true),
+        (1, true, false),
+    ] {
         let dir = tempfile::tempdir().unwrap();
         let probe = Probe::default();
         let mut ex = probe.executor(dir.path());
@@ -487,16 +497,29 @@ async fn root_return_distinguishes_integrated_children_from_success_of_the_paren
         ex.execute_step(run("previous test", 0, true), None)
             .await
             .unwrap();
-        ex.finish_delegation(step, "NOT_A_RECEIPT".into(), merged);
+        let snapshot = Snapshot::capture(dir.path()).unwrap();
+        let mut child = ChildWorkspace::create(dir.path(), &snapshot).unwrap();
+        if child_edit {
+            std::fs::write(child.path().join("report.txt"), "report").unwrap();
+        }
+        if already_applied {
+            std::fs::write(dir.path().join("report.txt"), "report").unwrap();
+        }
+        let workspace_changed = merged > 0 && child.integrate_async(dir.path().into()).await.unwrap();
+        let expected = child_edit && !already_applied;
+        assert_eq!(workspace_changed, expected);
+        ex.finish_delegation(step, DelegationResult {
+            observations: "NOT_A_RECEIPT".into(),
+            merged,
+            workspace_changed,
+        });
         let mut frame = Frame::default();
         ex.decision_frame(&mut frame, None).await.unwrap();
-        assert_eq!(
-            frame.decision_topic.unwrap().contains("根角色恢复"),
-            merged == 1
-        );
-        assert_eq!(frame.delivery, merged == 1);
+        assert_eq!(frame.decision_topic.unwrap().contains("根角色恢复"), expected);
+        assert_eq!(frame.delivery, expected);
         let facts = frame.decision_facts.unwrap();
         assert!(facts.contains(&format!("合并 {merged}/1")));
+        assert_eq!(facts.contains("实际改动了父工作区"), expected);
         assert!(facts.contains("不代表父任务") && facts.contains("不能证明合并后状态"));
         assert!(!facts.contains("NOT_A_RECEIPT"));
     }

@@ -215,6 +215,12 @@ pub(crate) struct Delegation {
     pub shared_context: Option<String>,
 }
 
+pub(crate) struct DelegationResult {
+    pub observations: String,
+    pub merged: usize,
+    pub workspace_changed: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DelegatedTask {
     /// Reassign an existing finished direct child instead of creating a duplicate.
@@ -1096,9 +1102,9 @@ impl Executor {
         self.history.len()
     }
 
-    pub(crate) fn finish_delegation(&mut self, step: usize, result: String, merged: usize) {
-        self.note_return(step, merged);
-        self.append_context(format!("Delegation result for step {step}:\n{result}"));
+    pub(crate) fn finish_delegation(&mut self, step: usize, result: DelegationResult) {
+        self.note_return(step, result.merged, result.workspace_changed);
+        self.append_context(format!("Delegation result for step {step}:\n{}", result.observations));
     }
 
     pub(crate) fn update_project_peers(&mut self, peers: Vec<crate::project_peers::ProjectPeer>) {

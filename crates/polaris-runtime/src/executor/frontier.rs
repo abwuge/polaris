@@ -38,6 +38,7 @@ enum Witness {
     Check(i32),
     Delegation {
         merged: usize,
+        workspace_changed: bool,
         last_check: Option<i32>,
     },
     Image,
@@ -203,13 +204,13 @@ impl Executor {
         }
     }
 
-    pub(super) fn note_return(&mut self, step: usize, merged: usize) {
+    pub(super) fn note_return(&mut self, step: usize, merged: usize, workspace_changed: bool) {
         if let Some(index) = step.checked_sub(1) {
             let last_check = match self.frontier().active.as_ref().map(|f| f.witness) {
                 Some(Witness::Check(code)) => Some(code),
                 _ => None,
             };
-            self.focus_on(index, Witness::Delegation { merged, last_check });
+            self.focus_on(index, Witness::Delegation { merged, workspace_changed, last_check });
         }
     }
 
@@ -264,6 +265,15 @@ impl Executor {
         if matches!(witness, Witness::OrdinaryRead) && waiting.is_some() {
             return None;
         }
+        // A passing check or a successful read-only delegation is not in
+        // itself evidence of a change awaiting delivery.
+        let delivery = self.role == AgentRole::Assistant && waiting.is_none()
+            && match (witness, step) {
+                (Witness::Check(0), _) => focus.verified_write,
+                (Witness::Delegation { merged, workspace_changed, .. }, ExecutorStep::Delegate { tasks, .. }) =>
+                    workspace_changed && merged > 0 && merged == tasks.len(),
+                _ => false,
+            };
         let (topic, mut facts) = match (witness, step) {
             (Witness::OrdinaryRead, ExecutorStep::Read { intent, .. }) => (
                 intent.clone(),
@@ -286,18 +296,18 @@ impl Executor {
                 "已完整读回本阶段请求的文件，未据此推断其他状态。".to_owned(),
             ),
             (
-                Witness::Delegation { merged, last_check },
+                Witness::Delegation { merged, workspace_changed, last_check },
                 ExecutorStep::Delegate { intent, tasks, .. },
             ) => {
-                let question = if self.role == AgentRole::Assistant
-                    && merged == tasks.len()
-                    && merged > 0
-                {
+                let question = if delivery {
                     "根角色恢复，如何验收并交付本轮成果？用户实际使用的对象或环境还需核验哪些效果？"
                 } else {
                     "收到委派结果后还需整合或核验什么？"
                 };
                 let mut facts = format!("委派已返回，宿主记录直接子任务合并 {merged}/{}。仅是子任务状态，不代表父任务验收或交付完成。", tasks.len());
+                if workspace_changed {
+                    facts.push_str("成功合并的子任务实际改动了父工作区。");
+                }
                 if let Some(code) = last_check {
                     facts.push_str(&format!(
                         "此前本角色必做检查退出码为 {code}，不能证明合并后状态。"
@@ -311,15 +321,6 @@ impl Executor {
             ),
             _ => return None,
         };
-        // A check by itself may be a read-only investigation. Only a verified
-        // edit or a completed merge opens the root's delivery decision.
-        let delivery = self.role == AgentRole::Assistant && waiting.is_none()
-            && match (witness, step) {
-                (Witness::Check(0), _) => focus.verified_write,
-                (Witness::Delegation { merged, .. }, ExecutorStep::Delegate { tasks, .. }) =>
-                    merged > 0 && merged == tasks.len(),
-                _ => false,
-            };
         let topic = match &self.durable {
             Some((store, ..)) => store.redact(&topic).await,
             None => topic,

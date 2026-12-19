@@ -364,14 +364,16 @@ impl ChildWorkspace {
         self.retained = true;
     }
 
-    pub(crate) async fn integrate_async(&mut self, parent: PathBuf) -> io::Result<()> {
+    /// A successful integration can be read-only or already present in the parent.
+    /// Report whether this checkout actually changed a parent path.
+    pub(crate) async fn integrate_async(&mut self, parent: PathBuf) -> io::Result<bool> {
         let path = self.path.clone();
         let baseline = self.baseline.clone();
-        tokio::task::spawn_blocking(move || integrate_paths(&path, &baseline, &parent))
+        let changed = tokio::task::spawn_blocking(move || integrate_paths(&path, &baseline, &parent))
             .await
             .map_err(io::Error::other)??;
         self.retained = true;
-        Ok(())
+        Ok(changed)
     }
 
     #[cfg(test)]
@@ -423,7 +425,7 @@ impl ChildWorkspace {
     }
 }
 
-fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io::Result<()> {
+fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io::Result<bool> {
     let after = Snapshot::capture_including(child_path, baseline.entries.keys())?;
     let changes = baseline.changes(&after);
     let current = Snapshot::capture_paths(parent, changes.iter().map(|path| path.to_path_buf()))?;
@@ -445,6 +447,7 @@ fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io:
             )));
         }
     }
+    let mut changed = false;
     for path in changes {
         let entry = after.entries.get(path);
         if current.entries.get(path) == entry {
@@ -460,8 +463,10 @@ fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io:
         } else {
             fs::remove_file(target)?;
         }
+        changed = true;
     }
-    fs::remove_dir_all(child_path)
+    fs::remove_dir_all(child_path)?;
+    Ok(changed)
 }
 
 fn copy_and_hash_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<Entry> {

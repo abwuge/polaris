@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use sha2::Digest;
 
 use super::*;
+use crate::executor::DelegationResult;
 use crate::verification::{CheckResult, ReviewVerdict};
 
 struct GenerationStatusGuard {
@@ -1653,7 +1654,7 @@ impl RunContext {
         executor: &mut Executor,
         started_at_user_seq: u64,
         control: &mut ExecutionControl,
-    ) -> Result<(String, usize)> {
+    ) -> Result<DelegationResult> {
         let (notice_tx, notices) = tokio::sync::mpsc::unbounded_channel();
         // Honor the choice we advertised when this role began, even if
         // the model inventory ages out while it plans the assignment.
@@ -2283,7 +2284,7 @@ impl RunContext {
                 self.save_node(&parent).await?;
             }
             let step = delegation_step.expect("delegation was announced");
-            let (result, merged) = Box::pin(self.delegate_with_chat(
+            let result = Box::pin(self.delegate_with_chat(
                 &parent, &workspace, tasks, executor, user_seq, control,
             )).await?;
             if !integration_checks.is_empty() {
@@ -2296,7 +2297,7 @@ impl RunContext {
                     executor.stage_checks(checks);
                 }
             }
-            executor.finish_delegation(step, result, merged);
+            executor.finish_delegation(step, result);
             control.pending_effects.truncate(depth);
             executor.checkpoint(Some(control), None).await?;
             if !waiting {
@@ -2314,7 +2315,7 @@ impl RunContext {
         delegation: Delegation,
         economy: Option<RoleSettings>,
         notices: Option<tokio::sync::mpsc::UnboundedSender<WaitingTrigger>>,
-    ) -> Result<(String, usize)> {
+    ) -> Result<DelegationResult> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
         let discovery = Discovery::plan(&delegation);
@@ -2493,6 +2494,7 @@ impl RunContext {
             }
         }
         let mut merged_count = 0;
+        let mut workspace_changed = false;
         for (mut node, mut checkout, result) in finished {
             let mut merged = false;
             let mut merge_failed = false;
@@ -2500,10 +2502,11 @@ impl RunContext {
             let result = match result {
                 Ok(ReviewedCompletion { summary, revision, passed_branch_checks, .. }) if !stop.is_cancelled() => {
                     match checkout.integrate_async(workspace.to_owned()).await {
-                        Ok(()) => {
+                        Ok(changed) => {
                             self.runner.store.complete_role_deliveries(self.task, node.id, revision).await?;
                             merged = true;
                             merged_count += 1;
+                            workspace_changed |= changed;
                             let mut merged_result = format!("{summary}\n子任务已合并");
                             if !passed_branch_checks.is_empty() {
                                 let mut commands = Vec::with_capacity(passed_branch_checks.len());
@@ -2546,7 +2549,11 @@ impl RunContext {
         if stop.is_cancelled() {
             return Err(OrchestratorError::Cancelled);
         }
-        Ok((observations.join("\n"), merged_count))
+        Ok(DelegationResult {
+            observations: observations.join("\n"),
+            merged: merged_count,
+            workspace_changed,
+        })
     }
 }
 

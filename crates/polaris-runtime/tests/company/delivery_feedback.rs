@@ -22,6 +22,48 @@ impl LlmClient for DeliveryActor {
     }
 }
 
+async fn with_delivery_feedback(
+    runner: Orchestrator,
+    store: &Arc<Store>,
+    db: &tempfile::TempDir,
+) -> Orchestrator {
+    let mut settings = store.load_app_settings().await.unwrap();
+    settings.memory.enabled = true;
+    settings.memory.embedding.provider = None;
+    store.save_app_settings(&settings).await.unwrap();
+    let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
+    let runner = runner.with_memory(memory);
+    let origin = runner.prepare("earlier change".into()).await.unwrap();
+    let root = store.agents(origin).await.unwrap()[0].id;
+    store
+        .role_message(
+            origin,
+            root,
+            vec![],
+            ChatKind::Delivery,
+            "earlier delivery".into(),
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .send_user_message(
+            origin,
+            uuid::Uuid::new_v4(),
+            RULE.into(),
+            vec![root],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    store
+        .set_task_status(origin, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    runner
+}
+
 #[tokio::test]
 async fn delivery_feedback_reaches_the_assistant_and_independent_review_without_an_extra_call() {
     for (enabled, exception) in [(true, false), (true, true), (false, false)] {
@@ -39,40 +81,7 @@ async fn delivery_feedback_reaches_the_assistant_and_independent_review_without_
             None,
         )
         .await;
-        let mut settings = store.load_app_settings().await.unwrap();
-        settings.memory.enabled = true;
-        settings.memory.embedding.provider = None;
-        store.save_app_settings(&settings).await.unwrap();
-        let memory = polaris_runtime::memory::MemoryService::new(store.clone(), db.path().into());
-        let runner = runner.with_memory(memory);
-        let origin = runner.prepare("earlier change".into()).await.unwrap();
-        let root = store.agents(origin).await.unwrap()[0].id;
-        store
-            .role_message(
-                origin,
-                root,
-                vec![],
-                ChatKind::Delivery,
-                "earlier delivery".into(),
-                None,
-            )
-            .await
-            .unwrap();
-        store
-            .send_user_message(
-                origin,
-                uuid::Uuid::new_v4(),
-                RULE.into(),
-                vec![root],
-                false,
-                None,
-            )
-            .await
-            .unwrap();
-        store
-            .set_task_status(origin, TaskStatus::Succeeded)
-            .await
-            .unwrap();
+        let runner = with_delivery_feedback(runner, &store, &db).await;
 
         let goal = if exception {
             "Align toolbar, package only"
@@ -98,5 +107,59 @@ async fn delivery_feedback_reaches_the_assistant_and_independent_review_without_
         let wire = serde_json::to_string(&reviews[0].response_input()).unwrap();
         assert_eq!(wire.contains(RULE), enabled);
         assert_eq!(wire.contains(EXCEPTION), exception);
+    }
+}
+
+#[tokio::test]
+async fn delivery_feedback_after_delegation_requires_an_actual_workspace_change() {
+    for changed in [false, true] {
+        let work = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let assignment = subtask("Fixture", "executor", "Check the fixture", SUCCESS_COMMAND);
+        let root = Script::new(vec![delegate(vec![assignment]), done()]);
+        let mut steps = vec![verify(SUCCESS_COMMAND), done()];
+        if changed {
+            steps.insert(0, edit("report.txt", "checked"));
+        }
+        let worker = Script::new(steps);
+        let qa = Script::new(vec![
+            json!({"passed":true,"reason":"worker verified"}),
+            json!({"passed":true,"reason":"parent verified"}),
+        ]);
+        let (runner, store) = setup_with_allowance(
+            &work,
+            &db,
+            root.clone(),
+            worker.clone(),
+            root.clone(),
+            qa.clone(),
+            None,
+        )
+        .await;
+        let runner = with_delivery_feedback(runner, &store, &db).await;
+        let task = runner
+            .prepare("Coordinate the fixture check".into())
+            .await
+            .unwrap();
+        assert_eq!(
+            runner.run_prepared(task).await.unwrap().status,
+            TaskStatus::Succeeded
+        );
+        assert_eq!(work.path().join("report.txt").exists(), changed);
+
+        let saw_rule = |request: &LlmRequest| {
+            serde_json::to_string(&request.response_input())
+                .unwrap()
+                .contains(RULE)
+        };
+        let requests = root.calls.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert!(!saw_rule(&requests[0]));
+        assert_eq!(saw_rule(&requests[1]), changed);
+        assert!(!worker.calls.lock().unwrap().iter().any(saw_rule));
+        let reviews = qa.calls.lock().unwrap();
+        assert_eq!(reviews.len(), 2);
+        assert!(!saw_rule(&reviews[0]));
+        assert_eq!(saw_rule(&reviews[1]), changed);
     }
 }
