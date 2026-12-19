@@ -2,6 +2,7 @@
   import type { Snippet } from "svelte";
   import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
+    Check,
     History,
     Layers,
     LoaderCircle,
@@ -118,6 +119,14 @@
     activeItems.filter((item) => item.kind !== "ask"),
   );
 
+  const floatingItems = $derived(
+    nonAskItems.filter((item) => item.kind !== "done"),
+  );
+
+  const doneItems = $derived(
+    nonAskItems.filter((item) => item.kind === "done"),
+  );
+
   const layoutStyle = $derived<AutonomousLaunchpadStyle>(
     session.autonomous?.settings.launchpad_style ?? "orbit",
   );
@@ -141,15 +150,15 @@
   const isNarrow = $derived(containerSize.w <= 820);
 
   const hasNarrowOrbit = $derived(
-    layoutStyle === "orbit" && nonAskItems.length > 0 && isNarrow,
+    layoutStyle === "orbit" && floatingItems.length > 0 && isNarrow,
   );
 
   const visibleDockItems = $derived(
-    dockExpanded ? nonAskItems : nonAskItems.slice(0, 4),
+    dockExpanded ? floatingItems : floatingItems.slice(0, 4),
   );
 
   const hiddenDockCount = $derived(
-    Math.max(0, nonAskItems.length - 4),
+    Math.max(0, floatingItems.length - 4),
   );
 
   function hashString(input: string): number {
@@ -209,7 +218,7 @@
   }
 
   const orbitPlacements = $derived.by((): OrbitPlacement[] => {
-    if (layoutStyle !== "orbit" || nonAskItems.length === 0) return [];
+    if (layoutStyle !== "orbit" || floatingItems.length === 0) return [];
     const W = Math.max(320, containerSize.w);
     const H = Math.max(460, containerSize.h);
     const narrow = W <= 820;
@@ -231,8 +240,8 @@
     const placed: Rect[] = [];
     const results: OrbitPlacement[] = [];
 
-    for (let idx = 0; idx < nonAskItems.length; idx++) {
-      const item = nonAskItems[idx];
+    for (let idx = 0; idx < floatingItems.length; idx++) {
+      const item = floatingItems[idx];
       const rng = makeRng(item.id);
       const { w, h } = bubbleFootprint(item.kind, narrow);
       const sign = rng() < 0.5 ? -1 : 1;
@@ -417,6 +426,18 @@
     return () => cancelAnimationFrame(frame);
   });
 
+  function openItemModal(item: AutonomousItem): void {
+    modalTarget = { mode: "item", item };
+    if (item.unread) {
+      void session.actOnAutonomousItem(item.id, "open");
+    }
+  }
+
+  async function handleAcknowledgeDone(item: AutonomousItem, event: MouseEvent): Promise<void> {
+    event.stopPropagation();
+    await session.actOnAutonomousItem(item.id, "accept");
+  }
+
   $effect(() => {
     const targetId = session.pendingAutonomousModalItemId;
     if (!targetId) return;
@@ -424,10 +445,7 @@
     if (!matched) return;
     session.pendingAutonomousModalItemId = null;
     trayOpen = false;
-    modalTarget = { mode: "item", item: matched };
-    if (matched.unread) {
-      void session.actOnAutonomousItem(matched.id, "open");
-    }
+    openItemModal(matched);
   });
 
   async function handleStartOnboarding(): Promise<void> {
@@ -546,7 +564,7 @@
       suppressClickId = "";
       return;
     }
-    modalTarget = { mode: "item", item };
+    openItemModal(item);
   }
 
   function setLayout(style: AutonomousLaunchpadStyle): void {
@@ -700,7 +718,7 @@
                 aria-label={t("autonomous.ask.expand")}
                 title={t("autonomous.ask.expand")}
                 disabled={speechBusy}
-                onclick={() => (modalTarget = { mode: "item", item: askItem })}
+                onclick={() => openItemModal(askItem)}
               >
                 <MessageCircle size={14} />
               </button>
@@ -736,7 +754,7 @@
 
     {@render children()}
 
-    {#if layoutStyle === "dock" && nonAskItems.length > 0}
+    {#if layoutStyle === "dock" && floatingItems.length > 0}
       <div class="dock-row" role="group" aria-label={t("autonomous.title")}>
         {#each visibleDockItems as item (item.id)}
           <button
@@ -744,7 +762,7 @@
             class="dock-bubble"
             class:is-unread={item.unread}
             title={item.summary ? `${item.title}\n${item.summary}` : item.title}
-            onclick={() => (modalTarget = { mode: "item", item })}
+            onclick={() => openItemModal(item)}
           >
             <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
             <span class="dock-title">{item.title}</span>
@@ -764,6 +782,46 @@
         {/if}
       </div>
     {/if}
+
+    {#if layoutStyle !== "tray" && doneItems.length > 0}
+      <div
+        class="done-strip"
+        data-autonomous-done-strip
+        role="region"
+        aria-label={t("autonomous.done.stripLabel")}
+      >
+        {#each doneItems as item (item.id)}
+          <div
+            class="done-chip"
+            class:is-unread={item.unread}
+            data-autonomous-done-item={item.id}
+          >
+            <button
+              type="button"
+              class="done-chip-main"
+              title={item.summary ? `${item.title}\n${item.summary}` : item.title}
+              onclick={() => openItemModal(item)}
+            >
+              <span class="kind-dot kind-done" aria-hidden="true"></span>
+              <span class="done-chip-title">{item.title}</span>
+              {#if item.workspace}
+                <span class="done-chip-meta">{workspaceShortName(item.workspace)}</span>
+              {/if}
+            </button>
+            <button
+              type="button"
+              class="icon-btn done-chip-ack"
+              data-autonomous-done-ack={item.id}
+              aria-label={t("autonomous.action.acknowledge")}
+              title={t("autonomous.action.acknowledge")}
+              onclick={(event) => void handleAcknowledgeDone(item, event)}
+            >
+              <Check size={12} />
+            </button>
+          </div>
+        {/each}
+      </div>
+    {/if}
   </div>
 
   {#if showCorner}
@@ -774,22 +832,36 @@
             <div class="tray-drawer" role="dialog" aria-label={t("autonomous.title")}>
               <div class="tray-list">
                 {#each nonAskItems as item (item.id)}
-                  <button
-                    type="button"
-                    class="tray-item"
-                    class:is-unread={item.unread}
-                    title={item.summary || item.title}
-                    onclick={() => {
-                      trayOpen = false;
-                      modalTarget = { mode: "item", item };
-                    }}
-                  >
-                    <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
-                    <span class="tray-item-title">{item.title}</span>
-                    {#if item.workspace}
-                      <span class="tray-item-meta">{workspaceShortName(item.workspace)}</span>
+                  <div class="tray-row" class:is-unread={item.unread}>
+                    <button
+                      type="button"
+                      class="tray-item"
+                      class:is-unread={item.unread}
+                      title={item.summary || item.title}
+                      onclick={() => {
+                        trayOpen = false;
+                        openItemModal(item);
+                      }}
+                    >
+                      <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
+                      <span class="tray-item-title">{item.title}</span>
+                      {#if item.workspace}
+                        <span class="tray-item-meta">{workspaceShortName(item.workspace)}</span>
+                      {/if}
+                    </button>
+                    {#if item.kind === "done"}
+                      <button
+                        type="button"
+                        class="icon-btn tray-ack"
+                        data-autonomous-done-ack={item.id}
+                        aria-label={t("autonomous.action.acknowledge")}
+                        title={t("autonomous.action.acknowledge")}
+                        onclick={(event) => void handleAcknowledgeDone(item, event)}
+                      >
+                        <Check size={12} />
+                      </button>
                     {/if}
-                  </button>
+                  </div>
                 {/each}
               </div>
             </div>
@@ -1304,6 +1376,85 @@
     color: var(--text-secondary);
   }
 
+  /* Quiet low-profile strip for silent background completions */
+  .done-strip {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+  }
+
+  .done-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    max-width: min(360px, 100%);
+    padding: 2px 4px 2px 2px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    opacity: 0.86;
+    transition: opacity 0.16s ease, border-color 0.16s ease, background 0.16s ease;
+  }
+
+  .done-chip.is-unread {
+    opacity: 0.96;
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .done-chip:hover {
+    opacity: 1;
+    border-color: var(--border);
+    background: var(--bg-surface);
+  }
+
+  .done-chip-main {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    padding: 3px 6px 3px 8px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: inherit;
+    font-size: 12px;
+    text-align: left;
+  }
+
+  .done-chip-main:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .done-chip-title {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .done-chip-meta {
+    font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .done-chip-ack {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-pill);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .done-chip-ack:hover {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+
   /* Corner: Tray + Subtle A/B/C Switcher */
   .launchpad-corner {
     position: absolute;
@@ -1371,8 +1522,20 @@
     gap: 2px;
   }
 
+  .tray-row {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    border-radius: var(--radius-sm);
+  }
+
+  .tray-row:hover {
+    background: var(--bg-surface-2);
+  }
+
   .tray-item {
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     justify-content: flex-start;
     gap: 8px;
     padding: 8px 10px;
@@ -1384,8 +1547,20 @@
   }
 
   .tray-item:hover {
-    background: var(--bg-surface-2);
-    border-color: var(--border-subtle);
+    background: transparent;
+    border-color: transparent;
+  }
+
+  .tray-ack {
+    width: 24px;
+    height: 24px;
+    margin-right: 4px;
+    flex-shrink: 0;
+    color: var(--text-muted);
+  }
+
+  .tray-ack:hover {
+    color: var(--text-primary);
   }
 
   .tray-item-title {

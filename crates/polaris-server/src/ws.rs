@@ -5538,4 +5538,91 @@ mod memory_protocol_tests {
         drop(tx);
         connection.await.unwrap();
     }
+
+    #[tokio::test]
+    async fn acknowledging_done_item_marks_read_and_archives_without_promoting_background_task() {
+        use polaris_core::{
+            AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws_str = workspace.to_string_lossy().into_owned();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+
+        let silent_task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-silent-bg",
+                "[AUTONOMOUS_CYCLE]\nSilent fix".into(),
+                &ws_str,
+                true,
+                false,
+                TaskStatus::Running,
+                polaris_runtime::store::InitialImages::Pasted(&[]),
+                None,
+                polaris_runtime::autonomous::AutonomousTaskOptions {
+                    kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    opportunity_key: Some("open_todo:silent-ack"),
+                    initial_title: Some("Silent fix"),
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(store.is_task_autonomous_background(silent_task).await.unwrap());
+
+        let now = chrono::Utc::now();
+        let done_item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Done,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(ws_str),
+            task_id: Some(silent_task),
+            title: "Cleaned unused import".into(),
+            summary: "Verified with cargo check.".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec![],
+            commit_sha: Some("deadbeef".into()),
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&done_item).await.unwrap();
+
+        let ServerEvent::AutonomousItemUpdated { item: updated } = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::ActOnAutonomousItem {
+                id: done_item.id,
+                action: AutonomousFeedbackKind::Accept,
+                note: None,
+                request_id: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected AutonomousItemUpdated when acknowledging done item");
+        };
+
+        assert_eq!(updated.status, AutonomousItemStatus::Accepted);
+        assert!(!updated.unread);
+        assert!(store.list_active_autonomous_items().await.unwrap().is_empty());
+        // Neutral read-ack must NOT promote the silent background task into the sidebar.
+        assert!(store.is_task_autonomous_background(silent_task).await.unwrap());
+        let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].kind, AutonomousFeedbackKind::Accept);
+
+        drop(tx);
+        connection.await.unwrap();
+    }
 }

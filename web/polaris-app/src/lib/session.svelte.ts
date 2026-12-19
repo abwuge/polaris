@@ -1541,11 +1541,39 @@ export class Session {
         ...(note !== undefined ? { note } : {}),
         ...(requestId !== undefined ? { request_id: requestId } : {}),
       });
-      if ((action === "dismiss" || action === "revert") && this.autonomous) {
-        this.autonomous = {
-          ...this.autonomous,
-          items: this.autonomous.items.filter((item) => item.id !== id),
-        };
+      if (this.autonomous) {
+        if (result.type === "autonomous_item_updated") {
+          const updated = result.item;
+          const idx = this.autonomous.items.findIndex((item) => item.id === updated.id);
+          const nextItems = idx >= 0
+            ? this.autonomous.items.map((item, i) => (i === idx ? updated : item))
+            : [updated, ...this.autonomous.items];
+          this.autonomous = { ...this.autonomous, items: nextItems };
+          if (
+            this.autonomousAlert?.itemId === updated.id &&
+            (updated.status !== "active" || !updated.unread)
+          ) {
+            this.autonomousAlert = null;
+          }
+        } else if (action === "open") {
+          this.autonomous = {
+            ...this.autonomous,
+            items: this.autonomous.items.map((item) =>
+              item.id === id ? { ...item, unread: false } : item,
+            ),
+          };
+          if (this.autonomousAlert?.itemId === id) {
+            this.autonomousAlert = null;
+          }
+        } else if (action === "dismiss" || action === "revert" || action === "accept") {
+          this.autonomous = {
+            ...this.autonomous,
+            items: this.autonomous.items.filter((item) => item.id !== id),
+          };
+          if (this.autonomousAlert?.itemId === id) {
+            this.autonomousAlert = null;
+          }
+        }
       }
       void this.refreshAutonomous().catch(() => {});
       return result.type === "task_started" ? result.task_id : null;

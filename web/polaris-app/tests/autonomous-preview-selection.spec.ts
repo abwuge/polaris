@@ -108,6 +108,9 @@ test('syncs explicit iframe option selection with quick-reply chips and forwards
         return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
       }
       if (command.type === 'act_on_autonomous_item') {
+        if (command.action === 'open') {
+          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
+        }
         actions.push(command);
         return { type: 'task_started', task_id: 'patrol-task-1' };
       }
@@ -177,6 +180,9 @@ test('auto-detects plain HTML radio selections and lets the user clear or switch
         return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
       }
       if (command.type === 'act_on_autonomous_item') {
+        if (command.action === 'open') {
+          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
+        }
         actions.push(command);
         return { type: 'task_started', task_id: 'patrol-task-1' };
       }
@@ -243,6 +249,9 @@ test('auto-detects clickable option cards toggling .active class without radio i
         return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
       }
       if (command.type === 'act_on_autonomous_item') {
+        if (command.action === 'open') {
+          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
+        }
         actions.push(command);
         return { type: 'task_started', task_id: 'patrol-task-1' };
       }
@@ -292,6 +301,10 @@ test('supports direct inline reply on preview cards and quick-reply choices on t
         return { type: 'autonomous_snapshot', snapshot: makeSnapshot([previewItem, topicItem]) };
       }
       if (command.type === 'act_on_autonomous_item') {
+        if (command.action === 'open') {
+          const matched = [previewItem, topicItem].find((it) => it.id === command.id) ?? previewItem;
+          return { type: 'autonomous_item_updated', item: { ...matched, unread: false }, started_task_id: null };
+        }
         actions.push(command);
         return { type: 'task_started', task_id: 'started-task-1' };
       }

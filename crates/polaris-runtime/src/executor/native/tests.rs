@@ -83,6 +83,7 @@ fn advertised_calls_match_executor_operations() {
                 "kind":"preview",
                 "title":"Draft refactor",
                 "summary":"Interactive preview ready",
+                "opportunity_key":"open_todo:demo",
                 "quick_replies":["Accept","Dismiss"],
                 "preview_html":"<div>Preview</div>"
             }),
@@ -94,6 +95,21 @@ fn advertised_calls_match_executor_operations() {
                 "host_telemetry_enabled":false,
                 "launchpad_style":"orbit",
                 "daily_token_budget":50000
+            }),
+        ),
+        (
+            "autonomous_probe_workspace",
+            json!({
+                "workspace":"/tmp",
+                "mode":"overview"
+            }),
+        ),
+        (
+            "autonomous_set_workspace_policy",
+            json!({
+                "workspace":"/tmp/fixture",
+                "status":"ignored",
+                "note":"Temporary fixture directory"
             }),
         ),
         (
@@ -176,6 +192,8 @@ fn native_tools_are_scoped_to_available_capabilities() {
         assert_ne!(tool["name"], "generate_image");
         assert_ne!(tool["name"], "autonomous_publish_item");
         assert_ne!(tool["name"], "autonomous_update_settings");
+        assert_ne!(tool["name"], "autonomous_probe_workspace");
+        assert_ne!(tool["name"], "autonomous_set_workspace_policy");
         let fields = &tool["parameters"]["properties"];
         assert!(fields.get("task_title").is_none());
         assert!(fields.get("project_rules").is_none());

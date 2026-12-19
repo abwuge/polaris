@@ -500,11 +500,12 @@ impl Store {
             tx.commit().await?;
             return Ok(id);
         }
-        let creator: Option<(String, String, i64)> = sqlx::query_as(
-            "SELECT t.status, a.status, t.memory_enabled FROM tasks t JOIN agent_nodes a ON a.task_id=t.id WHERE t.id=? AND a.id=?",
+        let creator: Option<(String, String, i64, i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT t.status, a.status, t.memory_enabled, COALESCE(t.autonomous, 0), t.autonomous_kind, COALESCE(t.autonomous_promoted, 0)
+             FROM tasks t JOIN agent_nodes a ON a.task_id=t.id WHERE t.id=? AND a.id=?",
         ).bind(owner.task_id.to_string()).bind(owner.agent_id.to_string())
             .fetch_optional(&mut *tx).await?;
-        let Some((status, agent_status, parent_memory)) = creator else {
+        let Some((status, agent_status, parent_memory, parent_auto, parent_auto_kind, parent_promoted)) = creator else {
             return Err(StoreError::Invalid("子任务创建者不属于指定任务".into()));
         };
         if status != "running" || !matches!(agent_status.as_str(), "running" | "waiting") {
@@ -522,6 +523,23 @@ impl Store {
             Some(owner),
         )
         .await?;
+        if parent_auto != 0
+            && parent_promoted == 0
+            && parent_auto_kind.as_deref() == Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE)
+        {
+            sqlx::query(
+                "UPDATE tasks
+                 SET autonomous = 1,
+                     autonomous_kind = ?,
+                     autonomous_category = 'dispatched',
+                     autonomous_promoted = 0
+                 WHERE id = ?",
+            )
+            .bind(crate::autonomous::AUTONOMOUS_KIND_CYCLE)
+            .bind(id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        }
         sqlx::query("INSERT INTO task_submissions(request_id,signature,task_id) VALUES(?,?,?)")
             .bind(request.to_string()).bind(digest).bind(id.to_string()).execute(&mut *tx).await?;
         tx.commit().await?;

@@ -21,6 +21,7 @@ use crate::adaptive::{independent_support, Opportunity, Signal};
 use crate::autonomous::sensors::is_critical_battery;
 use crate::autonomous::store::{
     ActiveAutonomousItemRecord, AutonomousFeedbackRecord, AutonomousRunRecord,
+    AutonomousWorkspacePolicy, AutonomousWorkspaceStatus,
 };
 use crate::store::Result;
 use crate::Store;
@@ -85,6 +86,7 @@ pub struct SchedulerInput {
     pub recent_feedback: Vec<AutonomousFeedbackRecord>,
     pub candidates: Vec<CandidateOpportunity>,
     pub recent_autonomous_runs: Vec<AutonomousRunRecord>,
+    pub workspace_policies: Vec<AutonomousWorkspacePolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,11 +136,40 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
         return AutonomousDecision::skip("no_candidates");
     }
 
-    // Hard-avoid workspaces that currently have an active foreground task,
-    // while keeping unrelated workspaces eligible.
-    let idle_workspace_candidates: Vec<&CandidateOpportunity> = input
+    // Respect workspaces explicitly marked ignored by the AI patrol brain or user.
+    let ignored_workspaces: HashSet<String> = input
+        .workspace_policies
+        .iter()
+        .filter(|p| p.status == AutonomousWorkspaceStatus::Ignored)
+        .flat_map(|p| {
+            let raw = p.workspace.trim().to_owned();
+            let mut keys = vec![raw.clone()];
+            if let Ok(canon) = std::fs::canonicalize(&raw) {
+                keys.push(canon.to_string_lossy().into_owned());
+            }
+            keys
+        })
+        .collect();
+    let non_ignored_candidates: Vec<&CandidateOpportunity> = input
         .candidates
         .iter()
+        .filter(|candidate| {
+            if ignored_workspaces.contains(candidate.workspace.as_str()) {
+                return false;
+            }
+            std::fs::canonicalize(&candidate.workspace)
+                .map(|c| !ignored_workspaces.contains(c.to_string_lossy().as_ref()))
+                .unwrap_or(true)
+        })
+        .collect();
+    if non_ignored_candidates.is_empty() {
+        return AutonomousDecision::skip("all_workspaces_ignored");
+    }
+
+    // Hard-avoid workspaces that currently have an active foreground task,
+    // while keeping unrelated workspaces eligible.
+    let idle_workspace_candidates: Vec<&CandidateOpportunity> = non_ignored_candidates
+        .into_iter()
         .filter(|candidate| !input.active_workspaces.contains(&candidate.workspace))
         .collect();
     if idle_workspace_candidates.is_empty() {
@@ -706,6 +737,7 @@ mod tests {
                 is_dormant: false,
             }],
             recent_autonomous_runs: Vec::new(),
+            workspace_policies: Vec::new(),
         }
     }
 
@@ -1101,5 +1133,52 @@ mod tests {
         // If only the dismissed todo exists, it stays cooled down right after dismissal.
         input.candidates = vec![dismissed_todo];
         assert!(!evaluate(&input).should_act);
+    }
+
+    #[test]
+    fn ignored_workspace_policies_are_skipped_without_blocking_active_workspaces() {
+        let now = 1_700_000_000;
+        let fixture = CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout {
+                last_activity_days: 5,
+            },
+            category: "project_scout".into(),
+            workspace: "/repo/polaris/target/audit/after-fixture-2".into(),
+            observed_at: now,
+            summary: "Periodic scout".into(),
+            is_dormant: false,
+        };
+        let real_repo = CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout {
+                last_activity_days: 1,
+            },
+            category: "project_scout".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now,
+            summary: "Periodic scout".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![fixture.clone()];
+        input.workspace_policies.push(AutonomousWorkspacePolicy {
+            workspace: fixture.workspace.clone(),
+            status: AutonomousWorkspaceStatus::Ignored,
+            note: "测试夹具目录".into(),
+            updated_by: "ai".into(),
+            updated_at: now,
+        });
+        let skipped = evaluate(&input);
+        assert!(!skipped.should_act);
+        assert_eq!(skipped.reason, "all_workspaces_ignored");
+
+        input.candidates.push(real_repo.clone());
+        let picked = evaluate(&input);
+        assert!(picked.should_act);
+        assert_eq!(picked.selected.as_ref().unwrap().workspace, real_repo.workspace);
+        assert!(picked
+            .ranked_candidates
+            .iter()
+            .all(|(c, _)| c.workspace != fixture.workspace));
     }
 }

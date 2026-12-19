@@ -2,7 +2,7 @@
 //! routines, usage metrics, and cross-workspace candidate discovery.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use polaris_core::{
@@ -22,8 +22,44 @@ pub const AUTONOMOUS_KIND_ONBOARDING: &str = "onboarding";
 pub const AUTONOMOUS_KIND_CYCLE: &str = "cycle";
 pub const AUTONOMOUS_ONBOARDING_MARKER: &str = "[AUTONOMOUS_ONBOARDING]";
 pub const AUTONOMOUS_CYCLE_MARKER: &str = "[AUTONOMOUS_CYCLE]";
+pub const AUTONOMOUS_HUB_DIR_NAME: &str = "autonomous-hub";
 pub const DEFAULT_ONBOARDING_TITLE: &str = "Align autonomous preferences";
 pub const DEFAULT_CYCLE_TITLE: &str = "Autonomous assistance cycle";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomousWorkspaceStatus {
+    Active,
+    Ignored,
+}
+
+impl AutonomousWorkspaceStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Ignored => "ignored",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim() {
+            "active" => Ok(Self::Active),
+            "ignored" => Ok(Self::Ignored),
+            other => Err(StoreError::Invalid(format!(
+                "unknown autonomous workspace status: {other}"
+            ))),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AutonomousWorkspacePolicy {
+    pub workspace: String,
+    pub status: AutonomousWorkspaceStatus,
+    pub note: String,
+    pub updated_by: String,
+    pub updated_at: i64,
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct AutonomousTaskOptions<'a> {
@@ -405,6 +441,15 @@ impl Store {
              ON host_telemetry_samples(sampled_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_host_telemetry_slot
              ON host_telemetry_samples(weekday, hour, sampled_at DESC)",
+            "CREATE TABLE IF NOT EXISTS autonomous_workspaces (
+                workspace TEXT PRIMARY KEY,
+                status TEXT NOT NULL DEFAULT 'active',
+                note TEXT NOT NULL DEFAULT '',
+                updated_by TEXT NOT NULL DEFAULT 'ai',
+                updated_at INTEGER NOT NULL
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_autonomous_workspaces_status
+             ON autonomous_workspaces(status, updated_at DESC)",
         ];
         for stmt in stmts {
             sqlx::query(stmt).execute(&self.pool).await?;
@@ -523,6 +568,18 @@ impl Store {
             .fetch_optional(&self.pool)
             .await?;
         Ok(flag.unwrap_or(0) != 0)
+    }
+
+    /// Returns `true` only for silent background autonomous tasks that have NOT
+    /// been promoted into the user's regular sidebar task list.
+    pub async fn is_task_autonomous_background(&self, task_id: TaskId) -> Result<bool> {
+        let row: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT autonomous, COALESCE(autonomous_promoted, 0) FROM tasks WHERE id = ?",
+        )
+        .bind(task_id.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(matches!(row, Some((autonomous, promoted)) if autonomous != 0 && promoted == 0))
     }
 
     /// Transactionally update a partial subset of `AppSettings.autonomous` and return verified values.
@@ -1443,21 +1500,164 @@ impl Store {
             .transpose()
     }
 
+    /// Neutral hub directory where the global autonomous patrol brain runs
+    /// so it is never trapped inside a single pre-selected project directory.
+    pub fn autonomous_hub_dir(&self) -> PathBuf {
+        self.credentials_dir
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join(AUTONOMOUS_HUB_DIR_NAME))
+            .unwrap_or_else(|| std::env::temp_dir().join("polaris-autonomous-hub"))
+    }
+
+    pub async fn ensure_autonomous_hub_dir(&self) -> Result<PathBuf> {
+        let dir = self.autonomous_hub_dir();
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| StoreError::Invalid(format!("无法创建全局巡检目录: {e}")))?;
+        Ok(tokio::fs::canonicalize(&dir).await.unwrap_or(dir))
+    }
+
+    pub fn is_autonomous_hub_workspace(&self, workspace: &str) -> bool {
+        let hub = self.autonomous_hub_dir();
+        let hub_canon = std::fs::canonicalize(&hub).unwrap_or_else(|_| hub.clone());
+        let ws_path = Path::new(workspace.trim());
+        if ws_path == hub || ws_path == hub_canon {
+            return true;
+        }
+        std::fs::canonicalize(ws_path).is_ok_and(|c| c == hub_canon)
+    }
+
+    fn normalize_workspace_key(workspace: &str) -> Result<String> {
+        let trimmed = workspace.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::Invalid("workspace 路径不能为空".into()));
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() {
+            return Err(StoreError::Invalid("workspace 必须是绝对路径".into()));
+        }
+        let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        Ok(resolved.to_string_lossy().into_owned())
+    }
+
+    pub async fn set_autonomous_workspace_policy(
+        &self,
+        workspace: &str,
+        status: AutonomousWorkspaceStatus,
+        note: &str,
+        updated_by: &str,
+    ) -> Result<AutonomousWorkspacePolicy> {
+        let key = Self::normalize_workspace_key(workspace)?;
+        let clean_note = note.trim();
+        if clean_note.len() > 2048 {
+            return Err(StoreError::Invalid("工作区巡检备注不能超过 2048 字节".into()));
+        }
+        let clean_actor = match updated_by.trim() {
+            "" => "ai",
+            other => other,
+        };
+        let now = Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO autonomous_workspaces(workspace, status, note, updated_by, updated_at)
+             VALUES (?, ?, ?, ?, ?)
+             ON CONFLICT(workspace) DO UPDATE SET
+                 status = excluded.status,
+                 note = excluded.note,
+                 updated_by = excluded.updated_by,
+                 updated_at = excluded.updated_at",
+        )
+        .bind(&key)
+        .bind(status.as_str())
+        .bind(clean_note)
+        .bind(clean_actor)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        let saved = self
+            .get_autonomous_workspace_policy(&key)
+            .await?
+            .ok_or_else(|| StoreError::Invalid("工作区巡检策略回读失败".into()))?;
+        self.notify_autonomous_changed();
+        Ok(saved)
+    }
+
+    pub async fn get_autonomous_workspace_policy(
+        &self,
+        workspace: &str,
+    ) -> Result<Option<AutonomousWorkspacePolicy>> {
+        let trimmed = workspace.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let normalized = Self::normalize_workspace_key(trimmed).unwrap_or_else(|_| trimmed.to_owned());
+        let row = sqlx::query(
+            "SELECT workspace, status, note, updated_by, updated_at
+             FROM autonomous_workspaces
+             WHERE workspace = ? OR workspace = ?
+             ORDER BY updated_at DESC
+             LIMIT 1",
+        )
+        .bind(&normalized)
+        .bind(trimmed)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|r| {
+            let status_raw: String = r.try_get("status")?;
+            Ok(AutonomousWorkspacePolicy {
+                workspace: r.try_get("workspace")?,
+                status: AutonomousWorkspaceStatus::parse(&status_raw)?,
+                note: r.try_get("note")?,
+                updated_by: r.try_get("updated_by")?,
+                updated_at: r.try_get("updated_at")?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn list_autonomous_workspace_policies(&self) -> Result<Vec<AutonomousWorkspacePolicy>> {
+        let rows = sqlx::query(
+            "SELECT workspace, status, note, updated_by, updated_at
+             FROM autonomous_workspaces
+             ORDER BY workspace ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let status_raw: String = row.try_get("status")?;
+            out.push(AutonomousWorkspacePolicy {
+                workspace: row.try_get("workspace")?,
+                status: AutonomousWorkspaceStatus::parse(&status_raw)?,
+                note: row.try_get("note")?,
+                updated_by: row.try_get("updated_by")?,
+                updated_at: row.try_get("updated_at")?,
+            });
+        }
+        Ok(out)
+    }
+
     /// Discover ALL known workspaces across `tasks`, `project_todos`, and `memory_records`
     /// without excluding older or dormant projects.
     pub async fn list_known_workspaces(&self) -> Result<Vec<KnownWorkspace>> {
         let mut map: HashMap<String, KnownWorkspace> = HashMap::new();
 
         let task_rows = sqlx::query(
-            "SELECT workspace, MAX(updated_at) AS last_at, COUNT(*) AS cnt
-             FROM tasks
-             WHERE workspace IS NOT NULL AND TRIM(workspace) != ''
-             GROUP BY workspace",
+            "SELECT t.workspace, MAX(t.updated_at) AS last_at, COUNT(*) AS cnt
+             FROM tasks t
+             LEFT JOIN task_archives a ON a.task_id = t.id
+             WHERE t.workspace IS NOT NULL
+               AND TRIM(t.workspace) != ''
+               AND COALESCE(a.temporary, 0) = 0
+             GROUP BY t.workspace",
         )
         .fetch_all(&self.pool)
         .await?;
         for row in task_rows {
             let workspace: String = row.try_get("workspace")?;
+            if self.is_autonomous_hub_workspace(&workspace) {
+                continue;
+            }
             let last_at: Option<String> = row.try_get("last_at")?;
             let cnt: i64 = row.try_get("cnt")?;
             let last_activity_at = last_at.and_then(|s| {
@@ -1482,6 +1682,9 @@ impl Store {
                 .fetch_all(&self.pool)
                 .await?;
         for (workspace, body) in todo_rows {
+            if self.is_autonomous_hub_workspace(&workspace) {
+                continue;
+            }
             let is_open = serde_json::from_str::<ProjectTodo>(&body)
                 .map(|t| !t.closed)
                 .unwrap_or(false);
@@ -1505,7 +1708,7 @@ impl Store {
         .await?;
         for (scope, status) in mem_rows {
             // Project memory scopes are stored as absolute canonical paths (unlike "global"/"user").
-            if !Path::new(&scope).is_absolute() {
+            if !Path::new(&scope).is_absolute() || self.is_autonomous_hub_workspace(&scope) {
                 continue;
             }
             let entry = map.entry(scope.clone()).or_insert_with(|| KnownWorkspace {
@@ -2476,5 +2679,168 @@ mod tests {
             store.get_autonomous_item(item2.id).await.unwrap().unwrap().status,
             AutonomousItemStatus::Dismissed
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_policies_and_hub_filtering_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("ws-policy.db")).await.unwrap();
+        let real_ws = dir.path().join("real-repo");
+        let temp_ws = dir.path().join("temp-scratch");
+        let fixture_ws = dir.path().join("fixture");
+        std::fs::create_dir_all(&real_ws).unwrap();
+        std::fs::create_dir_all(&temp_ws).unwrap();
+        std::fs::create_dir_all(&fixture_ws).unwrap();
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+        assert!(store.is_autonomous_hub_workspace(&hub_dir.to_string_lossy()));
+
+        // Normal task -> discovered; hub task & temporary task -> excluded.
+        store
+            .create_submitted_task_with_digest(
+                TaskId::new(),
+                "d-real",
+                "real task".into(),
+                &real_ws.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .create_submitted_task_with_digest(
+                TaskId::new(),
+                "d-temp",
+                "temp task".into(),
+                &temp_ws.to_string_lossy(),
+                false,
+                true,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+        store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "d-hub",
+                "[AUTONOMOUS_CYCLE]\nGlobal patrol".into(),
+                &hub_dir.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_CYCLE),
+                    category: Some("global_patrol"),
+                    opportunity_key: None,
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+
+        let known = store.list_known_workspaces().await.unwrap();
+        assert_eq!(known.len(), 1);
+        assert_eq!(known[0].workspace, real_ws.to_string_lossy());
+
+        // AI can mark a fixture directory ignored and later reactivate or update notes.
+        let saved = store
+            .set_autonomous_workspace_policy(
+                &fixture_ws.to_string_lossy(),
+                AutonomousWorkspaceStatus::Ignored,
+                "审计测试夹具，非真实项目",
+                "ai",
+            )
+            .await
+            .unwrap();
+        assert_eq!(saved.status, AutonomousWorkspaceStatus::Ignored);
+        assert_eq!(saved.note, "审计测试夹具，非真实项目");
+        assert_eq!(saved.updated_by, "ai");
+
+        let fetched = store
+            .get_autonomous_workspace_policy(&fixture_ws.to_string_lossy())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fetched, saved);
+
+        let updated = store
+            .set_autonomous_workspace_policy(
+                &fixture_ws.to_string_lossy(),
+                AutonomousWorkspaceStatus::Active,
+                "已恢复关注",
+                "user",
+            )
+            .await
+            .unwrap();
+        assert_eq!(updated.status, AutonomousWorkspaceStatus::Active);
+        assert_eq!(store.list_autonomous_workspace_policies().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dispatched_owned_task_from_background_cycle_inherits_autonomous_isolation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("dispatch-auto.db")).await.unwrap();
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+        let target_ws = dir.path().join("target-project");
+        std::fs::create_dir_all(&target_ws).unwrap();
+        let target_ws_s = target_ws.to_string_lossy().into_owned();
+
+        let hub_task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-hub-dispatch",
+                "[AUTONOMOUS_CYCLE]\nGlobal patrol brain".into(),
+                &hub_dir.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions {
+                    kind: Some(AUTONOMOUS_KIND_CYCLE),
+                    category: Some("global_patrol"),
+                    opportunity_key: None,
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        let mut root_node = store.agents(hub_task).await.unwrap().remove(0);
+        root_node.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&root_node).await.unwrap();
+        let root_agent = root_node.id;
+        let child_task = store
+            .queue_owned_task(
+                TaskId::new(),
+                polaris_core::TaskOwner {
+                    task_id: hub_task,
+                    agent_id: root_agent,
+                },
+                "Fix deterministic bug in target-project".into(),
+                &target_ws_s,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let summaries = store.list_task_summaries().await.unwrap();
+        let child_row = summaries.iter().find(|t| t.id == child_task).unwrap();
+        assert!(child_row.autonomous);
+        assert!(child_row.autonomous_background);
+        assert_eq!(store.count_active_autonomous_tasks().await.unwrap(), 2);
+
+        let since = (Utc::now() - Duration::hours(1)).to_rfc3339();
+        let runs = store.list_recent_autonomous_runs(&since, 16).await.unwrap();
+        assert!(runs.iter().any(|r| {
+            r.workspace == target_ws_s && r.category.as_deref() == Some("dispatched")
+        }));
     }
 }

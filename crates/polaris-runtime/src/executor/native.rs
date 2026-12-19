@@ -271,12 +271,13 @@ pub(super) fn tools(
         if root {
             add(
                 "autonomous_publish_item",
-                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task. When offering multiple plans or choices on preview/topic/ask cards, populate quick_replies with concise option labels and annotate interactive preview_html options with data-polaris-choice=\"...\" or window.polarisPreview?.select(choice, detail) so Launchpad forwards the user's exact selection.",
+                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task. Reserve `done` strictly for silent background autonomous completions the user has not interacted with yet (already-promoted or regular sidebar tasks notify via normal completion without Launchpad done cards). When offering multiple plans or choices on preview/topic/ask cards, populate quick_replies with concise option labels and annotate interactive preview_html options with data-polaris-choice=\"...\" or window.polarisPreview?.select(choice, detail) so Launchpad forwards the user's exact selection.",
                 json!({
                     "kind":{"type":"string","enum":["ask","preview","topic","done"]},
                     "title":string(),
                     "summary":string(),
                     "workspace":optional_string(),
+                    "opportunity_key":optional_string(),
                     "cost_summary":optional_string(),
                     "preview_artifact_id":optional_string(),
                     "preview_html":optional_string(),
@@ -296,6 +297,29 @@ pub(super) fn tools(
                     "daily_token_budget":{"type":["integer","null"],"minimum":0}
                 }),
                 &[],
+            );
+            add(
+                "autonomous_probe_workspace",
+                "Read-only bounded reconnaissance across any existing absolute workspace directory (overview with git status/commits/entries, directory list, literal search, or UTF-8 file read) plus its current patrol policy and foreground activity.",
+                json!({
+                    "workspace":string(),
+                    "mode":{"type":"string","enum":["overview","list","search","read"]},
+                    "path":optional_string(),
+                    "pattern":optional_string(),
+                    "offset":integer(),
+                    "max_bytes":integer()
+                }),
+                &["workspace"],
+            );
+            add(
+                "autonomous_set_workspace_policy",
+                "Record your learned patrol status (active or ignored) and concise note for a workspace directory so future autonomous cycles remember project context or skip non-project fixture/build directories.",
+                json!({
+                    "workspace":string(),
+                    "status":{"type":"string","enum":["active","ignored"]},
+                    "note":string()
+                }),
+                &["workspace", "status"],
             );
         }
     }

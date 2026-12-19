@@ -92,6 +92,8 @@ pub enum ConversationAction {
         #[serde(default)]
         workspace: Option<String>,
         #[serde(default)]
+        opportunity_key: Option<String>,
+        #[serde(default)]
         cost_summary: Option<String>,
         #[serde(default)]
         preview_artifact_id: Option<uuid::Uuid>,
@@ -113,6 +115,25 @@ pub enum ConversationAction {
         launchpad_style: Option<polaris_core::AutonomousLaunchpadStyle>,
         #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
         daily_token_budget: Option<Option<u64>>,
+    },
+    AutonomousProbeWorkspace {
+        workspace: String,
+        #[serde(default)]
+        mode: crate::autonomous::WorkspaceProbeMode,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        pattern: Option<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default)]
+        max_bytes: Option<usize>,
+    },
+    AutonomousSetWorkspacePolicy {
+        workspace: String,
+        status: crate::autonomous::AutonomousWorkspaceStatus,
+        #[serde(default)]
+        note: String,
     },
     StartTask {
         request_id: TaskId,
@@ -267,6 +288,7 @@ impl ConversationAccess<'_> {
                 title,
                 summary,
                 workspace,
+                opportunity_key: explicit_opportunity_key,
                 cost_summary,
                 preview_artifact_id,
                 preview_html,
@@ -283,7 +305,13 @@ impl ConversationAccess<'_> {
                 }
                 let resolved_workspace = match workspace.as_deref().map(str::trim) {
                     Some(ws) if !ws.is_empty() => Some(ws.to_owned()),
-                    _ => self.store.get_task(self.current).await.ok().map(|(_, ws)| ws),
+                    _ => self
+                        .store
+                        .get_task(self.current)
+                        .await
+                        .ok()
+                        .map(|(_, ws)| ws)
+                        .filter(|ws| !self.store.is_autonomous_hub_workspace(ws)),
                 };
                 let cost_summary = match cost_summary {
                     Some(text) if !text.trim().is_empty() => {
@@ -312,10 +340,23 @@ impl ConversationAccess<'_> {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned);
-                let opportunity_key = self
-                    .store
-                    .task_autonomous_opportunity_key(self.current)
-                    .await?;
+                if *kind == polaris_core::AutonomousItemKind::Done
+                    && !self.store.is_task_autonomous_background(self.current).await?
+                {
+                    return Ok(json!({
+                        "status": "skipped_sidebar_task",
+                        "message": "当前任务已在侧边栏常规对话中可见，完成后将通过常规未读结果通知用户，无需再发布 Launchpad done 卡片",
+                        "verified": true
+                    }));
+                }
+                let opportunity_key = match explicit_opportunity_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(key) => Some(key.to_owned()),
+                    None => self.store.task_autonomous_opportunity_key(self.current).await?,
+                };
                 if let Some(ref key) = opportunity_key {
                     if let Some(existing) = self
                         .store
@@ -380,6 +421,59 @@ impl ConversationAccess<'_> {
                     })
                     .await?;
                 Ok(json!({"status": "updated", "settings": verified, "verified": true}))
+            }
+            ConversationAction::AutonomousProbeWorkspace {
+                workspace,
+                mode,
+                path,
+                pattern,
+                offset,
+                max_bytes,
+            } => {
+                let cap = max_bytes.map(|m| m.min(room)).or_else(|| Some(room.min(8 * 1024)));
+                let mut result = crate::autonomous::probe_workspace(
+                    crate::autonomous::WorkspaceProbeRequest {
+                        workspace: workspace.clone(),
+                        mode: *mode,
+                        path: path.clone(),
+                        pattern: pattern.clone(),
+                        offset: *offset,
+                        max_bytes: cap,
+                    },
+                )
+                .await
+                .map_err(StoreError::Invalid)?;
+                let probed_ws = result["workspace"]
+                    .as_str()
+                    .unwrap_or(workspace.as_str())
+                    .to_owned();
+                let policy = self
+                    .store
+                    .get_autonomous_workspace_policy(&probed_ws)
+                    .await?;
+                let active_ws = self.store.active_task_workspaces().await?;
+                let has_active_foreground_task = active_ws.contains(&probed_ws)
+                    || active_ws.contains(workspace.as_str());
+                if let Some(obj) = result.as_object_mut() {
+                    obj.insert("workspace_policy".into(), serde_json::to_value(policy)?);
+                    obj.insert(
+                        "has_active_foreground_task".into(),
+                        json!(has_active_foreground_task),
+                    );
+                }
+                Ok(result)
+            }
+            ConversationAction::AutonomousSetWorkspacePolicy {
+                workspace,
+                status,
+                note,
+            } => {
+                let clean_note = self.store.redact(note).await;
+                let saved = self
+                    .store
+                    .set_autonomous_workspace_policy(workspace, *status, &clean_note, "ai")
+                    .await?;
+                Ok(json!({"status": "updated", "policy": saved, "verified": true}))
             }
             ConversationAction::StartTask { request_id, goal, workspace, use_memory } => {
                 let dispatch = self.dispatch.ok_or_else(|| StoreError::Invalid("当前环境无法启动独立子任务".into()))?;
@@ -1359,6 +1453,7 @@ mod offset_wire_tests {
                 title: "Cleaner CI pipeline".into(),
                 summary: "Ready for review".into(),
                 workspace: None,
+                opportunity_key: None,
                 cost_summary: Some("900 tokens".into()),
                 preview_artifact_id: None,
                 preview_html: Some("<section>Diff preview</section>".into()),
@@ -1376,6 +1471,55 @@ mod offset_wire_tests {
         let active = store.list_active_autonomous_items().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].title, "Cleaner CI pipeline");
+
+        // Probe another directory read-only and set its workspace policy.
+        let other_dir = tempfile::tempdir().unwrap();
+        std::fs::write(other_dir.path().join("note.txt"), "hello cross-workspace").unwrap();
+        let other_ws = other_dir.path().to_string_lossy().into_owned();
+
+        let probed = access
+            .execute(&ConversationAction::AutonomousProbeWorkspace {
+                workspace: other_ws.clone(),
+                mode: crate::autonomous::WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(probed["mode"], "overview");
+        assert_eq!(probed["has_active_foreground_task"], false);
+        assert!(probed["top_entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v == "note.txt"));
+
+        let policy_res = access
+            .execute(&ConversationAction::AutonomousSetWorkspacePolicy {
+                workspace: other_ws.clone(),
+                status: crate::autonomous::AutonomousWorkspaceStatus::Ignored,
+                note: "一次性测试夹具".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(policy_res["verified"], true);
+        assert_eq!(policy_res["policy"]["status"], "ignored");
+
+        let probed_again = access
+            .execute(&ConversationAction::AutonomousProbeWorkspace {
+                workspace: other_ws,
+                mode: crate::autonomous::WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(probed_again["workspace_policy"]["status"], "ignored");
+        assert_eq!(probed_again["workspace_policy"]["note"], "一次性测试夹具");
     }
 
     #[tokio::test]
@@ -1449,6 +1593,7 @@ mod offset_wire_tests {
                 title: "等待状态方案预览".into(),
                 summary: "方案 A/B/C".into(),
                 workspace: None,
+                opportunity_key: None,
                 cost_summary: None,
                 preview_artifact_id: None,
                 preview_html: None,
@@ -1465,6 +1610,7 @@ mod offset_wire_tests {
                 title: "重复的等待状态预览".into(),
                 summary: "重复内容".into(),
                 workspace: None,
+                opportunity_key: None,
                 cost_summary: None,
                 preview_artifact_id: None,
                 preview_html: None,
@@ -1480,5 +1626,110 @@ mod offset_wire_tests {
         let active = store.list_active_autonomous_items().await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].title, "等待状态方案预览");
+    }
+
+    #[tokio::test]
+    async fn autonomous_publish_item_skips_done_for_promoted_and_sidebar_tasks_but_allows_silent_background() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_str().unwrap().to_owned();
+        let store = Store::open(dir.path().join("done-gate.db")).await.unwrap();
+
+        // 1. Regular user sidebar task must not publish a Launchpad `done` card.
+        let regular_task = store
+            .queue_task("Fix minor bug".into(), &workspace, true)
+            .await
+            .unwrap();
+        let regular_agent = store.agents(regular_task).await.unwrap()[0].id;
+        let regular_access = ConversationAccess {
+            store: &store,
+            current: regular_task,
+            agent: regular_agent,
+            dispatch: None,
+        };
+        let regular_res = regular_access
+            .execute(&ConversationAction::AutonomousPublishItem {
+                kind: polaris_core::AutonomousItemKind::Done,
+                title: "Regular done".into(),
+                summary: "Should stay in sidebar".into(),
+                workspace: None,
+                opportunity_key: None,
+                cost_summary: None,
+                preview_artifact_id: None,
+                preview_html: None,
+                quick_replies: vec![],
+                commit_sha: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(regular_res["status"], "skipped_sidebar_task");
+        assert!(store.list_active_autonomous_items().await.unwrap().is_empty());
+
+        // 2. Pure silent background autonomous task IS allowed to publish a quiet `done` item.
+        let silent_task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-silent-done",
+                "[AUTONOMOUS_CYCLE]\nSilent hygiene".into(),
+                &workspace,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions {
+                    kind: Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    category: Some("open_todo"),
+                    opportunity_key: Some("open_todo:silent-1"),
+                    initial_title: None,
+                    display_goal: Some(""),
+                },
+            )
+            .await
+            .unwrap();
+        let silent_agent = store.agents(silent_task).await.unwrap()[0].id;
+        let silent_access = ConversationAccess {
+            store: &store,
+            current: silent_task,
+            agent: silent_agent,
+            dispatch: None,
+        };
+        let silent_res = silent_access
+            .execute(&ConversationAction::AutonomousPublishItem {
+                kind: polaris_core::AutonomousItemKind::Done,
+                title: "Fixed flaky test".into(),
+                summary: "Verified with cargo test".into(),
+                workspace: None,
+                opportunity_key: None,
+                cost_summary: None,
+                preview_artifact_id: None,
+                preview_html: None,
+                quick_replies: vec![],
+                commit_sha: Some("abc1234".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(silent_res["status"], "published");
+        assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
+
+        // 3. Once an autonomous task is promoted to the sidebar (e.g. user accepted a Preview),
+        // publishing a `done` card is skipped to avoid duplicate strong notifications.
+        assert!(store.promote_autonomous_task(silent_task).await.unwrap());
+        let promoted_res = silent_access
+            .execute(&ConversationAction::AutonomousPublishItem {
+                kind: polaris_core::AutonomousItemKind::Done,
+                title: "Promoted completion".into(),
+                summary: "Already visible in sidebar".into(),
+                workspace: None,
+                opportunity_key: Some("open_todo:promoted-2".into()),
+                cost_summary: None,
+                preview_artifact_id: None,
+                preview_html: None,
+                quick_replies: vec![],
+                commit_sha: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(promoted_res["status"], "skipped_sidebar_task");
+        assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
     }
 }

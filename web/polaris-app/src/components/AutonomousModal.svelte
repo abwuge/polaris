@@ -326,6 +326,9 @@
   });
 
   function openFullTask(taskId: string): void {
+    if (liveItem?.unread) {
+      void session.actOnAutonomousItem(liveItem.id, "open");
+    }
     handedOff = true;
     onClose();
     onOpen(taskId);
@@ -452,6 +455,17 @@
       );
       if (!destroyed) onClose();
       if (started && !destroyed && session.navigationRevision === nav) onOpen(started);
+    } finally {
+      busy = false;
+    }
+  }
+
+  async function handleAcknowledge(): Promise<void> {
+    if (!liveItem || busy) return;
+    busy = true;
+    try {
+      await session.actOnAutonomousItem(liveItem.id, "accept");
+      onClose();
     } finally {
       busy = false;
     }
@@ -754,14 +768,30 @@
         {/if}
 
         <div class="foot-bar">
-          <button
-            type="button"
-            class="ghost sm"
-            disabled={busy}
-            onclick={() => void handleDismiss()}
-          >
-            {t("autonomous.action.dismiss")}
-          </button>
+          {#if liveItem.kind === "done"}
+            {#if liveItem.commit_sha}
+              <button
+                type="button"
+                class="danger sm"
+                disabled={busy}
+                onclick={() => void handleRevert()}
+              >
+                <RotateCcw size={13} />
+                <span>{t("autonomous.action.revert")}</span>
+              </button>
+            {:else}
+              <span></span>
+            {/if}
+          {:else}
+            <button
+              type="button"
+              class="ghost sm"
+              disabled={busy}
+              onclick={() => void handleDismiss()}
+            >
+              {t("autonomous.action.dismiss")}
+            </button>
+          {/if}
 
           {#if supportsDecisionBar}
             <input
@@ -776,18 +806,6 @@
           {/if}
 
           <div class="foot-right">
-            {#if liveItem.kind === "done" && liveItem.commit_sha}
-              <button
-                type="button"
-                class="danger sm"
-                disabled={busy}
-                onclick={() => void handleRevert()}
-              >
-                <RotateCcw size={13} />
-                <span>{t("autonomous.action.revert")}</span>
-              </button>
-            {/if}
-
             {#if liveItem.kind === "preview"}
               <button
                 type="button"
@@ -831,6 +849,31 @@
                     ? t("autonomous.action.send")
                     : t("autonomous.action.open")}
                 </span>
+              </button>
+            {:else if liveItem.kind === "done"}
+              {#if liveItem.task_id}
+                <button
+                  type="button"
+                  class="ghost sm"
+                  disabled={busy}
+                  onclick={() => void handleOpenItem()}
+                >
+                  <ArrowUpRight size={13} />
+                  <span>{t("autonomous.action.open")}</span>
+                </button>
+              {/if}
+              <button
+                type="button"
+                class="primary sm"
+                disabled={busy}
+                onclick={() => void handleAcknowledge()}
+              >
+                {#if busy}
+                  <LoaderCircle size={13} class="spin" />
+                {:else}
+                  <Check size={14} />
+                {/if}
+                <span>{t("autonomous.action.acknowledge")}</span>
               </button>
             {:else if liveItem.task_id}
               <button
