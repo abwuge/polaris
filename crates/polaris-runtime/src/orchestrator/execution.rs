@@ -1055,8 +1055,6 @@ impl RunContext {
                             control.review.reasoning_effort.is_some(),
                             selection.is_some_and(|s| s.settings.quality_gate.reasoning_effort.is_some()),
                             control.review.rejected.is_some(),
-                            review_saved_work && answer_status.is_none(),
-                            unsupported_claim,
                             &review_verification,
                             check_results,
                             &review_reasons,
@@ -2587,8 +2585,6 @@ fn is_routine_passing_review(
     has_explicit_effort: bool,
     has_manual_qa_effort: bool,
     had_rejection: bool,
-    recovering_unfinished: bool,
-    unsupported_claim: bool,
     verification: &Verification,
     check_results: &[CheckResult],
     review_reasons: &[String],
@@ -2597,8 +2593,6 @@ fn is_routine_passing_review(
         || has_explicit_effort
         || has_manual_qa_effort
         || had_rejection
-        || recovering_unfinished
-        || unsupported_claim
         || !verification.criteria.is_empty()
         || check_results.is_empty()
     {
@@ -2793,37 +2787,42 @@ mod wait_target_tests {
             "source, configuration or non-document edit requires semantic verification".to_owned(),
         ];
         assert!(is_routine_passing_review(
-            false, false, false, false, false, false, &dod, &passing, &normal_reasons
+            false, false, false, false, &dod, &passing, &normal_reasons
         ));
         // Any override, manual QA effort, prior rejection, explicit criteria, failed/missing check, or risky reason disables downgrade.
         assert!(!is_routine_passing_review(
-            true, false, false, false, false, false, &dod, &passing, &normal_reasons
+            true, false, false, false, &dod, &passing, &normal_reasons
         ));
         assert!(!is_routine_passing_review(
-            false, true, false, false, false, false, &dod, &passing, &normal_reasons
+            false, true, false, false, &dod, &passing, &normal_reasons
         ));
         assert!(!is_routine_passing_review(
-            false, false, true, false, false, false, &dod, &passing, &normal_reasons
+            false, false, true, false, &dod, &passing, &normal_reasons
         ));
         assert!(!is_routine_passing_review(
-            false, false, false, true, false, false, &dod, &passing, &normal_reasons
+            false, false, false, true, &dod, &passing, &normal_reasons
         ));
         let mut with_criteria = dod.clone();
         with_criteria.criteria.push("verify UX".into());
         assert!(!is_routine_passing_review(
-            false, false, false, false, false, false, &with_criteria, &passing, &normal_reasons
+            false, false, false, false, &with_criteria, &passing, &normal_reasons
         ));
         let mut failed = passing.clone();
         failed[0].exit_code = 1;
         assert!(!is_routine_passing_review(
-            false, false, false, false, false, false, &dod, &failed, &normal_reasons
+            false, false, false, false, &dod, &failed, &normal_reasons
         ));
         assert!(!is_routine_passing_review(
-            false, false, false, false, false, false, &dod, &[], &normal_reasons
+            false, false, false, false, &dod, &[], &normal_reasons
         ));
-        let risky = vec!["workspace changes not covered by verified writes".to_owned()];
-        assert!(!is_routine_passing_review(
-            false, false, false, false, false, false, &dod, &passing, &risky
-        ));
+        for reason in [
+            "workspace changes not covered by verified writes",
+            "completion claim without supporting operation evidence",
+            "recovery of unfinished work",
+        ] {
+            assert!(!is_routine_passing_review(
+                false, false, false, false, &dod, &passing, &[reason.to_owned()]
+            ));
+        }
     }
 }

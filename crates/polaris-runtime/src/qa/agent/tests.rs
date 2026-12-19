@@ -42,7 +42,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     let client = Script::new(vec![
         vec![
             Text("I will open the originals.".into()),
-            open("read", &[&output_id, &check_id, &output_id]),
+            open("read", &[output_id, check_id, output_id]),
             Text("```JSON\r\n{\"passed\":true,".into()),
             Text("\"reason\":\"Verified the original output.\"}\n```".into()),
             finish(),
@@ -53,7 +53,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
             ),
             finish(),
         ],
-        vec![open("stale", &[&check_id]), finish(), finish(), finish()],
+        vec![open("stale", &[check_id]), finish(), finish(), finish()],
     ]);
     let (_dir, gate, task) = gate(client.clone()).await;
     let subject = Some(AgentId::new());
@@ -129,7 +129,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     assert!(first_retry.contains("ended without a final review decision"));
     assert!(second_retry.contains("ended without a final review decision"));
     assert_eq!(rejected, "stale");
-    assert!(denial.contains("evidence_not_in_scope") && !denial.contains(&check_id));
+    assert!(denial.contains("evidence_not_in_scope") && !denial.contains(check_id));
     assert_eq!(call_id, "read");
     let body: Value = serde_json::from_str(content).unwrap();
     assert_eq!(body["opened_evidence"].as_array().unwrap().len(), 2);
@@ -297,7 +297,7 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
     let client = Script::new(vec![vec![
         Text(r#"{"run_check":{"command":"verify","intent":"verify"}}"#.into()),
         finish(),
-        open("first-receipt", &[&id]),
+        open("first-receipt", &[id]),
         Text(r#"{"passed":true,"reason":"Checked the first original"}"#.into()),
         finish(),
     ]]);
@@ -326,7 +326,7 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
     }
     assert_eq!(client.assignments.lock().unwrap().len(), 1);
     let replies = client.replies.lock().unwrap();
-    assert!(matches!(&replies[0], AgentInput::Message { text, .. } if text.contains(&id)));
+    assert!(matches!(&replies[0], AgentInput::Message { text, .. } if text.contains(id)));
     assert!(matches!(&replies[1], AgentInput::ToolResult { content, is_error: false, .. }
         if content.contains("confirmed verify")));
 }
@@ -338,14 +338,14 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
     let original_id = "O1";
     let check_id = "C1";
     let client = Script::new(vec![vec![
-        open("initial", &[&original_id]),
+        open("initial", &[original_id]),
         Text(r#"{"run_check":{"command":"first","intent":"verify first"}}"#.into()),
         finish(),
-        open("after-check", &[&original_id, &check_id]),
+        open("after-check", &[original_id, check_id]),
         Text(r#"{"run_check":{"command":"second","intent":"verify second"}}"#.into()),
         finish(),
         Text("I will check the earlier evidence again.".into()),
-        open("repeat", &[&original_id, &check_id]),
+        open("repeat", &[original_id, check_id]),
         Text(r#"{"passed":true,"reason":"Verified both results"}"#.into()),
         finish(),
     ]]);
@@ -421,7 +421,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
         let message: Value = serde_json::from_str(text).unwrap();
         assert_eq!(message["new_review_subject"], false);
         assert!(message.get("goal").is_none() && message.get("executor_summary").is_none());
-        assert!(!text.contains("descendant report") && !text.contains(&original_id));
+        assert!(!text.contains("descendant report") && !text.contains(original_id));
         let added = message["new_tool_output_excerpts"].as_array().unwrap();
         assert_eq!(added.len(), 1);
         assert_eq!(added[0]["operation"], format!("observation {i}"));

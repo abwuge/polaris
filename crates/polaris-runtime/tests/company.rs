@@ -4479,7 +4479,7 @@ async fn parallel_delegated_children_run_qa_concurrently_without_event_id_spam()
             } else {
                 "beta.txt"
             };
-            let text = if combined.contains(&format!("wrote ")) {
+            let text = if combined.contains("wrote ") {
                 done().to_string()
             } else {
                 edit(filename, filename).to_string()

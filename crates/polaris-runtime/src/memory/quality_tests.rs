@@ -315,7 +315,7 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
             .into_iter()
             .map(|name| {
                 vec![
-                    open(name, &[&id]),
+                    open(name, &[id]),
                     Text(r#"{"passed":true,"reason":"Verified the current receipt"}"#.into()),
                     finish(),
                 ]
