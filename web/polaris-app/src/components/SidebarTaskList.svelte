@@ -6,6 +6,7 @@
     Ellipsis,
     Folder,
     GitFork,
+    Pin,
     Sparkles,
     Timer,
     Plus,
@@ -130,6 +131,7 @@
           class:halted={!archived && task.status === "halted"}
         ></span>
         <span class="task-item-title"><span>{title}</span></span>
+        {#if !archived && task.pinned_at}<span class="pinned-mark" title={t("sidebar.pinnedBadge")} aria-label={t("sidebar.pinnedBadge")}><Pin size={11} strokeWidth={1.8} /></span>{/if}
         {#if task.autonomous}<span class="autonomous-mark" title={t("autonomous.sidebar.badge")} aria-label={t("autonomous.sidebar.badge")}><Sparkles size={11} /></span>{/if}
         {#if task.temporary && !archived}<Timer size={12} aria-label={t("app.temporaryTask")} />{/if}
       </button>
@@ -283,6 +285,37 @@
       {/each}
     </div>
   {:else}
+    {#if sections.pinned.length > 0}
+      {@const pinnedCollapsed = !isSearching && Boolean(collapsedSections["sec:pinned"])}
+      <section class="major-section" data-section="pinned" aria-label={t("sidebar.pinnedLabel")}>
+        <button
+          type="button"
+          class="major-header"
+          aria-expanded={!pinnedCollapsed}
+          onclick={() => toggleSection("sec:pinned")}
+        >
+          <span class="major-chevron" aria-hidden="true">
+            {#if pinnedCollapsed}
+              <ChevronRight size={11} />
+            {:else}
+              <ChevronDown size={11} />
+            {/if}
+          </span>
+          <span class="major-title">{t("sidebar.pinned")}</span>
+          <span class="major-line" aria-hidden="true"></span>
+          <span class="major-count tabular">{sections.pinned.length}</span>
+        </button>
+
+        {#if !pinnedCollapsed}
+          <div class="major-list" role="list" aria-label={t("sidebar.pinned")}>
+            {#each sections.pinned as entry (entry.task.id)}
+              {@render taskRow(entry, "pinned")}
+            {/each}
+          </div>
+        {/if}
+      </section>
+    {/if}
+
     {@const recentCollapsed = !isSearching && Boolean(collapsedSections["sec:recent"])}
     <section class="major-section" data-section="recent" aria-label={t("sidebar.recentLabel")}>
       <button
@@ -586,6 +619,14 @@
   .task-row :global(.task-item.child-selected) {
     background: color-mix(in srgb, var(--bg-surface) 75%, transparent);
     border-color: var(--border-subtle);
+  }
+
+  .pinned-mark {
+    display: inline-flex;
+    align-items: center;
+    flex-shrink: 0;
+    color: var(--text-muted);
+    opacity: 0.85;
   }
 
   .autonomous-mark {

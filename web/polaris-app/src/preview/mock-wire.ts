@@ -46,7 +46,7 @@ class PreviewMockWebSocket extends EventTarget {
         payload,
       };
       this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(reply) }));
-      if (["set_task_archived", "mark_task_read"].includes(frame.payload.type) && payload.type === "ok") {
+      if (["set_task_archived", "mark_task_read", "rename_task", "set_task_pinned"].includes(frame.payload.type) && payload.type === "ok") {
         const refresh = { ...reply, correlation: null, payload: { type: "tasks_changed" } };
         this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(refresh) }));
       }

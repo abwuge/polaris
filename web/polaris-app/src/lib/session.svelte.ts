@@ -1901,6 +1901,8 @@ export class Session {
         const linked = this.selected && !this.selectedRoot;
         const previous = this.#rows;
         this.#rows = event.tasks;
+        const selectedRow = this.selected ? event.tasks.find((row) => row.id === this.selected) : undefined;
+        if (selectedRow && selectedRow.title !== null) this.taskTitle = selectedRow.title;
         if (linked && this.selectedRoot?.archived_at) this.archiveOpen = true;
         this.#restoreIgnored(event.tasks);
         // Only a complete server list can confirm deletion. A reconnect can

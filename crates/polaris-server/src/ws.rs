@@ -749,6 +749,18 @@ pub async fn handle_text_connection(
                     Err(error) => reply.error(error),
                 }
             }
+            Command::RenameTask { task_id, title } => {
+                match state.store.rename_task(task_id, &title).await {
+                    Ok(_) => reply.ok(),
+                    Err(error) => reply.error(error),
+                }
+            }
+            Command::SetTaskPinned { task_id, pinned } => {
+                match state.store.set_task_pinned(task_id, pinned).await {
+                    Ok(()) => reply.ok(),
+                    Err(error) => reply.error(error),
+                }
+            }
             Command::DeleteTask { task_id } => {
                 let result = async {
                     let lock = state.pool.chat_lock(task_id).await;
@@ -1108,6 +1120,7 @@ async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
             autonomous: row.autonomous,
             autonomous_background: row.autonomous_background,
             archived_at: row.archived_at,
+            pinned_at: row.pinned_at,
             unread: row.unread,
             owner: row.owner,
             title: row.title,
@@ -4330,6 +4343,50 @@ mod memory_protocol_tests {
             store.publish_status(task_id, TaskStatus::Halted);
             assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TaskStatusChanged { .. }));
         }
+        drop(tx);
+        drop(other);
+        connection.await.unwrap();
+        listener.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn rename_and_pin_broadcast_task_metadata_to_other_clients() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let task_id = store.queue_task("Initial goal".into(), "/tmp", false).await.unwrap();
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+        let (other, mut updates, listener) = connect_test_client(state).await;
+
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 2, Command::RenameTask { task_id, title: "   ".into() }).await,
+            ServerEvent::Err { .. }
+        ));
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 3, Command::RenameTask { task_id, title: "  Renamed  Topic ".into() }).await,
+            ServerEvent::Ok { .. }
+        ));
+        assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
+        assert!(matches!(
+            roundtrip(&other, &mut updates, 4, Command::ListTasks).await,
+            ServerEvent::TaskList { tasks } if tasks.len() == 1
+                && tasks[0].title.as_deref() == Some("Renamed Topic")
+                && tasks[0].pinned_at.is_none()
+        ));
+
+        for pinned in [true, false] {
+            assert!(matches!(
+                roundtrip(&tx, &mut rx, 5, Command::SetTaskPinned { task_id, pinned }).await,
+                ServerEvent::Ok { .. }
+            ));
+            assert!(matches!(receive(&mut updates).await.payload, ServerEvent::TasksChanged));
+            assert!(matches!(
+                roundtrip(&other, &mut updates, 6, Command::ListTasks).await,
+                ServerEvent::TaskList { tasks } if tasks.len() == 1
+                    && tasks[0].pinned_at.is_some() == pinned
+            ));
+        }
+
         drop(tx);
         drop(other);
         connection.await.unwrap();

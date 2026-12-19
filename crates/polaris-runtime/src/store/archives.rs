@@ -108,7 +108,7 @@ impl Store {
                     "对话或子任务仍在进行，结束后可归档".into(),
                 ));
             }
-            sqlx::query(
+            let res = sqlx::query(
                 "INSERT INTO task_archives(task_id,archived_at) VALUES(?,?)
                  ON CONFLICT(task_id) DO UPDATE SET archived_at=excluded.archived_at
                  WHERE task_archives.archived_at IS NULL",
@@ -116,7 +116,12 @@ impl Store {
             .bind(&id)
             .bind(Utc::now().to_rfc3339())
             .execute(&mut *tx)
-            .await?
+            .await?;
+            sqlx::query("UPDATE tasks SET pinned_at=NULL WHERE id=? AND pinned_at IS NOT NULL")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+            res
         } else {
             sqlx::query("DELETE FROM task_archives WHERE task_id=?")
                 .bind(&id)
@@ -125,6 +130,90 @@ impl Store {
         };
         tx.commit().await?;
         if change.rows_affected() > 0 {
+            self.notify_task_metadata();
+        }
+        Ok(())
+    }
+
+    /// Rename any existing task with a normalized single-line title.
+    pub async fn rename_task(&self, task: TaskId, title: &str) -> Result<String> {
+        let normalized: String = title.split_whitespace().collect::<Vec<_>>().join(" ");
+        if normalized.is_empty() {
+            return Err(StoreError::Invalid("标题不能为空".into()));
+        }
+        if normalized.chars().count() > 120 {
+            return Err(StoreError::Invalid("标题不能超过 120 个字符".into()));
+        }
+        let id = task.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing: Option<Option<String>> =
+            sqlx::query_scalar("SELECT title FROM tasks WHERE id=?")
+                .bind(&id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(current) = existing else {
+            return Err(StoreError::NotFound(format!("task {task:?}")));
+        };
+        let changed = current.as_deref() != Some(normalized.as_str());
+        if changed {
+            sqlx::query("UPDATE tasks SET title=? WHERE id=?")
+                .bind(&normalized)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        if changed {
+            self.notify_task_metadata();
+        }
+        Ok(normalized)
+    }
+
+    /// Pin or unpin a root conversation at the top of the sidebar.
+    pub async fn set_task_pinned(&self, task: TaskId, pinned: bool) -> Result<()> {
+        let id = task.to_string();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let row: Option<(Option<String>, Option<String>)> = sqlx::query_as(
+            "SELECT t.pinned_at, a.archived_at
+             FROM tasks t
+             LEFT JOIN task_archives a ON a.task_id=t.id
+             WHERE t.id=? AND t.owner_task_id IS NULL",
+        )
+        .bind(&id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((current_pinned, archived_at)) = row else {
+            return Err(StoreError::Invalid("请选择已有的主对话".into()));
+        };
+        if pinned && archived_at.is_some() {
+            return Err(StoreError::Invalid(
+                "已归档对话无法置顶，请先恢复对话".into(),
+            ));
+        }
+        let changed = if pinned {
+            if current_pinned.is_some() {
+                false
+            } else {
+                sqlx::query("UPDATE tasks SET pinned_at=? WHERE id=?")
+                    .bind(Utc::now().to_rfc3339())
+                    .bind(&id)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected()
+                    > 0
+            }
+        } else if current_pinned.is_none() {
+            false
+        } else {
+            sqlx::query("UPDATE tasks SET pinned_at=NULL WHERE id=?")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected()
+                > 0
+        };
+        tx.commit().await?;
+        if changed {
             self.notify_task_metadata();
         }
         Ok(())

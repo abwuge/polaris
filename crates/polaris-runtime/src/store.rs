@@ -124,6 +124,7 @@ pub struct TaskSummary {
     pub autonomous: bool,
     pub autonomous_background: bool,
     pub archived_at: Option<DateTime<Utc>>,
+    pub pinned_at: Option<DateTime<Utc>>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<TaskOwner>,
     pub title: Option<String>,
@@ -421,6 +422,18 @@ impl Store {
         ];
         for s in stmts {
             sqlx::query(s).execute(&self.pool).await?;
+        }
+        let task_columns = sqlx::query("PRAGMA table_info(tasks)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_pinned_at = task_columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "pinned_at")
+        });
+        if !has_pinned_at {
+            sqlx::query("ALTER TABLE tasks ADD COLUMN pinned_at TEXT")
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }
@@ -1079,7 +1092,7 @@ impl Store {
                     COALESCE(t.autonomous, 0) AS autonomous,
                     COALESCE(t.autonomous_promoted, 0) AS autonomous_promoted,
                     t.autonomous_kind, t.display_goal,
-                    COALESCE(a.temporary,0) AS temporary, a.archived_at,
+                    COALESCE(a.temporary,0) AS temporary, a.archived_at, t.pinned_at,
                     o.revision AS unread_revision, o.message_id AS unread_message_id
              FROM tasks t
              LEFT JOIN task_archives a ON a.task_id = t.id
@@ -1140,6 +1153,7 @@ impl Store {
                 autonomous,
                 autonomous_background,
                 archived_at: r.try_get("archived_at")?,
+                pinned_at: r.try_get("pinned_at")?,
                 unread: if autonomous_background {
                     None
                 } else {

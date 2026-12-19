@@ -10,6 +10,7 @@ export interface SidebarTaskEntry {
   task: TaskRow;
   children: TaskRow[];
   effectiveUpdatedMs: number;
+  pinnedAtMs: number;
   unread: boolean;
   hasRunning: boolean;
   hasFocus: boolean;
@@ -25,6 +26,7 @@ export interface WorkspaceTaskGroup {
 }
 
 export interface SidebarTaskSections {
+  pinned: SidebarTaskEntry[];
   recent: SidebarTaskEntry[];
   recentFocusBoundary: number;
   projects: WorkspaceTaskGroup[];
@@ -128,6 +130,24 @@ function parseTimestampMs(iso: string | null | undefined): number {
   return Number.isNaN(ms) ? 0 : ms;
 }
 
+function comparePinnedDesc(a: SidebarTaskEntry, b: SidebarTaskEntry): number {
+  if (b.pinnedAtMs !== a.pinnedAtMs) return b.pinnedAtMs - a.pinnedAtMs;
+  if (b.effectiveUpdatedMs !== a.effectiveUpdatedMs) {
+    return b.effectiveUpdatedMs - a.effectiveUpdatedMs;
+  }
+  return a.task.id.localeCompare(b.task.id);
+}
+
+function compareProjectItem(a: SidebarTaskEntry, b: SidebarTaskEntry): number {
+  const aPinned = a.pinnedAtMs > 0 ? 0 : 1;
+  const bPinned = b.pinnedAtMs > 0 ? 0 : 1;
+  if (aPinned !== bPinned) return aPinned - bPinned;
+  if (a.pinnedAtMs > 0 && b.pinnedAtMs > 0 && b.pinnedAtMs !== a.pinnedAtMs) {
+    return b.pinnedAtMs - a.pinnedAtMs;
+  }
+  return compareFocusThenTime(a, b);
+}
+
 function compareFocusThenTime(a: SidebarTaskEntry, b: SidebarTaskEntry): number {
   if (a.focusRank !== b.focusRank) return a.focusRank - b.focusRank;
   if (b.effectiveUpdatedMs !== a.effectiveUpdatedMs) {
@@ -214,6 +234,7 @@ export function buildSidebarTaskSections(
       ...children.map((child) => parseTimestampMs(child.updated_at)),
     ];
     const effectiveUpdatedMs = task.archived_at ? parseTimestampMs(task.archived_at) : Math.max(0, ...timestamps);
+    const pinnedAtMs = task.archived_at ? 0 : parseTimestampMs(task.pinned_at);
     const allStatuses: TaskStatus[] = [
       task.status,
       ...children.map((child) => child.status),
@@ -226,6 +247,7 @@ export function buildSidebarTaskSections(
       task,
       children,
       effectiveUpdatedMs,
+      pinnedAtMs,
       unread,
       hasRunning,
       hasFocus,
@@ -240,18 +262,22 @@ export function buildSidebarTaskSections(
 
   if (archived) {
     return {
-      recent: [], recentFocusBoundary: -1, projects: [],
+      pinned: [], recent: [], recentFocusBoundary: -1, projects: [],
       all: filtered.sort(compareTimeDesc),
       totalRootCount: entries.length, matchedRootCount: filtered.length,
     };
   }
 
+  const pinnedEntries = filtered
+    .filter((entry) => entry.pinnedAtMs > 0)
+    .sort(comparePinnedDesc);
+
   // Unread results stay ahead of ongoing work. Neither can be displaced by the limit.
   const recentOrdered = [...filtered].sort(compareFocusThenTime);
-  const pinned = recentOrdered.filter((entry) => entry.unread || entry.hasRunning).length;
+  const focusPinnedCount = recentOrdered.filter((entry) => entry.unread || entry.hasRunning).length;
   const recentLimit = normalizedQuery
     ? recentOrdered.length
-    : Math.max(pinned, recentRows);
+    : Math.max(focusPinnedCount, recentRows);
   const recent = recentOrdered.slice(0, recentLimit);
   const firstNonFocus = recent.findIndex((entry) => !entry.hasFocus);
   const recentFocusBoundary = firstNonFocus > 0 ? firstNonFocus : -1;
@@ -266,7 +292,7 @@ export function buildSidebarTaskSections(
   }
   const projects: WorkspaceTaskGroup[] = [...wsMap.entries()]
     .map(([workspace, items]) => {
-      const sorted = [...items].sort(compareFocusThenTime);
+      const sorted = [...items].sort(compareProjectItem);
       return {
         workspace,
         label: workspaceShortName(workspace),
@@ -292,6 +318,7 @@ export function buildSidebarTaskSections(
   const all = [...filtered].sort(compareTimeDesc);
 
   return {
+    pinned: pinnedEntries,
     recent,
     recentFocusBoundary,
     projects,

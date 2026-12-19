@@ -83,6 +83,16 @@ pub enum Command {
         task_id: TaskId,
         archived: bool,
     },
+    /// Rename a conversation with a user-chosen title.
+    RenameTask {
+        task_id: TaskId,
+        title: String,
+    },
+    /// Pin or unpin a root conversation at the top of the sidebar.
+    SetTaskPinned {
+        task_id: TaskId,
+        pinned: bool,
+    },
     DeleteTask {
         task_id: TaskId,
     },
@@ -260,6 +270,9 @@ pub struct TaskRow {
     #[serde(default)]
     pub autonomous_background: bool,
     pub archived_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pinned_at: Option<chrono::DateTime<chrono::Utc>>,
     pub unread: Option<polaris_core::UnreadOutcome>,
     pub owner: Option<polaris_core::TaskOwner>,
     pub title: Option<String>,

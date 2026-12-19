@@ -483,7 +483,22 @@ export function createMockResponder(state: MockState) {
         const task = state.tasks.find((t) => t.id === command.task_id);
         if (task) {
           task.archived_at = command.archived ? new Date().toISOString() : null;
+          if (command.archived) delete task.pinned_at;
           if (!command.archived) task.temporary = false;
+        }
+        return { type: "ok", correlation: seq };
+      }
+      case "rename_task": {
+        const task = state.tasks.find((t) => t.id === command.task_id);
+        const normalized = command.title.trim().replace(/\s+/g, " ");
+        if (task && normalized) task.title = normalized;
+        return { type: "ok", correlation: seq };
+      }
+      case "set_task_pinned": {
+        const task = state.tasks.find((t) => t.id === command.task_id);
+        if (task) {
+          if (command.pinned) task.pinned_at = task.pinned_at ?? new Date().toISOString();
+          else delete task.pinned_at;
         }
         return { type: "ok", correlation: seq };
       }

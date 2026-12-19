@@ -85,19 +85,19 @@ for (const viewport of [{ width: 1280, height: 800 }, { width: 390, height: 740 
         await showSidebar(page, mobile);
         const trigger = page.locator('[data-section="recent"]').getByRole('button', { name: 'Conversation actions: Previous layout task 1', exact: true });
         const menu = page.getByRole('menu', { name: 'Conversation actions' });
-        const archive = menu.getByRole('menuitem', { name: 'Archive Conversation' });
+        const rename = menu.getByRole('menuitem', { name: 'Rename Conversation' });
         const remove = menu.getByRole('menuitem', { name: 'Remove Conversation' });
         await expectUnobstructed(trigger);
         await trigger.click();
         await expectUnobstructed(remove);
-        await expect(archive).toBeFocused();
+        await expect(rename).toBeFocused();
         await page.keyboard.press('Escape');
         await expect(menu).toBeHidden();
         await expect(trigger).toBeFocused();
 
         await page.keyboard.press('Enter');
-        await expect(archive).toBeFocused();
-        await page.keyboard.press('Tab');
+        await expect(rename).toBeFocused();
+        await page.keyboard.press('End');
         await expect(remove).toBeFocused();
         await page.keyboard.press('Enter');
         const dialog = page.getByRole('dialog');

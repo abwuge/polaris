@@ -6,7 +6,6 @@
     MessageSquare,
     Archive,
     RotateCcw,
-    TimerOff,
     CheckSquare,
     BrainCircuit,
     Settings,
@@ -18,9 +17,6 @@
     Check,
     CheckCircle2,
     ChevronRight,
-    Link,
-    Square,
-    Trash2,
     WifiOff,
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
@@ -31,6 +27,7 @@
   import { Theme } from "./lib/theme.svelte";
   import ProjectTodos from "./components/ProjectTodos.svelte";
   import SidebarTaskList from "./components/SidebarTaskList.svelte";
+  import TaskContextMenu from "./components/TaskContextMenu.svelte";
   import TaskView from "./components/TaskView.svelte";
   import AutonomousAlertHost from "./components/AutonomousAlertHost.svelte";
   import SettingsView from "./components/SettingsView.svelte";
@@ -81,18 +78,19 @@
   });
   let mobileNavOpen = $state(false);
   let taskMenu = $state<{ task: TaskRow; x: number; y: number } | null>(null);
-  let menuElement = $state<HTMLDivElement>();
   let menuAnchor: HTMLElement | undefined;
   let deleteDialog: HTMLDialogElement;
   let deleting = $state<TaskRow | null>(null);
   let deleteBusy = $state(false);
   let deleteError = $state("");
+  let renameDialog: HTMLDialogElement;
+  let renameInput = $state<HTMLInputElement>();
+  let renaming = $state<TaskRow | null>(null);
+  let renameValue = $state("");
+  let renameBusy = $state(false);
+  let renameError = $state("");
 
-  function activeTask(task: TaskRow): boolean {
-    return task.status === "running" || task.status === "pending";
-  }
-
-  async function openTaskMenu(task: TaskRow, event: MouseEvent): Promise<void> {
+  function openTaskMenu(task: TaskRow, event: MouseEvent): void {
     event.preventDefault();
     event.stopPropagation();
     menuAnchor = event.currentTarget as HTMLElement;
@@ -100,11 +98,6 @@
     const x = event.type === "contextmenu" && event.clientX ? event.clientX : bounds.right;
     const y = event.type === "contextmenu" && event.clientY ? event.clientY : bounds.bottom;
     taskMenu = { task, x, y };
-    await tick();
-    if (!menuElement || !taskMenu) return;
-    taskMenu.x = Math.max(8, Math.min(x, window.innerWidth - menuElement.offsetWidth - 8));
-    taskMenu.y = Math.max(8, Math.min(y, window.innerHeight - menuElement.offsetHeight - 8));
-    menuElement.querySelector("button")?.focus();
   }
 
   function closeTaskMenu(restoreFocus = false): void {
@@ -122,24 +115,104 @@
     }, t("app.notice.linkCopied"));
   }
 
+  async function copyWorkspacePath(task: TaskRow): Promise<void> {
+    closeTaskMenu(true);
+    await session.perform(async () => {
+      const workspace = task.workspace?.trim();
+      if (!workspace) throw new Error(t("app.error.copyPathFailed"));
+      await copyConversationUrl(workspace);
+    }, t("app.notice.workspacePathCopied"));
+  }
+
   function setArchived(task: TaskRow, archived: boolean): void {
     closeTaskMenu(true);
     void session.perform(() => session.request({ type: "set_task_archived", task_id: task.id, archived }));
   }
 
-  async function chooseTaskAction(task: TaskRow): Promise<void> {
+  function setPinned(task: TaskRow, pinned: boolean): void {
     closeTaskMenu(true);
-    if (activeTask(task)) {
-      void session.perform(
-        () => session.request({ type: "stop_task", task_id: task.id }),
-        t("app.notice.stopRequested"),
-      );
-    } else {
-      deleteError = "";
-      deleting = task;
-      await tick();
-      deleteDialog.showModal();
-    }
+    void session.perform(
+      () => session.request({ type: "set_task_pinned", task_id: task.id, pinned }),
+      t(pinned ? "app.notice.conversationPinned" : "app.notice.conversationUnpinned"),
+    );
+  }
+
+  function markTaskRead(task: TaskRow): void {
+    closeTaskMenu(true);
+    const revision = task.unread?.revision;
+    if (!revision) return;
+    void session.perform(
+      () => session.request({ type: "mark_task_read", task_id: task.id, revision }),
+      t("app.notice.markedRead"),
+    );
+  }
+
+  function recoverTaskFromMenu(task: TaskRow): void {
+    closeTaskMenu(true);
+    const isRetry = task.status === "failed";
+    void session.perform(
+      () =>
+        session.request({
+          type: isRetry ? "retry_task" : "resume_task",
+          request_id: crypto.randomUUID(),
+          task_id: task.id,
+        }),
+      t(isRetry ? "app.notice.taskRetried" : "app.notice.taskResumed"),
+    );
+  }
+
+  function stopTaskFromMenu(task: TaskRow): void {
+    closeTaskMenu(true);
+    void session.perform(
+      () => session.request({ type: "stop_task", task_id: task.id }),
+      t("app.notice.stopRequested"),
+    );
+  }
+
+  function ignoreTaskFromMenu(task: TaskRow): void {
+    session.ignoreTask(task.id);
+    closeTaskMenu(true);
+  }
+
+  function newTaskFromMenu(task: TaskRow): void {
+    closeTaskMenu(false);
+    if (task.workspace?.trim()) openNewTaskInWorkspace(task.workspace);
+  }
+
+  async function openRenameDialog(task: TaskRow): Promise<void> {
+    closeTaskMenu(true);
+    renameError = "";
+    renaming = task;
+    renameValue = taskDisplayTitle(task);
+    await tick();
+    renameDialog.showModal();
+    await tick();
+    renameInput?.focus();
+    renameInput?.select();
+  }
+
+  async function submitRename(): Promise<void> {
+    if (!renaming || renameBusy) return;
+    const normalized = renameValue.trim().replace(/\s+/g, " ");
+    if (!normalized) return;
+    const id = renaming.id;
+    renameBusy = true;
+    renameError = "";
+    const ok = await session.perform(async () => {
+      await session.request({ type: "rename_task", task_id: id, title: normalized });
+      if (session.selected === id) session.taskTitle = normalized;
+    }, t("app.notice.conversationRenamed"));
+    renameBusy = false;
+    if (ok) renameDialog.close();
+    else renameError = session.error;
+  }
+
+  async function openRemoveDialog(task: TaskRow): Promise<void> {
+    closeTaskMenu(true);
+    deleteError = "";
+    deleting = task;
+    await tick();
+    deleteDialog.showModal();
   }
 
   async function removeConversation(): Promise<void> {
@@ -775,47 +848,50 @@
 
 
 {#if taskMenu}
-  <div class="task-context-menu" role="menu" bind:this={menuElement} aria-label={t("app.taskActions")}
-    style:left={`${taskMenu.x}px`} style:top={`${taskMenu.y}px`}>
-    {#if !taskMenu.task.owner && !activeTask(taskMenu.task)}
-      {#if taskMenu.task.archived_at}
-        <button type="button" role="menuitem"
-          title={taskMenu.task.temporary ? t("app.keepHint") : undefined}
-          onclick={() => taskMenu && setArchived(taskMenu.task, false)}>
-          <RotateCcw size={14} /> {t("app.restoreConversation")}
-        </button>
-      {:else}
-        <button type="button" role="menuitem" onclick={() => taskMenu && setArchived(taskMenu.task, true)}>
-          <Archive size={14} /> {t("app.archiveConversation")}
-        </button>
-      {/if}
-    {/if}
-    {#if taskMenu.task.temporary && !taskMenu.task.archived_at}
-      <button type="button" role="menuitem" title={t("app.keepHint")}
-        onclick={() => taskMenu && setArchived(taskMenu.task, false)}>
-        <TimerOff size={14} /> {t("app.keepConversation")}
-      </button>
-    {/if}
-    <button type="button" class="danger" role="menuitem"
-      onclick={() => taskMenu && chooseTaskAction(taskMenu.task)}>
-      {#if activeTask(taskMenu.task)}
-        <Square size={14} /> {t("app.stopTask")}
-      {:else}
-        <Trash2 size={14} /> {t("app.removeConversation")}
-      {/if}
-    </button>
-    {#if session.canIgnore(taskMenu.task.status)}
-      <button type="button" role="menuitem"
-        onclick={() => { if (taskMenu) session.ignoreTask(taskMenu.task.id); closeTaskMenu(true); }}>
-        <CheckCircle2 size={14} /> {t("app.ignoreTask")}
-      </button>
-    {/if}
-    <button type="button" role="menuitem"
-      onclick={() => taskMenu && copyTaskLink(taskMenu.task)}>
-      <Link size={14} /> {t("app.copyConversationLink")}
-    </button>
-  </div>
+  <TaskContextMenu
+    task={taskMenu.task}
+    x={taskMenu.x}
+    y={taskMenu.y}
+    canIgnore={session.canIgnore(taskMenu.task.status)}
+    onClose={closeTaskMenu}
+    onStop={stopTaskFromMenu}
+    onRecover={recoverTaskFromMenu}
+    onMarkRead={markTaskRead}
+    onIgnore={ignoreTaskFromMenu}
+    onRename={(task) => void openRenameDialog(task)}
+    onTogglePin={setPinned}
+    onKeepTemporary={(task) => setArchived(task, false)}
+    onToggleArchive={setArchived}
+    onNewTaskInWorkspace={newTaskFromMenu}
+    onCopyLink={(task) => void copyTaskLink(task)}
+    onCopyWorkspacePath={(task) => void copyWorkspacePath(task)}
+    onRemove={(task) => void openRemoveDialog(task)}
+  />
 {/if}
+
+<dialog class="rename-dialog" bind:this={renameDialog} onclose={() => (renaming = null)}
+  oncancel={(event) => { if (renameBusy) event.preventDefault(); }}>
+  {#if renaming}
+    <form onsubmit={(event) => { event.preventDefault(); void submitRename(); }}>
+      <h2>{t("app.renameConversation")}</h2>
+      <label class="rename-field">
+        <span>{t("app.renameTitleLabel")}</span>
+        <input
+          bind:this={renameInput}
+          bind:value={renameValue}
+          maxlength={120}
+          placeholder={t("app.renamePlaceholder")}
+          disabled={renameBusy}
+        />
+      </label>
+      {#if renameError}<p role="alert">{tDynamic(renameError)}</p>{/if}
+      <div class="row-gap delete-actions">
+        <button type="button" disabled={renameBusy} onclick={() => renameDialog.close()}>{t("common.cancel")}</button>
+        <button type="submit" class="primary" disabled={renameBusy || !renameValue.trim()}>{t("common.save")}</button>
+      </div>
+    </form>
+  {/if}
+</dialog>
 
 <dialog class="delete-dialog" bind:this={deleteDialog} onclose={() => (deleting = null)}
   oncancel={(event) => { if (deleteBusy) event.preventDefault(); }}>
@@ -969,22 +1045,8 @@
     color: var(--status-danger);
   }
 
-  .task-context-menu {
-    position: fixed;
-    z-index: 100;
-    width: max-content;
-    min-width: 176px;
-    max-width: calc(100vw - 16px);
-    max-height: calc(100dvh - 16px);
-    overflow-y: auto;
-    padding: 4px;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    background: var(--bg-surface);
-    box-shadow: var(--shadow-md);
-  }
-  .task-context-menu button { width: 100%; justify-content: flex-start; }
-  .delete-dialog {
+  .delete-dialog,
+  .rename-dialog {
     width: min(420px, calc(100vw - 32px));
     padding: 20px;
     border: 1px solid var(--border);
@@ -992,8 +1054,12 @@
     color: var(--text-primary);
     background: var(--bg-surface);
   }
-  .delete-dialog::backdrop { background: rgb(0 0 0 / 45%); }
-  .delete-dialog form { display: grid; gap: 12px; }
+  .delete-dialog::backdrop,
+  .rename-dialog::backdrop { background: rgb(0 0 0 / 45%); }
+  .delete-dialog form,
+  .rename-dialog form { display: grid; gap: 12px; }
+  .rename-field { display: grid; gap: 6px; font-size: 12.5px; color: var(--text-secondary); }
+  .rename-field input { width: 100%; }
   .delete-title { overflow-wrap: anywhere; }
   .delete-actions { justify-content: flex-end; }
 

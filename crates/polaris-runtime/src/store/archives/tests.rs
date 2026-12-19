@@ -342,3 +342,46 @@ async fn a_failed_followup_delivery_is_the_result_only_when_the_task_is_closed()
         assert_eq!(store.archive_pass(1).await.unwrap(), Some(Duration::ZERO));
     }
 }
+
+#[tokio::test]
+async fn rename_and_pin_root_conversation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path().join("db.sqlite")).await.unwrap();
+    let id = store.queue_task("original goal".into(), "/ws", true).await.unwrap();
+    let before = row(&store, id).await;
+    assert!(before.pinned_at.is_none());
+
+    // Rename normalizes whitespace and preserves updated_at.
+    let saved = store.rename_task(id, "  Custom   Title \n Here ").await.unwrap();
+    assert_eq!(saved, "Custom Title Here");
+    let renamed = row(&store, id).await;
+    assert_eq!(renamed.title.as_deref(), Some("Custom Title Here"));
+    assert_eq!(renamed.updated_at, before.updated_at);
+
+    // Reject empty or overlong titles.
+    assert!(store.rename_task(id, "   \n\t  ").await.is_err());
+    assert!(store.rename_task(id, &"a".repeat(121)).await.is_err());
+
+    // Pin & idempotency & unpin.
+    store.set_task_pinned(id, true).await.unwrap();
+    let pinned = row(&store, id).await;
+    assert!(pinned.pinned_at.is_some());
+    store.set_task_pinned(id, true).await.unwrap();
+    assert_eq!(row(&store, id).await.pinned_at, pinned.pinned_at);
+
+    // Archiving a completed pinned conversation clears pinned_at and blocks re-pinning while archived.
+    store.set_task_status(id, TaskStatus::Succeeded).await.unwrap();
+    store.set_task_archived(id, true).await.unwrap();
+    let archived = row(&store, id).await;
+    assert!(archived.archived_at.is_some());
+    assert!(archived.pinned_at.is_none());
+    assert!(store.set_task_pinned(id, true).await.is_err());
+
+    // Restoring allows pinning and unpinning again.
+    store.set_task_archived(id, false).await.unwrap();
+    store.set_task_pinned(id, true).await.unwrap();
+    assert!(row(&store, id).await.pinned_at.is_some());
+    store.set_task_pinned(id, false).await.unwrap();
+    assert!(row(&store, id).await.pinned_at.is_none());
+}
+

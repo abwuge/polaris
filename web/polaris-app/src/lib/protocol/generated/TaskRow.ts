@@ -9,4 +9,4 @@ export type TaskRow = { id: TaskId, temporary: boolean, autonomous: boolean,
  * True while this task is a background autonomous patrol run that has not
  * been promoted into the user's primary task list via interaction.
  */
-autonomous_background: boolean, archived_at: string | null, unread: UnreadOutcome | null, owner: TaskOwner | null, title: string | null, goal_text: string, status: TaskStatus, workspace: string, updated_at: string, };
+autonomous_background: boolean, archived_at: string | null, pinned_at?: string, unread: UnreadOutcome | null, owner: TaskOwner | null, title: string | null, goal_text: string, status: TaskStatus, workspace: string, updated_at: string, };
