@@ -3001,6 +3001,7 @@ dependencies = [
  "polaris-plugin-sdk",
  "regex",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

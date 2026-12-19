@@ -16,6 +16,8 @@ mod shared_context;
 mod native_discovery;
 #[path = "company/delivery_feedback.rs"]
 mod delivery_feedback;
+#[path = "company/command_timeout.rs"]
+mod command_timeout;
 
 fn response(value: Value) -> LlmResponse {
     LlmResponse { tool_calls: vec![], replay: None,
