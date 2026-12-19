@@ -217,3 +217,66 @@ test('typing in a multiline follow-up composer does not shift or clamp chat scro
     .poll(() => stream.evaluate((el) => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight)))
     .toBeLessThanOrEqual(2);
 });
+
+test('jump-bottom button stays horizontally centered when pressed and completes click', async ({ page }) => {
+  await page.setViewportSize({ width: 1280, height: 800 });
+
+  await openFixtureApp(page, {
+    command(command, _attempt, _ws, seq) {
+      if (command.type === 'subscribe_task') {
+        const base = respond(command, seq);
+        if (base.type === 'task_snapshot') {
+          return {
+            ...base,
+            status: 'succeeded',
+            agents: makeAgents(command.task_id),
+            messages: makeLongMessages(command.task_id),
+          };
+        }
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').first().click();
+  const stream = page.locator('.chat-stream');
+  await expect
+    .poll(() => stream.evaluate((el) => el.scrollHeight > el.clientHeight + 200))
+    .toBe(true);
+
+  await stream.evaluate((el) => {
+    el.scrollTop = 0;
+  });
+
+  const jumpBtn = page.locator('.jump-bottom');
+  await expect(jumpBtn).toBeVisible();
+
+  const wrapBox = await page.locator('.chat-body-wrap').boundingBox();
+  const beforeBox = await jumpBtn.boundingBox();
+  expect(wrapBox).not.toBeNull();
+  expect(beforeBox).not.toBeNull();
+
+  // Horizontally centered inside .chat-body-wrap
+  const wrapCenter = wrapBox!.x + wrapBox!.width / 2;
+  const btnCenter = beforeBox!.x + beforeBox!.width / 2;
+  expect(Math.abs(btnCenter - wrapCenter)).toBeLessThanOrEqual(2);
+
+  // Press on the left quarter of the button and wait past the 100ms transform transition.
+  // Before the fix, button:active overwrote transform: translateX(-50%) and shifted the button right by ~50% width.
+  const pressX = beforeBox!.x + beforeBox!.width * 0.25;
+  const pressY = beforeBox!.y + beforeBox!.height / 2;
+  await page.mouse.move(pressX, pressY);
+  await page.mouse.down();
+  await page.waitForTimeout(160);
+
+  const activeBox = await jumpBtn.boundingBox();
+  expect(activeBox).not.toBeNull();
+  expect(Math.abs(activeBox!.x - beforeBox!.x)).toBeLessThanOrEqual(1);
+  expect(Math.abs(activeBox!.y - beforeBox!.y)).toBeLessThanOrEqual(1.5);
+
+  // Releasing the mouse at the same point must still hit the button and scroll to bottom.
+  await page.mouse.up();
+  await expect(jumpBtn).toHaveCount(0);
+  await expect
+    .poll(() => stream.evaluate((el) => Math.round(el.scrollHeight - el.scrollTop - el.clientHeight)))
+    .toBeLessThanOrEqual(2);
+});

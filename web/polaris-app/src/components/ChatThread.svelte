@@ -1246,8 +1246,9 @@
   .jump-bottom {
     position: absolute;
     bottom: 14px;
-    left: 50%;
-    transform: translateX(-50%);
+    inset-inline: 0;
+    margin-inline: auto;
+    width: fit-content;
     padding: 6px 12px;
     border-radius: var(--radius-pill);
     background: var(--bg-glass);
