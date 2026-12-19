@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Check, ChevronDown } from "@lucide/svelte";
+  import { untrack } from "svelte";
+  import { Check, ChevronDown, RefreshCw } from "@lucide/svelte";
   import { t, tDynamic } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
 
@@ -17,6 +18,7 @@
   const catalog = $derived(connection && session.modelCatalogs[connection.profile.id]);
   const models = $derived(catalog?.models ?? []);
   const loading = $derived(catalog?.status === "loading");
+  const refreshing = $derived(Boolean(catalog?.refreshing));
   const failed = $derived(catalog?.status === "failed");
   const notes = $derived(models.find((candidate) => candidate.id === model));
   const agent = $derived(connection && session.isAgent(connection.profile.protocol));
@@ -24,6 +26,15 @@
 
   $effect(() => {
     model = connection?.profile.default_model ?? "";
+  });
+
+  $effect(() => {
+    const active = connection;
+    if (active) {
+      untrack(() => {
+        session.refreshAllModelCatalogs();
+      });
+    }
   });
 
   async function save(): Promise<void> {
@@ -66,6 +77,43 @@
       {#if models.length || loading}
         <div class="field">
           <label class="field-label" for="primary-model">{t("primaryModel.model")}</label>
+          <div class="model-select-row">
+            <select
+              id="primary-model"
+              aria-label={t("primaryModel.title")}
+              bind:value={model}
+              disabled={loading || busy}
+            >
+              {#if !model}<option value="" disabled>{t("primaryModel.selectModel")}</option>{/if}
+              {#if loading}<option value={model}>{t("primaryModel.loadingModels")}</option>{/if}
+              {#if !loading && model && !models.some((candidate) => candidate.id === model)}
+                <option value={model} disabled={agent}>{model}{agent ? t("primaryModel.unavailableSuffix") : ""}</option>
+              {/if}
+              {#each models as candidate (candidate.id)}
+                <option value={candidate.id}>{candidate.name}</option>
+              {/each}
+            </select>
+            <button
+              type="button"
+              class="icon-btn catalog-refresh-btn"
+              aria-label={t("primaryModel.refreshModels")}
+              title={t("primaryModel.refreshModels")}
+              disabled={loading || refreshing || busy}
+              onclick={() => connection && void session.refreshModelCatalog(connection, { background: true })}
+            >
+              <span class="refresh-glyph" class:spinning={loading || refreshing} aria-hidden="true">
+                <RefreshCw size={14} />
+              </span>
+            </button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {:else if models.length || loading}
+    <div class="field">
+      <label class="field-label" for="primary-model">{t("primaryModel.model")}</label>
+      <div class="single-model-row">
+        <div class="model-select-row">
           <select
             id="primary-model"
             aria-label={t("primaryModel.title")}
@@ -81,28 +129,19 @@
               <option value={candidate.id}>{candidate.name}</option>
             {/each}
           </select>
+          <button
+            type="button"
+            class="icon-btn catalog-refresh-btn"
+            aria-label={t("primaryModel.refreshModels")}
+            title={t("primaryModel.refreshModels")}
+            disabled={loading || refreshing || busy}
+            onclick={() => connection && void session.refreshModelCatalog(connection, { background: true })}
+          >
+            <span class="refresh-glyph" class:spinning={loading || refreshing} aria-hidden="true">
+              <RefreshCw size={14} />
+            </span>
+          </button>
         </div>
-      {/if}
-    </div>
-  {:else if models.length || loading}
-    <div class="field">
-      <label class="field-label" for="primary-model">{t("primaryModel.model")}</label>
-      <div class="single-model-row">
-        <select
-          id="primary-model"
-          aria-label={t("primaryModel.title")}
-          bind:value={model}
-          disabled={loading || busy}
-        >
-          {#if !model}<option value="" disabled>{t("primaryModel.selectModel")}</option>{/if}
-          {#if loading}<option value={model}>{t("primaryModel.loadingModels")}</option>{/if}
-          {#if !loading && model && !models.some((candidate) => candidate.id === model)}
-            <option value={model} disabled={agent}>{model}{agent ? t("primaryModel.unavailableSuffix") : ""}</option>
-          {/if}
-          {#each models as candidate (candidate.id)}
-            <option value={candidate.id}>{candidate.name}</option>
-          {/each}
-        </select>
         <button
           type="button"
           class="primary apply-btn"
@@ -179,9 +218,38 @@
     gap: 10px;
   }
 
-  .single-model-row select {
+  .model-select-row {
+    display: flex;
+    align-items: stretch;
+    gap: 6px;
     flex: 1;
     min-width: 0;
+  }
+
+  .model-select-row select {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .catalog-refresh-btn {
+    flex-shrink: 0;
+    width: 34px;
+  }
+
+  .refresh-glyph {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .refresh-glyph.spinning {
+    animation: primary-model-spin 0.9s linear infinite;
+  }
+
+  @keyframes primary-model-spin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 
   .apply-btn {

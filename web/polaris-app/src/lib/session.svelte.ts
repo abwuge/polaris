@@ -101,17 +101,38 @@ type UnconfirmedWork = {
   reject: (error: unknown) => void;
 };
 
+const MODEL_CATALOG_STALE_MS = 60_000;
+
 type ModelCatalog = {
   key: string;
   revision: number;
   status: "loading" | "ready" | "failed";
   models: ModelOption[];
   error?: string;
+  updatedAt?: number;
+  attemptedAt?: number;
+  refreshing?: boolean;
 };
 
 function catalogKey(provider: ProviderListItem): string {
   const { protocol, endpoint } = provider.profile;
   return JSON.stringify([protocol, endpoint, provider.profile.model_catalog_url, provider.has_key]);
+}
+
+function isModelCatalogStale(
+  entry: ModelCatalog | undefined,
+  key: string,
+  nowMs = Date.now(),
+  ttlMs = MODEL_CATALOG_STALE_MS,
+): boolean {
+  if (!entry || entry.key !== key) return true;
+  if (entry.status === "loading" || entry.refreshing) return false;
+  if (entry.status === "failed") {
+    return entry.attemptedAt === undefined || nowMs - entry.attemptedAt >= ttlMs;
+  }
+  if (entry.updatedAt === undefined) return true;
+  const lastCheck = Math.max(entry.updatedAt, entry.attemptedAt ?? 0);
+  return nowMs - lastCheck >= ttlMs;
 }
 
 function newTaskDraft() {
@@ -822,23 +843,84 @@ export class Session {
     }
     return result;
   }
-  async refreshModelCatalog(provider: ProviderListItem): Promise<void> {
+  async refreshModelCatalog(
+    provider: ProviderListItem,
+    options?: { background?: boolean },
+  ): Promise<void> {
     const { id } = provider.profile;
     const key = catalogKey(provider);
-    if (this.modelCatalogs[id]?.key === key && this.modelCatalogs[id].status === "loading") return;
+    const prev = this.modelCatalogs[id];
+    if (prev?.key === key && (prev.status === "loading" || prev.refreshing)) return;
     const generation = this.#generation;
     const revision = ++this.#catalogRevision;
-    this.modelCatalogs[id] = { key, revision, status: "loading", models: [] };
+    const keepModels = Boolean(
+      options?.background && prev?.key === key && prev.status === "ready" && prev.models.length > 0,
+    );
+    if (keepModels && prev) {
+      this.modelCatalogs[id] = { ...prev, revision, refreshing: true };
+    } else {
+      this.modelCatalogs[id] = { key, revision, status: "loading", models: [], refreshing: false };
+    }
     try {
       const response = await this.request({ type: "list_provider_models", provider_id: id });
       if (generation === this.#generation && this.modelCatalogs[id]?.revision === revision &&
           response.type === "provider_models") {
-        this.modelCatalogs[id] = { key, revision, status: "ready", models: response.models };
+        const now = Date.now();
+        this.modelCatalogs[id] = {
+          key,
+          revision,
+          status: "ready",
+          models: response.models,
+          updatedAt: now,
+          attemptedAt: now,
+          refreshing: false,
+        };
       }
     } catch (error) {
       if (generation === this.#generation && this.modelCatalogs[id]?.revision === revision) {
-        this.modelCatalogs[id] = { key, revision, status: "failed", models: [],
-          error: error instanceof Error ? connectionDetailLabel(error.message) : t("session.error.catalogFailed") };
+        const now = Date.now();
+        if (keepModels && prev) {
+          this.modelCatalogs[id] = {
+            ...prev,
+            revision,
+            attemptedAt: now,
+            refreshing: false,
+          };
+        } else {
+          this.modelCatalogs[id] = {
+            key,
+            revision,
+            status: "failed",
+            models: [],
+            error: error instanceof Error ? connectionDetailLabel(error.message) : t("session.error.catalogFailed"),
+            attemptedAt: now,
+            refreshing: false,
+          };
+        }
+      }
+    }
+  }
+  refreshModelCatalogIfStale(
+    provider: ProviderListItem,
+    ttlMs = MODEL_CATALOG_STALE_MS,
+  ): Promise<void> {
+    if (!this.connected || !provider.ready) return Promise.resolve();
+    const { id } = provider.profile;
+    const key = catalogKey(provider);
+    if (!isModelCatalogStale(this.modelCatalogs[id], key, Date.now(), ttlMs)) {
+      return Promise.resolve();
+    }
+    return this.refreshModelCatalog(provider, { background: true });
+  }
+  refreshAllModelCatalogs(options?: { force?: boolean; ttlMs?: number }): void {
+    if (!this.connected) return;
+    const ttlMs = options?.ttlMs ?? MODEL_CATALOG_STALE_MS;
+    for (const provider of this.providers) {
+      if (!provider.ready) continue;
+      if (options?.force) {
+        void this.refreshModelCatalog(provider, { background: true });
+      } else {
+        void this.refreshModelCatalogIfStale(provider, ttlMs);
       }
     }
   }
@@ -1560,6 +1642,7 @@ export class Session {
         this.usageNow = Date.now();
         if (this.connected) {
           this.refreshAllAgentUsage({ ttlMs: AGENT_USAGE_STALE_MS });
+          this.refreshAllModelCatalogs();
         }
       };
       document.addEventListener("visibilitychange", this.#usageVisibilityHandler);
@@ -1792,6 +1875,10 @@ export class Session {
       case "refresh_state":
       case "update_status":
         if (event.type === "refresh_state") {
+          for (const catalog of Object.values(this.modelCatalogs)) {
+            catalog.updatedAt = undefined;
+            catalog.attemptedAt = undefined;
+          }
           this.#refreshState();
           if (this.selected) this.#subscribeTask(this.selected);
           if (this.miniChat && this.miniChat.taskId !== this.selected) {
@@ -1839,6 +1926,8 @@ export class Session {
           const { id } = provider.profile;
           if (this.modelCatalogs[id]?.key !== catalogKey(provider)) {
             void this.refreshModelCatalog(provider);
+          } else {
+            void this.refreshModelCatalogIfStale(provider);
           }
         }
         this.#syncAgentUsage();

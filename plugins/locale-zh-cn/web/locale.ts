@@ -720,6 +720,7 @@ const messages: Record<string, string> = {
   "primaryModel.manualEntry": "手动填写模型",
   "primaryModel.modelName": "模型名称",
   "primaryModel.noModels": "没有可用模型",
+  "primaryModel.refreshModels": "刷新模型列表",
   "primaryModel.capabilities": "模型能力与成本",
 
   "roleBinding.followPrimary": "跟随主模型",

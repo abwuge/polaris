@@ -720,6 +720,7 @@ export const enMessages = {
   "primaryModel.manualEntry": "Enter model manually",
   "primaryModel.modelName": "Model Name",
   "primaryModel.noModels": "No available models",
+  "primaryModel.refreshModels": "Refresh model list",
   "primaryModel.capabilities": "Model Capabilities & Pricing",
 
   "roleBinding.followPrimary": "Follow primary",

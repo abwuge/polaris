@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { untrack } from "svelte";
   import { Check, ChevronDown, LoaderCircle, RefreshCw, Sparkles, Users } from "@lucide/svelte";
   import { t, tDynamic } from "../lib/i18n";
   import {
@@ -78,6 +79,13 @@
       (provider) => session.agentUsage[provider.profile.id]?.status === "loading",
     ),
   );
+  const anyCatalogRefreshing = $derived(
+    connections.some((provider) => {
+      const catalog = session.modelCatalogs[provider.profile.id];
+      return catalog?.status === "loading" || Boolean(catalog?.refreshing);
+    }),
+  );
+  const anyRefreshing = $derived(anyUsageLoading || anyCatalogRefreshing);
   const blocked = $derived(disabled || busy);
 
   $effect(() => {
@@ -86,14 +94,18 @@
 
   $effect(() => {
     if (open) {
-      session.refreshAllAgentUsage();
+      untrack(() => {
+        session.refreshAllAgentUsage();
+        session.refreshAllModelCatalogs();
+      });
     }
   });
 
-  function refreshAllAgentUsage(): void {
+  function refreshMenuData(): void {
     for (const provider of readyAgentProviders) {
       void session.refreshAgentUsage(provider.profile.id);
     }
+    session.refreshAllModelCatalogs({ force: true });
   }
 
   function dismissOutside(event: MouseEvent): void {
@@ -252,10 +264,10 @@
             class="icon-btn menu-quota-refresh"
             aria-label={t("usage.refreshLabel")}
             title={t("usage.refreshLabel")}
-            disabled={anyUsageLoading}
-            onclick={refreshAllAgentUsage}
+            disabled={anyRefreshing}
+            onclick={refreshMenuData}
           >
-            <span class="refresh-glyph" class:spinning={anyUsageLoading} aria-hidden="true">
+            <span class="refresh-glyph" class:spinning={anyRefreshing} aria-hidden="true">
               <RefreshCw size={12} />
             </span>
           </button>
