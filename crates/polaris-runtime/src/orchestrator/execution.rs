@@ -1432,7 +1432,7 @@ impl RunContext {
                                         }
                                         continue;
                                     }
-                                    Ok(crate::worktree::IntegrationOutcome::MainDirtyConflict {
+                                    Ok(crate::worktree::IntegrationOutcome::CheckoutBlocked {
                                         files,
                                         detail,
                                         ..

@@ -443,6 +443,51 @@ async fn faster_second_task_lands_first_without_waiting_for_slower_first_task() 
 }
 
 #[tokio::test]
+async fn unavailable_worktree_halts_before_inference_and_resumes_the_saved_edit() {
+    let ws = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    init_repo(ws.path());
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+    let script = Script::new(vec![
+        json!({
+            "step": "edit",
+            "file": "shared.txt",
+            "contents": "work in progress\n",
+            "intent": "edit shared.txt"
+        }),
+        json!({"step": "blocked", "reason": "waiting for verification"}),
+        json!({"step": "done", "summary": "verified saved changes"}),
+    ]);
+    let runner = orchestrator_for(store.clone(), ws.path(), script.clone());
+    let first = runner.run("edit shared.txt".into()).await.unwrap();
+    assert_eq!(first.status, TaskStatus::Halted);
+    let task = first.task_id;
+    let wt = store.active_task_worktree(task).await.unwrap().unwrap();
+    let moved = db.path().join("moved");
+    std::fs::rename(&wt.worktree_root, &moved).unwrap();
+
+    store.set_task_status(task, TaskStatus::Running).await.unwrap();
+    let blocked = runner.run_continued(task).await.unwrap();
+    assert_eq!(blocked.status, TaskStatus::Halted);
+    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Halted);
+    assert_eq!(blocked.steps, 0);
+    assert_eq!(script.calls.lock().unwrap().len(), 2);
+    assert!(store.agents(task).await.unwrap().iter().any(|node| {
+        node.role == AgentRole::Assistant && node.result.contains("找不到任务工作区")
+    }));
+    assert_eq!(store.active_task_worktree(task).await.unwrap(), Some(wt.clone()));
+    assert_eq!(git(ws.path(), &["show", "HEAD:shared.txt"]), "base line");
+    assert!(git(ws.path(), &["status", "--porcelain"]).is_empty());
+
+    std::fs::rename(&moved, &wt.worktree_root).unwrap();
+    store.set_task_status(task, TaskStatus::Running).await.unwrap();
+    assert_eq!(runner.run_continued(task).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(script.calls.lock().unwrap().len(), 3);
+    assert_eq!(git(ws.path(), &["show", "HEAD:shared.txt"]), "work in progress");
+    assert!(!wt.worktree_root.exists());
+}
+
+#[tokio::test]
 async fn main_dirty_conflict_queues_event_driven_wakeup_without_peer_or_user_dependency() {
     let ws = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
@@ -450,7 +495,7 @@ async fn main_dirty_conflict_queues_event_driven_wakeup_without_peer_or_user_dep
     let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
 
     // Pre-existing overlapping dirty edit on main + active peer forces worktree isolation
-    // and triggers MainDirtyConflict when Task B tries to land.
+    // and blocks the checkout when Task B tries to land.
     let peer_goal = Goal {
         id: GoalId::new(),
         text: "Legacy peer holding main".into(),

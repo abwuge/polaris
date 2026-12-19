@@ -1,7 +1,7 @@
 //! Event-driven coordinator for automatic worktree linear integration and wakeup.
 //!
-//! When a task's worktree integration is temporarily blocked by overlapping dirty
-//! files in the main checkout (`MainDirtyConflict`), Polaris persists its pending
+//! When a task's worktree integration is temporarily blocked by a changed or
+//! dirty main checkout, Polaris persists its pending
 //! integration state and pauses cleanly without asking peer conversations or the
 //! user to intervene. This coordinator listens for:
 //! - `WorktreeEvent` (`IntegrationPending` / `Integrated`) — instant wakeup
@@ -16,12 +16,13 @@ use std::time::Duration;
 
 use polaris_core::TaskStatus;
 use polaris_protocol::ServerEvent;
-use polaris_runtime::store::TaskUpdate;
+use polaris_runtime::store::StoreError;
 use polaris_runtime::worktree::{
     finalize_integrated_worktree, integrate_pending_worktree, repo_conflict_fingerprint,
     IntegrationOutcome, WorktreeEvent,
 };
 use tokio::sync::{broadcast, watch};
+use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::app::AppState;
@@ -30,16 +31,36 @@ use crate::maintenance::Phase;
 const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(1500);
 const BUSY_LOCK_RETRY_CAP: Duration = Duration::from_millis(100);
 
-#[derive(Default, Debug)]
+#[derive(Default)]
 struct ProcessReport {
     handled: usize,
-    /// Repositories where a waiting task was skipped because its `chat_lock`
-    /// was still held or its status was still `Running`. Fingerprints must NOT
-    /// be cached for these repos until the lock clears and a real check runs.
-    busy_repos: HashSet<PathBuf>,
-    /// Repositories where a waiting task was actually checked under lock and
-    /// confirmed still blocked by `MainDirtyConflict` (or transient auto-resume failure).
-    blocked_repos: HashSet<PathBuf>,
+    busy: HashSet<PathBuf>,
+    blocked: HashMap<PathBuf, Checkout>,
+    retry: bool,
+}
+
+impl ProcessReport {
+    async fn refresh_repo(&mut self, state: &AppState, repo: &Path) {
+        let checked = process_pending_integrations_detailed(state, Some(repo)).await;
+        self.busy.remove(repo);
+        self.blocked.remove(repo);
+        self.busy.extend(checked.busy);
+        self.blocked.extend(checked.blocked);
+        self.retry |= checked.retry;
+    }
+}
+
+struct Checkout {
+    fingerprint: Option<String>,
+    missing: HashSet<PathBuf>,
+}
+
+impl Checkout {
+    async fn changed(&self, repo: &Path) -> bool {
+        self.missing.iter().any(|path| path.is_dir())
+            || self.fingerprint.is_none()
+            || self.fingerprint != repo_conflict_fingerprint(repo).await
+    }
 }
 
 pub struct WorktreeIntegrationCoordinator {
@@ -66,66 +87,19 @@ impl WorktreeIntegrationCoordinator {
 
     async fn run(self, mut stop: watch::Receiver<bool>) {
         let mut worktree_rx = self.state.store.subscribe_worktree_events();
-        let mut updates_rx = self.state.store.subscribe_updates();
-        let mut last_fingerprints: HashMap<PathBuf, Option<String>> = HashMap::new();
-        let mut busy_repos: HashSet<PathBuf> = HashSet::new();
+        let mut settled = self.state.store.subscribe_task_settled();
+        let mut changes = self.state.global_tx.subscribe();
+        let mut report = process_pending_integrations_detailed(&self.state, None).await;
+        let mut next_check = Instant::now() + self.watch_interval;
 
-        // Recover any pending worktrees persisted before server boot/restart.
-        let initial = process_pending_integrations_detailed(&self.state, None).await;
-        update_fingerprint_state(&mut last_fingerprints, &mut busy_repos, &initial).await;
-
-        loop {
-            if *stop.borrow() {
-                break;
+        while !*stop.borrow() {
+            let watching = report.retry || !report.busy.is_empty() || !report.blocked.is_empty();
+            if !report.busy.is_empty() {
+                next_check = next_check.min(Instant::now() + BUSY_LOCK_RETRY_CAP);
             }
-            let pending = self
-                .state
-                .store
-                .list_pending_worktree_integrations()
-                .await
-                .unwrap_or_default();
-
-            if pending.is_empty() {
-                last_fingerprints.clear();
-                busy_repos.clear();
-                tokio::select! {
-                    res = stop.changed() => {
-                        if res.is_err() || *stop.borrow() {
-                            break;
-                        }
-                    }
-                    ev = worktree_rx.recv() => {
-                        let Some(report) = handle_worktree_rx(&self.state, ev).await else {
-                            break;
-                        };
-                        update_fingerprint_state(&mut last_fingerprints, &mut busy_repos, &report).await;
-                    }
-                    ev = updates_rx.recv() => {
-                        let Some(report) = handle_updates_rx(&self.state, ev).await else {
-                            break;
-                        };
-                        update_fingerprint_state(&mut last_fingerprints, &mut busy_repos, &report).await;
-                    }
-                }
-                continue;
+            if !watching {
+                settled.borrow_and_update();
             }
-
-            let watched_repos: HashSet<PathBuf> = pending
-                .iter()
-                .map(|(wt, _)| wt.repo_root.clone())
-                .collect();
-            last_fingerprints.retain(|repo, _| watched_repos.contains(repo));
-            busy_repos.retain(|repo| watched_repos.contains(repo));
-
-            // If any repo has a pending worktree we have never checked under lock
-            // (neither in `last_fingerprints` nor already marked busy), try it once
-            // before sleeping; only confirmed-blocked repos get cached fingerprints.
-            let sleep_dur = if !busy_repos.is_empty() {
-                self.watch_interval.min(BUSY_LOCK_RETRY_CAP)
-            } else {
-                self.watch_interval
-            };
-
             tokio::select! {
                 res = stop.changed() => {
                     if res.is_err() || *stop.borrow() {
@@ -133,97 +107,55 @@ impl WorktreeIntegrationCoordinator {
                     }
                 }
                 ev = worktree_rx.recv() => {
-                    let Some(report) = handle_worktree_rx(&self.state, ev).await else {
-                        break;
-                    };
-                    update_fingerprint_state(&mut last_fingerprints, &mut busy_repos, &report).await;
-                }
-                ev = updates_rx.recv() => {
-                    let Some(report) = handle_updates_rx(&self.state, ev).await else {
-                        break;
-                    };
-                    update_fingerprint_state(&mut last_fingerprints, &mut busy_repos, &report).await;
-                }
-                () = tokio::time::sleep(sleep_dur) => {
-                    let mut repos_to_check: Vec<PathBuf> = busy_repos.iter().cloned().collect();
-                    for repo in &watched_repos {
-                        if busy_repos.contains(repo) {
-                            continue;
+                    match ev {
+                        Ok(WorktreeEvent::IntegrationPending { repo_root, .. })
+                        | Ok(WorktreeEvent::Integrated { repo_root, .. }) => {
+                            report.refresh_repo(&self.state, &repo_root).await;
                         }
-                        let next_fp = repo_conflict_fingerprint(repo).await;
-                        if last_fingerprints.get(repo) != Some(&next_fp) {
-                            last_fingerprints.insert(repo.clone(), next_fp);
-                            repos_to_check.push(repo.clone());
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            report = process_pending_integrations_detailed(&self.state, None).await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                    if !watching {
+                        next_check = Instant::now() + self.watch_interval;
+                    }
+                }
+                ev = changes.recv(), if watching => {
+                    match ev {
+                        Ok(ServerEvent::ProvidersChanged | ServerEvent::SettingsChanged
+                            | ServerEvent::TaskModelsChanged { .. })
+                        | Err(broadcast::error::RecvError::Lagged(_)) => {
+                            report = process_pending_integrations_detailed(&self.state, None).await;
+                        }
+                        Err(broadcast::error::RecvError::Closed) => break,
+                        Ok(_) => {}
+                    }
+                }
+                res = settled.changed(), if watching => {
+                    if res.is_err() {
+                        break;
+                    }
+                    report = process_pending_integrations_detailed(&self.state, None).await;
+                }
+                () = tokio::time::sleep_until(next_check), if watching => {
+                    if report.retry {
+                        report = process_pending_integrations_detailed(&self.state, None).await;
+                    } else {
+                        let mut due = std::mem::take(&mut report.busy);
+                        for (repo, previous) in &report.blocked {
+                            if !due.contains(repo) && previous.changed(repo).await {
+                                due.insert(repo.clone());
+                            }
+                        }
+                        for repo in due {
+                            report.refresh_repo(&self.state, &repo).await;
                         }
                     }
-                    for repo in repos_to_check {
-                        let report = process_pending_integrations_detailed(&self.state, Some(&repo)).await;
-                        if !report.busy_repos.contains(&repo) {
-                            busy_repos.remove(&repo);
-                        }
-                        update_fingerprint_state(&mut last_fingerprints, &mut busy_repos, &report).await;
-                    }
+                    next_check = Instant::now() + self.watch_interval;
                 }
             }
         }
-    }
-}
-
-async fn update_fingerprint_state(
-    last_fingerprints: &mut HashMap<PathBuf, Option<String>>,
-    busy_repos: &mut HashSet<PathBuf>,
-    report: &ProcessReport,
-) {
-    for repo in &report.blocked_repos {
-        if !report.busy_repos.contains(repo) {
-            busy_repos.remove(repo);
-            let fp = repo_conflict_fingerprint(repo).await;
-            last_fingerprints.insert(repo.clone(), fp);
-        }
-    }
-    for repo in &report.busy_repos {
-        last_fingerprints.remove(repo);
-        busy_repos.insert(repo.clone());
-    }
-}
-
-async fn handle_worktree_rx(
-    state: &AppState,
-    ev: Result<WorktreeEvent, broadcast::error::RecvError>,
-) -> Option<ProcessReport> {
-    match ev {
-        Ok(WorktreeEvent::IntegrationPending { repo_root, .. })
-        | Ok(WorktreeEvent::Integrated { repo_root, .. }) => {
-            Some(process_pending_integrations_detailed(state, Some(&repo_root)).await)
-        }
-        Err(broadcast::error::RecvError::Lagged(_)) => {
-            Some(process_pending_integrations_detailed(state, None).await)
-        }
-        Err(broadcast::error::RecvError::Closed) => None,
-    }
-}
-
-async fn handle_updates_rx(
-    state: &AppState,
-    ev: Result<TaskUpdate, broadcast::error::RecvError>,
-) -> Option<ProcessReport> {
-    match ev {
-        Ok(TaskUpdate::Status(_, status))
-            if matches!(
-                status,
-                TaskStatus::Succeeded
-                    | TaskStatus::Failed
-                    | TaskStatus::Aborted
-                    | TaskStatus::Halted
-            ) =>
-        {
-            Some(process_pending_integrations_detailed(state, None).await)
-        }
-        Ok(_) => Some(ProcessReport::default()),
-        Err(broadcast::error::RecvError::Lagged(_)) => {
-            Some(process_pending_integrations_detailed(state, None).await)
-        }
-        Err(broadcast::error::RecvError::Closed) => None,
     }
 }
 
@@ -247,6 +179,7 @@ async fn process_pending_integrations_detailed(
     let mut report = ProcessReport::default();
     let admission = state.pool.maintenance.admission().await;
     if *admission != Phase::Open {
+        report.retry = true;
         return report;
     }
     let _activity = state.pool.maintenance.activity();
@@ -255,6 +188,7 @@ async fn process_pending_integrations_detailed(
     let entries = match state.store.list_pending_worktree_integrations().await {
         Ok(entries) => entries,
         Err(error) => {
+            report.retry = true;
             warn!(%error, "failed to list pending worktree integrations");
             return report;
         }
@@ -273,14 +207,17 @@ async fn process_pending_integrations_detailed(
         let repo_root = wt.repo_root.clone();
         let lock = state.pool.chat_lock(task_id).await;
         let Ok(chat_guard) = lock.clone().try_lock_owned() else {
-            report.busy_repos.insert(repo_root);
+            report.busy.insert(repo_root);
             continue;
         };
 
         let task_status = match state.store.get_task(task_id).await {
             Ok((row, _)) => row.status,
-            Err(_) => {
-                let _ = state.store.clear_worktree_pending_integration(task_id).await;
+            Err(error) => {
+                if !matches!(error, StoreError::NotFound(_)) {
+                    warn!(%task_id, %error, "failed to read queued task");
+                    report.retry = true;
+                }
                 drop(chat_guard);
                 drop(lock);
                 state.pool.prune_chat_lock(task_id).await;
@@ -289,7 +226,7 @@ async fn process_pending_integrations_detailed(
         };
         if task_status != TaskStatus::Halted {
             if task_status == TaskStatus::Running {
-                report.busy_repos.insert(repo_root);
+                report.busy.insert(repo_root);
             } else if matches!(
                 task_status,
                 TaskStatus::Succeeded | TaskStatus::Aborted | TaskStatus::Failed
@@ -302,35 +239,47 @@ async fn process_pending_integrations_detailed(
             continue;
         }
 
-        let Some((wt, pending)) = state
-            .store
-            .pending_worktree_integration(task_id)
-            .await
-            .ok()
-            .flatten()
-        else {
+        let pending = state.store.pending_worktree_integration(task_id).await;
+        let Ok(Some((wt, pending))) = pending else {
+            if let Err(error) = pending {
+                warn!(%task_id, %error, "failed to reload pending integration");
+                report.retry = true;
+            }
             drop(chat_guard);
             drop(lock);
             state.pool.prune_chat_lock(task_id).await;
             continue;
         };
 
+        // Observe BEFORE the attempt. If an external checkout clears the
+        // blockage during integration, the next tick must see a change.
+        let checkout = Checkout {
+            fingerprint: repo_conflict_fingerprint(&repo_root).await,
+            missing: HashSet::new(),
+        };
         match integrate_pending_worktree(&state.store, &wt, &pending.subject).await {
             Ok(
                 outcome @ (IntegrationOutcome::Integrated { .. }
                 | IntegrationOutcome::AlreadyApplied
                 | IntegrationOutcome::NoChanges),
             ) => {
-                let completed = state
+                let completed = match state
                     .store
                     .complete_pending_worktree_integration(task_id, &pending)
                     .await
-                    .unwrap_or_else(|error| {
+                {
+                    Ok(completed) => completed,
+                    Err(error) => {
                         warn!(%task_id, %error, "failed to complete task after headless worktree integration");
-                        false
-                    });
-                finalize_integrated_worktree(&state.store, &wt, &outcome).await;
+                        report.retry = true;
+                        drop(chat_guard);
+                        drop(lock);
+                        state.pool.prune_chat_lock(task_id).await;
+                        continue;
+                    }
+                };
                 if completed {
+                    finalize_integrated_worktree(&state.store, &wt, &outcome).await;
                     if state
                         .store
                         .memory_task_enabled(task_id)
@@ -383,6 +332,9 @@ async fn process_pending_integrations_detailed(
                                 %error,
                                 "failed to auto-resume task for new messages after worktree landed"
                             );
+                            // The runner owns clearing the pending record after
+                            // successful admission. Keep it across provider outages.
+                            report.blocked.entry(repo_root).or_insert(checkout);
                             state.pool.prune_chat_lock(task_id).await;
                         }
                     }
@@ -429,13 +381,13 @@ async fn process_pending_integrations_detailed(
                             .store
                             .requeue_worktree_pending_integration_quiet(task_id, &pending)
                             .await;
-                        report.blocked_repos.insert(repo_root);
+                        report.blocked.entry(repo_root).or_insert(checkout);
                         state.pool.prune_chat_lock(task_id).await;
                     }
                 }
             }
-            Ok(IntegrationOutcome::MainDirtyConflict { .. }) => {
-                report.blocked_repos.insert(repo_root);
+            Ok(IntegrationOutcome::CheckoutBlocked { .. }) => {
+                report.blocked.entry(repo_root).or_insert(checkout);
                 drop(chat_guard);
                 drop(lock);
                 state.pool.prune_chat_lock(task_id).await;
@@ -443,9 +395,9 @@ async fn process_pending_integrations_detailed(
             Err(error) => {
                 warn!(%task_id, %error, "event-driven pending worktree integration failed");
                 if !wt.worktree_root.is_dir() {
-                    let _ = state.store.clear_worktree_pending_integration(task_id).await;
+                    report.blocked.entry(repo_root).or_insert(checkout).missing.insert(wt.worktree_root);
                 } else {
-                    report.blocked_repos.insert(repo_root);
+                    report.retry = true;
                 }
                 drop(chat_guard);
                 drop(lock);
@@ -784,7 +736,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn event_driven_watcher_wakes_pending_worktree_after_external_git_cleanup() {
+    async fn external_cleanup_wakes_pending_worktree_during_continuous_updates() {
         let dir = tempfile::tempdir().unwrap();
         let repo = dir.path().join("repo");
         init_repo(&repo);
@@ -807,7 +759,17 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Halted);
 
-        // External terminal cleans up dirty file without ANY Polaris API/event call!
+        // Other conversations keep streaming. None of these updates can
+        // release a checkout or postpone its next observation.
+        let peer = TaskId::new();
+        let updates = store.clone();
+        let stream = tokio::spawn(async move {
+            loop {
+                updates.publish_status(peer, TaskStatus::Running);
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(150)).await;
         git(&repo, &["checkout", "--", "shared.txt"]);
 
         timeout(Duration::from_secs(5), async {
@@ -819,7 +781,8 @@ mod tests {
             }
         })
         .await
-        .expect("repo state watcher should wake pending worktree after external git cleanup");
+        .expect("the watcher must not wait for other conversations to go quiet");
+        stream.abort();
 
         stop_tx.send_replace(true);
         let _ = handle.await;
@@ -829,6 +792,75 @@ mod tests {
             "external wakeup landed\n"
         );
         assert!(!wt.worktree_root.exists());
+    }
+
+    #[tokio::test]
+    async fn restored_worktree_is_retried_without_a_main_checkout_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (state, store) = build_state(dir.path(), None).await;
+        std::fs::write(repo.join("shared.txt"), "external dirty edit\n").unwrap();
+        let (task_id, wt) = run_task_into_main_dirty_conflict(
+            &store, &repo, "restored work\n", "feat: recover work",
+        ).await;
+
+        let offline = dir.path().join("offline");
+        std::fs::rename(&wt.worktree_root, &offline).unwrap();
+        git(&repo, &["checkout", "--", "shared.txt"]);
+        assert_eq!(process_pending_integrations(&state, None).await, 0);
+        assert!(store.has_pending_worktree_integration(task_id).await.unwrap());
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Halted);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = WorktreeIntegrationCoordinator::new(state)
+            .with_watch_interval(Duration::from_millis(40))
+            .start_until(stop_rx);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        std::fs::rename(&offline, &wt.worktree_root).unwrap();
+        timeout(Duration::from_secs(5), async {
+            while store.get_task(task_id).await.unwrap().0.status != TaskStatus::Succeeded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("restoring the worktree alone should wake the queue");
+        stop_tx.send_replace(true);
+        handle.await.unwrap();
+        assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "restored work\n");
+        assert!(!wt.worktree_root.exists());
+    }
+
+    #[tokio::test]
+    async fn returning_to_original_branch_at_same_commit_wakes_integration() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (state, store) = build_state(dir.path(), None).await;
+        std::fs::write(repo.join("shared.txt"), "external dirty edit\n").unwrap();
+        let (task_id, _) = run_task_into_main_dirty_conflict(
+            &store, &repo, "main only\n", "feat: respect target",
+        ).await;
+        git(&repo, &["checkout", "--", "shared.txt"]);
+        let base = git(&repo, &["rev-parse", "main"]);
+        git(&repo, &["checkout", "-b", "topic"]);
+        assert_eq!(process_pending_integrations(&state, None).await, 0);
+        assert!(store.has_pending_worktree_integration(task_id).await.unwrap());
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = WorktreeIntegrationCoordinator::new(state)
+            .with_watch_interval(Duration::from_millis(40))
+            .start_until(stop_rx);
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(git(&repo, &["branch", "--show-current"]), "topic");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), base);
+        git(&repo, &["checkout", "main"]);
+        timeout(Duration::from_secs(5), async {
+            while store.get_task(task_id).await.unwrap().0.status != TaskStatus::Succeeded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("switching back without changing HEAD should wake the queue");
+        stop_tx.send_replace(true);
+        handle.await.unwrap();
+        assert_eq!(git(&repo, &["rev-parse", "topic"]), base);
+        assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "main only\n");
     }
 
     #[tokio::test]
@@ -1032,6 +1064,59 @@ mod tests {
         stop_tx.send_replace(true);
         let _ = handle.await;
         let _ = std::fs::remove_dir_all(&wt.worktree_root);
+    }
+
+    #[tokio::test]
+    async fn unavailable_provider_keeps_followup_queued_until_provider_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (offline, store) = build_state(dir.path(), None).await;
+        std::fs::write(repo.join("shared.txt"), "peer edit\n").unwrap();
+        let (task_id, wt) = run_task_into_main_dirty_conflict(
+            &store, &repo, "original work\n", "feat: original work",
+        ).await;
+        store.send_user_message(
+            task_id, Uuid::new_v4(), "请核实合入结果".into(), vec![], false, None,
+        ).await.unwrap();
+        git(&repo, &["checkout", "--", "shared.txt"]);
+        assert_eq!(process_pending_integrations(&offline, None).await, 0);
+        assert!(store.has_pending_worktree_integration(task_id).await.unwrap());
+        assert!(wt.worktree_root.is_dir());
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Halted);
+        let landed = git(&repo, &["rev-parse", "main"]);
+
+        // Keep the provider registered but its profile absent until after the
+        // startup scan. Only the settings event can wake this unchanged repo.
+        let model = Arc::new(ScriptModel {
+            repo: repo.clone(),
+            turns: Mutex::new(VecDeque::from([json!({
+                "step":"done","summary":"已核实合入结果"
+            })])),
+            saw_conflict_notice: Mutex::new(false),
+        });
+        let (state, store) = build_state(dir.path(), Some(model)).await;
+        let profile = store.list_providers().await.unwrap().remove(0);
+        store.delete_provider(&profile.id).await.unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = WorktreeIntegrationCoordinator::new(state.clone())
+            .with_watch_interval(Duration::from_secs(60))
+            .start_until(stop_rx);
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        assert!(store.has_pending_worktree_integration(task_id).await.unwrap());
+        store.put_provider(&profile).await.unwrap();
+        state.broadcast_global(ServerEvent::ProvidersChanged);
+        timeout(Duration::from_secs(10), async {
+            while store.get_task(task_id).await.unwrap().0.status != TaskStatus::Succeeded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("a provider change should recover the outstanding follow-up");
+        stop_tx.send_replace(true);
+        handle.await.unwrap();
+        timeout(Duration::from_secs(5), state.pool.maintenance.idle()).await.unwrap();
+        assert_eq!(git(&repo, &["rev-parse", "main"]), landed);
+        assert!(!store.has_pending_worktree_integration(task_id).await.unwrap());
+        assert!(!wt.worktree_root.exists());
     }
 
     #[tokio::test]

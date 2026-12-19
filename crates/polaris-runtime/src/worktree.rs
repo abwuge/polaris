@@ -100,9 +100,9 @@ pub enum IntegrationOutcome {
         conflicting_files: Vec<String>,
         detail: String,
     },
-    /// Fast-forwarding main checkout was blocked by overlapping local dirty/untracked files.
-    /// Main checkout was untouched and the worktree is retained.
-    MainDirtyConflict {
+    /// The original checkout is unavailable or has overlapping local edits.
+    /// Wait for it to become writable without changing the user's branch.
+    CheckoutBlocked {
         target_branch: Option<String>,
         files: Vec<String>,
         detail: String,
@@ -112,7 +112,7 @@ pub enum IntegrationOutcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum WorktreeEvent {
     /// A task finished in its worktree and is queued for automatic event-driven
-    /// linear integration as soon as overlapping dirty files on `repo_root` clear.
+    /// linear integration as soon as the original checkout is ready.
     IntegrationPending {
         task_id: TaskId,
         repo_root: PathBuf,
@@ -589,21 +589,31 @@ async fn run_git_write_op(dir: &Path, args: &[&str]) -> io::Result<Output> {
     Ok(second)
 }
 
+async fn checkout_head(dir: &Path) -> io::Result<(String, Option<String>)> {
+    let head = run_git_stdout(dir, &["rev-parse", "--verify", "HEAD"])
+        .await
+        .ok_or_else(|| io::Error::other("无法读取主工作区 HEAD"))?;
+    let output = run_git(dir, &["symbolic-ref", "--quiet", "HEAD"]).await?;
+    let branch = match output.status.code() {
+        Some(0) => Some(
+            String::from_utf8(output.stdout)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?
+                .trim_end_matches(['\r', '\n'])
+                .strip_prefix("refs/heads/")
+                .ok_or_else(|| io::Error::other("主工作区 HEAD 未指向本地分支"))?
+                .to_owned(),
+        ),
+        Some(1) => None, // Detached HEAD.
+        _ => return Err(io::Error::other(stderr_text(&output))),
+    };
+    Ok((head, branch))
+}
+
 async fn git_repo_info(workspace: &Path) -> Option<GitRepoInfo> {
     let common_dir = git_common_dir(workspace).await?;
-    let toplevel = run_git_stdout(workspace, &["rev-parse", "--show-toplevel"]).await?;
-    let repo_root = tokio::fs::canonicalize(PathBuf::from(toplevel)).await.ok()?;
-    let head_commit = run_git_stdout(&repo_root, &["rev-parse", "--verify", "HEAD"]).await?;
-    if head_commit.is_empty() {
-        return None;
-    }
-    let branch = run_git_stdout(&repo_root, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
-    let canonical_ws = tokio::fs::canonicalize(workspace).await.ok()?;
-    let subdir = canonical_ws
-        .strip_prefix(&repo_root)
-        .ok()
-        .map(Path::to_path_buf)
-        .unwrap_or_default();
+    let repo_root = git_toplevel(workspace).await?;
+    let (head_commit, branch) = checkout_head(&repo_root).await.ok()?;
+    let subdir = workspace.strip_prefix(&repo_root).ok()?.to_path_buf();
     Some(GitRepoInfo {
         common_dir,
         repo_root,
@@ -664,26 +674,71 @@ async fn has_workspace_contention(
 }
 
 async fn is_repo_working_tree_clean(repo_root: &Path) -> bool {
-    run_git(repo_root, &["status", "--porcelain=v1", "-unormal"])
+    run_git(repo_root, &["--no-optional-locks", "status", "--porcelain=v1", "-unormal"])
         .await
         .is_ok_and(|out| {
             out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty()
         })
 }
 
-/// Compute a lightweight fingerprint of `repo_root`'s `HEAD` and dirty working
-/// tree state so the event-driven integration coordinator can detect external
-/// git commits/stashes/checkouts without running full integrations on idle repos.
+/// Include the branch name as well as the commit and dirty paths. Switching
+/// between two branches at the same commit must wake the integration queue.
 pub async fn repo_conflict_fingerprint(repo_root: &Path) -> Option<String> {
-    let head = run_git_stdout(repo_root, &["rev-parse", "--verify", "HEAD"]).await?;
-    let status = run_git(repo_root, &["status", "--porcelain=v1", "-unormal"])
-        .await
-        .ok()?;
-    if !status.status.success() {
-        return None;
+    let status = run_git(
+        repo_root,
+        &["--no-optional-locks", "status", "--porcelain=v2", "--branch", "--no-ahead-behind", "-unormal"],
+    )
+    .await
+    .ok()?;
+    status.status.success().then(|| String::from_utf8_lossy(&status.stdout).into_owned())
+}
+
+/// A saved worktree can be temporarily unavailable during a restart. Validate
+/// its identity before resuming or integrating; never infer an empty result.
+async fn worktree_common_dir(wt: &TaskWorktree) -> io::Result<PathBuf> {
+    if !wt.worktree_root.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("找不到任务工作区，请恢复目录后重试：{}", wt.worktree_root.display()),
+        ));
     }
-    let porcelain = String::from_utf8_lossy(&status.stdout);
-    Some(format!("{head}\n{porcelain}"))
+    let common_dir = git_common_dir(&wt.repo_root)
+        .await
+        .ok_or_else(|| io::Error::other(format!("无法访问原仓库：{}", wt.repo_root.display())))?;
+    if !wt.worktree_root.join(".git").is_file()
+        || git_toplevel(&wt.repo_root).await.as_ref() != Some(&wt.repo_root)
+        || git_common_dir(&wt.worktree_root).await.as_ref() != Some(&common_dir)
+        || git_toplevel(&wt.worktree_root).await.as_ref() != Some(&wt.worktree_root)
+    {
+        return Err(io::Error::other(format!(
+            "无法确认任务工作区属于原仓库，请检查 Git 工作树后重试：{}",
+            wt.worktree_root.display()
+        )));
+    }
+    Ok(common_dir)
+}
+
+/// The task may legitimately delete its selected subdirectory. Check this
+/// mapping only before executing commands, not when landing a deletion.
+async fn check_execution_workspace(wt: &TaskWorktree, workspace: &Path) -> io::Result<()> {
+    if !wt.execution_workspace.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("找不到任务执行目录，请恢复后重试：{}", wt.execution_workspace.display()),
+        ));
+    }
+    let relative = workspace.strip_prefix(&wt.repo_root)
+        .map_err(|_| io::Error::other("所选目录已不在原仓库内"))?;
+    if workspace != wt.project_workspace
+        || wt.worktree_root.join(relative) != wt.execution_workspace
+        || tokio::fs::canonicalize(&wt.execution_workspace).await? != wt.execution_workspace
+    {
+        return Err(io::Error::other(format!(
+            "任务执行目录与原项目路径不符，请检查目录后重试：{}",
+            wt.execution_workspace.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Resolve or allocate a temporary Git worktree for `task`.
@@ -697,79 +752,51 @@ pub(crate) async fn prepare_task_workspace(
     store: &Store,
     task: TaskId,
     logical_workspace: &Path,
-) -> Option<TaskWorktree> {
-    let canonical_ws = tokio::fs::canonicalize(logical_workspace).await.ok()?;
-
+) -> io::Result<Option<TaskWorktree>> {
+    let canonical_ws = tokio::fs::canonicalize(logical_workspace).await?;
     // 1. Reuse an existing active worktree for this task (recovery / retry / followup).
-    match store.active_task_worktree(task).await {
-        Ok(Some(mut existing)) => {
-            if existing.worktree_root.is_dir()
-                && existing.execution_workspace.is_dir()
-                && git_common_dir(&existing.worktree_root).await.is_some()
-            {
-                return Some(existing);
-            }
-            existing.status = WorktreeStatus::Cleaned;
-            let _ = store.upsert_task_worktree(&existing).await;
-        }
-        Ok(None) => {}
-        Err(error) => {
-            tracing::warn!(task_id = %task, %error, "failed to load task worktree state");
-        }
+    if let Some(existing) = store.active_task_worktree(task).await.map_err(io::Error::other)? {
+        worktree_common_dir(&existing).await?;
+        check_execution_workspace(&existing, &canonical_ws).await?;
+        return Ok(Some(existing));
     }
 
     // 2. Discover Git repo metadata. Non-Git or unborn repos stay in-place.
-    let info = git_repo_info(&canonical_ws).await?;
+    let Some(info) = git_repo_info(&canonical_ws).await else {
+        return Ok(None);
+    };
     let lock = repo_lock(&info.common_dir);
     let _guard = lock.lock().await;
 
     // 3. Proactively isolate whenever the main checkout is clean (so a slow
     //    first task never dirties `main` and blocks a faster task), or when
     //    another task already contends for this repository checkout.
-    let clean_main = is_repo_working_tree_clean(&info.repo_root).await;
-    if !clean_main {
-        let contended = match has_workspace_contention(store, task, &info).await {
-            Ok(contended) => contended,
-            Err(error) => {
-                tracing::warn!(task_id = %task, %error, "failed to check workspace contention");
-                return None;
-            }
-        };
-        if !contended {
-            return None;
-        }
+    if !is_repo_working_tree_clean(&info.repo_root).await
+        && !has_workspace_contention(store, task, &info).await.map_err(io::Error::other)?
+    {
+        return Ok(None);
     }
 
     // 4. Create an isolated detached worktree under Polaris data dir.
     let worktrees_dir = store.worktrees_dir();
-    if let Err(error) = tokio::fs::create_dir_all(&worktrees_dir).await {
-        tracing::warn!(task_id = %task, %error, "failed to create worktrees directory");
-        return None;
-    }
+    tokio::fs::create_dir_all(&worktrees_dir).await?;
     let worktree_root = worktrees_dir.join(task.to_string());
-    if worktree_root.exists() {
-        let _ = remove_worktree_dir(&info.repo_root, &worktree_root).await;
+    if worktree_root.try_exists()? {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            format!("任务工作区已存在，请确认原有改动后重试：{}", worktree_root.display()),
+        ));
     }
-    let wt_str = worktree_root.to_str()?;
-    let output = match run_git(
+    let wt_str = worktree_root
+        .to_str()
+        .ok_or_else(|| io::Error::other("任务工作区路径不是有效的 UTF-8"))?;
+    let output = run_git(
         &info.repo_root,
         &["worktree", "add", "--detach", wt_str, &info.head_commit],
     )
-    .await
-    {
-        Ok(output) => output,
-        Err(error) => {
-            tracing::warn!(task_id = %task, %error, "failed to invoke git worktree add");
-            return None;
-        }
-    };
+    .await?;
     if !output.status.success() {
-        tracing::warn!(
-            task_id = %task,
-            stderr = %stderr_text(&output),
-            "git worktree add failed; falling back to shared workspace"
-        );
-        return None;
+        return Err(io::Error::other(format!("无法创建任务工作区：{}", stderr_text(&output))));
     }
 
     let worktree_root = tokio::fs::canonicalize(&worktree_root)
@@ -780,16 +807,6 @@ pub(crate) async fn prepare_task_workspace(
     } else {
         worktree_root.join(&info.subdir)
     };
-    if !execution_workspace.is_dir() {
-        tracing::warn!(
-            task_id = %task,
-            subdir = %info.subdir.display(),
-            "workspace subdirectory does not exist in HEAD; removing temporary worktree"
-        );
-        let _ = remove_worktree_dir(&info.repo_root, &worktree_root).await;
-        return None;
-    }
-
     let record = TaskWorktree {
         task_id: task,
         project_workspace: canonical_ws,
@@ -801,10 +818,13 @@ pub(crate) async fn prepare_task_workspace(
         status: WorktreeStatus::Active,
         integrated_commits: Vec::new(),
     };
+    if let Err(error) = check_execution_workspace(&record, &record.project_workspace).await {
+        let _ = remove_worktree_dir(&record, false).await;
+        return Err(error);
+    }
     if let Err(error) = store.upsert_task_worktree(&record).await {
-        tracing::warn!(task_id = %task, %error, "failed to persist task worktree metadata");
-        let _ = remove_worktree_dir(&record.repo_root, &record.worktree_root).await;
-        return None;
+        let _ = remove_worktree_dir(&record, false).await;
+        return Err(io::Error::other(error));
     }
     tracing::info!(
         task_id = %task,
@@ -813,7 +833,7 @@ pub(crate) async fn prepare_task_workspace(
         base_commit = %record.base_commit,
         "allocated isolated Git worktree for concurrent task"
     );
-    Some(record)
+    Ok(Some(record))
 }
 
 fn sanitize_commit_subject(raw: &str) -> String {
@@ -893,7 +913,9 @@ pub(crate) async fn integrate_task_worktree(
     wt: &TaskWorktree,
     commit_subject: &str,
 ) -> io::Result<IntegrationOutcome> {
-    integrate_task_worktree_inner(store, wt, commit_subject, true).await
+    let outcome = integrate_task_worktree_deferred(store, wt, commit_subject).await?;
+    finalize_integrated_worktree(store, wt, &outcome).await;
+    Ok(outcome)
 }
 
 /// Linearly integrate `wt` onto `wt.repo_root` while deferring directory removal
@@ -903,16 +925,18 @@ pub(crate) async fn integrate_task_worktree_deferred(
     wt: &TaskWorktree,
     commit_subject: &str,
 ) -> io::Result<IntegrationOutcome> {
-    integrate_task_worktree_inner(store, wt, commit_subject, false).await
-}
-
-/// Public entry point for server-side event-driven pending worktree integration.
-pub async fn integrate_pending_worktree(
-    store: &Store,
-    wt: &TaskWorktree,
-    commit_subject: &str,
-) -> io::Result<IntegrationOutcome> {
-    integrate_task_worktree_inner(store, wt, commit_subject, false).await
+    // A missing worktree cannot be repaired by another model turn in that
+    // directory. Save the verified delivery for the coordinator to retry.
+    match integrate_pending_worktree(store, wt, commit_subject).await {
+        Err(error) if error.kind() == io::ErrorKind::NotFound && !wt.worktree_root.is_dir() => {
+            Ok(IntegrationOutcome::CheckoutBlocked {
+                target_branch: wt.base_branch.clone(),
+                files: Vec::new(),
+                detail: error.to_string(),
+            })
+        }
+        result => result,
+    }
 }
 
 /// Remove the worktree directory and finalize its DB status after the turn's
@@ -943,46 +967,40 @@ pub async fn finalize_integrated_worktree(
                 }
             }
         }
-        IntegrationOutcome::RebaseConflict { .. } | IntegrationOutcome::MainDirtyConflict { .. } => {
+        IntegrationOutcome::RebaseConflict { .. } | IntegrationOutcome::CheckoutBlocked { .. } => {
             return;
         }
+    }
+    // A process may have written new files after the verified commit landed.
+    // Preserve that work for a follow-up instead of force-removing the checkout.
+    if let Err(error) = remove_worktree_dir(&record, false).await {
+        tracing::warn!(task_id = %wt.task_id, %error, "retaining task worktree after integration");
+        record.status = WorktreeStatus::Active;
     }
     let _ = store.upsert_task_worktree(&record).await;
     let _ = store.clear_worktree_pending_integration(wt.task_id).await;
     let _ = store.set_worktree_conflict_notice(wt.task_id, None).await;
-    remove_worktree_best_effort(&record).await;
     store.notify_worktree_event(WorktreeEvent::Integrated {
         task_id: record.task_id,
         repo_root: record.repo_root,
     });
 }
 
-async fn integrate_task_worktree_inner(
+/// Integrate approved changes. The caller finalizes the worktree only after
+/// it has persisted the delivery.
+pub async fn integrate_pending_worktree(
     store: &Store,
     wt: &TaskWorktree,
     commit_subject: &str,
-    cleanup_immediately: bool,
 ) -> io::Result<IntegrationOutcome> {
-    if !wt.worktree_root.is_dir() {
-        let mut cleaned = wt.clone();
-        cleaned.status = WorktreeStatus::Cleaned;
-        let _ = store.upsert_task_worktree(&cleaned).await;
-        return Ok(IntegrationOutcome::NoChanges);
-    }
-
-    let common_dir = git_common_dir(&wt.repo_root)
-        .await
-        .unwrap_or_else(|| wt.repo_root.clone());
+    let common_dir = worktree_common_dir(wt).await?;
     let lock = repo_lock(&common_dir);
     let _guard = lock.lock().await;
 
-    let main_head = run_git_stdout(&wt.repo_root, &["rev-parse", "--verify", "HEAD"])
-        .await
-        .ok_or_else(|| io::Error::other("无法读取主工作区 HEAD"))?;
-    let main_branch = run_git_stdout(&wt.repo_root, &["symbolic-ref", "--short", "-q", "HEAD"]).await;
+    let (main_head, main_branch) = checkout_head(&wt.repo_root).await?;
 
     // 1. Inspect worktree dirty status & HEAD.
-    let status_out = run_git(&wt.worktree_root, &["status", "--porcelain=v1", "-unormal"]).await?;
+    let status_out = run_git(&wt.worktree_root, &["--no-optional-locks", "status", "--porcelain=v1", "-unormal"]).await?;
     if !status_out.status.success() {
         return Err(io::Error::other(format!(
             "git status in worktree failed: {}",
@@ -995,15 +1013,22 @@ async fn integrate_task_worktree_inner(
         .await
         .ok_or_else(|| io::Error::other("无法读取临时工作区 HEAD"))?;
 
-    if !dirty && (wt_head == main_head || is_ancestor(&wt.worktree_root, &wt_head, &main_head).await)
-    {
-        if cleanup_immediately {
-            remove_worktree_best_effort(wt).await;
-            let mut cleaned = wt.clone();
-            cleaned.status = WorktreeStatus::Cleaned;
-            let _ = store.upsert_task_worktree(&cleaned).await;
-        }
+    // A read-only task has nothing to land, even if the user switched branches.
+    if !dirty && wt_head == wt.base_commit && wt.integrated_commits.is_empty() {
         return Ok(IntegrationOutcome::NoChanges);
+    }
+
+    let blocked = |detail: String| IntegrationOutcome::CheckoutBlocked {
+        target_branch: wt.base_branch.clone(),
+        files: Vec::new(),
+        detail,
+    };
+    if main_branch != wt.base_branch {
+        return Ok(blocked(format!(
+            "主工作区已切换到 {}，恢复到 {} 后将自动合入。",
+            main_branch.as_deref().unwrap_or("分离的 HEAD"),
+            wt.base_branch.as_deref().unwrap_or("分离的 HEAD"),
+        )));
     }
 
     // 2. Commit any uncommitted non-ignored changes in the worktree first.
@@ -1035,13 +1060,15 @@ async fn integrate_task_worktree_inner(
     }
 
     if wt_head == main_head || is_ancestor(&wt.worktree_root, &wt_head, &main_head).await {
-        if cleanup_immediately {
-            remove_worktree_best_effort(wt).await;
-            let mut cleaned = wt.clone();
-            cleaned.status = WorktreeStatus::Cleaned;
-            let _ = store.upsert_task_worktree(&cleaned).await;
-        }
         return Ok(IntegrationOutcome::NoChanges);
+    }
+
+    // Replaying a rewritten branch from its new merge base would also replay
+    // commits that were already present before this task started.
+    if wt.base_commit != main_head
+        && !is_ancestor(&wt.worktree_root, &wt.base_commit, &main_head).await
+    {
+        return Ok(blocked("主工作区的提交历史已改变，恢复原任务基线后将自动合入。".into()));
     }
 
     // 3. Rebase linearly onto main_head INSIDE the worktree so main_ws is never
@@ -1094,22 +1121,21 @@ async fn integrate_task_worktree_inner(
     let landed_range = format!("{main_head}..{rebased_head}");
     let landed_commits = rev_list(&wt.worktree_root, &landed_range, None).await?;
     if landed_commits.is_empty() {
-        if cleanup_immediately {
-            remove_worktree_best_effort(wt).await;
-            let mut integrated = wt.clone();
-            integrated.base_commit = main_head;
-            integrated.status = WorktreeStatus::Integrated;
-            integrated.integrated_commits = Vec::new();
-            let _ = store.upsert_task_worktree(&integrated).await;
-        }
         return Ok(IntegrationOutcome::AlreadyApplied);
     }
 
-    // Persist updated base_commit so a later retry after MainDirtyConflict won't re-rebase.
+    // Persist the new base so a blocked integration need not rebase again.
     if wt.base_commit != main_head {
         let mut updated = wt.clone();
         updated.base_commit = main_head.clone();
         let _ = store.upsert_task_worktree(&updated).await;
+    }
+
+    // The repository mutex serializes Polaris tasks, not external Git commands.
+    // Recheck after commit/rebase hooks and immediately before advancing HEAD.
+    let (current_head, current_branch) = checkout_head(&wt.repo_root).await?;
+    if current_branch != main_branch || current_head != main_head {
+        return Ok(blocked("合入期间主工作区的分支或提交已变化，将自动重试。".into()));
     }
 
     // 4. Advance main checkout strictly via --ff-only (guarantees linear commit history,
@@ -1118,7 +1144,7 @@ async fn integrate_task_worktree_inner(
     if !ff.status.success() {
         let detail = combined_output_text(&ff);
         let files = extract_overwritten_files(&detail);
-        return Ok(IntegrationOutcome::MainDirtyConflict {
+        return Ok(IntegrationOutcome::CheckoutBlocked {
             target_branch: main_branch,
             files,
             detail,
@@ -1137,13 +1163,7 @@ async fn integrate_task_worktree_inner(
             integrated.integrated_commits.push(sha.clone());
         }
     }
-    if cleanup_immediately {
-        integrated.status = WorktreeStatus::Integrated;
-        let _ = store.upsert_task_worktree(&integrated).await;
-        remove_worktree_best_effort(&integrated).await;
-    } else {
-        let _ = store.upsert_task_worktree(&integrated).await;
-    }
+    let _ = store.upsert_task_worktree(&integrated).await;
 
     tracing::info!(
         task_id = %wt.task_id,
@@ -1160,38 +1180,13 @@ async fn integrate_task_worktree_inner(
 /// Remove an active worktree only if it has neither uncommitted edits nor
 /// commits ahead of `base_commit` / main HEAD (used for reply-only turns).
 pub(crate) async fn cleanup_if_unchanged(store: &Store, wt: &TaskWorktree) {
-    if !wt.worktree_root.is_dir() {
-        let mut cleaned = wt.clone();
-        cleaned.status = WorktreeStatus::Cleaned;
-        let _ = store.upsert_task_worktree(&cleaned).await;
+    let Ok(common_dir) = worktree_common_dir(wt).await else {
         return;
-    }
-    let common_dir = git_common_dir(&wt.repo_root)
-        .await
-        .unwrap_or_else(|| wt.repo_root.clone());
+    };
     let lock = repo_lock(&common_dir);
     let _guard = lock.lock().await;
 
-    let clean_tree = run_git(&wt.worktree_root, &["status", "--porcelain=v1", "-unormal"])
-        .await
-        .is_ok_and(|out| {
-            out.status.success() && String::from_utf8_lossy(&out.stdout).trim().is_empty()
-        });
-    if !clean_tree {
-        return;
-    }
-    let Some(wt_head) = run_git_stdout(&wt.worktree_root, &["rev-parse", "--verify", "HEAD"]).await
-    else {
-        return;
-    };
-    let main_head = run_git_stdout(&wt.repo_root, &["rev-parse", "--verify", "HEAD"]).await;
-    let no_ahead = wt_head == wt.base_commit
-        || main_head
-            .as_deref()
-            .is_some_and(|head| wt_head == head)
-        || is_ancestor(&wt.worktree_root, &wt_head, &wt.base_commit).await;
-    if no_ahead {
-        remove_worktree_best_effort(wt).await;
+    if remove_worktree_dir(wt, false).await.is_ok() {
         let mut cleaned = wt.clone();
         cleaned.status = WorktreeStatus::Cleaned;
         let _ = store.upsert_task_worktree(&cleaned).await;
@@ -1199,17 +1194,34 @@ pub(crate) async fn cleanup_if_unchanged(store: &Store, wt: &TaskWorktree) {
 }
 
 pub(crate) async fn remove_worktree_best_effort(wt: &TaskWorktree) {
-    let _ = remove_worktree_dir(&wt.repo_root, &wt.worktree_root).await;
+    // Only explicit task deletion may discard uncommitted task changes.
+    let _ = remove_worktree_dir(wt, true).await;
 }
 
-async fn remove_worktree_dir(repo_root: &Path, worktree_root: &Path) -> io::Result<()> {
-    if let Some(path_str) = worktree_root.to_str() {
-        let _ = run_git(repo_root, &["worktree", "remove", "--force", path_str]).await;
+async fn remove_worktree_dir(wt: &TaskWorktree, discard_edits: bool) -> io::Result<()> {
+    // Never prune other tasks' temporarily unavailable worktrees or recursively
+    // delete an unrecognized directory when Git refuses to remove this one.
+    let path_str = wt.worktree_root
+        .to_str()
+        .ok_or_else(|| io::Error::other("任务工作区路径不是有效的 UTF-8"))?;
+    let mut args = vec!["worktree", "remove"];
+    if discard_edits {
+        args.push("--force");
+    } else {
+        // Git refuses dirty files without --force, but it will still remove a
+        // clean detached checkout with commits that have not landed anywhere.
+        let head = run_git_stdout(&wt.worktree_root, &["rev-parse", "--verify", "HEAD"])
+            .await
+            .ok_or_else(|| io::Error::other("无法读取任务工作区 HEAD"))?;
+        if head != wt.base_commit && !is_ancestor(&wt.repo_root, &head, "HEAD").await {
+            return Err(io::Error::other("已保留任务工作区中尚未合入的提交"));
+        }
     }
-    if worktree_root.exists() {
-        let _ = tokio::fs::remove_dir_all(worktree_root).await;
+    args.push(path_str);
+    let output = run_git(&wt.repo_root, &args).await?;
+    if !output.status.success() {
+        return Err(io::Error::other(stderr_text(&output)));
     }
-    let _ = run_git(repo_root, &["worktree", "prune"]).await;
     Ok(())
 }
 
@@ -1222,7 +1234,7 @@ pub(crate) fn worktree_context_notice(wt: &TaskWorktree) -> String {
         .map(|b| format!(" (branch `{b}` @ {})", &wt.base_commit[..wt.base_commit.len().min(7)]))
         .unwrap_or_else(|| format!(" (@ {})", &wt.base_commit[..wt.base_commit.len().min(7)]));
     format!(
-        "Isolated task worktree active: your edits and commands run in temporary Git worktree `{}` for project `{}`{branch_note}. Because concurrent tasks are isolated in separate worktrees, do not waste turns negotiating file ownership with peers; focus peer coordination only on shared global decisions (such as whether to rebuild/package/restart separately or batch a single rebuild based on each task's progress, shared runtime services/ports, or cross-task contracts). Whoever finishes first integrates linearly onto the main branch as commit(s) (never a merge commit) and cleans up the worktree automatically—never wait for slower peers, never ask another conversation to notify you to merge, and never rely on the user to resume integration. If a rebase conflict occurs, resolve it here; if main has temporary overlapping dirty files, Polaris handles event-driven wakeup and automatic retry on its own.",
+        "Isolated task worktree active: run commands and edit files in `{}` for project `{}`{branch_note}. Coordinate only shared resources, releases and cross-task contracts. Finish independently of slower peers. Polaris lands commits linearly on the original checkout and removes the clean worktree. Leave the user's checkout untouched. If its branch changes or local edits overlap, Polaris waits and retries automatically. Resolve rebase conflicts here and verify the result.",
         wt.execution_workspace.display(),
         wt.project_workspace.display(),
     )
@@ -1232,6 +1244,8 @@ pub(crate) fn worktree_context_notice(wt: &TaskWorktree) -> String {
 mod tests {
     use super::*;
     use polaris_core::{Goal, TaskState, TaskStatus};
+
+    mod recovery;
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let mut cmd = std::process::Command::new("git");
@@ -1297,7 +1311,7 @@ mod tests {
         // `main` stays clean and a faster second task can land first.
         let task_a = create_task(&store, &repo, TaskStatus::Running, "Slow Task A").await;
         let wt_a = prepare_task_workspace(&store, task_a, &repo)
-            .await
+            .await.unwrap()
             .expect("first task on clean repo should receive isolated worktree");
         assert_ne!(wt_a.execution_workspace, std::fs::canonicalize(&repo).unwrap());
         assert!(wt_a.execution_workspace.join("base.txt").is_file());
@@ -1305,13 +1319,13 @@ mod tests {
 
         let task_b = create_task(&store, &repo, TaskStatus::Running, "Fast Task B").await;
         let wt_b = prepare_task_workspace(&store, task_b, &repo)
-            .await
+            .await.unwrap()
             .expect("concurrent task should receive its own isolated worktree");
         assert_ne!(wt_b.worktree_root, wt_a.worktree_root);
 
         // Re-preparing the same task reuses its existing active worktree.
         let reopened = prepare_task_workspace(&store, task_b, &repo)
-            .await
+            .await.unwrap()
             .expect("should reopen active worktree");
         assert_eq!(reopened.worktree_root, wt_b.worktree_root);
 
@@ -1340,14 +1354,14 @@ mod tests {
         std::fs::write(repo.join("base.txt"), "user dirty draft\n").unwrap();
         let solo_dirty = create_task(&store, &repo, TaskStatus::Running, "Solo Dirty").await;
         assert!(
-            prepare_task_workspace(&store, solo_dirty, &repo).await.is_none(),
+            prepare_task_workspace(&store, solo_dirty, &repo).await.unwrap().is_none(),
             "solo task on pre-existing dirty repo should stay in-place"
         );
 
         // A second concurrent task on that dirty repo still gets an isolated worktree.
         let peer_dirty = create_task(&store, &repo, TaskStatus::Running, "Peer Dirty").await;
         let wt_peer = prepare_task_workspace(&store, peer_dirty, &repo)
-            .await
+            .await.unwrap()
             .expect("concurrent task on dirty repo should still isolate");
         assert_ne!(wt_peer.execution_workspace, std::fs::canonicalize(&repo).unwrap());
         remove_worktree_best_effort(&wt_peer).await;
@@ -1363,8 +1377,8 @@ mod tests {
 
         let task_1 = create_task(&store, &repo, TaskStatus::Halted, "Task 1").await;
         let task_2 = create_task(&store, &repo, TaskStatus::Halted, "Task 2").await;
-        let wt_1 = prepare_task_workspace(&store, task_1, &repo).await.unwrap();
-        let wt_2 = prepare_task_workspace(&store, task_2, &repo).await.unwrap();
+        let wt_1 = prepare_task_workspace(&store, task_1, &repo).await.unwrap().unwrap();
+        let wt_2 = prepare_task_workspace(&store, task_2, &repo).await.unwrap().unwrap();
 
         let now = Utc::now();
         let p2 = PendingWorktreeIntegration {
@@ -1432,8 +1446,8 @@ mod tests {
         let task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &repo, TaskStatus::Running, "Add feature B").await;
         let task_c = create_task(&store, &repo, TaskStatus::Running, "Add feature C").await;
-        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap();
-        let wt_c = prepare_task_workspace(&store, task_c, &repo).await.unwrap();
+        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
+        let wt_c = prepare_task_workspace(&store, task_c, &repo).await.unwrap().unwrap();
 
         // Simulate unrelated uncommitted work in main checkout (e.g. Task A or user edits).
         std::fs::write(repo.join("unrelated-user-draft.txt"), "keep me\n").unwrap();
@@ -1492,8 +1506,8 @@ mod tests {
         let _task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &repo, TaskStatus::Running, "Edit base B").await;
         let task_c = create_task(&store, &repo, TaskStatus::Running, "Edit base C").await;
-        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap();
-        let wt_c = prepare_task_workspace(&store, task_c, &repo).await.unwrap();
+        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
+        let wt_c = prepare_task_workspace(&store, task_c, &repo).await.unwrap().unwrap();
 
         std::fs::write(wt_b.execution_workspace.join("base.txt"), "from B\nline2\n").unwrap();
         assert!(matches!(
@@ -1549,7 +1563,7 @@ mod tests {
 
         let _task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &repo, TaskStatus::Running, "Task B").await;
-        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap();
+        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
 
         // Main checkout has uncommitted dirty edit on base.txt.
         std::fs::write(repo.join("base.txt"), "user local edit\n").unwrap();
@@ -1559,10 +1573,10 @@ mod tests {
             .await
             .unwrap();
         match outcome {
-            IntegrationOutcome::MainDirtyConflict { files, .. } => {
+            IntegrationOutcome::CheckoutBlocked { files, .. } => {
                 assert!(files.iter().any(|f| f == "base.txt"));
             }
-            other => panic!("expected MainDirtyConflict, got {other:?}"),
+            other => panic!("expected CheckoutBlocked, got {other:?}"),
         }
         assert_eq!(
             std::fs::read_to_string(repo.join("base.txt")).unwrap(),
@@ -1581,7 +1595,7 @@ mod tests {
 
         let _task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &repo, TaskStatus::Running, "Read-only B").await;
-        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap();
+        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
         let head_before = git(&repo, &["rev-parse", "HEAD"]);
 
         let outcome = integrate_task_worktree(&store, &wt_b, "read-only")
@@ -1610,7 +1624,7 @@ mod tests {
         let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
         let _task_a = create_task(&store, &sub, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &sub, TaskStatus::Running, "Task B").await;
-        let wt_b = prepare_task_workspace(&store, task_b, &sub).await.unwrap();
+        let wt_b = prepare_task_workspace(&store, task_b, &sub).await.unwrap().unwrap();
 
         assert!(wt_b.execution_workspace.ends_with(Path::new("crates").join("app")));
         std::fs::write(
@@ -1639,7 +1653,7 @@ mod tests {
 
         let _task_a = create_task(&store, &plain, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &plain, TaskStatus::Running, "Task B").await;
-        assert!(prepare_task_workspace(&store, task_b, &plain).await.is_none());
+        assert!(prepare_task_workspace(&store, task_b, &plain).await.unwrap().is_none());
     }
 
     #[tokio::test]
@@ -1651,7 +1665,7 @@ mod tests {
 
         let _task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
         let task_b = create_task(&store, &repo, TaskStatus::Running, "Task B").await;
-        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap();
+        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
         assert!(wt_b.worktree_root.is_dir());
 
         store

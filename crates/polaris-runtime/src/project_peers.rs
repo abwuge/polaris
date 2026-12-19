@@ -441,6 +441,7 @@ mod tests {
         let wt_task = task(&store, &root, TaskStatus::Running, "Isolated work").await;
         let wt = crate::worktree::prepare_task_workspace(&store, wt_task, &root)
             .await
+            .unwrap()
             .expect("concurrent task should allocate worktree");
 
         let root_agent = polaris_core::AgentId::new();

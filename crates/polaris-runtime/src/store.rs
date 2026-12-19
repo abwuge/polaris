@@ -157,6 +157,7 @@ pub struct Store {
     memory_changed: tokio::sync::watch::Sender<()>,
     memory_work: Arc<Notify>,
     autonomous_changed: tokio::sync::watch::Sender<()>,
+    task_settled: tokio::sync::watch::Sender<()>,
     worktree_events: broadcast::Sender<crate::worktree::WorktreeEvent>,
 }
 
@@ -213,6 +214,7 @@ impl Store {
             memory_changed: tokio::sync::watch::channel(()).0,
             memory_work: Arc::new(Notify::new()),
             autonomous_changed: tokio::sync::watch::channel(()).0,
+            task_settled: tokio::sync::watch::channel(()).0,
             worktree_events: broadcast::channel(64).0,
         };
         store.initialize_schema().await?;
@@ -290,7 +292,15 @@ impl Store {
         });
     }
 
+    /// Coalesce peer completions without subscribing to every streamed token.
+    pub fn subscribe_task_settled(&self) -> tokio::sync::watch::Receiver<()> {
+        self.task_settled.subscribe()
+    }
+
     pub fn publish_status(&self, task: TaskId, status: TaskStatus) {
+        if matches!(status, TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Aborted | TaskStatus::Halted) {
+            self.task_settled.send_replace(());
+        }
         let _ = self.updates.send(TaskUpdate::Status(task, status));
     }
 

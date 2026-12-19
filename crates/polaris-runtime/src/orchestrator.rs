@@ -476,12 +476,15 @@ impl Orchestrator {
                 let (ledger, initial) = crate::llm::allowance::TaskAllowance::persisted(limit, self.store.clone(), id, delegated_in_flight.clone()).await?;
                 (Some(ledger), initial)
             } else { (None, 0) };
-            let active_worktree =
-                crate::worktree::prepare_task_workspace(&self.store, id, &self.config.workspace)
-                    .await;
-            let execution_workspace = active_worktree
-                .as_ref()
-                .map_or_else(|| self.config.workspace.clone(), |wt| wt.execution_workspace.clone());
+            let (active_worktree, execution_workspace) =
+                match crate::worktree::prepare_task_workspace(&self.store, id, &self.config.workspace).await {
+                    Ok(Some(wt)) => {
+                        let path = wt.execution_workspace.clone();
+                        (Some(wt), Ok(path))
+                    }
+                    Ok(None) => (None, Ok(self.config.workspace.clone())),
+                    Err(error) => (None, Err(OrchestratorError::Blocked(error.to_string()))),
+                };
             let run = Arc::new(RunContext {
                 all_roles: self.store.task_model_plan(id).await?.is_some_and(|plan| plan.all_roles == Some(true)),
                 runner,
@@ -520,9 +523,17 @@ impl Orchestrator {
                     .await?;
             }
             let mut chat_ready = self.store.chat_ready.subscribe();
-            let result = tokio::select! {
-                result = run.node(root, execution_workspace, None) => result,
-                error = run.listen_for_chat(&mut chat_ready) => Err(error),
+            let result = match execution_workspace {
+                Ok(path) => tokio::select! {
+                    result = run.node(root, path, None) => result,
+                    error = run.listen_for_chat(&mut chat_ready) => Err(error),
+                },
+                Err(error) => {
+                    root.clear_waiting(AgentStatus::Failed);
+                    root.result = crate::util::scrub(&error.to_string());
+                    run.save_node(&root).await?;
+                    Err(error)
+                }
             };
             let replied_only = result.as_ref().is_ok_and(|completion| completion.preserved_status.is_some());
             let status = match &result {
