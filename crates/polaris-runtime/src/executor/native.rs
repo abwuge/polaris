@@ -77,7 +77,7 @@ pub(super) fn tools(
     );
     add(
         "inspect",
-        "Without pattern, list immediate entries. With a case-sensitive literal pattern, recursively search relative paths and UTF-8 text under path, honoring ignore files. Offset counts prior matches.",
+        "List immediate entries. With pattern, recursively search relative paths and UTF-8 text for a case-sensitive literal, honoring ignore files. Offset counts prior matches. Text hits: @byte path:line:text (byte = read.offset; repeated path omitted).",
         json!({"path":string(),"pattern":optional_string(),"offset":integer(),"max_bytes":integer()}),
         &["path"],
     );

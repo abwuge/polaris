@@ -2381,57 +2381,91 @@ impl Executor {
     }
 }
 
-fn inspect_workspace(workspace:&Path,requested:&str,pattern:Option<&str>,offset:usize,room:usize)->io::Result<(String,bool)>{
+fn inspect_workspace(
+    workspace: &Path, requested: &str, pattern: Option<&str>, offset: usize, room: usize,
+) -> io::Result<(String, bool)> {
     use std::io::BufRead;
-    let root=workspace.canonicalize()?;
-    let path=if requested=="."{root.clone()}else{resolve_workspace_path(workspace,requested)?.1};
-    let relative=|p:&Path|p.strip_prefix(&root).unwrap_or(p).display().to_string();
-    let mut output=String::new();
-    let mut count=0usize;
-    let mut partial=false;
-    let mut add=|line:&str|{
-        count+=1;
-        if count<=offset{return true;}
-        let available=room.saturating_sub(output.len());
-        if line.len().saturating_add(1)>available {
-            if output.is_empty() && available>0{output.push_str(truncate(line,available));}
-            partial=true;return false;
+    let root = workspace.canonicalize()?;
+    let path = if requested == "." { root.clone() } else { resolve_workspace_path(workspace, requested)?.1 };
+    let relative = |p: &Path| p.strip_prefix(&root).unwrap_or(p).display().to_string();
+    let mut output = String::new();
+    let mut next = offset;
+    let mut partial = false;
+    let mut add = |locator: &str, text: &str| {
+        let available = room.saturating_sub(output.len());
+        if locator.len() + text.len() >= available { // reserve the newline
+            // Never return a cut-off byte offset or advance past an unusable locator.
+            if output.is_empty() && locator.len() <= available {
+                output.push_str(locator);
+                output.push_str(truncate(text, available - locator.len()));
+                if !output.is_empty() {
+                    next += 1;
+                }
+            }
+            partial = true;
+            return false;
         }
-        output.push_str(line);output.push('\n');true
+        output.push_str(locator);
+        output.push_str(text);
+        output.push('\n');
+        next += 1;
+        true
     };
-    if let Some(pattern)=pattern{
-        let mut walker=ignore::WalkBuilder::new(&path);
-        walker.hidden(false).require_git(false).follow_links(false).sort_by_file_path(|a,b|a.cmp(b)).filter_entry(|e|e.file_name()!=".git");
-        'scan:for entry in walker.build(){
-            let entry=entry.map_err(io::Error::other)?;
-            if !entry.file_type().is_some_and(|kind|kind.is_file()){continue;}
-            let name=relative(entry.path());
-            if name.contains(pattern) && !add(&format!("path: {name}")){break;}
-            let mut reader=std::io::BufReader::new(std::fs::File::open(entry.path())?);
-            if reader.fill_buf()?.contains(&0){continue;}
-            let mut line=Vec::new();
-            let mut n=0;
-            loop{
+    if let Some(pattern) = pattern {
+        let mut walker = ignore::WalkBuilder::new(&path);
+        walker.hidden(false).require_git(false).follow_links(false)
+            .sort_by_file_path(|a, b| a.cmp(b)).filter_entry(|e| e.file_name() != ".git");
+        // Path and text hits share one match cursor, independent of file byte positions.
+        let mut skip = 0..offset;
+        'scan: for entry in walker.build() {
+            let entry = entry.map_err(io::Error::other)?;
+            if !entry.file_type().is_some_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let name = relative(entry.path());
+            if name.contains(pattern) && skip.next().is_none() && !add("", &format!("path: {name}")) {
+                break;
+            }
+            let mut reader = std::io::BufReader::new(std::fs::File::open(entry.path())?);
+            if reader.fill_buf()?.contains(&0) {
+                continue;
+            }
+            let mut line = Vec::new();
+            let mut byte = 0u64;
+            let mut label = name.as_str();
+            for n in 1usize.. {
                 line.clear();
-                if reader.read_until(b'\n',&mut line)?==0{break;}
-                let Ok(text)=std::str::from_utf8(&line) else{break};
-                n+=1;
-                if text.contains(pattern) && !add(&format!("{name}:{n}:{}",text.trim_end_matches(['\r','\n']))){break 'scan;}
+                if reader.read_until(b'\n', &mut line)? == 0 { break; }
+                let Ok(text) = std::str::from_utf8(&line) else { break };
+                if text.contains(pattern) && skip.next().is_none() {
+                    let locator = format!("@{byte} {label}:{n}:");
+                    if !add(&locator, text.trim_end_matches(['\r', '\n'])) {
+                        break 'scan;
+                    }
+                    // Each page names the file once, even when it starts mid-file.
+                    label = "";
+                }
+                // Count the original bytes, including CRLF and non-matching lines.
+                byte += line.len() as u64;
             }
         }
-    }else if path.is_dir(){
-        let mut entries=std::fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
-        entries.sort_by_key(|entry|entry.file_name());
-        for entry in entries{
-            let suffix=if entry.file_type()?.is_dir(){"/"}else{""};
-            if !add(&format!("{}{suffix}",relative(&entry.path()))){break;}
+    } else if path.is_dir() {
+        let mut entries = std::fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries.into_iter().skip(offset) {
+            let suffix = if entry.file_type()?.is_dir() { "/" } else { "" };
+            if !add("", &format!("{}{suffix}", relative(&entry.path()))) { break; }
         }
-    }else{add(&format!("{}: {} bytes",relative(&path),std::fs::metadata(path)?.len()));}
-    if partial{
-        let next=if count==offset+1 && !output.is_empty(){count}else{count.saturating_sub(1)};
-        output.push_str(&format!("\n[Additional results: repeat inspect with offset {next}; use read for a full matching line.]"));
-    }else if output.is_empty(){output.push_str("(no matching entries)");}
-    Ok((output,partial))
+    } else if offset == 0 {
+        add("", &format!("{}: {} bytes", relative(&path), std::fs::metadata(path)?.len()));
+    }
+    if partial {
+        let hint = if output.is_empty() { "increase max_bytes" } else { "use read for a full matching line" };
+        output.push_str(&format!("\n[Additional results: repeat inspect with offset {next}; {hint}.]"));
+    } else if output.is_empty() {
+        output.push_str("(no matching entries)");
+    }
+    Ok((output, partial))
 }
 
 struct ShellObservation {
@@ -2927,6 +2961,7 @@ mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
 
+    mod inspect;
     mod receipts;
 
     struct Scripted {
