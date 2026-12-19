@@ -4240,19 +4240,33 @@ mod memory_protocol_tests {
                     if request.messages.iter().any(|m|m.content.contains("OWNED_PARENT_MARKER")) {
                         let receipts: Vec<serde_json::Value> = request.messages.iter()
                             .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
-                            .flat_map(|v| v["new_tool_output_excerpts"].as_array().cloned().unwrap_or_default())
+                            .flat_map(|v| {
+                                v["new_tool_output_excerpts"].as_array().cloned().unwrap_or_default()
+                                    .into_iter()
+                                    .chain(v["opened_evidence"].as_array().cloned().unwrap_or_default())
+                            })
                             .filter_map(|v| v["excerpt"].as_str().and_then(|s| serde_json::from_str(s).ok()))
                             .collect();
-                        let receipt = receipts.iter().find(|v| v["type"] == "independent_request_delivery")
-                            .expect("QA missing durable settlement");
-                        assert_eq!(receipt["status"], "delivered");
-                        assert_eq!(receipt["complete"], true);
-                        assert_eq!(receipt["verified"], true);
-                        assert_eq!(receipt["owner_status"], "waiting");
-                        assert_eq!(receipt["active_owned_tasks"].as_array().unwrap().len(), 1);
-                        assert!(receipt["reply_seq"].as_u64().unwrap() > receipt["request_seq"].as_u64().unwrap());
+                        if let Some(receipt) = receipts.iter().find(|v| v["type"] == "independent_request_delivery") {
+                            assert_eq!(receipt["status"], "delivered");
+                            assert_eq!(receipt["complete"], true);
+                            assert_eq!(receipt["verified"], true);
+                            assert_eq!(receipt["owner_status"], "waiting");
+                            assert_eq!(receipt["active_owned_tasks"].as_array().unwrap().len(), 1);
+                            assert!(receipt["reply_seq"].as_u64().unwrap() > receipt["request_seq"].as_u64().unwrap());
+                            json!({"passed":true,"reason":"Verified fixture receipts."})
+                        } else {
+                            let id = request.messages.iter()
+                                .filter_map(|m| serde_json::from_str::<serde_json::Value>(&m.content).ok())
+                                .flat_map(|v| v["new_tool_output_excerpts"].as_array().cloned().unwrap_or_default())
+                                .find(|v| v["operation"].as_str().is_some_and(|op| op.contains("independent_request_delivery")))
+                                .and_then(|v| v["evidence_id"].as_str().map(str::to_owned))
+                                .expect("QA missing durable settlement");
+                            json!({"open_evidence": [id]})
+                        }
+                    } else {
+                        json!({"passed":true,"reason":"Verified fixture receipts."})
                     }
-                    json!({"passed":true,"reason":"Verified fixture receipts."})
                 } else if request.messages[0].content.contains("OWNED_CHILD_MARKER") && !request.messages[0].content.contains("OWNED_PARENT_MARKER") {
                     match self.child_turn.fetch_add(1, Ordering::SeqCst) {
                         0 => {
