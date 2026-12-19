@@ -18,6 +18,7 @@ Core types and settings live in [`crates/polaris-core/src/memory.rs`](../crates/
 
 - Initial and routine turns retrieve relevant memory for the current request, scoped by workspace, role permissions, expiry, and revision validity.
 - When an active role receives a new check result, complete file read, or delegation receipt that shifts its decision context, Polaris can re-check for newly relevant candidate memories using the same permission scope.
+- As the assistant prepares to deliver verified changes, it and the independent reviewer can recall public corrections that followed a previous delivery in the same project. The link to that delivery works without an embedding provider or matching keywords. A correction can inform a default within its scope. The current request and permissions still govern what the assistant may do.
 - When a local embedding encoder is available, a completed in-scope file read can also trigger a sanitized local-only recall check before the next decision (no extra LLM call, no replacement of tool receipts, and no arbitrary command output indexing).
 - If new candidates surface mid-plan, planned-but-unexecuted side effects return to the main model for re-evaluation; already executed actions are never rolled back.
 - Once a memory enters a role's active window, subsequent turns append only deltas (edits, reactivations, removals) rather than rewriting the accepted prompt prefix.
