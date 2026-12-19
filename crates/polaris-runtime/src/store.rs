@@ -889,6 +889,9 @@ impl Store {
             .bind(task_id.to_string())
             .execute(&mut *tx)
             .await?;
+            if let Some(response) = opts.response {
+                response.record(&mut tx, None).await?;
+            }
             notify_autonomous = true;
             notify_title = initial_title.is_some();
         }
@@ -1512,13 +1515,7 @@ impl Store {
         )
         .execute(&mut *tx)
         .await?;
-        let dismissed_autonomous = !Self::resolve_active_autonomous_items_for_task_in_tx(
-            &mut tx,
-            &id,
-            polaris_core::AutonomousItemStatus::Dismissed,
-        )
-        .await?
-        .is_empty();
+        let dismissed_autonomous = Self::dismiss_task_cards(&mut tx, &id).await?;
         sqlx::query(
             "DELETE FROM goals WHERE id = ? AND NOT EXISTS(SELECT 1 FROM tasks WHERE goal_id = ?)",
         )

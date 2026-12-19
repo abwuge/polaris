@@ -12,6 +12,7 @@ use uuid::Uuid;
 #[cfg(test)]
 use crate::llm::LlmResponse;
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
+use crate::autonomous::CardResponse;
 use crate::store::{Result, StoreError};
 use crate::Store;
 
@@ -28,6 +29,13 @@ impl ExecutionMessage {
         }
         Ok(message.id)
     }
+}
+
+enum Submission {
+    Internal,
+    User,
+    DirectReply,
+    Card(CardResponse),
 }
 
 pub struct UserMessage<'a> {
@@ -145,13 +153,13 @@ impl Store {
     }
 
     pub async fn append_chat(&self, message: ChatMessage) -> Result<ChatMessage> {
-        self.persist_chat(message, false).await
+        self.persist_chat(message, Submission::Internal).await
     }
 
     async fn persist_chat(
         &self,
         message: ChatMessage,
-        user_submission: bool,
+        submission: Submission,
     ) -> Result<ChatMessage> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = message.id.to_string();
@@ -188,9 +196,17 @@ impl Store {
             validate_user_quote(&mut tx, &message, quote).await?;
         }
         let message = insert_message_with_deliveries(&mut tx, message).await?;
-        if user_submission {
+        if !matches!(submission, Submission::Internal) {
             self.ingest_chat_correction(&mut tx, &message).await?;
         }
+        let card_changed = match submission {
+            Submission::Card(response) => {
+                response.record(&mut tx, Some(message.task_id)).await?;
+                true
+            }
+            Submission::DirectReply => self.resolve_direct_card_reply(&mut tx, message.task_id).await?,
+            _ => false,
+        };
         let reopened = matches!(message.sender, ChatSender::User | ChatSender::Conversation { .. })
             && Self::reopen_archive(&mut tx, message.task_id).await?;
         let promoted = matches!(message.sender, ChatSender::User)
@@ -199,7 +215,7 @@ impl Store {
         if reopened || promoted {
             self.notify_task_metadata();
         }
-        if promoted {
+        if promoted || card_changed {
             self.notify_autonomous_changed();
         }
         self.publish_chat(message.task_id, vec![message.id]);
@@ -238,6 +254,32 @@ impl Store {
         &self,
         message: UserMessage<'_>,
     ) -> Result<ChatMessage> {
+        self.submit_user_message_from(message, None).await
+    }
+
+    pub async fn submit_card_message(
+        &self,
+        response: CardResponse,
+        task: TaskId,
+        id: Uuid,
+        content: String,
+    ) -> Result<ChatMessage> {
+        self.submit_user_message_from(UserMessage {
+            task, id, content,
+            recipients: Vec::new(),
+            broadcast: false,
+            confirmation: None,
+            private: false,
+            quote: None,
+            images: Vec::new(),
+        }, Some(response)).await
+    }
+
+    async fn submit_user_message_from(
+        &self,
+        message: UserMessage<'_>,
+        response: Option<CardResponse>,
+    ) -> Result<ChatMessage> {
         let UserMessage {
             task,
             id,
@@ -268,6 +310,11 @@ impl Store {
         let members: Vec<_> = nodes.iter().map(|n| n.id).collect();
         let recipients = message_recipients(recipients, broadcast, confirmation, &members, root)
             .map_err(|s| StoreError::Invalid(s.into()))?;
+        let submission = match response {
+            Some(response) => Submission::Card(response),
+            None if !private && recipients.contains(&root) => Submission::DirectReply,
+            None => Submission::User,
+        };
         let deliveries = recipients
             .iter()
             .map(|role| ChatDelivery {
@@ -294,7 +341,7 @@ impl Store {
             review_status: None,
             deliveries,
         };
-        self.persist_chat(message, true).await
+        self.persist_chat(message, submission).await
     }
 
     pub(crate) async fn submit_conversation_message(

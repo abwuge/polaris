@@ -904,8 +904,6 @@ pub async fn handle_text_connection(
                         {
                             state.broadcast_global(ServerEvent::TaskModelsChanged { task_id });
                         }
-                        crate::autonomous::resolve_active_items_on_user_message(&state, task_id)
-                            .await;
                         reply.ok();
                         dispatch_chat(state.clone(), task_id);
                     }
@@ -6021,6 +6019,7 @@ mod memory_protocol_tests {
                     opportunity_key: Some("open_todo:silent-ack"),
                     initial_title: Some("Silent fix"),
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await

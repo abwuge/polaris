@@ -1597,6 +1597,7 @@ mod offset_wire_tests {
                     opportunity_key: Some(opp_key),
                     initial_title: None,
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -1626,6 +1627,7 @@ mod offset_wire_tests {
                     opportunity_key: Some(opp_key),
                     initial_title: None,
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -1733,6 +1735,7 @@ mod offset_wire_tests {
                     opportunity_key: Some("open_todo:silent-1"),
                     initial_title: None,
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -1857,6 +1860,7 @@ mod offset_wire_tests {
                     opportunity_key: None,
                     initial_title: None,
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await

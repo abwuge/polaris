@@ -1,0 +1,350 @@
+use std::sync::Arc;
+
+use chrono::Utc;
+use polaris_core::{
+    AgentId, AgentNode, AgentRole, AgentStatus, AutonomousFeedbackKind as Action, AutonomousItem,
+    AutonomousItemKind as Kind, AutonomousItemStatus as Status, TaskId, TaskStatus,
+};
+use polaris_runtime::{
+    autonomous::{AutonomousTaskOptions, CardResponse},
+    chat::UserMessage,
+    llm::models::Models,
+    memory::MemoryService,
+    store::InitialImages,
+    Store,
+};
+use polaris_server::{app::AppState, autonomous::act_on_autonomous_item, maintenance::Phase};
+use uuid::Uuid;
+
+struct Fixture {
+    state: AppState,
+    dir: tempfile::TempDir,
+    task: TaskId,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        Self::in_workspace(false).await
+    }
+
+    async fn in_workspace(use_hub: bool) -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("state.db")).await.unwrap());
+        let workspace = if use_hub {
+            store.ensure_autonomous_hub_dir().await.unwrap()
+        } else {
+            dir.path().to_owned()
+        };
+        let task = store
+            .queue_task("Review projects".into(), workspace.to_str().unwrap(), true)
+            .await
+            .unwrap();
+        store
+            .put_agent(&AgentNode {
+                id: AgentId(Uuid::new_v4()),
+                task_id: task,
+                parent_id: None,
+                role: AgentRole::Assistant,
+                model_binding: None,
+                title: String::new(),
+                instruction: String::new(),
+                verification: None,
+                status: AgentStatus::Succeeded,
+                wait_reason: None,
+                wait_target: None,
+                result: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .set_task_status(task, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        let state = AppState {
+            models: Arc::new(Models::new(store.clone(), vec![])),
+            memory: MemoryService::new(store.clone(), dir.path().into()),
+            store,
+            plugins: None,
+            login: Default::default(),
+            pool: Default::default(),
+            git_commits: Default::default(),
+            global_tx: tokio::sync::broadcast::channel(16).0,
+            token: "test".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        Self { state, dir, task }
+    }
+
+    async fn card(&self, kind: Kind, task_id: Option<TaskId>, key: &str) -> Uuid {
+        let now = Utc::now();
+        let item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind,
+            status: Status::Active,
+            workspace: Some(self.dir.path().to_string_lossy().into_owned()),
+            task_id,
+            title: key.into(),
+            summary: "A proposal".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: Vec::new(),
+            commit_sha: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        self.state
+            .store
+            .put_autonomous_item_with_opportunity(&item, Some(key))
+            .await
+            .unwrap();
+        item.id
+    }
+
+    async fn act(
+        &self,
+        id: Uuid,
+        action: Action,
+        note: &str,
+        req: Uuid,
+    ) -> anyhow::Result<Option<TaskId>> {
+        let (_, started) =
+            act_on_autonomous_item(&self.state, id, action, Some(note.into()), Some(req)).await?;
+        Ok(started)
+    }
+
+    async fn reopen(&self) -> Store {
+        Store::open(self.dir.path().join("state.db")).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn failed_actions_leave_the_original_card_available_after_reopening() {
+    let f = Fixture::new().await;
+    let preview = f.card(Kind::Preview, Some(f.task), "review").await;
+    let ask = f.card(Kind::Ask, Some(f.task), "question").await;
+    let done = f.card(Kind::Done, Some(f.task), "result").await;
+    let standalone = f.card(Kind::Preview, None, "new task").await;
+    let req = Uuid::new_v4();
+    assert!(f.act(ask, Action::Reply, "  ", req).await.is_err());
+    assert!(f.act(done, Action::Revert, "", req).await.is_err());
+    // The fixture has no configured provider for a new task.
+    assert!(f.act(standalone, Action::Accept, "yes", req).await.is_err());
+    *f.state.pool.maintenance.admission().await = Phase::Draining;
+    assert!(f.act(preview, Action::Accept, "choice", req).await.is_err());
+    assert!(f.act(ask, Action::Reply, "answer", req).await.is_err());
+    let reopened = f.reopen().await;
+    assert!(reopened
+        .list_recent_autonomous_feedback(0, 20)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        reopened.list_unread_autonomous_items().await.unwrap().len(),
+        4
+    );
+    assert!(reopened.chat_messages(f.task).await.unwrap().is_empty());
+
+    *f.state.pool.maintenance.admission().await = Phase::Open;
+    let _pending = f.state.pool.chat_lock(f.task).await.lock_owned().await;
+    assert_eq!(
+        f.act(preview, Action::Accept, "choice", req).await.unwrap(),
+        Some(f.task)
+    );
+    assert_eq!(reopened.chat_messages(f.task).await.unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn simultaneous_replies_only_consume_their_own_opportunity_once() {
+    let f = Fixture::in_workspace(true).await;
+    let id = f.card(Kind::Ask, Some(f.task), "first").await;
+    let sibling = f.card(Kind::Topic, Some(f.task), "other").await;
+    let same = f.card(Kind::Ask, None, "first").await;
+    // Keep the submitted message queued so this test needs no model.
+    let _pending = f.state.pool.chat_lock(f.task).await.lock_owned().await;
+    let first = Uuid::new_v4();
+    let second = Uuid::new_v4();
+    let (a, b) = tokio::join!(
+        f.act(id, Action::Reply, "one", first),
+        f.act(id, Action::Reply, "two", second),
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let (note, req) = if a.is_ok() {
+        ("one", first)
+    } else {
+        ("two", second)
+    };
+    assert!(f.act(sibling, Action::Reply, note, req).await.is_err());
+    assert_eq!(
+        f.act(id, Action::Reply, note, req).await.unwrap(),
+        Some(f.task)
+    );
+    assert!(f.act(id, Action::Reply, "different", req).await.is_err());
+    assert!(f
+        .act(id, Action::Dismiss, "", Uuid::new_v4())
+        .await
+        .is_err());
+    let reopened = f.reopen().await;
+    let messages = reopened.chat_messages(f.task).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].content, note);
+    reopened
+        .send_user_message(
+            f.task,
+            Uuid::new_v4(),
+            "More detail about the first answer".into(),
+            vec![],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let feedback = reopened
+        .list_recent_autonomous_feedback(0, 20)
+        .await
+        .unwrap();
+    assert_eq!(feedback.len(), 1);
+    assert_eq!(feedback[0].opportunity_key.as_deref(), Some("first"));
+    for handled in [id, same] {
+        assert_eq!(
+            reopened
+                .get_autonomous_item(handled)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Accepted
+        );
+    }
+    let other = reopened
+        .get_autonomous_item(sibling)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.status, Status::Active);
+    assert!(other.unread);
+}
+
+#[tokio::test]
+async fn private_chat_and_ambiguous_public_replies_leave_questions_open() {
+    let f = Fixture::new().await;
+    let store = &f.state.store;
+    let id = f.card(Kind::Ask, Some(f.task), "one").await;
+    let assistant = store.agents(f.task).await.unwrap()[0].id;
+    store
+        .submit_user_message(UserMessage {
+            task: f.task,
+            id: Uuid::new_v4(),
+            content: "A private follow-up".into(),
+            recipients: vec![assistant],
+            broadcast: false,
+            confirmation: None,
+            private: true,
+            quote: None,
+            images: vec![],
+        })
+        .await
+        .unwrap();
+    assert!(store.get_autonomous_item(id).await.unwrap().unwrap().unread);
+    f.card(Kind::Ask, Some(f.task), "two").await;
+    store
+        .send_user_message(
+            f.task,
+            Uuid::new_v4(),
+            "What is left?".into(),
+            vec![],
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    let reopened = f.reopen().await;
+    assert_eq!(
+        reopened.list_unread_autonomous_items().await.unwrap().len(),
+        2
+    );
+    assert!(reopened
+        .list_recent_autonomous_feedback(0, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_feedback_write_failure_rolls_back_the_task_ledger_and_message() {
+    use sqlx::{sqlite::SqliteConnectOptions, Connection, SqliteConnection};
+
+    let f = Fixture::new().await;
+    let store = &f.state.store;
+    let card = f.card(Kind::Preview, None, "new").await;
+    let ask = f.card(Kind::Ask, Some(f.task), "existing").await;
+    let request = TaskId::new();
+    let options = SqliteConnectOptions::new().filename(f.dir.path().join("state.db"));
+    let mut db = SqliteConnection::connect_with(&options).await.unwrap();
+    sqlx::query(
+        "CREATE TRIGGER refuse_feedback BEFORE INSERT ON autonomous_feedback
+                 BEGIN SELECT RAISE(ABORT, 'feedback unavailable'); END",
+    )
+    .execute(&mut db)
+    .await
+    .unwrap();
+    let submit = |id| {
+        store.create_submitted_autonomous_task_with_options(
+            id,
+            "sig",
+            "Apply the selected proposal".into(),
+            f.dir.path().to_str().unwrap(),
+            true,
+            false,
+            TaskStatus::Running,
+            InitialImages::Pasted(&[]),
+            None,
+            AutonomousTaskOptions {
+                response: Some(CardResponse::Accept(card)),
+                ..Default::default()
+            },
+        )
+    };
+    let rejected = submit(request).await.unwrap_err();
+    assert!(rejected.to_string().contains("feedback unavailable"));
+    assert!(f
+        .act(ask, Action::Reply, "yes", Uuid::new_v4())
+        .await
+        .is_err());
+    assert!(store.chat_messages(f.task).await.unwrap().is_empty());
+    assert!(store
+        .submitted_task_digest(request, "sig")
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+    assert_eq!(store.list_unread_autonomous_items().await.unwrap().len(), 2);
+    sqlx::query("DROP TRIGGER refuse_feedback")
+        .execute(&mut db)
+        .await
+        .unwrap();
+    let created = submit(request).await.unwrap();
+    assert_eq!(submit(request).await.unwrap(), created);
+    assert!(submit(TaskId::new()).await.is_err());
+    let reopened = f.reopen().await;
+    assert_eq!(reopened.list_tasks().await.unwrap().len(), 2);
+    assert_eq!(
+        reopened
+            .list_recent_autonomous_feedback(0, 10)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        reopened
+            .get_autonomous_item(card)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        Status::Accepted
+    );
+}

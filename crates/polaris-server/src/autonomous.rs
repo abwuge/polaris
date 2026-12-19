@@ -20,7 +20,7 @@ use polaris_runtime::autonomous::{
     AutonomousRunRecord, AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, KnownWorkspace,
     OpportunityKind, RunningTaskBrief, SchedulerInput,
 };
-use polaris_runtime::chat::UserMessage;
+use polaris_runtime::autonomous::CardResponse;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
@@ -62,15 +62,6 @@ fn classify_billing(profile: &ProviderProfile, plugin_kind: Option<PluginKind>) 
         return BillingKind::PayAsYouGo;
     }
     BillingKind::Unknown
-}
-
-fn item_category(item: &AutonomousItem) -> &'static str {
-    match item.kind {
-        AutonomousItemKind::Ask => "ask",
-        AutonomousItemKind::Preview => "preview",
-        AutonomousItemKind::Topic => "topic",
-        AutonomousItemKind::Done => "done",
-    }
 }
 
 /// Build objective `ProviderUsageFact` entries from configured providers, plugin metadata,
@@ -377,6 +368,7 @@ pub async fn start_autonomous_onboarding(
             opportunity_key: None,
             initial_title: Some(polaris_runtime::autonomous::DEFAULT_ONBOARDING_TITLE),
             display_goal: Some(display_goal),
+            ..Default::default()
         },
     )
     .await
@@ -439,8 +431,7 @@ async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
     Ok(())
 }
 
-/// Record feedback calibration and execute the user's action on an `AutonomousItem`.
-/// Returns `(updated_item, optional_started_or_resumed_task_id)`.
+/// Acknowledge a card only when the requested effect is durable.
 pub async fn act_on_autonomous_item(
     state: &AppState,
     id: Uuid,
@@ -448,309 +439,103 @@ pub async fn act_on_autonomous_item(
     note: Option<String>,
     request_id: Option<Uuid>,
 ) -> Result<(AutonomousItem, Option<TaskId>)> {
-    let item = state
-        .store
-        .get_autonomous_item(id)
-        .await?
+    use AutonomousFeedbackKind as Action;
+    let _guard = state.pool.lock_card(id).await;
+    let item = state.store.get_autonomous_item(id).await?
         .ok_or_else(|| anyhow::anyhow!("找不到该自主协作卡片"))?;
-
-    state
-        .store
-        .record_autonomous_feedback(
-            Some(item.id),
-            action,
-            item_category(&item),
-            item.workspace.as_deref(),
-        )
-        .await?;
-
-    let clean_note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
-
-    let mut started_task: Option<TaskId> = None;
-    let updated = match action {
-        AutonomousFeedbackKind::Open => state.store.mark_autonomous_item_read(item.id).await?,
-        AutonomousFeedbackKind::Dismiss => {
-            state
-                .store
-                .update_autonomous_item_status(item.id, AutonomousItemStatus::Dismissed, Some(false))
-                .await?
+    let note = note.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let response = match action {
+        Action::Reply => {
+            let text = note.ok_or_else(|| anyhow::anyhow!("回复内容不能为空"))?;
+            Some((CardResponse::Reply(id), text.to_owned()))
         }
-        AutonomousFeedbackKind::Accept => {
-            let updated = state
-                .store
-                .update_autonomous_item_status(item.id, AutonomousItemStatus::Accepted, Some(false))
-                .await?;
-
-            if item.kind == AutonomousItemKind::Preview {
-                let instruction = match clean_note {
-                    Some(n) => format!(
-                        "用户已在预览卡片「{}」中选择以下方案并确认：\n{n}\n\n请严格按用户的上述选择与说明继续落地实现并验证。",
-                        item.title
-                    ),
-                    None => format!(
-                        "用户已接受预览方案「{}」。请按该方案继续落地实现并验证。",
-                        item.title
-                    ),
-                };
-                if let Some(tid) = item.task_id {
-                    if let Ok((_, task_ws)) = state.store.get_task(tid).await {
-                        let hub_with_different_target =
-                            state.store.is_autonomous_hub_workspace(&task_ws)
-                                && item.workspace.as_deref().is_some_and(|w| {
-                                    let trimmed = w.trim();
-                                    !trimmed.is_empty()
-                                        && !state.store.is_autonomous_hub_workspace(trimmed)
-                                        && Path::new(trimmed).is_dir()
-                                });
-                        if !hub_with_different_target {
-                            let admission = state.pool.maintenance.admission().await;
-                            ensure!(
-                                *admission == Phase::Open,
-                                "Polaris 正在更新，请在更新完成后继续任务"
-                            );
-                            drop(admission);
-                            state
-                                .store
-                                .submit_user_message(UserMessage {
-                                    task: tid,
-                                    id: request_id.unwrap_or_else(Uuid::new_v4),
-                                    content: instruction.clone(),
-                                    recipients: Vec::new(),
-                                    broadcast: false,
-                                    confirmation: None,
-                                    private: false,
-                                    quote: None,
-                                    images: Vec::new(),
-                                })
-                                .await?;
-                            crate::ws::dispatch_chat(state.clone(), tid);
-                            started_task = Some(tid);
-                        }
-                    }
-                }
-                if started_task.is_none() {
-                    if let Some(ws) = item.workspace.as_deref().filter(|w| Path::new(w).is_dir()) {
-                        let req = request_id.unwrap_or_else(Uuid::new_v4);
-                        let sig = serde_json::to_string(&("accept_preview", item.id, req))?;
-                        let opportunity = state
-                            .store
-                            .autonomous_item_opportunity_key(item.id)
-                            .await?;
-                        let goal = format!(
-                            "{instruction}\n\n预览摘要：\n{}",
-                            item.summary
-                        );
-                        let tid = crate::ws::start_autonomous_task_with_options(
-                            state,
-                            (TaskId(req), &sig),
-                            goal,
-                            PathBuf::from(ws),
-                            true,
-                            false,
-                            polaris_runtime::autonomous::AutonomousTaskOptions {
-                                kind: None,
-                                category: None,
-                                opportunity_key: opportunity.as_deref(),
-                                initial_title: Some(item.title.as_str()),
-                                display_goal: None,
-                            },
-                        )
-                        .await?;
-                        started_task = Some(tid);
-                    }
-                }
-            } else if let (Some(n), Some(tid)) = (clean_note, item.task_id) {
-                if state.store.get_task(tid).await.is_ok() {
-                    let admission = state.pool.maintenance.admission().await;
-                    if *admission == Phase::Open {
-                        drop(admission);
-                        state
-                            .store
-                            .submit_user_message(UserMessage {
-                                task: tid,
-                                id: request_id.unwrap_or_else(Uuid::new_v4),
-                                content: n.to_owned(),
-                                recipients: Vec::new(),
-                                broadcast: false,
-                                confirmation: None,
-                                private: false,
-                                quote: None,
-                                images: Vec::new(),
-                            })
-                            .await?;
-                        crate::ws::dispatch_chat(state.clone(), tid);
-                        started_task = Some(tid);
-                    }
-                }
-            }
-            if let Some(tid) = started_task.or(item.task_id) {
-                if started_task.is_some() || item.kind != AutonomousItemKind::Done {
-                    let _ = state.store.promote_autonomous_task(tid).await;
-                }
-                let _ = state
-                    .store
-                    .resolve_active_autonomous_items_for_task(tid, AutonomousItemStatus::Accepted)
-                    .await;
-            }
-            updated
+        Action::Accept if item.kind == AutonomousItemKind::Preview => {
+            let instruction = match note {
+                Some(choice) => format!(
+                    "用户确认了预览「{}」中的以下选择与说明，请据此实施并验证。\n{choice}",
+                    item.title
+                ),
+                None => format!("用户已接受预览方案「{}」，请实施并验证。", item.title),
+            };
+            Some((CardResponse::Accept(id), instruction))
         }
-        AutonomousFeedbackKind::Reply => {
-            let reply_text = clean_note.ok_or_else(|| anyhow::anyhow!("回复内容不能为空"))?;
-            if let Some(tid) = item.task_id {
-                if state.store.get_task(tid).await.is_ok() {
-                    let admission = state.pool.maintenance.admission().await;
-                    ensure!(
-                        *admission == Phase::Open,
-                        "Polaris 正在更新，请在更新完成后发送消息"
-                    );
-                    drop(admission);
-                    state
-                        .store
-                        .submit_user_message(UserMessage {
-                            task: tid,
-                            id: request_id.unwrap_or_else(Uuid::new_v4),
-                            content: reply_text.to_owned(),
-                            recipients: Vec::new(),
-                            broadcast: false,
-                            confirmation: None,
-                            private: false,
-                            quote: None,
-                            images: Vec::new(),
-                        })
-                        .await?;
-                    crate::ws::dispatch_chat(state.clone(), tid);
-                    started_task = Some(tid);
-                }
-            }
-            if started_task.is_none() {
-                if let Some(ws) = item.workspace.as_deref().filter(|w| Path::new(w).is_dir()) {
-                    let req = request_id.unwrap_or_else(Uuid::new_v4);
-                    let sig = serde_json::to_string(&("reply_item", item.id, req))?;
-                    let goal = format!(
-                        "用户在卡片「{}」中回复：\n{reply_text}\n\n卡片摘要：\n{}",
-                        item.title, item.summary
-                    );
-                    let tid = crate::ws::start_autonomous_task_with_options(
-                        state,
-                        (TaskId(req), &sig),
-                        goal,
-                        PathBuf::from(ws),
-                        true,
-                        false,
-                        polaris_runtime::autonomous::AutonomousTaskOptions {
-                            initial_title: Some(item.title.as_str()),
-                            display_goal: Some(reply_text),
-                            ..Default::default()
-                        },
-                    )
-                    .await?;
-                    started_task = Some(tid);
-                }
-            }
-            let updated = state
-                .store
-                .update_autonomous_item_status(
-                    item.id,
-                    AutonomousItemStatus::Accepted,
-                    Some(false),
-                )
-                .await?;
-            if let Some(tid) = started_task.or(item.task_id) {
-                let _ = state
-                    .store
-                    .resolve_active_autonomous_items_for_task(
-                        tid,
-                        AutonomousItemStatus::Accepted,
-                    )
-                    .await;
-            }
-            updated
-        }
-        AutonomousFeedbackKind::Revert => {
-            let sha = item
-                .commit_sha
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("该卡片没有可撤销的提交哈希"))?;
-            let ws = item
-                .workspace
-                .as_deref()
-                .ok_or_else(|| anyhow::anyhow!("该卡片缺少工作区路径，无法撤销"))?;
-            run_safe_git_revert(ws, sha).await?;
-            state
-                .store
-                .update_autonomous_item_status(item.id, AutonomousItemStatus::Reverted, Some(false))
-                .await?
-        }
+        Action::Accept => note.map(|text| (CardResponse::Accept(id), text.to_owned())),
+        Action::Open | Action::Dismiss | Action::Revert => None,
     };
 
-    if matches!(
-        action,
-        AutonomousFeedbackKind::Accept
-            | AutonomousFeedbackKind::Reply
-            | AutonomousFeedbackKind::Dismiss
-    ) {
-        if let Ok(Some(opp_key)) = state.store.autonomous_item_opportunity_key(item.id).await {
-            let sibling_status = if action == AutonomousFeedbackKind::Dismiss {
-                AutonomousItemStatus::Dismissed
-            } else {
-                AutonomousItemStatus::Accepted
-            };
-            if let Ok(siblings) = state
-                .store
-                .resolve_active_autonomous_items_for_opportunity(
-                    &opp_key,
-                    Some(item.id),
-                    sibling_status,
-                )
-                .await
-            {
-                for sibling in siblings {
-                    state.broadcast_global(ServerEvent::AutonomousItemUpdated {
-                        item: Box::new(sibling),
-                    });
-                }
-            }
-        }
+    if let Some((response, text)) = response {
+        // An identical request can recover the original submission receipt
+        // after a lost WebSocket reply. New requests must win the active-row
+        // check in the same transaction as the message or task.
+        let req = request_id.unwrap_or_else(Uuid::new_v4);
+        let started = submit_card_response(state, &item, response, text, req).await?;
+        let updated = state.store.get_autonomous_item(id).await?
+            .ok_or_else(|| anyhow::anyhow!("找不到该自主协作卡片"))?;
+        ensure!(updated.status == AutonomousItemStatus::Accepted, "该请求编号已用于其他操作");
+        return Ok((updated, Some(started)));
     }
 
-    Ok((updated, started_task))
+    let admission = state.pool.maintenance.admission().await;
+    ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后重试");
+    if action == Action::Revert {
+        ensure!(item.status == AutonomousItemStatus::Active, "该卡片已处理");
+        ensure!(item.kind == AutonomousItemKind::Done, "只能撤销完成卡片中的提交");
+        let sha = item.commit_sha.as_deref().context("该卡片没有可撤销的提交")?;
+        let ws = item.workspace.as_deref().context("该卡片缺少工作区路径，无法撤销")?;
+        let _activity = state.pool.maintenance.activity();
+        drop(admission);
+        run_safe_git_revert(ws, sha).await?;
+        return Ok((state.store.act_on_card(id, action).await?, None));
+    }
+    Ok((state.store.act_on_card(id, action).await?, None))
 }
 
-/// Resolve any still-active Launchpad items attached to `task_id` once the user
-/// directly sends a message to that task, recording reply engagement and broadcasting updates.
-pub async fn resolve_active_items_on_user_message(state: &AppState, task_id: TaskId) {
-    let resolved = match state
-        .store
-        .resolve_active_autonomous_items_for_task(task_id, AutonomousItemStatus::Accepted)
-        .await
-    {
-        Ok(items) => items,
-        Err(error) => {
-            warn!(%error, %task_id, "failed to resolve active autonomous items on user message");
-            return;
+async fn submit_card_response(
+    state: &AppState,
+    item: &AutonomousItem,
+    response: CardResponse,
+    text: String,
+    request: Uuid,
+) -> Result<TaskId> {
+    let workspace = item.workspace.as_deref().map(str::trim).filter(|w| !w.is_empty());
+    let preview = matches!(response, CardResponse::Accept(_)) && item.kind == AutonomousItemKind::Preview;
+    if let Some(task) = item.task_id {
+        let (_, task_ws) = state.store.get_task(task).await?;
+        let project_preview = preview && state.store.is_autonomous_hub_workspace(&task_ws)
+            && workspace.is_some_and(|w| !state.store.is_autonomous_hub_workspace(w));
+        if !project_preview {
+            let admission = state.pool.maintenance.admission().await;
+            ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后发送消息");
+            state.store.submit_card_message(response, task, request, text).await?;
+            crate::ws::dispatch_chat(state.clone(), task);
+            return Ok(task);
         }
+    }
+
+    let workspace = workspace.filter(|w| Path::new(w).is_dir())
+        .context("找不到目标项目目录，请检查工作区路径后重试")?;
+    let opportunity = state.store.autonomous_item_opportunity_key(item.id).await?;
+    let goal = if preview {
+        format!("{text}\n\n预览摘要：\n{}", item.summary)
+    } else {
+        format!("用户在卡片「{}」中回复：\n{text}\n\n卡片摘要：\n{}", item.title, item.summary)
     };
-    if resolved.is_empty() {
-        return;
-    }
-    for item in resolved {
-        if let Err(error) = state
-            .store
-            .record_autonomous_feedback(
-                Some(item.id),
-                AutonomousFeedbackKind::Reply,
-                item_category(&item),
-                item.workspace.as_deref(),
-            )
-            .await
-        {
-            warn!(%error, item_id = %item.id, "failed to record implicit reply feedback");
-        }
-        state.broadcast_global(ServerEvent::AutonomousItemUpdated {
-            item: Box::new(item),
-        });
-    }
-    state.broadcast_global(ServerEvent::AutonomousChanged);
+    let sig = serde_json::to_string(&("card_response", item.id, preview, &goal, workspace))?;
+    crate::ws::start_autonomous_task_with_options(
+        state,
+        (TaskId(request), &sig),
+        goal,
+        PathBuf::from(workspace),
+        true,
+        false,
+        polaris_runtime::autonomous::AutonomousTaskOptions {
+            opportunity_key: opportunity.as_deref(),
+            initial_title: Some(item.title.as_str()),
+            display_goal: (!preview).then_some(text.as_str()),
+            response: Some(response),
+            ..Default::default()
+        },
+    ).await
 }
 
 fn compact_snippet(raw: &str, max_chars: usize) -> String {

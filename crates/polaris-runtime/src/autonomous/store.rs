@@ -1,6 +1,9 @@
 //! SQLite persistence for autonomous items, feedback calibration, host telemetry
 //! routines, usage metrics, and cross-workspace candidate discovery.
 
+mod actions;
+pub use actions::CardResponse;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -70,6 +73,7 @@ pub struct AutonomousTaskOptions<'a> {
     pub opportunity_key: Option<&'a str>,
     pub initial_title: Option<&'a str>,
     pub display_goal: Option<&'a str>,
+    pub response: Option<CardResponse>,
 }
 
 impl<'a> AutonomousTaskOptions<'a> {
@@ -80,6 +84,7 @@ impl<'a> AutonomousTaskOptions<'a> {
             opportunity_key: trigger,
             display_goal: Some(""),
             initial_title: None,
+            response: None,
         }
     }
 }
@@ -556,7 +561,7 @@ impl Store {
         )
         .execute(&self.pool)
         .await?;
-        self.reconcile_resolved_autonomous_items().await?;
+        self.dismiss_orphan_cards().await?;
         Ok(())
     }
 
@@ -806,60 +811,6 @@ impl Store {
         Ok(out)
     }
 
-    pub async fn resolve_active_autonomous_items_for_opportunity(
-        &self,
-        opportunity_key: &str,
-        exclude_item: Option<Uuid>,
-        status: AutonomousItemStatus,
-    ) -> Result<Vec<AutonomousItem>> {
-        let key = opportunity_key.trim();
-        if key.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM autonomous_items
-             WHERE status = 'active' AND opportunity_key = ? AND id IS NOT ?
-             ORDER BY updated_at DESC, created_at DESC",
-        )
-        .bind(key)
-        .bind(exclude_item.map(|id| id.to_string()))
-        .fetch_all(&mut *tx)
-        .await?;
-        if rows.is_empty() {
-            tx.commit().await?;
-            return Ok(Vec::new());
-        }
-        let now = Utc::now();
-        let now_rfc3339 = now.to_rfc3339();
-        let next_status = status_str(status);
-        let mut resolved = Vec::with_capacity(rows.len());
-        for raw in rows {
-            let mut item: AutonomousItem = serde_json::from_str(&raw)?;
-            item.status = status;
-            item.unread = false;
-            item.updated_at = now;
-            let body = serde_json::to_string(&item)?;
-            sqlx::query(
-                "UPDATE autonomous_items
-                 SET status = ?, unread = 0, updated_at = ?, body = ?
-                 WHERE id = ?",
-            )
-            .bind(next_status)
-            .bind(&now_rfc3339)
-            .bind(&body)
-            .bind(item.id.to_string())
-            .execute(&mut *tx)
-            .await?;
-            resolved.push(item);
-        }
-        tx.commit().await?;
-        if !resolved.is_empty() {
-            self.notify_autonomous_changed();
-        }
-        Ok(resolved)
-    }
-
     pub async fn get_autonomous_item(&self, id: Uuid) -> Result<Option<AutonomousItem>> {
         let body: Option<String> =
             sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
@@ -894,240 +845,6 @@ impl Store {
         rows.into_iter()
             .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
             .collect()
-    }
-
-    pub async fn update_autonomous_item_status(
-        &self,
-        id: Uuid,
-        status: AutonomousItemStatus,
-        unread: Option<bool>,
-    ) -> Result<AutonomousItem> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let raw: Option<String> =
-            sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
-                .bind(id.to_string())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(raw) = raw else {
-            return Err(StoreError::NotFound(format!("autonomous item {id}")));
-        };
-        let mut item: AutonomousItem = serde_json::from_str(&raw)?;
-        item.status = status;
-        if let Some(u) = unread {
-            item.unread = u;
-        }
-        item.updated_at = Utc::now();
-        let body = serde_json::to_string(&item)?;
-        sqlx::query(
-            "UPDATE autonomous_items
-             SET status = ?, unread = ?, updated_at = ?, body = ?
-             WHERE id = ?",
-        )
-        .bind(status_str(item.status))
-        .bind(i32::from(item.unread))
-        .bind(item.updated_at.to_rfc3339())
-        .bind(&body)
-        .bind(id.to_string())
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-        self.notify_autonomous_changed();
-        Ok(item)
-    }
-
-    pub async fn mark_autonomous_item_read(&self, id: Uuid) -> Result<AutonomousItem> {
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let raw: Option<String> =
-            sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
-                .bind(id.to_string())
-                .fetch_optional(&mut *tx)
-                .await?;
-        let Some(raw) = raw else {
-            return Err(StoreError::NotFound(format!("autonomous item {id}")));
-        };
-        let mut item: AutonomousItem = serde_json::from_str(&raw)?;
-        item.unread = false;
-        item.updated_at = Utc::now();
-        let body = serde_json::to_string(&item)?;
-        sqlx::query("UPDATE autonomous_items SET unread = 0, updated_at = ?, body = ? WHERE id = ?")
-            .bind(item.updated_at.to_rfc3339())
-            .bind(&body)
-            .bind(id.to_string())
-            .execute(&mut *tx)
-            .await?;
-        tx.commit().await?;
-        self.notify_autonomous_changed();
-        Ok(item)
-    }
-
-    pub(crate) async fn resolve_active_autonomous_items_for_task_in_tx(
-        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-        task_id: &str,
-        status: AutonomousItemStatus,
-    ) -> Result<Vec<AutonomousItem>> {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM autonomous_items
-             WHERE task_id = ? AND status = 'active'
-             ORDER BY updated_at DESC, created_at DESC",
-        )
-        .bind(task_id)
-        .fetch_all(&mut **tx)
-        .await?;
-        if rows.is_empty() {
-            return Ok(Vec::new());
-        }
-        let now = Utc::now();
-        let now_rfc3339 = now.to_rfc3339();
-        let next_status = status_str(status);
-        let mut resolved = Vec::with_capacity(rows.len());
-        for raw in rows {
-            let mut item: AutonomousItem = serde_json::from_str(&raw)?;
-            item.status = status;
-            item.unread = false;
-            item.updated_at = now;
-            let body = serde_json::to_string(&item)?;
-            sqlx::query(
-                "UPDATE autonomous_items
-                 SET status = ?, unread = 0, updated_at = ?, body = ?
-                 WHERE id = ?",
-            )
-            .bind(next_status)
-            .bind(&now_rfc3339)
-            .bind(&body)
-            .bind(item.id.to_string())
-            .execute(&mut **tx)
-            .await?;
-            resolved.push(item);
-        }
-        Ok(resolved)
-    }
-
-    pub async fn resolve_active_autonomous_items_for_task(
-        &self,
-        task_id: TaskId,
-        status: AutonomousItemStatus,
-    ) -> Result<Vec<AutonomousItem>> {
-        let tid = task_id.to_string();
-        let has_active: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM autonomous_items WHERE task_id = ? AND status = 'active')",
-        )
-        .bind(&tid)
-        .fetch_one(&self.pool)
-        .await?;
-        if !has_active {
-            return Ok(Vec::new());
-        }
-        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let resolved =
-            Self::resolve_active_autonomous_items_for_task_in_tx(&mut tx, &tid, status).await?;
-        tx.commit().await?;
-        if !resolved.is_empty() {
-            self.notify_autonomous_changed();
-        }
-        Ok(resolved)
-    }
-
-    /// Reconcile stale `active` Launchpad items that were already replied to or whose
-    /// backing task has since been progressed by a user message or deleted.
-    pub async fn reconcile_resolved_autonomous_items(&self) -> Result<usize> {
-        let active_items = self.list_active_autonomous_items().await?;
-        if active_items.is_empty() {
-            return Ok(0);
-        }
-        let mut reconciled = 0usize;
-        for item in active_items {
-            let has_reply_feedback: bool = sqlx::query_scalar(
-                "SELECT EXISTS(
-                    SELECT 1 FROM autonomous_feedback
-                    WHERE item_id = ? AND kind = 'reply'
-                )",
-            )
-            .bind(item.id.to_string())
-            .fetch_one(&self.pool)
-            .await?;
-
-            let target_status = if has_reply_feedback {
-                Some(AutonomousItemStatus::Accepted)
-            } else if let Some(tid) = item.task_id {
-                let tid_str = tid.to_string();
-                let task_exists: bool =
-                    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = ?)")
-                        .bind(&tid_str)
-                        .fetch_one(&self.pool)
-                        .await?;
-                if !task_exists {
-                    Some(AutonomousItemStatus::Dismissed)
-                } else {
-                    let user_timestamps: Vec<Option<String>> = sqlx::query_scalar(
-                        "SELECT json_extract(body, '$.timestamp')
-                         FROM chat_messages
-                         WHERE task_id = ? AND sender_type = 'user'",
-                    )
-                    .bind(&tid_str)
-                    .fetch_all(&self.pool)
-                    .await?;
-                    let progressed_after_publish = user_timestamps
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
-                        .any(|ts| ts.with_timezone(&Utc) > item.created_at);
-                    progressed_after_publish.then_some(AutonomousItemStatus::Accepted)
-                }
-            } else {
-                None
-            };
-
-            if let Some(status) = target_status {
-                self.update_autonomous_item_status(item.id, status, Some(false))
-                    .await?;
-                reconciled += 1;
-            }
-        }
-        Ok(reconciled)
-    }
-
-    pub async fn record_autonomous_feedback(
-        &self,
-        item_id: Option<Uuid>,
-        kind: AutonomousFeedbackKind,
-        category: &str,
-        workspace: Option<&str>,
-    ) -> Result<()> {
-        self.record_autonomous_feedback_at(
-            item_id,
-            kind,
-            category,
-            workspace,
-            Utc::now().timestamp(),
-        )
-        .await
-    }
-
-    pub async fn record_autonomous_feedback_at(
-        &self,
-        item_id: Option<Uuid>,
-        kind: AutonomousFeedbackKind,
-        category: &str,
-        workspace: Option<&str>,
-        created_at: i64,
-    ) -> Result<()> {
-        let opportunity_key = match item_id {
-            Some(id) => self.autonomous_item_opportunity_key(id).await?,
-            None => None,
-        };
-        sqlx::query(
-            "INSERT INTO autonomous_feedback(item_id, kind, category, workspace, opportunity_key, created_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
-        )
-        .bind(item_id.map(|u| u.to_string()))
-        .bind(feedback_str(kind))
-        .bind(category)
-        .bind(workspace)
-        .bind(opportunity_key.as_deref())
-        .bind(created_at)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
     }
 
     pub async fn list_recent_autonomous_feedback(
@@ -2152,29 +1869,20 @@ mod tests {
         assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
         assert_eq!(store.list_unread_autonomous_items().await.unwrap().len(), 1);
 
-        let read_item = store.mark_autonomous_item_read(item.id).await.unwrap();
+        let read_item = store.act_on_card(item.id, AutonomousFeedbackKind::Open).await.unwrap();
         assert!(!read_item.unread);
         assert_eq!(store.list_unread_autonomous_items().await.unwrap().len(), 0);
 
         let accepted = store
-            .update_autonomous_item_status(item.id, AutonomousItemStatus::Accepted, Some(false))
+            .act_on_card(item.id, AutonomousFeedbackKind::Accept)
             .await
             .unwrap();
         assert_eq!(accepted.status, AutonomousItemStatus::Accepted);
         assert!(store.list_active_autonomous_items().await.unwrap().is_empty());
 
-        // Feedback.
-        store
-            .record_autonomous_feedback(
-                Some(item.id),
-                AutonomousFeedbackKind::Accept,
-                "preview",
-                Some(&workspace),
-            )
-            .await
-            .unwrap();
         let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
-        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback.len(), 2);
+        assert_eq!(feedback[1].kind, AutonomousFeedbackKind::Open);
         assert_eq!(feedback[0].kind, AutonomousFeedbackKind::Accept);
 
         // Host telemetry samples + 60-day pruning + weekday×hour patterns.
@@ -2290,6 +1998,7 @@ mod tests {
                     opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -2313,6 +2022,7 @@ mod tests {
                     opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some("帮我先出预览"),
+                    ..Default::default()
                 },
             )
             .await
@@ -2399,6 +2109,7 @@ mod tests {
                     opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -2414,7 +2125,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_and_reconcile_autonomous_items_cover_reply_user_message_and_deleted_task() {
+    async fn submitted_replies_and_task_deletions_resolve_cards_across_restarts() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("state.db");
         let store = Store::open(&db).await.unwrap();
@@ -2464,7 +2175,7 @@ mod tests {
             updated_at: created_at,
         };
 
-        // 1. resolve_active_autonomous_items_for_task resolves only the targeted task.
+        // A direct reply resolves the only open card for that task.
         let t_resolve = make_task(&store, &ws, "target").await;
         let t_other = make_task(&store, &ws, "other").await;
         let now = Utc::now();
@@ -2473,14 +2184,10 @@ mod tests {
         store.put_autonomous_item(&target_item).await.unwrap();
         store.put_autonomous_item(&other_item).await.unwrap();
 
-        let resolved = store
-            .resolve_active_autonomous_items_for_task(t_resolve, AutonomousItemStatus::Accepted)
-            .await
-            .unwrap();
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].id, target_item.id);
-        assert_eq!(resolved[0].status, AutonomousItemStatus::Accepted);
-        assert!(!resolved[0].unread);
+        store.send_user_message(t_resolve, Uuid::new_v4(), "Proceed".into(), vec![], false, None).await.unwrap();
+        let resolved = store.get_autonomous_item(target_item.id).await.unwrap().unwrap();
+        assert_eq!(resolved.status, AutonomousItemStatus::Accepted);
+        assert!(!resolved.unread);
         assert_eq!(
             store.get_autonomous_item(other_item.id).await.unwrap().unwrap().status,
             AutonomousItemStatus::Active
@@ -2492,7 +2199,7 @@ mod tests {
         assert_eq!(dismissed_other.status, AutonomousItemStatus::Dismissed);
         assert!(!dismissed_other.unread);
 
-        // 3. Startup reconciliation across Store::open handles legacy stale active items accurately.
+        // Check durable state and clean up orphaned cards on startup.
         let t_replied_feedback = make_task(&store, &ws, "ask feedback").await;
         let t_user_progressed = make_task(&store, &ws, "preview progressed").await;
         let t_new_card_after_msg = make_task(&store, &ws, "new card after msg").await;
@@ -2501,17 +2208,9 @@ mod tests {
         let past = Utc::now() - Duration::minutes(10);
         let future = Utc::now() + Duration::minutes(10);
 
-        let item_feedback = make_item(AutonomousItemKind::Ask, Some(t_replied_feedback), now, "replied ask");
+        let item_feedback = make_item(AutonomousItemKind::Ask, Some(t_replied_feedback), now, "ask");
         store.put_autonomous_item(&item_feedback).await.unwrap();
-        store
-            .record_autonomous_feedback(
-                Some(item_feedback.id),
-                AutonomousFeedbackKind::Reply,
-                "ask",
-                Some(&ws),
-            )
-            .await
-            .unwrap();
+        store.send_user_message(t_replied_feedback, Uuid::new_v4(), "Yes".into(), vec![], false, None).await.unwrap();
 
         let item_progressed = make_item(AutonomousItemKind::Preview, Some(t_user_progressed), past, "progressed preview");
         store.put_autonomous_item(&item_progressed).await.unwrap();
@@ -2559,7 +2258,6 @@ mod tests {
 
         drop(store);
 
-        // Reopening runs initialize_autonomous_schema -> reconcile_resolved_autonomous_items.
         let reopened = Store::open(&db).await.unwrap();
         let fb_after = reopened.get_autonomous_item(item_feedback.id).await.unwrap().unwrap();
         assert_eq!(fb_after.status, AutonomousItemStatus::Accepted);
@@ -2625,6 +2323,7 @@ mod tests {
                     opportunity_key: Some("open_todo:audit-cache"),
                     initial_title: None,
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -2665,6 +2364,7 @@ mod tests {
                     opportunity_key: None,
                     initial_title: Some(DEFAULT_ONBOARDING_TITLE),
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -2748,6 +2448,7 @@ mod tests {
                     opportunity_key: Some(opp_key),
                     initial_title: None,
                     display_goal: Some(""),
+                    ..Default::default()
                 },
             )
             .await
@@ -2802,20 +2503,6 @@ mod tests {
             Some(item1.id)
         );
 
-        // Feedback automatically records the item's opportunity_key.
-        store
-            .record_autonomous_feedback(
-                Some(item1.id),
-                AutonomousFeedbackKind::Dismiss,
-                "preview",
-                Some(&ws),
-            )
-            .await
-            .unwrap();
-        let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
-        assert_eq!(feedback.len(), 1);
-        assert_eq!(feedback[0].opportunity_key.as_deref(), Some(opp_key));
-
         // Sibling active item for the same opportunity_key gets resolved together.
         let item2 = AutonomousItem {
             id: Uuid::new_v4(),
@@ -2827,16 +2514,10 @@ mod tests {
             .put_autonomous_item_with_opportunity(&item2, Some(opp_key))
             .await
             .unwrap();
-        let resolved = store
-            .resolve_active_autonomous_items_for_opportunity(
-                opp_key,
-                Some(item1.id),
-                AutonomousItemStatus::Dismissed,
-            )
-            .await
-            .unwrap();
-        assert_eq!(resolved.len(), 1);
-        assert_eq!(resolved[0].id, item2.id);
+        store.act_on_card(item1.id, AutonomousFeedbackKind::Dismiss).await.unwrap();
+        let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
+        assert_eq!(feedback.len(), 1);
+        assert_eq!(feedback[0].opportunity_key.as_deref(), Some(opp_key));
         assert_eq!(
             store.get_autonomous_item(item2.id).await.unwrap().unwrap().status,
             AutonomousItemStatus::Dismissed
@@ -2904,15 +2585,7 @@ mod tests {
         store.put_autonomous_item_with_opportunity(&item, Some(actual)).await.unwrap();
         let cards = store.list_active_autonomous_item_records().await.unwrap();
         assert_eq!(cards[0].opportunity_key.as_deref(), Some(actual));
-        store
-            .record_autonomous_feedback(
-                Some(item.id),
-                AutonomousFeedbackKind::Reply,
-                "topic",
-                item.workspace.as_deref(),
-            )
-            .await
-            .unwrap();
+        store.act_on_card(item.id, AutonomousFeedbackKind::Dismiss).await.unwrap();
         let feedback = store.list_recent_autonomous_feedback(0, 1).await.unwrap();
         assert_eq!(feedback[0].opportunity_key.as_deref(), Some(actual));
     }
