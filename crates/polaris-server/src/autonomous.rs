@@ -1078,62 +1078,69 @@ impl AutonomousService {
             }
         }
 
-        self.record_decision(&decision, force).await;
-
         if decision.should_act {
-            let hub_dir = self.state.store.ensure_autonomous_hub_dir().await?;
-            let host_patterns = if settings.host_telemetry_enabled {
-                let patterns = self.state.store.host_telemetry_patterns().await?;
-                format_host_telemetry_patterns(&patterns)
-            } else {
-                String::new()
-            };
-            let dossier = build_autonomous_dossier(AutonomousDossierInput {
-                now,
-                known_workspaces: &known_workspaces,
-                workspace_policies: &workspace_policies,
-                active_workspaces: &active_workspaces,
-                running_tasks: &running_tasks,
-                decision: &decision,
-                providers: &providers,
-                host: host.as_ref(),
-                host_patterns: &host_patterns,
-                recent_feedback: &recent_feedback,
-                active_items: &active_items,
-                recent_runs: &recent_autonomous_runs,
-            });
-            let request_id = Uuid::new_v4();
-            let signature = serde_json::to_string(&(
-                "autonomous_cycle",
-                request_id,
-                "global_patrol",
-            ))?;
-            let trigger = decision.selected.as_ref().map(|candidate| candidate.opportunity_key());
-            match crate::ws::start_autonomous_task_with_options(
-                &self.state,
-                (TaskId(request_id), &signature),
-                dossier,
-                hub_dir.clone(),
-                true,
-                false,
-                polaris_runtime::autonomous::AutonomousTaskOptions::global_patrol(trigger.as_deref()),
-            )
-            .await
-            {
-                Ok(task_id) => {
+            let launch: Result<_> = async {
+                let hub_dir = self.state.store.ensure_autonomous_hub_dir().await?;
+                let host_patterns = if settings.host_telemetry_enabled {
+                    let patterns = self.state.store.host_telemetry_patterns().await?;
+                    format_host_telemetry_patterns(&patterns)
+                } else {
+                    String::new()
+                };
+                let dossier = build_autonomous_dossier(AutonomousDossierInput {
+                    now,
+                    known_workspaces: &known_workspaces,
+                    workspace_policies: &workspace_policies,
+                    active_workspaces: &active_workspaces,
+                    running_tasks: &running_tasks,
+                    decision: &decision,
+                    providers: &providers,
+                    host: host.as_ref(),
+                    host_patterns: &host_patterns,
+                    recent_feedback: &recent_feedback,
+                    active_items: &active_items,
+                    recent_runs: &recent_autonomous_runs,
+                });
+                let request_id = Uuid::new_v4();
+                let signature = serde_json::to_string(&(
+                    "autonomous_cycle",
+                    request_id,
+                    "global_patrol",
+                ))?;
+                let trigger = decision.selected.as_ref().map(|candidate| candidate.opportunity_key());
+                let task_id = crate::ws::start_autonomous_task_with_options(
+                    &self.state,
+                    (TaskId(request_id), &signature),
+                    dossier,
+                    hub_dir.clone(),
+                    true,
+                    false,
+                    polaris_runtime::autonomous::AutonomousTaskOptions::global_patrol(trigger.as_deref()),
+                )
+                .await?;
+                Ok((task_id, hub_dir))
+            }.await;
+            match launch {
+                Ok((task_id, hub_dir)) => {
+                    self.record_decision(&decision, force).await;
                     info!(
                         %task_id,
                         hub = %hub_dir.display(),
                         forced = force,
                         trigger_reason = %decision.reason,
                         candidates = decision.ranked_candidates.len(),
-                        "spawned global autonomous patrol brain"
+                        "started global patrol"
                     );
                     self.state.broadcast_global(ServerEvent::TasksChanged);
                     self.state.broadcast_global(ServerEvent::AutonomousChanged);
+                    return Ok(decision);
                 }
                 Err(error) => {
-                    warn!(%error, hub = %hub_dir.display(), "failed to start global autonomous patrol task");
+                    decision.should_act = false;
+                    decision.reason = "start_failed".into();
+                    self.record_decision(&decision, force).await;
+                    self.state.broadcast_global(ServerEvent::AutonomousChanged);
+                    return Err(error);
                 }
             }
         } else if force {
@@ -1153,6 +1160,7 @@ impl AutonomousService {
                 "skipped autonomous cycle"
             );
         }
+        self.record_decision(&decision, force).await;
         Ok(decision)
     }
 

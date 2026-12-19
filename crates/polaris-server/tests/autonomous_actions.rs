@@ -121,6 +121,44 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn project_questions_do_not_become_onboarding_conversations() {
+    let f = Fixture::new().await;
+    let store = &f.state.store;
+    f.card(Kind::Ask, Some(f.task), "question").await;
+    assert_eq!(store.latest_onboarding_task_id().await.unwrap(), None);
+    let onboarding = store
+        .create_submitted_autonomous_task_with_options(
+            TaskId::new(),
+            "intro",
+            "Set preferences".into(),
+            f.dir.path().to_str().unwrap(),
+            true,
+            false,
+            TaskStatus::Running,
+            InitialImages::Pasted(&[]),
+            None,
+            AutonomousTaskOptions {
+                kind: Some(polaris_runtime::autonomous::AUTONOMOUS_KIND_ONBOARDING),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    f.card(Kind::Ask, Some(f.task), "newer project question")
+        .await;
+    assert_eq!(
+        store.latest_onboarding_task_id().await.unwrap(),
+        Some(onboarding)
+    );
+    store
+        .set_task_status(onboarding, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+    store.set_task_archived(onboarding, true).await.unwrap();
+    assert_eq!(store.latest_onboarding_task_id().await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn failed_actions_leave_the_original_card_available_after_reopening() {
     let f = Fixture::new().await;
     let preview = f.card(Kind::Preview, Some(f.task), "review").await;

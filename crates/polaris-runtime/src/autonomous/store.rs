@@ -1248,25 +1248,13 @@ impl Store {
 
     /// Find the most recent autonomous onboarding task, if any.
     pub async fn latest_onboarding_task_id(&self) -> Result<Option<TaskId>> {
-        let item_task: Option<String> = sqlx::query_scalar(
-            "SELECT task_id FROM autonomous_items
-             WHERE kind = 'ask' AND status = 'active' AND task_id IS NOT NULL
-             ORDER BY updated_at DESC, rowid DESC LIMIT 1",
-        )
-        .fetch_optional(&self.pool)
-        .await?;
-        if let Some(raw) = item_task {
-            if let Ok(uuid) = Uuid::parse_str(&raw) {
-                return Ok(Some(TaskId(uuid)));
-            }
-        }
         let task_id: Option<String> = sqlx::query_scalar(
             "SELECT t.id FROM tasks t
-             JOIN goals g ON g.id = t.goal_id
-             WHERE t.autonomous_kind = 'onboarding'
-                OR (t.autonomous = 1 AND g.text LIKE '%[AUTONOMOUS_ONBOARDING]%')
+             LEFT JOIN task_archives a ON a.task_id = t.id
+             WHERE t.autonomous = 1 AND t.autonomous_kind = ? AND a.archived_at IS NULL
              ORDER BY t.updated_at DESC, t.rowid DESC LIMIT 1",
         )
+        .bind(AUTONOMOUS_KIND_ONBOARDING)
         .fetch_optional(&self.pool)
         .await?;
         task_id

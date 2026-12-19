@@ -5617,6 +5617,25 @@ mod memory_protocol_tests {
         .await
         .unwrap();
 
+        // Simulate a write failure after the patrol has passed admission.
+        let db = sqlx::SqlitePool::connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new().filename(dir.path().join("test.db")),
+        ).await.unwrap();
+        sqlx::query("CREATE TRIGGER refuse_patrol BEFORE INSERT ON tasks
+                     BEGIN SELECT RAISE(ABORT, 'patrol insert failed'); END")
+            .execute(&db).await.unwrap();
+        let before_failure = store.list_tasks().await.unwrap().len();
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 15, Command::TriggerAutonomousCycle).await,
+            ServerEvent::Err { message, .. } if message.contains("patrol insert failed")
+        ));
+        assert_eq!(store.list_tasks().await.unwrap().len(), before_failure);
+        let summary = state.pool.last_autonomous_decision().await.unwrap();
+        assert!(summary.forced && !summary.should_act);
+        assert_eq!(summary.reason, "start_failed");
+        sqlx::query("DROP TRIGGER refuse_patrol").execute(&db).await.unwrap();
+        db.close().await;
+
         // 9. Cooperative stop of AutonomousService joins cleanly.
         stop_tx.send_replace(true);
         tokio::time::timeout(Duration::from_secs(2), auto_job)
