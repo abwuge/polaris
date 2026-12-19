@@ -6,8 +6,9 @@ use polaris_core::{
     AutonomousItemKind, AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings,
     AutonomousSnapshot, BillingKind, Budget, BudgetUsage, ChatReviewStatus, Decision, DecisionId,
     DeviationLevel, Event, EventKind, EventSeq, FileSettings, Goal, GoalId, HostTelemetrySample,
-    InterventionLevel, ProviderProfile, ProviderUsageFact, RoleSettings, RoleStatus, TaskId,
-    TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind, Verification,
+    InterventionLevel, ModelSwitchTiming, PendingModelSwitch, ProviderProfile, ProviderUsageFact,
+    RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind,
+    Verification,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, PendingAccountLogin, ProgressView, ProviderListItem,
@@ -55,6 +56,8 @@ fn main() -> anyhow::Result<()> {
     export::<GoalId>(&cfg)?;
     export::<InterventionLevel>(&cfg)?;
     export::<ProviderProfile>(&cfg)?;
+    export::<ModelSwitchTiming>(&cfg)?;
+    export::<PendingModelSwitch>(&cfg)?;
     export::<RoleSettings>(&cfg)?;
     export::<TaskId>(&cfg)?;
     export::<TaskState>(&cfg)?;

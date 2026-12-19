@@ -618,6 +618,31 @@ pub async fn handle_text_connection(
                     Err(error) => reply.error(error),
                 }
             }
+            Command::SetTaskModel {
+                task_id,
+                provider_id,
+                model,
+                effort,
+                timing,
+            } => {
+                let result = set_task_model(&state, task_id, &provider_id, &model, effort, timing).await;
+                match result {
+                    Ok(()) => {
+                        reply.ok();
+                        state.broadcast_global(ServerEvent::TaskModelsChanged { task_id });
+                    }
+                    Err(error) => reply.error(error),
+                }
+            }
+            Command::SetIgnoreCrossServiceSwitchWarning { ignore } => {
+                match state.store.set_ignore_cross_service_switch_warning(ignore).await {
+                    Ok(()) => {
+                        reply.ok();
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                    }
+                    Err(error) => reply.error(error),
+                }
+            }
             Command::GetSettings => match state.store.load_app_settings().await {
                 Ok(settings) => {
                     reply.send(ServerEvent::Settings {
@@ -649,8 +674,12 @@ pub async fn handle_text_connection(
             }
             Command::GetTaskModels { task_id } => {
                 match task_models(&state.store, task_id).await {
-                    Ok(models) => {
-                        reply.send(ServerEvent::TaskModels { task_id, models });
+                    Ok((models, pending_model_switch)) => {
+                        reply.send(ServerEvent::TaskModels {
+                            task_id,
+                            models,
+                            pending_model_switch,
+                        });
                     }
                     Err(e) => reply.error(e),
                 }
@@ -800,6 +829,25 @@ pub async fn handle_text_connection(
                     reply.error("Polaris 正在更新，请在更新完成后发送消息");
                     continue;
                 }
+                let targets_root = if !private.unwrap_or(false) || broadcast || recipients.is_empty() {
+                    true
+                } else {
+                    state
+                        .store
+                        .agents(task_id)
+                        .await
+                        .ok()
+                        .and_then(|nodes| {
+                            nodes
+                                .into_iter()
+                                .find(|node| {
+                                    node.role == polaris_core::AgentRole::Assistant
+                                        && node.parent_id.is_none()
+                                })
+                                .map(|root| recipients.contains(&root.id))
+                        })
+                        .unwrap_or(false)
+                };
                 let result = state.store.submit_user_message(polaris_runtime::chat::UserMessage {
                     task: task_id,
                     id: message_id,
@@ -813,6 +861,15 @@ pub async fn handle_text_connection(
                 }).await;
                 match result {
                     Ok(_) => {
+                        if targets_root
+                            && state
+                                .store
+                                .arm_task_pending_model_switch(task_id)
+                                .await
+                                .unwrap_or(false)
+                        {
+                            state.broadcast_global(ServerEvent::TaskModelsChanged { task_id });
+                        }
                         crate::autonomous::resolve_active_items_on_user_message(&state, task_id)
                             .await;
                         reply.ok();
@@ -1328,6 +1385,99 @@ async fn run_queued_task(state: &AppState, task: TaskId) {
     }
 }
 
+async fn set_task_model(
+    state: &AppState,
+    task_id: TaskId,
+    provider_id: &str,
+    model: &str,
+    effort: polaris_core::ReasoningEffort,
+    timing: polaris_core::ModelSwitchTiming,
+) -> anyhow::Result<()> {
+    let model = model.trim();
+    anyhow::ensure!(!model.is_empty(), "请选择模型");
+    let (task, _) = state.store.get_task(task_id).await?;
+    let profile = state.models.profile(provider_id).await?;
+    let provider = state.models.provider(&profile.protocol)?;
+    anyhow::ensure!(provider.ready(&profile).await?, "请先完成模型连接");
+    let settings = state.store.load_app_settings().await?;
+    if provider.agent_only() {
+        anyhow::ensure!(
+            settings.task_budget.max_tokens.is_none(),
+            "代理连接无法保证 token 上限。请清空任务 token 上限或选择支持该限制的连接。"
+        );
+    }
+    let resolved_binding = RoleSettings {
+        profile_id: provider_id.to_owned(),
+        model_override: model.to_owned(),
+        reasoning_effort: Some(effort.clone()),
+    };
+    let effective = state
+        .models
+        .binding_with_effort(&resolved_binding, &effort)
+        .await?;
+    if provider.agent_only() {
+        anyhow::ensure!(
+            effective.model.effort == effort,
+            "所选模型已不提供该思考强度，请重新选择"
+        );
+    }
+    let mut plan = match state.store.task_model_plan(task_id).await? {
+        Some(plan) => plan,
+        None => {
+            let primary = state.models.primary(&settings).await?;
+            let fresh = ModelPlan::new(&settings, &primary);
+            state.store.save_task_model_plan(task_id, &fresh).await?;
+            fresh
+        }
+    };
+    if plan.is_same_assistant(provider_id, &effective.model.id, &effective.model.effort) {
+        state
+            .store
+            .set_task_pending_model_switch(task_id, None)
+            .await?;
+        return Ok(());
+    }
+    if task.status == TaskStatus::Pending {
+        let next_assistant = RoleSettings {
+            profile_id: provider_id.to_owned(),
+            model_override: effective.model.id.clone(),
+            reasoning_effort: Some(effective.model.effort.clone()),
+        };
+        state
+            .store
+            .commit_task_assistant_model(task_id, &next_assistant, &effective.model.effort)
+            .await?;
+        sync_root_model_binding(state, task_id, &next_assistant).await;
+        return Ok(());
+    }
+    let pending = polaris_core::PendingModelSwitch {
+        connection_id: provider_id.to_owned(),
+        model: effective.model.id,
+        reasoning_effort: effective.model.effort,
+        timing,
+        armed: timing == polaris_core::ModelSwitchTiming::NextAgentLoop,
+    };
+    plan.pending_switch = Some(pending.clone());
+    state
+        .store
+        .set_task_pending_model_switch(task_id, Some(&pending))
+        .await?;
+    Ok(())
+}
+
+async fn sync_root_model_binding(state: &AppState, task_id: TaskId, assistant: &RoleSettings) {
+    if let Ok(agents) = state.store.agents(task_id).await {
+        if let Some(mut root) = agents.into_iter().find(|node| {
+            node.role == polaris_core::AgentRole::Assistant && node.parent_id.is_none()
+        }) {
+            if root.model_binding.as_ref() != Some(assistant) {
+                root.model_binding = Some(assistant.clone());
+                let _ = state.store.put_agent(&root).await;
+            }
+        }
+    }
+}
+
 async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<()> {
     let lock = state.pool.chat_lock(task).await;
     let _chat = lock.lock().await;
@@ -1361,12 +1511,21 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
     let continuing = state.store.task_round(task).await?.is_some();
     anyhow::ensure!(continuing || state.store.last_event_seq(task).await? == polaris_core::EventSeq::ZERO,
         "待执行任务缺少轮次状态；请在原会话显式继续，不能按新任务启动");
-    let (orchestrator, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), continuing && selected.is_some()).await?;
+    let mut effective_selected = selected.clone();
+    let switched = effective_selected
+        .as_mut()
+        .and_then(ModelPlan::apply_pending_switch)
+        .is_some();
+    let (orchestrator, plan) = task_runner(state, workspace, use_memory, effective_selected.as_ref(), continuing && effective_selected.is_some()).await?;
     // Runner construction can await provider setup. Serialize the final admission
     // against a stop or service update, rather than starting a cancelled task.
     let admission = state.pool.maintenance.admission().await;
     if *admission != Phase::Open || state.store.get_task(task).await?.0.status != TaskStatus::Pending { return Ok(()); }
     state.store.save_task_model_plan(task, &plan).await?;
+    if switched {
+        sync_root_model_binding(state, task, &plan.assistant).await;
+        state.broadcast_global(ServerEvent::TaskModelsChanged { task_id: task });
+    }
     state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
     let round = if continuing { TaskRound::Continue } else { TaskRound::Prepared };
@@ -1684,11 +1843,23 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
     );
     let workspace = std::fs::canonicalize(workspace)?;
     let use_memory = state.store.memory_task_enabled(task).await?;
-    let selected = state.store.task_model_plan(task).await?;
-    let (runner, _) = task_runner(state, workspace, use_memory, selected.as_ref(), selected.is_some()).await?;
+    let mut selected = state.store.task_model_plan(task).await?;
+    let switched = selected
+        .as_mut()
+        .and_then(ModelPlan::apply_pending_switch)
+        .is_some();
+    let (runner, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), selected.is_some()).await?;
     let round = if resume { TaskRound::Continue } else { TaskRound::Retry };
     if !state.store.resume_submitted_task(request.0, request.1, task).await? {
         return Ok(task);
+    }
+    if switched {
+        state
+            .store
+            .commit_task_assistant_model(task, &plan.assistant, &plan.reasoning_effort)
+            .await?;
+        sync_root_model_binding(state, task, &plan.assistant).await;
+        state.broadcast_global(ServerEvent::TaskModelsChanged { task_id: task });
     }
     state.pool.set_cancel(task, runner.cancel_handle()).await;
     let activity = state.pool.maintenance.activity();
@@ -1758,9 +1929,17 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
         if state.store.pending_chat(task_id, root.id).await?.is_some() {
             let workspace = std::fs::canonicalize(workspace)?;
             let use_memory = state.store.memory_task_enabled(task_id).await?;
-            let selected = state.store.task_model_plan(task_id).await?;
+            let mut selected = state.store.task_model_plan(task_id).await?;
+            let switched = selected
+                .as_mut()
+                .and_then(ModelPlan::apply_pending_switch)
+                .is_some();
             let (runner, plan) = task_runner(state, workspace, use_memory, selected.as_ref(), false).await?;
             state.store.save_task_model_plan(task_id, &plan).await?;
+            if switched {
+                sync_root_model_binding(state, task_id, &plan.assistant).await;
+                state.broadcast_global(ServerEvent::TaskModelsChanged { task_id });
+            }
             state.store.put_progress(task_id, 0, 0, 0, 0).await?;
             state.pool.set_cancel(task_id, runner.cancel_handle()).await;
             state.store.begin_task_round(task_id, Some(task.status)).await?;
@@ -5621,6 +5800,266 @@ mod memory_protocol_tests {
         let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
         assert_eq!(feedback.len(), 1);
         assert_eq!(feedback[0].kind, AutonomousFeedbackKind::Accept);
+
+        drop(tx);
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn runtime_model_switch_queues_arms_on_send_message_and_persists_ignore_warning() {
+        use polaris_core::{ModelOption, ModelSwitchTiming, ProviderProfile, ReasoningEffort, RoleSettings};
+        use polaris_runtime::llm::{
+            models::{ModelPlan, ModelProvider},
+            LlmClient, LlmError, LlmRequest, LlmResponse, TokenUsage,
+        };
+
+        struct SwitchProvider;
+        struct DummyLlm;
+        #[async_trait::async_trait]
+        impl LlmClient for DummyLlm {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                Ok(LlmResponse {
+                    text: serde_json::json!({"step":"reply","summary":"ok"}).to_string(),
+                    tool_calls: vec![],
+                    usage: TokenUsage::default(),
+                    replay: None,
+                })
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for SwitchProvider {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["test-proto"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+                Ok(Arc::new(DummyLlm))
+            }
+            async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
+                Ok(vec![
+                    ModelOption {
+                        id: "model-a".into(),
+                        name: "Model A".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("medium".into()),
+                        limits: None,
+                    },
+                    ModelOption {
+                        id: "model-b".into(),
+                        name: "Model B".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("medium".into()),
+                        limits: None,
+                    },
+                ])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let state = test_state(dir.path()).await;
+        state.models.set_providers(vec![Arc::new(SwitchProvider)]);
+        let store = state.store.clone();
+
+        for (id, model) in [("svc-a", "model-a"), ("svc-b", "model-b")] {
+            store
+                .put_provider(&ProviderProfile {
+                    id: id.into(),
+                    name: id.into(),
+                    protocol: "test-proto".into(),
+                    endpoint: String::new(),
+                    model_catalog_url: None,
+                    default_model: model.into(),
+                })
+                .await
+                .unwrap();
+        }
+
+        let initial_plan = ModelPlan {
+            assistant: RoleSettings {
+                profile_id: "svc-a".into(),
+                model_override: "model-a".into(),
+                reasoning_effort: Some(ReasoningEffort::new("medium").unwrap()),
+            },
+            reasoning_effort: ReasoningEffort::new("medium").unwrap(),
+            executor: RoleSettings {
+                profile_id: "svc-a".into(),
+                model_override: "exec-custom".into(),
+                reasoning_effort: Some(ReasoningEffort::new("low").unwrap()),
+            },
+            ..Default::default()
+        };
+        let task_id = store
+            .create_submitted_task(
+                TaskId::new(),
+                "req-switch",
+                "runtime switch task".into(),
+                workspace.to_str().unwrap(),
+                false,
+                TaskStatus::Running,
+                polaris_runtime::store::InitialImages::Pasted(&[]),
+                Some(&initial_plan),
+            )
+            .await
+            .unwrap();
+        let root_id = polaris_core::AgentId::new();
+        let root_node = polaris_core::AgentNode {
+            id: root_id,
+            task_id,
+            parent_id: None,
+            role: polaris_core::AgentRole::Assistant,
+            model_binding: None,
+            title: "Assistant".into(),
+            instruction: "runtime switch task".into(),
+            verification: None,
+            status: polaris_core::AgentStatus::Running,
+            wait_reason: None,
+            wait_target: None,
+            result: String::new(),
+        };
+        store.put_agent(&root_node).await.unwrap();
+
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+
+        // 1. Default timing (`next_user_request`) queues switch with `armed = false`
+        //    and leaves subagent bindings completely untouched.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                2,
+                Command::SetTaskModel {
+                    task_id,
+                    provider_id: "svc-b".into(),
+                    model: "model-b".into(),
+                    effort: ReasoningEffort::new("high").unwrap(),
+                    timing: ModelSwitchTiming::NextUserRequest,
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let ServerEvent::TaskModels {
+            models,
+            pending_model_switch,
+            ..
+        } = roundtrip(&tx, &mut rx, 3, Command::GetTaskModels { task_id }).await
+        else {
+            panic!("expected TaskModels");
+        };
+        assert!(models.iter().any(|m| m.role == "executor" && m.model == "exec-custom"));
+        let pending = pending_model_switch.expect("pending switch queued");
+        assert_eq!(pending.connection_id, "svc-b");
+        assert_eq!(pending.model, "model-b");
+        assert_eq!(pending.reasoning_effort.as_str(), "high");
+        assert_eq!(pending.timing, ModelSwitchTiming::NextUserRequest);
+        assert!(!pending.armed);
+
+        // 2. Sending a user message arms the queued `next_user_request` switch.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                4,
+                Command::SendMessage {
+                    task_id,
+                    message_id: Uuid::new_v4(),
+                    content: "please continue on model B".into(),
+                    recipients: vec![root_id],
+                    broadcast: false,
+                    confirmation: None,
+                    private: None,
+                    quote: None,
+                    images: None,
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let ServerEvent::TaskModels {
+            pending_model_switch,
+            ..
+        } = roundtrip(&tx, &mut rx, 5, Command::GetTaskModels { task_id }).await
+        else {
+            panic!("expected TaskModels");
+        };
+        assert!(pending_model_switch.expect("pending switch").armed);
+
+        // 3. `next_agent_loop` arms immediately.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                6,
+                Command::SetTaskModel {
+                    task_id,
+                    provider_id: "svc-a".into(),
+                    model: "model-b".into(),
+                    effort: ReasoningEffort::new("low").unwrap(),
+                    timing: ModelSwitchTiming::NextAgentLoop,
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let ServerEvent::TaskModels {
+            pending_model_switch,
+            ..
+        } = roundtrip(&tx, &mut rx, 7, Command::GetTaskModels { task_id }).await
+        else {
+            panic!("expected TaskModels");
+        };
+        let loop_switch = pending_model_switch.expect("loop switch");
+        assert_eq!(loop_switch.timing, ModelSwitchTiming::NextAgentLoop);
+        assert!(loop_switch.armed);
+
+        // 4. Selecting the currently active assistant model cancels the pending switch.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                8,
+                Command::SetTaskModel {
+                    task_id,
+                    provider_id: "svc-a".into(),
+                    model: "model-a".into(),
+                    effort: ReasoningEffort::new("medium").unwrap(),
+                    timing: ModelSwitchTiming::NextUserRequest,
+                }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let ServerEvent::TaskModels {
+            pending_model_switch,
+            ..
+        } = roundtrip(&tx, &mut rx, 9, Command::GetTaskModels { task_id }).await
+        else {
+            panic!("expected TaskModels");
+        };
+        assert!(pending_model_switch.is_none());
+
+        // 5. Permanent cross-service warning ignore preference persists in AppSettings.
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                10,
+                Command::SetIgnoreCrossServiceSwitchWarning { ignore: true }
+            )
+            .await,
+            ServerEvent::Ok { .. }
+        ));
+        let ServerEvent::Settings { settings } =
+            roundtrip(&tx, &mut rx, 11, Command::GetSettings).await
+        else {
+            panic!("expected Settings");
+        };
+        assert!(settings.ignore_cross_service_switch_warning);
 
         drop(tx);
         connection.await.unwrap();

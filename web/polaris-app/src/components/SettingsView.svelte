@@ -580,6 +580,32 @@
                       {session}
                     />
                   </div>
+                  <div class="setting-rows">
+                    <label class="setting-row">
+                      <div class="setting-info">
+                        <span class="setting-title">
+                          <strong>{t("runtimeModel.settingsWarnCrossService")}</strong>
+                          <InfoHint
+                            text={t("runtimeModel.settingsWarnCrossServiceHint")}
+                            label={t("common.helpFor", { label: t("runtimeModel.settingsWarnCrossService") })}
+                          />
+                        </span>
+                      </div>
+                      <span class="switch-row">
+                        <input
+                          id="warn-cross-service-model-switch"
+                          type="checkbox"
+                          role="switch"
+                          checked={!draft.ignore_cross_service_switch_warning}
+                          onchange={(event) => {
+                            if (draft) {
+                              draft.ignore_cross_service_switch_warning = !event.currentTarget.checked;
+                            }
+                          }}
+                        />
+                      </span>
+                    </label>
+                  </div>
                 </div>
               </details>
             {/if}

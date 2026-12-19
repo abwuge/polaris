@@ -164,6 +164,27 @@ impl Default for FileSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelSwitchTiming {
+    #[default]
+    NextUserRequest,
+    NextAgentLoop,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PendingModelSwitch {
+    pub connection_id: String,
+    pub model: String,
+    #[ts(type = "string")]
+    pub reasoning_effort: ReasoningEffort,
+    pub timing: ModelSwitchTiming,
+    /// True once a user request has been sent (or timing is `next_agent_loop`),
+    /// instructing a running assistant loop to apply this switch on its next step.
+    #[serde(default)]
+    pub armed: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
 pub struct AppSettings {
@@ -184,6 +205,8 @@ pub struct AppSettings {
     pub prompt_overrides: std::collections::BTreeMap<String, crate::PromptProfile>,
     #[serde(default)]
     pub autonomous: crate::AutonomousSettings,
+    #[serde(default)]
+    pub ignore_cross_service_switch_warning: bool,
     #[serde(deserialize_with = "required_option")]
     pub default_max_revisions: Option<u64>,
 }

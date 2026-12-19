@@ -71,7 +71,7 @@ pub(super) async fn build_snapshot(
         recorded_usage,
         subtree_usage,
     };
-    let models = task_models(store, task_id).await?;
+    let (models, pending_model_switch) = task_models(store, task_id).await?;
     let projection = TaskProjection {
         cursor: through,
         progress: progress.clone(),
@@ -86,6 +86,7 @@ pub(super) async fn build_snapshot(
             can_resume,
             recent_events,
             models,
+            pending_model_switch,
             agents: store.agents(task_id).await?,
             messages: store.chat_messages(task_id).await?,
             use_memory: store.memory_task_enabled(task_id).await?,
@@ -102,15 +103,16 @@ pub(super) async fn build_snapshot(
 pub(super) async fn task_models(
     store: &Store,
     task_id: TaskId,
-) -> anyhow::Result<Vec<ModelAssignment>> {
+) -> anyhow::Result<(Vec<ModelAssignment>, Option<polaris_core::PendingModelSwitch>)> {
     Ok(store
         .task_model_plan(task_id)
         .await?
         .map(|mut plan| {
+            let pending = plan.pending_switch.take();
             // The assistant owns the task-level effort. Other role assignments
             // may not have resolved their inherited level yet.
             plan.assistant.reasoning_effort = Some(plan.reasoning_effort);
-            [
+            let models = [
                 ("assistant", plan.assistant),
                 ("tech_director", plan.tech_director),
                 ("executor", plan.executor),
@@ -126,7 +128,8 @@ pub(super) async fn task_models(
                     reasoning_effort: binding.reasoning_effort,
                 })
             })
-            .collect()
+            .collect();
+            (models, pending)
         })
         .unwrap_or_default())
 }
@@ -284,7 +287,8 @@ async fn task_models_only_reports_efforts_known_to_the_plan() {
         TaskId::new(), "request", "goal".into(), "project", true, TaskStatus::Running,
         InitialImages::Pasted(&[]), Some(&plan),
     ).await.unwrap();
-    let models = task_models(&store, id).await.unwrap();
+    let (models, pending) = task_models(&store, id).await.unwrap();
+    assert!(pending.is_none());
     let efforts: Vec<_> = models.iter().map(|item| {
         (item.role.as_str(), item.reasoning_effort.as_ref().map(ReasoningEffort::as_str))
     }).collect();

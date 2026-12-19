@@ -771,6 +771,7 @@
   <ChatComposer
     bind:this={composerRef}
     {session}
+    {taskId}
     {mode}
     {role}
     {failedTask}

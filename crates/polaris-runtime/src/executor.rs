@@ -376,6 +376,40 @@ struct ExecutorState {
     /// Opaque plugin-managed native session key for external agent providers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agent_session: Option<String>,
+    /// Monotonic generation of the non-agent durable context window.
+    /// Incremented whenever the active model or service changes so a fresh
+    /// window is opened without mutating the prior provider's committed window.
+    #[serde(default)]
+    window_generation: u32,
+    /// Last active `(profile_id, model_id, is_agent)` bound to this window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bound_model: Option<BoundModel>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct BoundModel {
+    profile_id: String,
+    model_id: String,
+    is_agent: bool,
+}
+
+fn execution_cache_key(agent: polaris_core::AgentId, window_generation: u32) -> String {
+    if window_generation == 0 {
+        format!("polaris:execution:{agent}")
+    } else {
+        format!("polaris:execution:{agent}:w{window_generation}")
+    }
+}
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
 }
 
 type ExecutorBatch = (Vec<HistoryEntry>, Vec<FileObservation>);
@@ -468,6 +502,7 @@ impl Executor {
                 active_assignment: None, project_peers: None,
                 observations_delivered_through: 0, pending_intervention: None,
                 current_phase: None, frontier: Default::default(), agent_session: None,
+                window_generation: 0, bound_model: None,
             },
             baseline: None,
             history: Vec::new(),
@@ -637,7 +672,281 @@ impl Executor {
             }
         }
         self.restore_state((state, history, files));
+        if let Some((_, _, agent)) = &self.durable {
+            self.prompt_cache_key = execution_cache_key(*agent, self.state.window_generation);
+        }
         Ok(true)
+    }
+
+    fn build_model_switch_handoff(
+        &self,
+        prev_model: Option<&str>,
+        cross_service: bool,
+        exclude_from: usize,
+    ) -> String {
+        const MAX_HANDOFF_BYTES: usize = 24 * 1024;
+        const MAX_OBSERVATION_BYTES: usize = 1200;
+
+        let mut out = format!(
+            "Runtime model switch: now running on {} (reasoning effort: {}).",
+            self.model.id,
+            self.model.effort.as_str(),
+        );
+        if let Some(prev) = prev_model {
+            out.push_str(&format!(" Previous model: {prev}."));
+        }
+        if cross_service {
+            out.push_str(" This switch crossed to a different model service; the previous service's native session, encrypted reasoning, and prompt cache could not be carried over.");
+        } else {
+            out.push_str(" Opened a fresh context window for the new model.");
+        }
+        out.push_str(" Rely on the goal, conversation messages, and prior step summary below, and re-read workspace files if you need exact current contents.");
+
+        let total = exclude_from.min(self.history.len());
+        if total == 0 {
+            return out;
+        }
+        let mut selected = Vec::new();
+        let mut used = out.len();
+        for index in (0..total).rev() {
+            let entry = &self.history[index];
+            let obs = truncate_utf8(&entry.observation, MAX_OBSERVATION_BYTES);
+            let suffix = if obs.len() < entry.observation.len() { "… [truncated]" } else { "" };
+            let block = format!(
+                "\nstep {}: {}\nobservation: {obs}{suffix}",
+                index + 1,
+                entry.action_json(),
+            );
+            if used.saturating_add(block.len()) > MAX_HANDOFF_BYTES && !selected.is_empty() {
+                break;
+            }
+            used = used.saturating_add(block.len());
+            selected.push(block);
+        }
+        selected.reverse();
+        out.push_str(&format!(
+            "\n\n## Prior completed steps ({} of {} shown)",
+            selected.len(),
+            total,
+        ));
+        for block in selected {
+            out.push_str(&block);
+        }
+        out
+    }
+
+    fn transition_window_for_model_switch(
+        &mut self,
+        prev: Option<&BoundModel>,
+        next: BoundModel,
+        effort_changed: bool,
+    ) {
+        let has_prior_window =
+            self.state.initialized || self.state.agent_session.is_some() || !self.history.is_empty();
+        if !has_prior_window {
+            self.state.bound_model = Some(next);
+            return;
+        }
+        if prev == Some(&next) {
+            if next.is_agent && effort_changed {
+                // Closing the live ACP handle lets the next turn call
+                // `session/resume` on the same native session with the new
+                // `thought_level`.
+                self.assignment = None;
+            }
+            self.state.bound_model = Some(next);
+            return;
+        }
+        let same_agent_service = prev.is_some_and(|p| {
+            p.is_agent && next.is_agent && !p.profile_id.is_empty() && p.profile_id == next.profile_id
+        }) && self.state.agent_session.is_some();
+        if same_agent_service {
+            self.assignment = None;
+            self.append_context(format!(
+                "Runtime model switch: now running on {} (reasoning effort: {}) within the same service session. Continue from the current state.",
+                self.model.id,
+                self.model.effort.as_str(),
+            ));
+            self.state.bound_model = Some(next);
+            return;
+        }
+
+        let cross_service = prev.is_some_and(|p| {
+            (!p.profile_id.is_empty() && !next.profile_id.is_empty() && p.profile_id != next.profile_id)
+                || p.is_agent != next.is_agent
+        });
+        self.assignment = None;
+        self.state.agent_session = None;
+        self.state.observed_context = None;
+        self.state.frontier = Default::default();
+        self.state.window_generation = self.state.window_generation.saturating_add(1);
+        self.prompt_cache_key = match &self.durable {
+            Some((_, _, agent)) => execution_cache_key(*agent, self.state.window_generation),
+            None => uuid::Uuid::new_v4().to_string(),
+        };
+
+        // Flush any uncommitted tool call or inflight batch into plain
+        // observations/messages because the new window never emitted the old
+        // provider's `call_id`.
+        if let Some(call) = self.state.pending_call.take() {
+            if let Some(feedback) = call.feedback {
+                self.state.pending_input.push(PendingInput::Message(Message {
+                    role: Role::User,
+                    images: Vec::new(),
+                    content: feedback,
+                }));
+            } else if call.observation < self.history.len()
+                && !self
+                    .state
+                    .pending_input
+                    .iter()
+                    .any(|item| matches!(item, PendingInput::Observation(i) if *i == call.observation))
+            {
+                self.state
+                    .pending_input
+                    .push(PendingInput::Observation(call.observation));
+            }
+        }
+        if let Some(inflight) = self.state.inflight.take() {
+            let mut carried = Vec::new();
+            if let Some(output) = inflight.output {
+                let text = output["output"].as_str().unwrap_or_default();
+                if !text.is_empty() {
+                    carried.push(PendingInput::Message(Message {
+                        role: Role::User,
+                        images: Vec::new(),
+                        content: format!("Prior tool observation:\n{text}"),
+                    }));
+                }
+            }
+            for message in inflight.messages {
+                if !message.content.starts_with("## Goal\n") {
+                    carried.push(PendingInput::Message(message));
+                }
+            }
+            if !carried.is_empty() {
+                carried.append(&mut self.state.pending_input);
+                self.state.pending_input = carried;
+            }
+        }
+
+        let exclude_from = self
+            .state
+            .pending_input
+            .iter()
+            .filter_map(|item| match item {
+                PendingInput::Observation(index) => Some(*index),
+                PendingInput::Message(_) => None,
+            })
+            .min()
+            .unwrap_or(self.history.len());
+        let handoff = self.build_model_switch_handoff(
+            prev.map(|p| p.model_id.as_str()),
+            cross_service,
+            exclude_from,
+        );
+        self.state.pending_input.insert(
+            0,
+            PendingInput::Message(Message {
+                role: Role::User,
+                images: Vec::new(),
+                content: handoff,
+            }),
+        );
+        self.state.initialized = false;
+        self.state.bound_model = Some(next);
+    }
+
+    /// Reconcile a restored executor's saved context window against the model
+    /// and service chosen for this round (e.g. after a between-round switch).
+    pub(crate) async fn reconcile_model_binding(
+        &mut self,
+        profile_id: &str,
+        settings: Option<&polaris_core::AppSettings>,
+    ) -> crate::store::Result<()> {
+        let next = BoundModel {
+            profile_id: profile_id.to_owned(),
+            model_id: self.model.id.clone(),
+            is_agent: self.client.agent().is_some(),
+        };
+        let prev = match self.state.bound_model.clone() {
+            Some(saved) => Some(saved),
+            None if self.state.initialized || self.state.agent_session.is_some() => {
+                if self.state.agent_session.is_some() {
+                    Some(BoundModel {
+                        profile_id: String::new(),
+                        model_id: String::new(),
+                        is_agent: true,
+                    })
+                } else if let Some((store, task, agent)) = &self.durable {
+                    crate::llm::durable::observed(store, *task, *agent, Some(&self.prompt_cache_key))
+                        .await
+                        .ok()
+                        .flatten()
+                        .map(|obs| BoundModel {
+                            profile_id: String::new(),
+                            model_id: obs.model,
+                            is_agent: false,
+                        })
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
+        let changed = prev.as_ref().is_some_and(|p| {
+            p.is_agent != next.is_agent
+                || (!p.profile_id.is_empty() && !next.profile_id.is_empty() && p.profile_id != next.profile_id)
+                || (!p.model_id.is_empty() && p.model_id != next.model_id)
+        });
+        if changed {
+            if let Some(settings) = settings {
+                self.configure_prompt(settings);
+            }
+            self.transition_window_for_model_switch(prev.as_ref(), next, false);
+        } else {
+            self.state.bound_model = Some(next);
+        }
+        Ok(())
+    }
+
+    /// Hot-swap the live executor onto a new model/service between agent loop
+    /// iterations without discarding workspace observations or execution history.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn hot_swap_model(
+        &mut self,
+        profile_id: &str,
+        client: Arc<dyn LlmClient>,
+        model: ModelId,
+        limits: Option<polaris_core::ModelLimits>,
+        settings: Option<&polaris_core::AppSettings>,
+        economy_worker: Option<polaris_core::RoleSettings>,
+        visual_tool: Option<(Arc<dyn LlmClient>, PathBuf, bool)>,
+    ) {
+        let prev = self.state.bound_model.clone().or_else(|| {
+            Some(BoundModel {
+                profile_id: String::new(),
+                model_id: self.model.id.clone(),
+                is_agent: self.client.agent().is_some(),
+            })
+        });
+        let effort_changed = self.model.effort != model.effort;
+        self.client = client;
+        self.model = model;
+        self.model_limits = limits;
+        if let Some(settings) = settings {
+            self.configure_prompt(settings);
+        }
+        self.set_economy_worker(economy_worker);
+        if let Some((raw_client, staging, bounded)) = visual_tool {
+            self.configure_visual_tool(raw_client, staging, false, bounded);
+        }
+        let next = BoundModel {
+            profile_id: profile_id.to_owned(),
+            model_id: self.model.id.clone(),
+            is_agent: self.client.agent().is_some(),
+        };
+        self.transition_window_for_model_switch(prev.as_ref(), next, effort_changed);
     }
 
     #[cfg(test)]
@@ -3646,5 +3955,172 @@ mod tests {
         let replace_diff = replaced.diff.as_deref().expect("replace diff");
         assert!(replace_diff.contains("-second\n+second-revised"));
         assert!(replace_diff.contains(" first"));
+    }
+
+    #[tokio::test]
+    async fn runtime_model_switch_rotates_window_and_hands_off_prior_steps() {
+        struct RecordingClient {
+            responses: std::sync::Mutex<std::collections::VecDeque<String>>,
+            requests: std::sync::Mutex<Vec<LlmRequest>>,
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for RecordingClient {
+            async fn complete(&self, request: LlmRequest) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+                self.requests.lock().unwrap().push(request);
+                let text = self.responses.lock().unwrap().pop_front().unwrap();
+                Ok(crate::llm::LlmResponse {
+                    text,
+                    tool_calls: vec![],
+                    usage: TokenUsage::default(),
+                    replay: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("demo.txt"), "hello runtime switch").unwrap();
+        let store = Arc::new(crate::Store::open(dir.path().join("state.db")).await.unwrap());
+        let task = store.queue_task("switch goal".into(), ".", false).await.unwrap();
+        let agent = polaris_core::AgentId::new();
+
+        let provider_a = Arc::new(RecordingClient {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from([
+                serde_json::json!({"step":"read","file":"demo.txt","intent":"inspect demo"}).to_string(),
+            ])),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+        let provider_b = Arc::new(RecordingClient {
+            responses: std::sync::Mutex::new(std::collections::VecDeque::from([
+                serde_json::json!({"step":"done","summary":"finished on model B"}).to_string(),
+            ])),
+            requests: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let client_a = crate::llm::durable::scoped(provider_a.clone(), store.clone(), task, agent);
+        let client_b = crate::llm::durable::scoped(provider_b.clone(), store.clone(), task, agent);
+
+        let mut ex = Executor::new(
+            client_a,
+            ModelId::from("model-a"),
+            ws.clone(),
+            "switch goal".into(),
+            vec![],
+        )
+        .with_agent(agent)
+        .with_durable_context(store.clone(), task, agent);
+        ex.reconcile_model_binding("service-a", None).await.unwrap();
+        let first_key = ex.prompt_cache_key.clone();
+
+        let (plan1, _) = ex.decide_step(None).await.unwrap();
+        ex.execute_step(plan1.steps.into_iter().next().unwrap(), None)
+            .await
+            .unwrap();
+        ex.checkpoint(None::<&()>, None).await.unwrap();
+
+        // Hot-swap across services to provider B before the next agent loop step.
+        ex.hot_swap_model(
+            "service-b",
+            client_b,
+            ModelId::new("model-b")
+                .with_effort(polaris_core::ReasoningEffort::new("high").unwrap()),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_ne!(ex.prompt_cache_key, first_key);
+        assert!(ex.prompt_cache_key.ends_with(":w1"));
+
+        let (plan2, _) = ex.decide_step(None).await.unwrap();
+        assert!(matches!(plan2.steps.as_slice(), [ExecutorStep::Done { .. }]));
+
+        let req_b = provider_b.requests.lock().unwrap();
+        assert_eq!(req_b.len(), 1);
+        assert_eq!(req_b[0].model.id, "model-b");
+        assert_eq!(req_b[0].model.effort.as_str(), "high");
+        assert_eq!(req_b[0].prompt_cache_key.as_deref(), Some(ex.prompt_cache_key.as_str()));
+        let combined: String = req_b[0]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n");
+        assert!(combined.contains("## Goal\nswitch goal"));
+        assert!(combined.contains("Runtime model switch: now running on model-b"));
+        assert!(combined.contains("different model service"));
+        assert!(combined.contains("hello runtime switch"));
+    }
+
+    #[tokio::test]
+    async fn same_agent_service_switch_preserves_native_session_key() {
+        use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession};
+
+        struct DummyAgent;
+        struct DummySession;
+        #[async_trait::async_trait]
+        impl AgentSession for DummySession {
+            async fn input(&self, _: AgentInput) -> anyhow::Result<()> { Ok(()) }
+            async fn poll(&self) -> anyhow::Result<Vec<AgentEvent>> { Ok(vec![]) }
+        }
+        #[async_trait::async_trait]
+        impl AgentClient for DummyAgent {
+            async fn start(&self, _: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+                Ok(Box::new(DummySession))
+            }
+        }
+        struct AgentLlm(DummyAgent);
+        #[async_trait::async_trait]
+        impl LlmClient for AgentLlm {
+            fn agent(&self) -> Option<&dyn AgentClient> { Some(&self.0) }
+            async fn complete(&self, _: LlmRequest) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+                unreachable!()
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        let client1: Arc<dyn LlmClient> = Arc::new(AgentLlm(DummyAgent));
+        let client2: Arc<dyn LlmClient> = Arc::new(AgentLlm(DummyAgent));
+        let mut ex = Executor::new(
+            client1,
+            ModelId::from("gemini-pro"),
+            ws.path().to_owned(),
+            "agent goal".into(),
+            vec![],
+        );
+        ex.state.agent_session = Some("agy-session-123".into());
+        ex.state.initialized = true;
+        ex.state.bound_model = Some(BoundModel {
+            profile_id: "antigravity-main".into(),
+            model_id: "gemini-pro".into(),
+            is_agent: true,
+        });
+
+        // Same agent profile, different model -> keep native session key for `session/resume`.
+        ex.hot_swap_model(
+            "antigravity-main",
+            client2.clone(),
+            ModelId::from("claude-sonnet"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(ex.state.agent_session.as_deref(), Some("agy-session-123"));
+        assert_eq!(ex.state.window_generation, 0);
+
+        // Cross-service switch to another agent profile -> clear native session key and rotate window.
+        ex.hot_swap_model(
+            "antigravity-other",
+            client2,
+            ModelId::from("claude-sonnet"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(ex.state.agent_session.is_none());
+        assert_eq!(ex.state.window_generation, 1);
     }
 }

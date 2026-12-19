@@ -390,6 +390,96 @@ impl RunContext {
         }
     }
 
+    async fn apply_armed_model_switch(
+        self: &Arc<Self>,
+        node: &mut AgentNode,
+        binding: Option<&mut RoleClient>,
+        executor: &mut Executor,
+        artifact_staging: &std::path::Path,
+    ) -> Result<bool> {
+        if node.id != self.root {
+            return Ok(false);
+        }
+        let Some(selection) = self.runner.config.roles.dynamic_models() else {
+            return Ok(false);
+        };
+        let Some(plan) = self.runner.store.task_model_plan(self.task).await? else {
+            return Ok(false);
+        };
+        let Some(pending) = plan.pending_switch.filter(|switch| switch.armed) else {
+            return Ok(false);
+        };
+        let mut role_settings = polaris_core::RoleSettings {
+            profile_id: pending.connection_id.clone(),
+            model_override: pending.model.clone(),
+            reasoning_effort: Some(pending.reasoning_effort.clone()),
+        };
+        let new_binding = selection
+            .models
+            .binding_with_effort(&role_settings, &pending.reasoning_effort)
+            .await
+            .map_err(|error| RoleError::new(error.to_string()))?;
+        if self.allowance.is_some() && new_binding.client.agent().is_some() {
+            return Err(RoleError::new("代理连接无法保证任务 token 上限").into());
+        }
+        role_settings.model_override.clone_from(&new_binding.model.id);
+        role_settings.reasoning_effort = Some(new_binding.model.effort.clone());
+        let limits = selection
+            .models
+            .limits_for_profile(&role_settings.profile_id, &new_binding.model.id)
+            .await;
+        let economy = selection
+            .models
+            .profile(&role_settings.profile_id)
+            .await
+            .ok()
+            .and_then(|profile| selection.models.economy_worker(&profile, &new_binding.model));
+        let raw_client = new_binding
+            .client
+            .execution_session()
+            .unwrap_or_else(|| new_binding.client.clone());
+        let scoped = self.runner.scoped_client(
+            self.task,
+            node,
+            raw_client,
+            self.allowance.clone(),
+            limits.and_then(|l| l.output),
+        );
+        executor.hot_swap_model(
+            &role_settings.profile_id,
+            scoped,
+            new_binding.model.clone(),
+            limits,
+            Some(&selection.settings),
+            economy,
+            Some((
+                new_binding.client.clone(),
+                artifact_staging.to_path_buf(),
+                self.allowance.is_some(),
+            )),
+        );
+        self.runner
+            .store
+            .commit_task_assistant_model(self.task, &role_settings, &new_binding.model.effort)
+            .await?;
+        node.model_binding = Some(role_settings);
+        self.save_node(node).await?;
+        if let Some(current) = binding {
+            *current = new_binding.clone();
+        }
+        self.role_event(
+            node,
+            &new_binding.model,
+            RoleStatus::Running,
+            format!("已切换模型为 {}", new_binding.model.id),
+            TokenUsage::default(),
+        )
+        .await?;
+        (selection.changed)(self.task);
+        executor.checkpoint(None::<&()>, None).await?;
+        Ok(true)
+    }
+
     async fn node_inner(
         self: &Arc<Self>,
         node: &mut AgentNode,
@@ -397,7 +487,7 @@ impl RunContext {
         stop: &CancellationToken,
         discovery: Option<Arc<Discovery>>,
     ) -> Result<ReviewedCompletion> {
-        let binding = self.wait(Some(stop), self.node_binding(node)).await?;
+        let mut binding = self.wait(Some(stop), self.node_binding(node)).await?;
         let is_root = node.id == self.root;
         let followup = self
             .root_followup
@@ -448,6 +538,28 @@ impl RunContext {
         if self.memory_enabled().await { executor.enable_memory(); }
         let request_title = is_root && !self.review_saved_work;
         let has_saved = executor.restore_context().await?;
+        if is_root {
+            let active_profile_id = node
+                .model_binding
+                .as_ref()
+                .map(|b| b.profile_id.as_str())
+                .filter(|id| !id.is_empty())
+                .or_else(|| {
+                    self.runner
+                        .config
+                        .roles
+                        .dynamic_models()
+                        .map(|roles| roles.primary.id.as_str())
+                })
+                .unwrap_or_default()
+                .to_owned();
+            executor
+                .reconcile_model_binding(
+                    &active_profile_id,
+                    self.runner.config.roles.dynamic_models().map(|r| &r.settings),
+                )
+                .await?;
+        }
         // Native generation reserves each call against the task allowance.
         // An external agent session only reports a total when it finishes.
         let can_share = !has_saved && (self.allowance.is_none() || binding.client.agent().is_none());
@@ -603,6 +715,14 @@ impl RunContext {
                 self.check_request_admission()?;
                 if node.id == self.root {
                     self.process_chat().await?;
+                    self.apply_armed_model_switch(
+                        node,
+                        Some(&mut binding),
+                        &mut executor,
+                        &artifact_staging,
+                    )
+                    .await?;
+                    binding.model = executor.model().clone();
                 }
                 let (completion, user_seq) = if let Some((summary, user_seq)) = control.review.proposal.clone() {
                     (Some(summary), user_seq)
@@ -1672,6 +1792,12 @@ impl RunContext {
     ) -> Result<()> {
         use crate::executor::{ExecutorStep, WaitingAction, WaitingRequest};
         let stop = self.runner.active_roles.token(parent.id).expect("waiting parent is active");
+        if parent.id == self.root {
+            let mut root_node = parent.clone();
+            let artifact_staging = self.runner.store.artifact_staging(self.task, self.round.id);
+            self.apply_armed_model_switch(&mut root_node, None, executor, &artifact_staging)
+                .await?;
+        }
         let model = executor.model().clone();
         let nodes = self.runner.store.agents(self.task).await?;
         let children: Vec<_> = nodes.iter().filter(|node| node.parent_id == Some(parent.id)).collect();

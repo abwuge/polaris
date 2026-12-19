@@ -50,6 +50,8 @@ import type {
   MemorySnapshot,
   ModelAssignment,
   ModelOption,
+  ModelSwitchTiming,
+  PendingModelSwitch,
   ProgressView,
   ProjectTodo,
   ProviderListItem,
@@ -394,6 +396,7 @@ export class Session {
   readonly generations = new SvelteMap<AgentId, Extract<ServerEvent, { type: "task_generation" }>>();
   readonly recentRuns = new RecentRunTracker();
   taskModels = $state<ModelAssignment[]>([]);
+  pendingModelSwitch = $state<PendingModelSwitch | null>(null);
   messages = $state<ChatMessage[]>([]);
   decisions = $state<Decision[]>([]);
   progress = $state<ProgressView>({
@@ -961,6 +964,7 @@ export class Session {
     this.generations.clear();
     this.recentRuns.clear();
     this.taskModels = [];
+    this.pendingModelSwitch = null;
     this.messages = [];
     this.decisions = [];
     this.progress = {
@@ -1028,6 +1032,39 @@ export class Session {
       if (this.selected === taskId) this.taskMemory = previous;
       this.fail(error);
     }
+  }
+  async setTaskModel(
+    taskId: string,
+    providerId: string,
+    model: string,
+    effort: string,
+    timing: ModelSwitchTiming,
+  ): Promise<boolean> {
+    return this.perform(() =>
+      this.request({
+        type: "set_task_model",
+        task_id: taskId,
+        provider_id: providerId,
+        model,
+        effort,
+        timing,
+      }),
+    );
+  }
+  async setIgnoreCrossServiceSwitchWarning(ignore: boolean): Promise<boolean> {
+    const ok = await this.perform(() =>
+      this.request({
+        type: "set_ignore_cross_service_switch_warning",
+        ignore,
+      }),
+    );
+    if (ok && this.settings) {
+      this.settings = {
+        ...this.settings,
+        ignore_cross_service_switch_warning: ignore,
+      };
+    }
+    return ok;
   }
   async refreshTaskChat(task: string): Promise<void> {
     if (this.selected !== task) return;
@@ -2033,6 +2070,7 @@ export class Session {
           this.events = recentEvents(event.recent_events, this.#eventLimit);
           this.agents = event.agents;
           this.taskModels = event.models;
+          this.pendingModelSwitch = event.pending_model_switch ?? null;
           this.messages = event.messages;
           this.decisions = event.decisions;
           this.#updateRow(event.task_id, event.status);
@@ -2135,7 +2173,10 @@ export class Session {
         }
         break;
       case "task_models":
-        if (this.selected === event.task_id) this.taskModels = event.models;
+        if (this.selected === event.task_id) {
+          this.taskModels = event.models;
+          this.pendingModelSwitch = event.pending_model_switch ?? null;
+        }
         break;
       case "task_chat":
         if (this.selected === event.task_id && event.messages.length) {

@@ -192,6 +192,27 @@ impl Store {
         Ok(())
     }
 
+    pub async fn set_ignore_cross_service_switch_warning(&self, ignore: bool) -> Result<()> {
+        let _writer = self.settings_writer.lock().await;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let saved: Option<String> =
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key='app'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let mut settings: AppSettings = saved
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()?
+            .unwrap_or_default();
+        settings.ignore_cross_service_switch_warning = ignore;
+        sqlx::query("INSERT INTO app_settings(key,value) VALUES('app',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+            .bind(serde_json::to_string(&settings)?)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub async fn load_app_settings(&self) -> Result<AppSettings> {
         Self::read_app_settings(&self.pool).await
     }

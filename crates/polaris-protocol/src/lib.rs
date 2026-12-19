@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.60";
+pub const PROTOCOL_VERSION: &str = "0.61";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -140,6 +140,18 @@ pub enum Command {
     SetPrimaryModel {
         provider_id: String,
         model: String,
+    },
+    SetTaskModel {
+        task_id: TaskId,
+        provider_id: String,
+        model: String,
+        #[ts(type = "string")]
+        effort: polaris_core::ReasoningEffort,
+        #[serde(default)]
+        timing: polaris_core::ModelSwitchTiming,
+    },
+    SetIgnoreCrossServiceSwitchWarning {
+        ignore: bool,
     },
     RestoreDefaultSettings,
     BeginAccountLogin {
@@ -501,6 +513,9 @@ pub enum ServerEvent {
         can_resume: bool,
         recent_events: Vec<Event>,
         models: Vec<ModelAssignment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pending_model_switch: Option<polaris_core::PendingModelSwitch>,
         agents: Vec<polaris_core::AgentNode>,
         messages: Vec<polaris_core::ChatMessage>,
         use_memory: bool,
@@ -542,7 +557,13 @@ pub enum ServerEvent {
         detail: Option<String>,
     },
 
-    TaskModels { task_id: TaskId, models: Vec<ModelAssignment> },
+    TaskModels {
+        task_id: TaskId,
+        models: Vec<ModelAssignment>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        pending_model_switch: Option<polaris_core::PendingModelSwitch>,
+    },
     TaskModelsChanged {
         task_id: TaskId,
     },
@@ -678,6 +699,59 @@ mod tests {
             decoded,
             Command::StopAgent { task_id: task, agent_id: agent }
                 if task == task_id && agent == agent_id
+        ));
+    }
+
+    #[test]
+    fn runtime_model_switch_commands_default_to_next_user_request() {
+        let task_id = TaskId(Uuid::from_u128(9));
+        let wire = serde_json::json!({
+            "type": "set_task_model",
+            "task_id": "00000000-0000-0000-0000-000000000009",
+            "provider_id": "provider-b",
+            "model": "claude-sonnet",
+            "effort": "high",
+        });
+        let decoded: Command = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            decoded,
+            Command::SetTaskModel {
+                task_id: tid,
+                provider_id,
+                model,
+                effort,
+                timing: polaris_core::ModelSwitchTiming::NextUserRequest,
+            } if tid == task_id
+                && provider_id == "provider-b"
+                && model == "claude-sonnet"
+                && effort.as_str() == "high"
+        ));
+
+        let next_loop: Command = serde_json::from_value(serde_json::json!({
+            "type": "set_task_model",
+            "task_id": "00000000-0000-0000-0000-000000000009",
+            "provider_id": "provider-b",
+            "model": "claude-sonnet",
+            "effort": "medium",
+            "timing": "next_agent_loop",
+        }))
+        .unwrap();
+        assert!(matches!(
+            next_loop,
+            Command::SetTaskModel {
+                timing: polaris_core::ModelSwitchTiming::NextAgentLoop,
+                ..
+            }
+        ));
+
+        let ignore: Command = serde_json::from_value(serde_json::json!({
+            "type": "set_ignore_cross_service_switch_warning",
+            "ignore": true,
+        }))
+        .unwrap();
+        assert!(matches!(
+            ignore,
+            Command::SetIgnoreCrossServiceSwitchWarning { ignore: true }
         ));
     }
 

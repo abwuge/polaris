@@ -202,6 +202,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "notification_webhook_url": null,
     "task_completion_webhook": false
   },
+  "ignore_cross_service_switch_warning": false,
   "default_max_revisions": null
 };
 export const FILE_LIMITS = {"max_file_mib":64,"max_files":24,"max_total_mib":256} as const;

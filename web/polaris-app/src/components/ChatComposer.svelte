@@ -21,6 +21,7 @@
   import { agentStatusLabel, t } from "../lib/i18n";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
+  import RuntimeModelMenu from "./RuntimeModelMenu.svelte";
 
   type MentionOption = {
     id: AgentId | "__all__";
@@ -32,6 +33,7 @@
 
   let {
     session,
+    taskId = "",
     mode,
     role = null,
     failedTask = false,
@@ -46,6 +48,7 @@
     onsubmit,
   }: {
     session: Session;
+    taskId?: string;
     mode: "assistant" | "group" | "dm";
     role?: AgentId | null;
     failedTask?: boolean;
@@ -398,6 +401,9 @@
 
       <div class="composer-bar">
         <div class="composer-bar-left">
+          {#if mode === "assistant" && taskId}
+            <RuntimeModelMenu {session} {taskId} disabled={busy} />
+          {/if}
           {#if mode === "group" && taskRoles.length > 0}
             <button
               type="button"
@@ -649,7 +655,7 @@
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--bg-input);
-    overflow: hidden;
+    overflow: visible;
     transition: border-color 0.14s ease, box-shadow 0.14s ease;
   }
 

@@ -27,6 +27,10 @@ pub struct ModelPlan {
     pub all_roles: Option<bool>,
     #[serde(default)]
     pub reasoning_effort: polaris_core::ReasoningEffort,
+    /// Queued runtime assistant model switch awaiting activation (next user request
+    /// or next agent loop iteration). Subagent roles are never modified by this.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_switch: Option<polaris_core::PendingModelSwitch>,
     pub executor: RoleSettings,
     pub tech_director: RoleSettings,
     pub quality_gate: RoleSettings,
@@ -51,6 +55,7 @@ impl ModelPlan {
         };
         Self {
             all_roles: None,
+            pending_switch: None,
             executor: resolve(&settings.executor),
             tech_director: resolve(&settings.tech_director),
             quality_gate: resolve(&settings.quality_gate),
@@ -58,6 +63,30 @@ impl ModelPlan {
             assistant,
             reasoning_effort: Default::default(),
         }
+    }
+
+    pub fn is_same_assistant(
+        &self,
+        provider_id: &str,
+        model: &str,
+        effort: &polaris_core::ReasoningEffort,
+    ) -> bool {
+        self.assistant.profile_id == provider_id
+            && self.assistant.model_override == model
+            && &self.reasoning_effort == effort
+    }
+
+    /// Commit any queued pending switch into the assistant slot without touching
+    /// subagent role bindings.
+    pub fn apply_pending_switch(&mut self) -> Option<polaris_core::PendingModelSwitch> {
+        let pending = self.pending_switch.take()?;
+        self.assistant = RoleSettings {
+            profile_id: pending.connection_id.clone(),
+            model_override: pending.model.clone(),
+            reasoning_effort: Some(pending.reasoning_effort.clone()),
+        };
+        self.reasoning_effort = pending.reasoning_effort.clone();
+        Some(pending)
     }
 
     pub fn pin_to_assistant(&mut self) {
@@ -406,6 +435,85 @@ impl Store {
             .flatten()
             .map(|body| serde_json::from_str(&body))
             .transpose()?)
+    }
+
+    /// Atomically set or clear `$.pending_switch` on an existing task model plan
+    /// without clobbering concurrent subagent role bindings.
+    pub async fn set_task_pending_model_switch(
+        &self,
+        task: TaskId,
+        pending: Option<&polaris_core::PendingModelSwitch>,
+    ) -> crate::store::Result<()> {
+        let result = if let Some(pending) = pending {
+            sqlx::query(
+                "UPDATE tasks SET model_plan_json=json_set(model_plan_json, '$.pending_switch', json(?))
+                 WHERE id=? AND model_plan_json IS NOT NULL",
+            )
+            .bind(serde_json::to_string(pending)?)
+            .bind(task.to_string())
+            .execute(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "UPDATE tasks SET model_plan_json=json_remove(model_plan_json, '$.pending_switch')
+                 WHERE id=? AND model_plan_json IS NOT NULL",
+            )
+            .bind(task.to_string())
+            .execute(&self.pool)
+            .await?
+        };
+        if result.rows_affected() != 1 {
+            return Err(crate::store::StoreError::NotFound("task model plan".into()));
+        }
+        Ok(())
+    }
+
+    /// Mark an existing unarmed `$.pending_switch` as armed (for example when
+    /// the user sends a new request while the task is running). Returns true if
+    /// the state changed.
+    pub async fn arm_task_pending_model_switch(&self, task: TaskId) -> crate::store::Result<bool> {
+        let result = sqlx::query(
+            "UPDATE tasks
+             SET model_plan_json=json_set(model_plan_json, '$.pending_switch.armed', json('true'))
+             WHERE id=? AND model_plan_json IS NOT NULL
+               AND json_extract(model_plan_json, '$.pending_switch') IS NOT NULL
+               AND COALESCE(json_extract(model_plan_json, '$.pending_switch.armed'), 0) = 0",
+        )
+        .bind(task.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Atomically commit a new assistant model binding + reasoning effort and
+    /// clear `$.pending_switch` without touching subagent role bindings.
+    pub async fn commit_task_assistant_model(
+        &self,
+        task: TaskId,
+        assistant: &RoleSettings,
+        effort: &polaris_core::ReasoningEffort,
+    ) -> crate::store::Result<()> {
+        let result = sqlx::query(
+            "UPDATE tasks
+             SET model_plan_json=json_remove(
+                 json_set(
+                     model_plan_json,
+                     '$.assistant', json(?),
+                     '$.reasoning_effort', ?
+                 ),
+                 '$.pending_switch'
+             )
+             WHERE id=? AND model_plan_json IS NOT NULL",
+        )
+        .bind(serde_json::to_string(assistant)?)
+        .bind(effort.as_str())
+        .bind(task.to_string())
+        .execute(&self.pool)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(crate::store::StoreError::NotFound("task model plan".into()));
+        }
+        Ok(())
     }
 
     async fn model_outcomes(&self, workspace: &str) -> crate::store::Result<Vec<Outcome>> {
