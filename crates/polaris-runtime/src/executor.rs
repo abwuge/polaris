@@ -476,6 +476,29 @@ impl HistoryEntry {
             step => serde_json::to_string(step).unwrap_or_default(),
         }
     }
+
+    // Only the caller already holding the original decision can use this
+    // projection. Evidence and cross-window handoffs still use action_json.
+    fn receipt_action(&self) -> Option<String> {
+        let action = match &self.step {
+            ExecutorStep::Replace { file, intent, .. } => {
+                serde_json::json!({"step":"replace", "file":file, "intent":intent})
+            }
+            ExecutorStep::Run { intent, required, .. } => {
+                serde_json::json!({"step":"run", "intent":intent, "required":required})
+            }
+            ExecutorStep::Delegate { tasks, integration_checks, intent, .. } => {
+                let titles: Vec<_> = tasks.iter().map(|task| &task.title).collect();
+                serde_json::json!({"step":"delegate", "titles":titles, "intent":intent,
+                    "integration_checks":integration_checks})
+            }
+            ExecutorStep::GenerateImage { filename, size, intent, .. } => {
+                serde_json::json!({"step":"generate_image", "filename":filename, "size":size, "intent":intent})
+            }
+            _ => return None,
+        };
+        Some(action.to_string())
+    }
 }
 
 impl Executor {
@@ -1892,6 +1915,15 @@ impl Executor {
     }
 
     fn history_message(&self, index: usize, entry: &HistoryEntry) -> Message {
+        let action = if self.durable.is_some() && self.state.initialized && self.client.agent().is_none() {
+            entry.receipt_action()
+        } else {
+            None
+        };
+        Self::observation_message(index, entry, action.unwrap_or_else(|| entry.action_json()))
+    }
+
+    fn observation_message(index: usize, entry: &HistoryEntry, action: String) -> Message {
         let step = index + 1;
         let observation = &entry.observation;
         let hint=entry.recovery_hint.as_deref().unwrap_or_default();
@@ -1907,7 +1939,7 @@ impl Executor {
             images: Vec::new(),
             content: format!(
                 "step {step}: {}\n{}observation{}{read_range}{hint}: {observation}",
-                entry.action_json(), entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
+                action, entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
                 if entry.truncated { " (truncated)" } else { "" },
             ),
         }
@@ -1998,10 +2030,15 @@ impl Executor {
             Some(unsent) => InputBatch { waiting_request, ..unsent },
             None => InputBatch { id: uuid::Uuid::new_v4(), messages: vec![], output: None, waiting_request },
         };
+        let mut live_receipt = None;
         if let Some(call) = self.state.pending_call.take() {
             let output = if let Some(text) = call.feedback { text }
             else if let Some(entry) = self.history.get(call.observation) {
                 self.state.pending_input.retain(|item| !matches!(item,PendingInput::Observation(i) if *i == call.observation));
+                if self.assignment.is_some() {
+                    live_receipt = entry.receipt_action().map(|action|
+                        Self::observation_message(call.observation, entry, action).content);
+                }
                 self.history_message(call.observation,entry).content
             } else {
                 "The operation was interrupted before a result was recorded. Inspect current state before considering any retry.".into()
@@ -2016,6 +2053,11 @@ impl Executor {
         self.state.pending_input.clear();
         self.state.initialized=true;
         self.state.inflight=Some(batch.clone());
+        // A lost callback can reopen an agent in an isolated session. Keep
+        // the complete observation frozen and shorten only the live reply.
+        if let (Some(receipt), Some(output)) = (live_receipt, &mut batch.output) {
+            output["output"] = receipt.into();
+        }
         Ok(batch)
     }
 
@@ -2884,6 +2926,8 @@ pub(crate) fn truncate(s: &str, n: usize) -> &str {
 mod tests {
     use super::*;
     use std::{collections::VecDeque, sync::Mutex};
+
+    mod receipts;
 
     struct Scripted {
         replies: Mutex<VecDeque<std::result::Result<crate::llm::LlmResponse, LlmError>>>,

@@ -132,6 +132,71 @@ fn executor(model: Arc<dyn LlmClient>, root: &Path) -> Executor {
 }
 
 #[tokio::test]
+async fn native_receipt_keeps_the_original_command_once_through_restart_and_compaction() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        crate::Store::open(db.path().join("executor.db"))
+            .await
+            .unwrap(),
+    );
+    let task = store
+        .queue_task("verify".into(), work.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let agent = store.agents(task).await.unwrap()[0].id;
+    let args = r#"{"command":"echo result && echo original-script>>marker","required":true,"intent":"check"}"#;
+    let model = Model::new(
+        work.path(),
+        vec![Answer::Tool("run", args), Answer::Text("done")],
+    );
+    let make = || {
+        let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
+        executor(client, work.path())
+            .with_agent(agent)
+            .with_durable_context(store.clone(), task, agent)
+            .with_context(polaris_core::ContextSettings {
+                enabled: true,
+                trigger_bytes: Some(1),
+                keep_recent_steps: 1,
+            })
+    };
+    let mut first = make();
+    first.step().await.unwrap();
+    let check = first.take_check_result().unwrap();
+    assert!(check.command.contains("original-script"));
+    assert_eq!(check.exit_code, 0);
+    first.checkpoint(None::<&()>, None).await.unwrap();
+    drop(first);
+
+    let mut restored = make();
+    assert!(restored.restore_context().await.unwrap());
+    assert!(restored
+        .latest_evidence()
+        .unwrap()
+        .0
+        .contains("original-script"));
+    restored.step().await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&model.marker).unwrap().trim(),
+        "original-script"
+    );
+    let requests = model.requests.lock().unwrap();
+    let request = &requests[1];
+    let prefix = &request.replay.as_ref().unwrap().input;
+    assert_eq!(prefix[0]["type"], "compaction");
+    assert_eq!(prefix.last().unwrap()["arguments"], args);
+    assert_eq!(request.context_items.len(), 1);
+    let output = &request.context_items[0];
+    assert_eq!(output["call_id"], "saved-call");
+    let receipt = output["output"].as_str().unwrap();
+    assert!(receipt.contains("exit=0 stdout=result"));
+    assert!(receipt.contains(r#""required":true"#));
+    let wire = serde_json::to_string(request).unwrap();
+    assert_eq!(wire.matches("original-script").count(), 1);
+}
+
+#[tokio::test]
 async fn dispatch_before_completion_preserves_one_output_through_restart_compaction_and_repetition()
 {
     let dir = tempfile::tempdir().unwrap();
