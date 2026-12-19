@@ -172,6 +172,39 @@ pub(super) struct FileVersions {
     sequence: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalFileChange {
+    Created,
+    Modified,
+    Deleted,
+}
+
+impl ExternalFileChange {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Created => "created",
+            Self::Modified => "modified",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+fn display_relative_path(path: &Path, workspace: &Path, canonical_workspace: Option<&Path>) -> Option<String> {
+    let rel = path
+        .strip_prefix(workspace)
+        .ok()
+        .or_else(|| canonical_workspace.and_then(|cw| path.strip_prefix(cw).ok()))?;
+    if rel.as_os_str().is_empty() {
+        return None;
+    }
+    let normalized = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 impl FileVersions {
     pub(super) fn record(&mut self, observation: &FileObservation) {
         self.sequence += 1;
@@ -189,6 +222,104 @@ impl FileVersions {
             .filter_map(|key| self.latest.get(key))
             .max_by_key(|(seq, _)| *seq)
             .map(|(_, version)| version)
+    }
+
+    /// Return up to `limit` unique workspace-relative paths ordered by most
+    /// recent observation first.
+    pub(crate) fn observed_relative_paths(&self, workspace: &Path, limit: usize) -> Vec<String> {
+        if limit == 0 || self.latest.is_empty() {
+            return Vec::new();
+        }
+        let canonical = workspace.canonicalize().ok();
+        let mut by_rel: HashMap<String, usize> = HashMap::new();
+        for (path, (seq, _)) in &self.latest {
+            let Some(rel) = display_relative_path(path, workspace, canonical.as_deref()) else {
+                continue;
+            };
+            by_rel
+                .entry(rel)
+                .and_modify(|best| {
+                    if *seq > *best {
+                        *best = *seq;
+                    }
+                })
+                .or_insert(*seq);
+        }
+        let mut items: Vec<(String, usize)> = by_rel.into_iter().collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items.into_iter().map(|(rel, _)| rel).collect()
+    }
+
+    /// Check previously read/edited files inside `workspace` for external
+    /// modifications, creations, or deletions.
+    pub(crate) fn detect_external_changes(
+        &self,
+        workspace: &Path,
+        max_hash_bytes: u64,
+    ) -> Vec<(String, ExternalFileChange)> {
+        if self.latest.is_empty() {
+            return Vec::new();
+        }
+        let canonical = workspace.canonicalize().ok();
+        let mut by_rel: HashMap<String, (usize, &FileVersion)> = HashMap::new();
+        for (path, (seq, version)) in &self.latest {
+            let Some(rel) = display_relative_path(path, workspace, canonical.as_deref()) else {
+                continue;
+            };
+            by_rel
+                .entry(rel)
+                .and_modify(|entry| {
+                    if *seq > entry.0 {
+                        *entry = (*seq, version);
+                    }
+                })
+                .or_insert((*seq, version));
+        }
+
+        let mut changes = Vec::new();
+        for (rel, (_, version)) in by_rel {
+            let disk_path = workspace.join(&rel);
+            let meta = std::fs::metadata(&disk_path);
+            let change = match (version, meta) {
+                (FileVersion::Missing, Ok(_)) => Some(ExternalFileChange::Created),
+                (FileVersion::Missing, Err(_)) => None,
+                (FileVersion::Present(_) | FileVersion::Page { .. }, Err(err))
+                    if err.kind() == io::ErrorKind::NotFound =>
+                {
+                    Some(ExternalFileChange::Deleted)
+                }
+                (FileVersion::Present(expected), Ok(meta)) => {
+                    if !meta.is_file() || meta.len() > max_hash_bytes {
+                        Some(ExternalFileChange::Modified)
+                    } else {
+                        match std::fs::read(&disk_path) {
+                            Ok(bytes) if Sha256::digest(&bytes).as_slice() == expected => None,
+                            Ok(_) => Some(ExternalFileChange::Modified),
+                            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                                Some(ExternalFileChange::Deleted)
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                }
+                (FileVersion::Page { revision, .. }, Ok(meta)) => {
+                    if !meta.is_file() {
+                        Some(ExternalFileChange::Modified)
+                    } else if FileRevision::read(&meta).as_ref().ok() == Some(revision) {
+                        None
+                    } else {
+                        Some(ExternalFileChange::Modified)
+                    }
+                }
+                (_, Err(_)) => None,
+            };
+            if let Some(change) = change {
+                changes.push((rel, change));
+            }
+        }
+        changes.sort_by(|a, b| a.0.cmp(&b.0));
+        changes
     }
 }
 

@@ -474,10 +474,17 @@ impl Orchestrator {
                 let (ledger, initial) = crate::llm::allowance::TaskAllowance::persisted(limit, self.store.clone(), id, delegated_in_flight.clone()).await?;
                 (Some(ledger), initial)
             } else { (None, 0) };
+            let active_worktree =
+                crate::worktree::prepare_task_workspace(&self.store, id, &self.config.workspace)
+                    .await;
+            let execution_workspace = active_worktree
+                .as_ref()
+                .map_or_else(|| self.config.workspace.clone(), |wt| wt.execution_workspace.clone());
             let run = Arc::new(RunContext {
                 all_roles: self.store.task_model_plan(id).await?.is_some_and(|plan| plan.all_roles == Some(true)),
                 runner,
                 task: id,
+                active_worktree,
                 tree_started,
                 initial_billed: billed,
                 root: root.id,
@@ -512,7 +519,7 @@ impl Orchestrator {
             }
             let mut chat_ready = self.store.chat_ready.subscribe();
             let result = tokio::select! {
-                result = run.node(root, self.config.workspace.clone(), None) => result,
+                result = run.node(root, execution_workspace, None) => result,
                 error = run.listen_for_chat(&mut chat_ready) => Err(error),
             };
             let replied_only = result.as_ref().is_ok_and(|completion| completion.preserved_status.is_some());
@@ -583,6 +590,7 @@ struct RunContext {
     all_roles: bool,
     runner: Orchestrator,
     task: TaskId,
+    active_worktree: Option<crate::worktree::TaskWorktree>,
     tree_started: Option<chrono::DateTime<chrono::Utc>>,
     initial_billed: u64,
     root: AgentId,

@@ -35,7 +35,9 @@ pub mod chat;
 mod conversations;
 pub use conversations::TaskDispatch;
 mod project_peers;
+mod state_awareness;
 
 mod todo;
 
 pub mod verification;
+pub mod worktree;

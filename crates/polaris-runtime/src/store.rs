@@ -218,6 +218,7 @@ impl Store {
         crate::acquisition::initialize(&store).await?;
         store.initialize_todo_schema().await?;
         store.initialize_autonomous_schema().await?;
+        store.initialize_worktree_schema().await?;
         Ok(store)
     }
 
@@ -1238,6 +1239,7 @@ impl Store {
 
     /// Remove a closed conversation and its task-owned execution data.
     pub async fn delete_task(&self, id: TaskId) -> Result<()> {
+        let active_worktree = self.active_task_worktree(id).await.ok().flatten();
         let id = id.to_string();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let row: Option<(String, String)> =
@@ -1312,6 +1314,9 @@ impl Store {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(%error, task_id=%id, "could not remove artifact staging");
             }
+        }
+        if let Some(wt) = active_worktree {
+            crate::worktree::remove_worktree_best_effort(&wt).await;
         }
         Ok(())
     }

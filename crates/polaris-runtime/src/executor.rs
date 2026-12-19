@@ -33,6 +33,7 @@ mod frontier;
 mod native;
 mod prompt;
 mod stream;
+pub(crate) use files::ExternalFileChange;
 use files::{read_page, structured_file_io, unified_diff, FileObservation, FileVersion, FileVersions};
 
 #[derive(Debug, thiserror::Error)]
@@ -796,7 +797,9 @@ impl Executor {
             .project_peers
             .as_ref()
             .map_or(&[][..], |state| state.peers.as_slice());
-        let membership = |peer: &crate::project_peers::ProjectPeer| (peer.task_id, peer.status);
+        let membership = |peer: &crate::project_peers::ProjectPeer| {
+            (peer.task_id, peer.status, peer.same_workspace, peer.isolated_worktree)
+        };
         if previous
             .iter()
             .map(membership)
@@ -854,6 +857,24 @@ impl Executor {
 
     pub fn workspace(&self) -> PathBuf {
         self.state.workspace.clone()
+    }
+
+    pub(crate) fn observed_relative_paths(&self, limit: usize) -> Vec<String> {
+        self.file_observations
+            .observed_relative_paths(&self.state.workspace, limit)
+    }
+
+    pub(crate) async fn detect_external_file_changes(
+        &self,
+        max_hash_bytes: u64,
+    ) -> Vec<(String, ExternalFileChange)> {
+        let observations = self.file_observations.clone();
+        let workspace = self.state.workspace.clone();
+        tokio::task::spawn_blocking(move || {
+            observations.detect_external_changes(&workspace, max_hash_bytes)
+        })
+        .await
+        .unwrap_or_default()
     }
 
     /// Drains accumulated token usage. Caller is expected to add this to the
@@ -2670,8 +2691,11 @@ mod tests {
             task_id: polaris_core::TaskId::new(),
             status: PeerStatus::Pending,
             same_workspace: true,
+            isolated_worktree: false,
             goal: "Peer goal".into(),
             title: None,
+            phase: None,
+            steps: None,
         };
         executor.update_project_peers(vec![peer.clone()]);
         let pending = input(&executor);
@@ -2731,7 +2755,7 @@ mod tests {
         let remote=Remote::new(11,false);
         let mut ex=native_executor(remote.clone(),dir.path(),store,task,agent).await;
         let peer=ProjectPeer{task_id:polaris_core::TaskId::new(),status:PeerStatus::Running,
-            same_workspace:false,goal:"Current peer".into(),title:None};
+            same_workspace:false,isolated_worktree:false,goal:"Current peer".into(),title:None,phase:None,steps:None};
         ex.update_project_peers(vec![peer.clone()]);
         ex.step().await.unwrap();
         ex.update_project_peers(vec![peer]);

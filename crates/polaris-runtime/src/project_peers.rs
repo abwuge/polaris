@@ -17,14 +17,24 @@ pub(crate) enum PeerStatus {
     Pending,
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct ProjectPeer {
     pub task_id: TaskId,
     pub status: PeerStatus,
     pub same_workspace: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub isolated_worktree: bool,
     pub goal: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub phase: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u64>,
 }
 
 #[derive(Default)]
@@ -76,9 +86,27 @@ impl ProjectPeers {
         store: &Store,
         current: TaskId,
     ) -> Result<Vec<ProjectPeer>, sqlx::Error> {
-        let rows = sqlx::query_as::<_, (String, String, String, String, Option<String>)>(
-            "SELECT t.id, t.workspace, t.status, g.text, t.title
-             FROM tasks t JOIN goals g ON g.id = t.goal_id
+        let rows = sqlx::query_as::<
+            _,
+            (
+                String,
+                String,
+                String,
+                String,
+                Option<String>,
+                Option<i64>,
+                Option<String>,
+            ),
+        >(
+            "SELECT t.id, t.workspace, t.status, g.text, t.title, p.steps,
+                    (SELECT json_extract(cs.body, '$.current_phase')
+                     FROM agent_nodes a
+                     JOIN context_state cs ON cs.task_id = a.task_id AND cs.agent_id = a.id AND cs.stream = 'executor'
+                     WHERE a.task_id = t.id AND a.role = 'assistant' AND a.parent_id IS NULL
+                     LIMIT 1) AS phase
+             FROM tasks t
+             JOIN goals g ON g.id = t.goal_id
+             LEFT JOIN task_progress p ON p.task_id = t.id
              WHERE t.id != ? AND t.status IN ('running', 'pending') ORDER BY t.id",
         )
         .bind(current.to_string())
@@ -88,7 +116,8 @@ impl ProjectPeers {
         if rows.is_empty() {
             return Ok(Vec::new());
         }
-        // Execution may use an isolated checkout. Scope peers by the original project workspace.
+        // Execution may use an isolated checkout. Scope peers by the original project workspace,
+        // while computing `same_workspace` from the actual physical execution directories.
         let workspace: String = sqlx::query_scalar("SELECT workspace FROM tasks WHERE id = ?")
             .bind(current.to_string())
             .fetch_one(&store.pool)
@@ -96,12 +125,18 @@ impl ProjectPeers {
         let Ok(workspace) = tokio::fs::canonicalize(workspace).await else {
             return Ok(Vec::new());
         };
+        let active_worktrees = store.active_worktree_map().await?;
+        let current_effective = match active_worktrees.get(&current) {
+            Some(wt) => tokio::fs::canonicalize(wt).await.unwrap_or_else(|_| wt.clone()),
+            None => workspace.clone(),
+        };
         let tuning = store.tuning();
         let mut peers = Vec::new();
-        for (id, peer_workspace, status, goal, title) in rows {
+        for (id, peer_workspace, status, goal, title, steps, phase) in rows {
             let Ok(id) = Uuid::parse_str(&id) else {
                 continue;
             };
+            let peer_task_id = TaskId(id);
             let status = match status.as_str() {
                 "running" => PeerStatus::Running,
                 "pending" => PeerStatus::Pending,
@@ -110,8 +145,8 @@ impl ProjectPeers {
             let Ok(peer_workspace) = tokio::fs::canonicalize(peer_workspace).await else {
                 continue;
             };
-            let same_workspace = workspace == peer_workspace;
-            if !same_workspace {
+            let same_logical = workspace == peer_workspace;
+            if !same_logical {
                 let Some(common) = self.common_dir(&workspace).await else {
                     continue;
                 };
@@ -119,18 +154,33 @@ impl ProjectPeers {
                     continue;
                 }
             }
+            let peer_has_wt = active_worktrees.contains_key(&peer_task_id);
+            let peer_effective = match active_worktrees.get(&peer_task_id) {
+                Some(wt) => tokio::fs::canonicalize(wt).await.unwrap_or_else(|_| wt.clone()),
+                None => peer_workspace.clone(),
+            };
+            let same_workspace = current_effective == peer_effective;
+            let isolated_worktree = peer_has_wt || !same_logical;
             let title = if let Some(title) = title {
                 let title = abbreviate(&store.redact(&title).await, tuning.peer_title_chars as usize);
                 (!title.is_empty()).then_some(title)
             } else {
                 None
             };
+            let phase = phase.and_then(|raw| {
+                let cleaned = abbreviate(&raw, tuning.phase_chars as usize);
+                (!cleaned.is_empty()).then_some(cleaned)
+            });
+            let steps = steps.and_then(|s| (s > 0).then_some(s as u64));
             peers.push(ProjectPeer {
-                task_id: TaskId(id),
+                task_id: peer_task_id,
                 status,
                 same_workspace,
+                isolated_worktree,
                 goal: abbreviate(&store.redact(&goal).await, tuning.peer_goal_chars as usize),
                 title,
+                phase,
+                steps,
             });
         }
         Ok(peers)
@@ -147,7 +197,7 @@ impl ProjectPeers {
     }
 }
 
-async fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
+pub(crate) async fn git_common_dir(workspace: &Path) -> Option<PathBuf> {
     let mut git = Command::new("git");
     git.current_dir(workspace)
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
@@ -363,5 +413,80 @@ mod tests {
                 .get(&std::fs::canonicalize(root).unwrap()),
             Some(&None)
         );
+    }
+
+    #[tokio::test]
+    async fn project_peers_report_worktree_isolation_and_progress_metadata() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "-b", "main"]);
+        git(
+            &root,
+            &[
+                "-c",
+                "user.name=Polaris",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgSign=false",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        );
+        let store = Store::open(temp.path().join("test.sqlite")).await.unwrap();
+        let main_task = task(&store, &root, TaskStatus::Running, "Main work").await;
+        let wt_task = task(&store, &root, TaskStatus::Running, "Isolated work").await;
+        let wt = crate::worktree::prepare_task_workspace(&store, wt_task, &root)
+            .await
+            .expect("concurrent task should allocate worktree");
+
+        let root_agent = polaris_core::AgentId::new();
+        store
+            .put_agent(&polaris_core::AgentNode {
+                id: root_agent,
+                task_id: wt_task,
+                parent_id: None,
+                role: polaris_core::AgentRole::Assistant,
+                model_binding: None,
+                title: "助理".into(),
+                instruction: "Isolated work".into(),
+                verification: None,
+                status: polaris_core::AgentStatus::Running,
+                wait_reason: None,
+                wait_target: None,
+                result: String::new(),
+            })
+            .await
+            .unwrap();
+        store
+            .put_context_state(
+                wt_task,
+                root_agent,
+                "executor",
+                &serde_json::json!({ "current_phase": "准备打包验证" }),
+            )
+            .await
+            .unwrap();
+        store.put_progress(wt_task, 14, 1200, 30, 50).await.unwrap();
+
+        let mut discovery = ProjectPeers::default();
+        let from_main = discovery.snapshot(&store, main_task).await.unwrap();
+        assert_eq!(from_main.len(), 1);
+        assert_eq!(from_main[0].task_id, wt_task);
+        assert!(!from_main[0].same_workspace);
+        assert!(from_main[0].isolated_worktree);
+        assert_eq!(from_main[0].phase.as_deref(), Some("准备打包验证"));
+        assert_eq!(from_main[0].steps, Some(14));
+
+        let from_wt = discovery.snapshot(&store, wt_task).await.unwrap();
+        assert_eq!(from_wt.len(), 1);
+        assert_eq!(from_wt[0].task_id, main_task);
+        assert!(!from_wt[0].same_workspace);
+        assert!(!from_wt[0].isolated_worktree);
+
+        crate::worktree::remove_worktree_best_effort(&wt).await;
     }
 }

@@ -491,6 +491,9 @@ impl RunContext {
             executor.configure_visual_tool(binding.client.clone(), artifact_staging.clone(), !same_assignment, self.allowance.is_some());
         }
         if is_root && !same_assignment {
+            if let Some(wt) = self.active_worktree.as_ref() {
+                executor.append_context(crate::worktree::worktree_context_notice(wt));
+            }
             let limits = self.runner.config.files;
             let preview_note = if self.runner.config.preview_formats.is_empty() {
                 "PNG, JPEG and WebP render inline; other formats are downloadable.".to_owned()
@@ -577,6 +580,16 @@ impl RunContext {
             agent: node.id,
             dispatch: self.runner.chat_dispatch.as_deref(),
         };
+        crate::state_awareness::inject_on_resume_and_record(
+            &self.runner.store,
+            self.task,
+            node.id,
+            &workspace,
+            has_saved,
+            self.round.started_at,
+            &mut executor,
+        )
+        .await;
         executor.checkpoint(Some(&control), None).await?;
         let review_saved_work = is_root && self.review_saved_work;
         let mut project_peers = crate::project_peers::ProjectPeers::default();
@@ -1193,12 +1206,134 @@ impl RunContext {
                             .filter(|p| p.user_seq == user_seq)
                             .map(|p| p.message_id)
                             .collect();
+                        let mut integrated_worktree: Option<crate::worktree::IntegrationOutcome> = None;
+                        if node.parent_id.is_none() && answer_status.is_none() {
+                            if let Some(wt) = self.active_worktree.as_ref() {
+                                let subject = title
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .unwrap_or(&self.goal.text);
+                                match crate::worktree::integrate_task_worktree_deferred(
+                                    &self.runner.store,
+                                    wt,
+                                    subject,
+                                )
+                                .await
+                                {
+                                    Ok(
+                                        outcome @ (crate::worktree::IntegrationOutcome::NoChanges
+                                        | crate::worktree::IntegrationOutcome::AlreadyApplied
+                                        | crate::worktree::IntegrationOutcome::Integrated { .. }),
+                                    ) => {
+                                        integrated_worktree = Some(outcome);
+                                    }
+                                    Ok(crate::worktree::IntegrationOutcome::RebaseConflict {
+                                        target_branch,
+                                        main_head,
+                                        conflicting_files,
+                                        detail,
+                                    }) => {
+                                        let branch_desc = target_branch
+                                            .as_deref()
+                                            .unwrap_or("HEAD");
+                                        let files_desc = if conflicting_files.is_empty() {
+                                            "(未解析出具体文件列表)".to_owned()
+                                        } else {
+                                            conflicting_files.join(", ")
+                                        };
+                                        let reason = format!(
+                                            "自动线性合入主线失败（rebase 冲突）：主分支 `{branch_desc}` 已推进至 {}，冲突文件：{files_desc}。已自动中止 rebase，主工作区未被修改，你的临时工作区保持完整。请在当前 worktree 中基于最新主线（`git rebase {}`）解决冲突、重新验证后再提交完成。\n详情：{detail}",
+                                            &main_head[..main_head.len().min(7)],
+                                            &main_head[..main_head.len().min(7)],
+                                        );
+                                        if let Some(published) = control.review.published_reply.as_ref() {
+                                            let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
+                                        }
+                                        executor.clear_preview();
+                                        control.review.clear_proposal();
+                                        executor.inject_intervention(reason);
+                                        executor.checkpoint(Some(&control), None).await?;
+                                        if node.status == AgentStatus::Waiting {
+                                            node.clear_waiting(AgentStatus::Running);
+                                            self.save_node(node).await?;
+                                        }
+                                        continue;
+                                    }
+                                    Ok(crate::worktree::IntegrationOutcome::MainDirtyConflict {
+                                        target_branch,
+                                        files,
+                                        detail,
+                                    }) => {
+                                        let branch_desc = target_branch
+                                            .as_deref()
+                                            .unwrap_or("HEAD");
+                                        let files_desc = if files.is_empty() {
+                                            "(见下方 git 输出)".to_owned()
+                                        } else {
+                                            files.join(", ")
+                                        };
+                                        let reason = format!(
+                                            "自动线性合入主线受阻：主工作区（`{}`，分支 `{branch_desc}`）存在未提交的本地改动，与本次待合入文件重叠：{files_desc}。为保护主工作区未提交内容，本次合入未改动主工作区，你的临时工作区及提交已保留。如主工作区正由并行任务占用，请与对方协调合入顺序并在其提交/清理后重试完成；否则请说明待用户处理主工作区冲突后再合入。\n详情：{detail}",
+                                            wt.project_workspace.display(),
+                                        );
+                                        if let Some(published) = control.review.published_reply.as_ref() {
+                                            let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
+                                        }
+                                        executor.clear_preview();
+                                        control.review.clear_proposal();
+                                        executor.inject_intervention(reason);
+                                        executor.checkpoint(Some(&control), None).await?;
+                                        if node.status == AgentStatus::Waiting {
+                                            node.clear_waiting(AgentStatus::Running);
+                                            self.save_node(node).await?;
+                                        }
+                                        continue;
+                                    }
+                                    Err(error) => {
+                                        let reason = format!(
+                                            "临时工作区自动线性合入主线失败：{error}。主工作区未被破坏，临时工作区已保留，请检查仓库状态后重试完成。"
+                                        );
+                                        if let Some(published) = control.review.published_reply.as_ref() {
+                                            let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
+                                        }
+                                        executor.clear_preview();
+                                        control.review.clear_proposal();
+                                        executor.inject_intervention(reason);
+                                        executor.checkpoint(Some(&control), None).await?;
+                                        if node.status == AgentStatus::Waiting {
+                                            node.clear_waiting(AgentStatus::Running);
+                                            self.save_node(node).await?;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         if node.parent_id.is_some()
                             || self.runner.store.finish_reviewed_chat(
                                 self.task, user_seq, node.id, &summary, answer_status, &artifacts,
                                 published_message, &supersede_ids,
                             ).await?
                         {
+                            if node.parent_id.is_none() {
+                                if let Some(wt) = self.active_worktree.as_ref() {
+                                    if let Some(outcome) = integrated_worktree.as_ref() {
+                                        crate::worktree::finalize_integrated_worktree(
+                                            &self.runner.store,
+                                            wt,
+                                            outcome,
+                                        )
+                                        .await;
+                                    } else if answer_status == Some(TaskStatus::Succeeded) {
+                                        crate::worktree::cleanup_if_unchanged(
+                                            &self.runner.store,
+                                            wt,
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
                             control.review.superseded_replies.clear();
                             executor.clear_preview();
                             let passed_branch_checks = if node.parent_id.is_some() {
@@ -1300,6 +1435,24 @@ impl RunContext {
                 }
             }
         }.await;
+        let stop_reason = match &result {
+            Ok(_) => "completed",
+            Err(OrchestratorError::PausedForUpdate) => "paused_for_update",
+            Err(OrchestratorError::Cancelled) => "cancelled",
+            Err(OrchestratorError::BudgetExhausted) => "budget_exhausted",
+            Err(OrchestratorError::Blocked(_)) => "blocked",
+            Err(OrchestratorError::Incomplete(_)) => "incomplete",
+            Err(_) => "failed",
+        };
+        crate::state_awareness::save_on_stop(
+            &self.runner.store,
+            self.task,
+            node.id,
+            &workspace,
+            stop_reason,
+            &executor,
+        )
+        .await;
         result
     }
     async fn delegate_with_chat(
