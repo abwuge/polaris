@@ -1049,10 +1049,16 @@ pub async fn handle_text_connection(
             }
             Command::TriggerAutonomousCycle => {
                 let service = crate::autonomous::AutonomousService::new(state.clone());
-                match service.run_cycle().await {
-                    Ok(_) => {
+                match service.run_cycle_with_options(true).await {
+                    Ok(decision) if decision.should_act => {
                         reply.ok();
                         state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Ok(decision) => {
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                        reply.error(crate::autonomous::explain_autonomous_skip_reason(
+                            &decision.reason,
+                        ));
                     }
                     Err(e) => reply.error(e),
                 }
@@ -5309,7 +5315,13 @@ mod memory_protocol_tests {
         .await
         .unwrap();
 
-        // 8. Enable autonomous assistance + add open ProjectTodo, then TriggerAutonomousCycle.
+        // 8. TriggerAutonomousCycle while disabled surfaces a clear error instead of silent ok.
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 11, Command::TriggerAutonomousCycle).await,
+            ServerEvent::Err { message, .. } if message.contains("未开启")
+        ));
+
+        // Enable autonomous assistance + add open ProjectTodo, then TriggerAutonomousCycle.
         store
             .update_autonomous_settings(polaris_runtime::autonomous::AutonomousSettingsPatch {
                 enabled: Some(true),
@@ -5337,7 +5349,32 @@ mod memory_protocol_tests {
         let tasks_after = store.list_tasks().await.unwrap().len();
         assert_eq!(tasks_after, tasks_before + 1);
 
+        // Snapshot exposes the latest scheduling decision summary.
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 13, Command::GetAutonomousSnapshot).await,
+            ServerEvent::AutonomousSnapshot { snapshot }
+                if snapshot.last_decision.as_ref().is_some_and(|d| d.should_act && d.forced)
+        ));
+
         // Wait for the spawned autonomous task to settle so cleanup is clean.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if store.count_active_autonomous_tasks().await.unwrap() == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // A second manual TriggerAutonomousCycle right after the first bypasses burst cooldown.
+        let tasks_before_second = store.list_tasks().await.unwrap().len();
+        assert!(matches!(
+            roundtrip(&tx, &mut rx, 14, Command::TriggerAutonomousCycle).await,
+            ServerEvent::Ok { .. }
+        ));
+        assert_eq!(store.list_tasks().await.unwrap().len(), tasks_before_second + 1);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if store.count_active_autonomous_tasks().await.unwrap() == 0 {

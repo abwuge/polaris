@@ -3,19 +3,28 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 use crate::maintenance::Maintenance;
-use polaris_core::TaskId;
+use polaris_core::{AutonomousDecisionSummary, TaskId};
 use polaris_runtime::CancelHandle;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, RwLock};
 
 #[derive(Default)]
 pub struct RuntimePool {
     tasks: Mutex<HashMap<TaskId, CancelHandle>>,
     chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
+    last_autonomous_decision: RwLock<Option<AutonomousDecisionSummary>>,
     pub maintenance: Arc<Maintenance>,
 }
 
 impl RuntimePool {
     pub fn new() -> Self { Self::default() }
+
+    pub async fn set_last_autonomous_decision(&self, summary: AutonomousDecisionSummary) {
+        *self.last_autonomous_decision.write().await = Some(summary);
+    }
+
+    pub async fn last_autonomous_decision(&self) -> Option<AutonomousDecisionSummary> {
+        self.last_autonomous_decision.read().await.clone()
+    }
 
     pub async fn chat_lock(&self, id: TaskId) -> Arc<Mutex<()>> {
         self.chats.lock().await.entry(id)

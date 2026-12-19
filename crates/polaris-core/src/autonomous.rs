@@ -170,6 +170,9 @@ pub struct ProviderUsageFact {
     pub recent_rate_limits_24h: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
+    pub last_rate_limit_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     pub remaining_fraction: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -177,6 +180,17 @@ pub struct ProviderUsageFact {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cost_description: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct AutonomousDecisionSummary {
+    pub evaluated_at: DateTime<Utc>,
+    pub should_act: bool,
+    pub forced: bool,
+    pub reason: String,
+    pub gain: f64,
+    pub cost: f64,
+    pub candidate_count: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -217,6 +231,9 @@ pub struct AutonomousSnapshot {
     pub host: Option<HostTelemetrySample>,
     pub providers: Vec<ProviderUsageFact>,
     pub today_autonomous_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_decision: Option<AutonomousDecisionSummary>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

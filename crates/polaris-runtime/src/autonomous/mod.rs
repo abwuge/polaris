@@ -10,7 +10,8 @@ pub mod store;
 
 pub use probe::{probe_workspace, WorkspaceProbeMode, WorkspaceProbeRequest};
 pub use scheduler::{
-    evaluate, AutonomousDecision, CandidateOpportunity, OpportunityKind, SchedulerInput,
+    evaluate, is_git_workspace, max_concurrent_autonomous, AutonomousDecision,
+    CandidateOpportunity, OpportunityKind, SchedulerInput,
 };
 pub use sensors::{is_critical_battery, sample_host_telemetry, sample_host_telemetry_if_enabled};
 pub use store::{
@@ -18,7 +19,7 @@ pub use store::{
     user_visible_goal_text, ActiveAutonomousItemRecord, AutonomousFeedbackRecord,
     AutonomousRunRecord, AutonomousSettingsPatch, AutonomousTaskOptions,
     AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, HostTelemetrySlotPattern, KnownWorkspace,
-    ProviderUsageWindowStats, UncertainMemoryCandidate, AUTONOMOUS_CYCLE_MARKER,
+    ProviderUsageWindowStats, RunningTaskBrief, UncertainMemoryCandidate, AUTONOMOUS_CYCLE_MARKER,
     AUTONOMOUS_HUB_DIR_NAME, AUTONOMOUS_KIND_CYCLE, AUTONOMOUS_KIND_ONBOARDING,
     AUTONOMOUS_ONBOARDING_MARKER, DEFAULT_CYCLE_TITLE, DEFAULT_ONBOARDING_TITLE,
 };

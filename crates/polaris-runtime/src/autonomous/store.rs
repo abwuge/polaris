@@ -195,6 +195,15 @@ pub struct ProviderUsageWindowStats {
     pub tokens_24h: u64,
     pub tokens_7d: u64,
     pub rate_limits_24h: u32,
+    pub last_rate_limit_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunningTaskBrief {
+    pub task_id: TaskId,
+    pub workspace: String,
+    pub label: String,
+    pub autonomous: bool,
 }
 
 /// Aggregated historical host telemetry for one local `(weekday, hour)` slot.
@@ -1301,6 +1310,14 @@ impl Store {
                                 .unwrap_or_default();
                             if looks_like_rate_limit(summary) {
                                 stats.rate_limits_24h = stats.rate_limits_24h.saturating_add(1);
+                                if let Ok(parsed) = DateTime::parse_from_rfc3339(&ts) {
+                                    let utc = parsed.with_timezone(&Utc);
+                                    stats.last_rate_limit_at = Some(
+                                        stats
+                                            .last_rate_limit_at
+                                            .map_or(utc, |prev| prev.max(utc)),
+                                    );
+                                }
                             }
                         }
                     }
@@ -1431,11 +1448,65 @@ impl Store {
 
     pub async fn count_active_autonomous_tasks(&self) -> Result<u32> {
         let count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM tasks WHERE autonomous = 1 AND status IN ('pending', 'running')",
+            "SELECT COUNT(*) FROM tasks
+             WHERE autonomous = 1
+               AND COALESCE(autonomous_promoted, 0) = 0
+               AND status IN ('pending', 'running')",
         )
         .fetch_one(&self.pool)
         .await?;
         Ok(count.max(0) as u32)
+    }
+
+    /// Count active unpromoted autonomous patrol cycles (excluding dispatched child tasks),
+    /// so a single patrol brain awaiting its dispatched task counts as 1 cycle.
+    pub async fn count_active_autonomous_cycles(&self) -> Result<u32> {
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM tasks
+             WHERE autonomous = 1
+               AND COALESCE(autonomous_promoted, 0) = 0
+               AND COALESCE(autonomous_kind, 'cycle') = 'cycle'
+               AND COALESCE(autonomous_category, '') != 'dispatched'
+               AND status IN ('pending', 'running')",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(count.max(0) as u32)
+    }
+
+    /// Summarize currently active tasks across workspaces so concurrent patrol brains
+    /// avoid duplicating work already in flight.
+    pub async fn list_running_task_briefs(&self, limit: usize) -> Result<Vec<RunningTaskBrief>> {
+        let rows = sqlx::query(
+            "SELECT t.id, t.workspace, COALESCE(t.title, g.text, '') AS label,
+                    COALESCE(t.autonomous, 0) AS autonomous
+             FROM tasks t
+             LEFT JOIN goals g ON g.id = t.goal_id
+             WHERE t.status IN ('pending', 'running')
+             ORDER BY t.updated_at DESC
+             LIMIT ?",
+        )
+        .bind(limit as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id_raw: String = row.try_get("id")?;
+            let Ok(uuid) = Uuid::parse_str(&id_raw) else {
+                continue;
+            };
+            let workspace: String = row.try_get("workspace")?;
+            if self.is_autonomous_hub_workspace(&workspace) {
+                continue;
+            }
+            out.push(RunningTaskBrief {
+                task_id: TaskId(uuid),
+                workspace,
+                label: row.try_get("label")?,
+                autonomous: row.try_get::<i64, _>("autonomous")? != 0,
+            });
+        }
+        Ok(out)
     }
 
     pub async fn active_task_workspaces(&self) -> Result<HashSet<String>> {
@@ -2836,6 +2907,13 @@ mod tests {
         assert!(child_row.autonomous);
         assert!(child_row.autonomous_background);
         assert_eq!(store.count_active_autonomous_tasks().await.unwrap(), 2);
+        // One patrol brain awaiting its dispatched child counts as 1 active patrol cycle.
+        assert_eq!(store.count_active_autonomous_cycles().await.unwrap(), 1);
+
+        // Promoting a task into the regular sidebar excludes it from background autonomous counts.
+        store.promote_autonomous_task(hub_task).await.unwrap();
+        assert_eq!(store.count_active_autonomous_tasks().await.unwrap(), 1);
+        assert_eq!(store.count_active_autonomous_cycles().await.unwrap(), 0);
 
         let since = (Utc::now() - Duration::hours(1)).to_rfc3339();
         let runs = store.list_recent_autonomous_runs(&since, 16).await.unwrap();

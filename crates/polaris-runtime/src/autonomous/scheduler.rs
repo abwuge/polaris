@@ -114,6 +114,30 @@ impl AutonomousDecision {
     }
 }
 
+/// Returns true when `workspace` lies inside a Git repository checkout, meaning
+/// concurrent tasks dispatched into it automatically receive an isolated Git worktree.
+pub fn is_git_workspace(workspace: &str) -> bool {
+    let mut dir = Some(Path::new(workspace));
+    while let Some(current) = dir {
+        if current.join(".git").exists() {
+            return true;
+        }
+        dir = current.parent();
+    }
+    false
+}
+
+/// Allow up to 2 concurrent autonomous patrol cycles when an abundant subscription
+/// or local provider is available; stay conservative (1) for pay-as-you-go only.
+pub fn max_concurrent_autonomous(providers: &[ProviderUsageFact]) -> u32 {
+    let has_abundant = providers.iter().any(|p| match p.billing {
+        BillingKind::Local => true,
+        BillingKind::Subscription => p.remaining_fraction.unwrap_or(1.0) >= 0.15,
+        BillingKind::PayAsYouGo | BillingKind::Unknown => false,
+    });
+    if has_abundant { 2 } else { 1 }
+}
+
 /// Evaluate all candidate opportunities using `crate::adaptive::{Signal, independent_support, Opportunity}`.
 pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
     if !input.settings.enabled {
@@ -129,7 +153,8 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
     {
         return AutonomousDecision::skip("daily_token_budget_reached");
     }
-    if input.active_autonomous_tasks > 0 {
+    let max_concurrent = max_concurrent_autonomous(&input.providers);
+    if input.active_autonomous_tasks >= max_concurrent {
         return AutonomousDecision::skip("autonomous_task_already_running");
     }
     if input.candidates.is_empty() {
@@ -166,11 +191,15 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
         return AutonomousDecision::skip("all_workspaces_ignored");
     }
 
-    // Hard-avoid workspaces that currently have an active foreground task,
-    // while keeping unrelated workspaces eligible.
+    // Hard-avoid non-Git workspaces that currently have an active foreground task.
+    // Git repositories remain eligible because concurrent tasks automatically receive
+    // isolated temporary worktrees without touching the foreground checkout.
     let idle_workspace_candidates: Vec<&CandidateOpportunity> = non_ignored_candidates
         .into_iter()
-        .filter(|candidate| !input.active_workspaces.contains(&candidate.workspace))
+        .filter(|candidate| {
+            !input.active_workspaces.contains(&candidate.workspace)
+                || is_git_workspace(&candidate.workspace)
+        })
         .collect();
     if idle_workspace_candidates.is_empty() {
         return AutonomousDecision::skip("active_workspace_busy");
@@ -275,7 +304,7 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
     ));
 
     // 2. Subscription / local quota surplus awareness (objective provider facts).
-    if let Some(surplus_weight) = provider_surplus_weight(&input.providers) {
+    if let Some(surplus_weight) = provider_surplus_weight(input.now, &input.providers) {
         gain_signals.push((
             "provider_surplus".into(),
             Signal {
@@ -289,13 +318,13 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
     // 2b. Sustained host idle bonus (when telemetry is opted in) so prolonged idle
     // windows are steadily utilized instead of stalling after an initial burst.
     if let Some(idle_secs) = input.host.as_ref().and_then(|h| h.user_idle_secs) {
-        if idle_secs >= 600 {
-            let frac = ((idle_secs - 600) as f64 / 3000.0).clamp(0.0, 1.0);
+        if idle_secs >= 300 {
+            let frac = ((idle_secs - 300) as f64 / 1800.0).clamp(0.0, 1.0);
             if frac > 0.0 {
                 gain_signals.push((
                     "host_idle_surplus".into(),
                     Signal {
-                        weight: 0.35 * frac,
+                        weight: 0.50 * frac,
                         observed_at: input.now,
                         half_life: Duration::from_secs(3600),
                     },
@@ -405,26 +434,56 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
     }
 
     // 4. Mechanical & objective cost components.
-    let mut cost = 0.65_f64;
+    let mut cost = 0.50_f64;
 
-    // Pay-as-you-go caution (gentle cost nudge when no subscription/local provider is available; never a ban).
-    if !input.providers.is_empty()
-        && !input
-            .providers
-            .iter()
-            .any(|p| matches!(p.billing, BillingKind::Subscription | BillingKind::Local))
-    {
-        cost += 0.35;
+    // Slight tie-break nudge when a Git repo also has a foreground task active
+    // (still fully eligible thanks to isolated worktrees).
+    if input.active_workspaces.contains(&candidate.workspace) {
+        cost += 0.15;
     }
 
-    // Rate-limit backoff from recent 24h failures.
-    let rate_limits: u32 = input
+    // Pay-as-you-go caution (gentle cost nudge when no subscription/local provider is available; never a ban).
+    let has_sub_or_local = input
         .providers
         .iter()
-        .map(|p| p.recent_rate_limits_24h)
-        .sum();
-    if rate_limits > 0 {
-        cost += (f64::from(rate_limits).min(5.0)) * 0.40;
+        .any(|p| matches!(p.billing, BillingKind::Subscription | BillingKind::Local));
+    if !input.providers.is_empty() && !has_sub_or_local {
+        cost += 0.45;
+    }
+
+    // Rate-limit backoff:
+    // - Do not let an unused pay-as-you-go provider's rate limits penalize a subscription/local setup.
+    // - Do not block the whole machine if another healthy subscription/local provider has surplus quota.
+    // - Apply a short time-decaying backoff (20m half-life) using `last_rate_limit_at` instead of a
+    //   flat 24-hour brick wall.
+    let has_healthy_sub_or_local = input.providers.iter().any(|p| {
+        matches!(p.billing, BillingKind::Subscription | BillingKind::Local)
+            && p.recent_rate_limits_24h == 0
+            && p.remaining_fraction.unwrap_or(1.0) >= 0.15
+    });
+    if !has_healthy_sub_or_local {
+        for provider in &input.providers {
+            if has_sub_or_local
+                && !matches!(provider.billing, BillingKind::Subscription | BillingKind::Local)
+            {
+                continue;
+            }
+            if provider.recent_rate_limits_24h == 0 {
+                continue;
+            }
+            if let Some(last_at) = provider.last_rate_limit_at {
+                cost_signals.push((
+                    format!("rate_limit:{}", provider.provider_id),
+                    Signal {
+                        weight: (f64::from(provider.recent_rate_limits_24h).min(4.0)) * 0.45,
+                        observed_at: last_at.timestamp(),
+                        half_life: Duration::from_secs(20 * 60),
+                    },
+                ));
+            } else {
+                cost += (f64::from(provider.recent_rate_limits_24h).min(3.0)) * 0.25;
+            }
+        }
     }
 
     // Smooth optional daily token budget pressure.
@@ -436,10 +495,11 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
     }
 
     // Smooth time-decaying cadence pacing:
-    // - Short-term anti-burst spacing prevents firing back-to-back every 5 minutes
-    //   even with saturated positive feedback, then decays smoothly (~30m half-life).
-    // - Gentle rolling fatigue (6h half-life, capped softly at 0.55) avoids a flat
-    //   24h brick wall that would stall prolonged idle sessions after a few runs.
+    // - Short-term anti-burst spacing strictly prevents back-to-back 5-minute spam
+    //   even with saturated positive feedback, then decays swiftly (~10m half-life)
+    //   so steady 15-20 minute progress utilizes abundant subscription quota naturally.
+    // - Gentle rolling fatigue (4h half-life, capped softly at 0.30) avoids stalling
+    //   prolonged idle sessions.
     // - Per-opportunity, per-(workspace, category), and per-workspace recency signals
     //   naturally rotate consecutive cycles across distinct todos/tasks/workspaces.
     if let Some(latest_run_at) = input
@@ -451,9 +511,9 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
         cost_signals.push((
             "cadence:burst".into(),
             Signal {
-                weight: 2.60,
+                weight: 4.20,
                 observed_at: latest_run_at,
-                half_life: Duration::from_secs(30 * 60),
+                half_life: Duration::from_secs(10 * 60),
             },
         ));
     }
@@ -465,14 +525,14 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
             .map(|run| {
                 let at = run.updated_at.max(run.created_at);
                 Signal {
-                    weight: 0.06,
+                    weight: 0.03,
                     observed_at: at,
-                    half_life: Duration::from_secs(6 * 3600),
+                    half_life: Duration::from_secs(4 * 3600),
                 }
                 .at(input.now)
             })
             .sum::<f64>()
-            .min(0.55);
+            .min(0.30);
         cost += rolling_fatigue;
 
         let mut opp_repeat_count = 0u32;
@@ -484,18 +544,18 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                 cost_signals.push((
                     format!("recency:ws:{}", candidate.workspace),
                     Signal {
-                        weight: 0.45,
+                        weight: 0.25,
                         observed_at: at,
-                        half_life: Duration::from_secs(90 * 60),
+                        half_life: Duration::from_secs(45 * 60),
                     },
                 ));
                 if run.category.as_deref() == Some(candidate.category.as_str()) {
                     cost_signals.push((
                         format!("recency:ws_cat:{}:{}", candidate.workspace, candidate.category),
                         Signal {
-                            weight: 1.35,
+                            weight: 0.65,
                             observed_at: at,
-                            half_life: Duration::from_secs(4 * 3600),
+                            half_life: Duration::from_secs(90 * 60),
                         },
                     ));
                 }
@@ -503,9 +563,9 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
             if run.opportunity_key.as_deref() == Some(candidate_key.as_str()) {
                 let (opp_weight, opp_half_life) = match candidate.kind {
                     OpportunityKind::DormantProjectScout { .. } => {
-                        (1.80, Duration::from_secs(6 * 3600))
+                        (0.95, Duration::from_secs(2 * 3600))
                     }
-                    _ => (2.80, Duration::from_secs(12 * 3600)),
+                    _ => (1.40, Duration::from_secs(4 * 3600)),
                 };
                 cost_signals.push((
                     format!("recency:opp:{candidate_key}"),
@@ -518,15 +578,15 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
                 opp_repeat_count += 1;
                 if opp_repeat_count > 1 {
                     opp_repeat_extra += Signal {
-                        weight: 0.45,
+                        weight: 0.25,
                         observed_at: at,
-                        half_life: Duration::from_secs(24 * 3600),
+                        half_life: Duration::from_secs(12 * 3600),
                     }
                     .at(input.now);
                 }
             }
         }
-        cost += opp_repeat_extra.min(1.35);
+        cost += opp_repeat_extra.min(0.75);
     }
 
     // Mild objective host resource pressure (only if telemetry is enabled & present; never requires AC power!).
@@ -544,28 +604,45 @@ fn score_candidate(input: &SchedulerInput, candidate: &CandidateOpportunity) -> 
     }
 
     let raw_positive_feedback = independent_support(input.now, pos_feedback_signals);
-    let bounded_positive_feedback = 0.75 * (1.0 - (-raw_positive_feedback).exp());
+    let bounded_positive_feedback = 0.85 * (1.0 - (-raw_positive_feedback).exp());
     let gain = independent_support(input.now, gain_signals) + bounded_positive_feedback;
     let total_cost = cost + independent_support(input.now, cost_signals);
     (gain, total_cost)
 }
 
-fn provider_surplus_weight(providers: &[ProviderUsageFact]) -> Option<f64> {
+fn provider_surplus_weight(now: i64, providers: &[ProviderUsageFact]) -> Option<f64> {
     let mut best: f64 = 0.0;
     for provider in providers {
         let w = match provider.billing {
             BillingKind::Subscription => match provider.remaining_fraction {
-                Some(rem) if rem.is_finite() => (rem.clamp(0.0, 1.0)) * 0.85,
+                Some(rem) if rem.is_finite() => {
+                    let rem = rem.clamp(0.0, 1.0);
+                    let base = rem * 1.15;
+                    let reset_bonus = match provider.reset_time {
+                        Some(reset) if rem > 0.15 => {
+                            let secs_left = (reset.timestamp() - now).max(0) as f64;
+                            const URGENCY_WINDOW_SECS: f64 = 6.0 * 3600.0;
+                            if secs_left <= URGENCY_WINDOW_SECS {
+                                let urgency = (1.0 - secs_left / URGENCY_WINDOW_SECS).clamp(0.0, 1.0);
+                                rem * urgency * 0.75
+                            } else {
+                                0.0
+                            }
+                        }
+                        _ => 0.0,
+                    };
+                    base + reset_bonus
+                }
                 _ => {
-                    if provider.recent_rate_limits_24h == 0 && provider.recent_tokens_24h < 500_000
+                    if provider.recent_rate_limits_24h == 0 && provider.recent_tokens_24h < 50_000_000
                     {
-                        0.50
+                        0.70
                     } else {
-                        0.15
+                        0.35
                     }
                 }
             },
-            BillingKind::Local => 0.70,
+            BillingKind::Local => 0.85,
             BillingKind::PayAsYouGo | BillingKind::Unknown => 0.0,
         };
         best = best.max(w);
@@ -715,6 +792,7 @@ mod tests {
                 recent_tokens_24h: 10_000,
                 recent_tokens_7d: 50_000,
                 recent_rate_limits_24h: 0,
+                last_rate_limit_at: None,
                 remaining_fraction: Some(0.85),
                 reset_time: None,
                 cost_description: Some("Included in subscription".into()),
@@ -841,6 +919,7 @@ mod tests {
             recent_tokens_24h: 10_000,
             recent_tokens_7d: 50_000,
             recent_rate_limits_24h: 0,
+            last_rate_limit_at: None,
             remaining_fraction: None,
             reset_time: None,
             cost_description: Some("Pay per token".into()),
@@ -1180,5 +1259,142 @@ mod tests {
             .ranked_candidates
             .iter()
             .all(|(c, _)| c.workspace != fixture.workspace));
+    }
+
+    #[test]
+    fn busy_git_workspace_stays_eligible_for_worktree_isolation_while_non_git_stays_blocked() {
+        let now = 1_700_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let git_ws = dir.path().join("git-repo");
+        std::fs::create_dir_all(git_ws.join(".git")).unwrap();
+        let git_ws_s = git_ws.to_string_lossy().into_owned();
+        let non_git_ws = dir.path().join("plain-dir");
+        std::fs::create_dir_all(&non_git_ws).unwrap();
+        let non_git_ws_s = non_git_ws.to_string_lossy().into_owned();
+
+        let mut git_input = base_input(now);
+        git_input.candidates[0].workspace = git_ws_s.clone();
+        git_input.active_workspaces.insert(git_ws_s.clone());
+        let git_decision = evaluate(&git_input);
+        assert!(git_decision.should_act, "Git repo should stay eligible via worktree isolation");
+        assert_eq!(git_decision.selected.unwrap().workspace, git_ws_s);
+
+        let mut plain_input = base_input(now);
+        plain_input.candidates[0].workspace = non_git_ws_s.clone();
+        plain_input.active_workspaces.insert(non_git_ws_s);
+        let plain_decision = evaluate(&plain_input);
+        assert!(!plain_decision.should_act);
+        assert_eq!(plain_decision.reason, "active_workspace_busy");
+    }
+
+    #[test]
+    fn abundant_subscription_allows_two_concurrent_cycles_while_payg_caps_at_one() {
+        let now = 1_700_000_000;
+        let mut sub_input = base_input(now);
+        sub_input.active_autonomous_tasks = 1;
+        assert!(evaluate(&sub_input).should_act);
+
+        sub_input.active_autonomous_tasks = 2;
+        assert!(!evaluate(&sub_input).should_act);
+        assert_eq!(evaluate(&sub_input).reason, "autonomous_task_already_running");
+
+        let mut payg_input = base_input(now);
+        payg_input.providers = vec![ProviderUsageFact {
+            provider_id: "payg".into(),
+            provider_name: "API".into(),
+            billing: BillingKind::PayAsYouGo,
+            recent_tokens_24h: 0,
+            recent_tokens_7d: 0,
+            recent_rate_limits_24h: 0,
+            last_rate_limit_at: None,
+            remaining_fraction: None,
+            reset_time: None,
+            cost_description: None,
+        }];
+        payg_input.active_autonomous_tasks = 1;
+        assert!(!evaluate(&payg_input).should_act);
+        assert_eq!(evaluate(&payg_input).reason, "autonomous_task_already_running");
+    }
+
+    #[test]
+    fn near_reset_subscription_surplus_boosts_gain_and_rate_limit_decays_swiftly() {
+        let now = 1_700_000_000;
+        let base = base_input(now);
+        let base_decision = evaluate(&base);
+
+        let mut urgent = base_input(now);
+        urgent.providers[0].reset_time = DateTime::from_timestamp(now + 3600, 0);
+        let urgent_decision = evaluate(&urgent);
+        assert!(
+            urgent_decision.gain > base_decision.gain + 0.3,
+            "near-reset surplus should visibly raise gain ({} vs {})",
+            urgent_decision.gain,
+            base_decision.gain
+        );
+
+        // Rate limits on an unused pay-as-you-go provider must not penalize a healthy subscription.
+        let mut mixed = base_input(now);
+        mixed.providers.push(ProviderUsageFact {
+            provider_id: "payg-limited".into(),
+            provider_name: "API".into(),
+            billing: BillingKind::PayAsYouGo,
+            recent_tokens_24h: 0,
+            recent_tokens_7d: 0,
+            recent_rate_limits_24h: 5,
+            last_rate_limit_at: DateTime::from_timestamp(now - 60, 0),
+            remaining_fraction: None,
+            reset_time: None,
+            cost_description: None,
+        });
+        let mixed_decision = evaluate(&mixed);
+        assert!((mixed_decision.cost - base_decision.cost).abs() < 1e-9);
+
+        // Rate limits on the subscription itself back off right away, then decay within 90 minutes.
+        let mut limited = base_input(now);
+        limited.providers[0].recent_rate_limits_24h = 4;
+        limited.providers[0].last_rate_limit_at = DateTime::from_timestamp(now - 60, 0);
+        let immediately = evaluate(&limited);
+        limited.now = now + 90 * 60;
+        let recovered = evaluate(&limited);
+        assert!(
+            recovered.cost < immediately.cost - 1.0,
+            "rate-limit backoff must decay over 90 minutes ({} -> {})",
+            immediately.cost,
+            recovered.cost
+        );
+        assert!(recovered.should_act);
+    }
+
+    #[test]
+    fn subscription_cadence_resumes_within_twenty_minutes_without_allowing_five_minute_spam() {
+        let now = 1_700_000_000;
+        let mut input = base_input(now);
+        input.candidates = vec![CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout {
+                last_activity_days: 0,
+            },
+            category: "project_scout".into(),
+            workspace: "/repo/b".into(),
+            observed_at: now,
+            summary: "Periodic open-ended scout".into(),
+            is_dormant: false,
+        }];
+        input.recent_autonomous_runs.push(AutonomousRunRecord {
+            workspace: "/repo/a".into(),
+            category: Some("global_patrol".into()),
+            opportunity_key: None,
+            created_at: now - 400,
+            updated_at: now - 300,
+        });
+        assert!(!evaluate(&input).should_act, "5m after a run must stay quiet");
+
+        input.now = now + 15 * 60; // 20m after updated_at
+        let after_20m = evaluate(&input);
+        assert!(
+            after_20m.should_act,
+            "project_scout with abundant subscription quota should resume by 20m (gain={}, cost={})",
+            after_20m.gain,
+            after_20m.cost
+        );
     }
 }

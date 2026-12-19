@@ -11,6 +11,7 @@ export * from "./AgentWaitReason";
 export * from "./AlertKind";
 export * from "./AppSettings";
 export * from "./ArtifactRef";
+export * from "./AutonomousDecisionSummary";
 export * from "./AutonomousFeedbackKind";
 export * from "./AutonomousItem";
 export * from "./AutonomousItemKind";

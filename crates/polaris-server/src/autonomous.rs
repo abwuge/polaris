@@ -9,15 +9,16 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
-    AutonomousSettings, AutonomousSnapshot, BillingKind, HostTelemetrySample, ProviderProfile,
-    ProviderUsageFact, TaskId,
+    AutonomousDecisionSummary, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
+    AutonomousItemStatus, AutonomousSettings, AutonomousSnapshot, BillingKind,
+    HostTelemetrySample, ProviderProfile, ProviderUsageFact, TaskId,
 };
 use polaris_protocol::{AlertKind, PluginKind, ServerEvent};
 use polaris_runtime::autonomous::{
-    evaluate, sample_host_telemetry_if_enabled, store::format_host_telemetry_patterns,
-    ActiveAutonomousItemRecord, AutonomousDecision, AutonomousRunRecord, AutonomousWorkspacePolicy,
-    AutonomousWorkspaceStatus, KnownWorkspace, SchedulerInput,
+    evaluate, is_git_workspace, sample_host_telemetry_if_enabled,
+    store::format_host_telemetry_patterns, ActiveAutonomousItemRecord, AutonomousDecision,
+    AutonomousRunRecord, AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, KnownWorkspace,
+    RunningTaskBrief, SchedulerInput,
 };
 use polaris_runtime::chat::UserMessage;
 use tokio::sync::{watch, Mutex};
@@ -154,6 +155,7 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
             recent_tokens_24h: stats.tokens_24h,
             recent_tokens_7d: stats.tokens_7d,
             recent_rate_limits_24h: stats.rate_limits_24h,
+            last_rate_limit_at: stats.last_rate_limit_at,
             remaining_fraction,
             reset_time,
             cost_description,
@@ -163,22 +165,48 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
     Ok(facts)
 }
 
+/// Summarize multi-group agent usage quotas:
+/// - Within a single model group (e.g. 5h + 7d windows for the same model family),
+///   the effective available quota is the minimum across its buckets.
+/// - Across distinct model groups (e.g. Claude vs Gemini vs Helium), an exhausted
+///   bucket in one group must not hide 100% available quota in another group; take
+///   the best available group's remaining fraction and prefer the earliest reset
+///   time among groups that still have meaningful surplus (>15%).
 fn summarize_usage_groups(
     groups: &[polaris_protocol::AgentUsageGroup],
 ) -> (Option<f64>, Option<DateTime<Utc>>) {
-    let mut min_remaining: Option<f64> = None;
-    let mut earliest_reset: Option<DateTime<Utc>> = None;
-    for bucket in groups.iter().flat_map(|g| &g.buckets) {
-        if let Some(rem) = bucket.remaining_fraction {
-            if rem.is_finite() {
-                min_remaining = Some(min_remaining.map_or(rem, |cur| cur.min(rem)));
+    let mut best_remaining: Option<f64> = None;
+    let mut surplus_reset: Option<DateTime<Utc>> = None;
+    let mut fallback_reset: Option<DateTime<Utc>> = None;
+
+    for group in groups {
+        let mut group_min: Option<f64> = None;
+        let mut group_reset: Option<DateTime<Utc>> = None;
+        for bucket in &group.buckets {
+            if let Some(rem) = bucket.remaining_fraction {
+                if rem.is_finite() {
+                    let clamped = rem.clamp(0.0, 1.0);
+                    group_min = Some(group_min.map_or(clamped, |cur| cur.min(clamped)));
+                }
+            }
+            if let Some(reset) = bucket.reset_time {
+                group_reset = Some(group_reset.map_or(reset, |cur| cur.min(reset)));
             }
         }
-        if let Some(reset) = bucket.reset_time {
-            earliest_reset = Some(earliest_reset.map_or(reset, |cur| cur.min(reset)));
+        if let Some(reset) = group_reset {
+            fallback_reset = Some(fallback_reset.map_or(reset, |cur| cur.min(reset)));
+        }
+        if let Some(rem) = group_min {
+            best_remaining = Some(best_remaining.map_or(rem, |cur| cur.max(rem)));
+            if rem > 0.15 {
+                if let Some(reset) = group_reset {
+                    surplus_reset = Some(surplus_reset.map_or(reset, |cur| cur.min(reset)));
+                }
+            }
         }
     }
-    (min_remaining, earliest_reset)
+
+    (best_remaining, surplus_reset.or(fallback_reset))
 }
 
 pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSnapshot> {
@@ -209,6 +237,7 @@ pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSna
 
     let providers = collect_provider_usage_facts(state).await?;
     let today_autonomous_tokens = state.store.today_autonomous_tokens().await?;
+    let last_decision = state.pool.last_autonomous_decision().await;
 
     Ok(AutonomousSnapshot {
         settings,
@@ -218,6 +247,7 @@ pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSna
         host,
         providers,
         today_autonomous_tokens,
+        last_decision,
     })
 }
 
@@ -735,6 +765,7 @@ struct AutonomousDossierInput<'a> {
     known_workspaces: &'a [KnownWorkspace],
     workspace_policies: &'a [AutonomousWorkspacePolicy],
     active_workspaces: &'a HashSet<String>,
+    running_tasks: &'a [RunningTaskBrief],
     decision: &'a AutonomousDecision,
     providers: &'a [ProviderUsageFact],
     host: Option<&'a HostTelemetrySample>,
@@ -750,6 +781,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         known_workspaces,
         workspace_policies,
         active_workspaces,
+        running_tasks,
         decision,
         providers,
         host,
@@ -788,6 +820,15 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
             continue;
         }
         let busy = active_workspaces.contains(&ws.workspace);
+        let busy_label = if busy {
+            if is_git_workspace(&ws.workspace) {
+                "busy:foreground (git worktree isolated)"
+            } else {
+                "busy:foreground (non-git: avoid mutating)"
+            }
+        } else {
+            "idle"
+        };
         let days_str = ws
             .last_activity_at
             .map(|at| format!("{}d ago", (now - at).num_days().max(0)))
@@ -804,7 +845,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         active_ws_lines.push(format!(
             "- {} [{} | last_active={} | tasks={} | open_todos={} | uncertain_mem={} | active_cards={}]{}",
             ws.workspace,
-            if busy { "busy:foreground" } else { "idle" },
+            busy_label,
             days_str,
             ws.total_tasks,
             ws.open_todos,
@@ -911,6 +952,25 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
             .join("\n")
     };
 
+    let running_tasks_block = if running_tasks.is_empty() {
+        "None.".into()
+    } else {
+        running_tasks
+            .iter()
+            .take(12)
+            .map(|t| {
+                format!(
+                    "- [{}] [{}] {} (task={})",
+                    if t.autonomous { "autonomous" } else { "foreground" },
+                    t.workspace,
+                    compact_snippet(&t.label, 100),
+                    t.task_id
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let provider_block = format_provider_facts(providers);
     let host_block = match host {
         Some(sample) => format!(
@@ -947,6 +1007,8 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
          {workspaces_block}\n\n\
          Workspaces marked ignored by prior patrol/user policy:\n\
          {ignored_block}\n\n\
+         Currently running tasks across workspaces (do NOT duplicate in-flight work):\n\
+         {running_tasks_block}\n\n\
          Open objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n\
          {candidate_block}\n\n\
          All active Launchpad items across workspaces (do NOT duplicate):\n\
@@ -965,8 +1027,9 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
          - Weigh value, user preferences/memory, quota surplus, and host state yourself:\n\
            1) For deterministic bugs, CI/test failures, clear efficiency/resource/algorithm improvements without breaking behavior, or requirements already clearly known from user memory/feedback: dispatch a focused independent task into that workspace via `conversation_start_task` (`use_memory: true`), verify its completion via `conversation_await_task`, and either publish a concise `done` card (with `workspace`, `opportunity_key`, and `commit_sha` if committed) or keep subtle verified hygiene as a clean commit trace.\n\
            2) For new feature ideas, UX/UI trade-offs, or changes where user preference is still uncertain: publish an interactive `preview` or `topic` card via `autonomous_publish_item` (always include `workspace`, optional `opportunity_key` for deduplication, `quick_replies`, and `data-polaris-choice=\"...\"` in `preview_html`).\n\
-           3) Never clobber uncommitted dirty files and do not mutate a workspace marked `busy:foreground`.\n\
-         - Do NOT duplicate work already covered by an active Launchpad item or recent patrol unless concrete new evidence emerged.\n\
+           3) For Git repositories marked `busy:foreground (git worktree isolated)`, `conversation_start_task` automatically runs in an isolated temporary Git worktree and linearly integrates clean commits back without touching foreground edits — so foreground activity alone does not forbid starting independent work on a different topic. Never mutate a non-Git workspace marked `busy:foreground`, and never clobber uncommitted dirty files in a shared checkout.\n\
+           4) When subscription/local quota is abundant (especially approaching `resets_at`) and valuable open todos, UX/memory improvements, or verified fixes exist, prefer making concrete progress rather than exiting empty-handed.\n\
+         - Do NOT duplicate work already covered by a currently running task, an active Launchpad item, or a recent patrol unless concrete new evidence emerged.\n\
          - If nothing worthwhile needs action right now, finish concisely without noisy interruptions."
     )
 }
@@ -977,6 +1040,20 @@ pub struct AutonomousService {
     tick_interval: Duration,
     telemetry_interval: Duration,
     cycle_lock: Mutex<()>,
+}
+
+/// Human-readable Chinese explanation when an autonomous cycle cannot start.
+pub fn explain_autonomous_skip_reason(reason: &str) -> String {
+    match reason {
+        "autonomous_disabled" => "自主协作当前未开启，请先在设置中启用".into(),
+        "no_ready_provider" => "当前没有就绪的模型服务，无法启动自主巡检".into(),
+        "server_updating" => "Polaris 正在更新中，稍后会自动恢复巡检".into(),
+        "critical_battery_guard" => "设备电量极低（未接电源且 <5%），已保护性暂停自主巡检".into(),
+        "daily_token_budget_reached" => "今日自主协作 token 已达到设置的每日上限".into(),
+        "autonomous_task_already_running" => "当前已有达到上限的自主巡检正在运行中".into(),
+        "all_workspaces_ignored" => "所有已知工作区均已被标记为忽略".into(),
+        other => format!("当前无法启动自主巡检：{other}"),
+    }
 }
 
 impl AutonomousService {
@@ -1016,12 +1093,33 @@ impl AutonomousService {
         Ok(Some(sample))
     }
 
+    async fn record_decision(&self, decision: &AutonomousDecision, forced: bool) {
+        self.state
+            .pool
+            .set_last_autonomous_decision(AutonomousDecisionSummary {
+                evaluated_at: Utc::now(),
+                should_act: decision.should_act,
+                forced,
+                reason: decision.reason.clone(),
+                gain: decision.gain,
+                cost: decision.cost,
+                candidate_count: decision.ranked_candidates.len(),
+            })
+            .await;
+    }
+
     /// Run one adaptive autonomous evaluation cycle immediately.
     pub async fn run_cycle(&self) -> Result<AutonomousDecision> {
+        self.run_cycle_with_options(false).await
+    }
+
+    /// Run an autonomous evaluation cycle. When `force` is true (explicit manual trigger),
+    /// cadence/cooldown/score thresholds are bypassed while hard safety guards remain enforced.
+    pub async fn run_cycle_with_options(&self, force: bool) -> Result<AutonomousDecision> {
         let _cycle_guard = self.cycle_lock.lock().await;
         let phase = self.state.pool.maintenance.admission().await;
         if *phase != Phase::Open {
-            return Ok(AutonomousDecision {
+            let decision = AutonomousDecision {
                 should_act: false,
                 intensity: 0.0,
                 gain: 0.0,
@@ -1029,7 +1127,9 @@ impl AutonomousService {
                 reason: "server_updating".into(),
                 selected: None,
                 ranked_candidates: Vec::new(),
-            });
+            };
+            self.record_decision(&decision, force).await;
+            return Ok(decision);
         }
         drop(phase);
 
@@ -1041,7 +1141,7 @@ impl AutonomousService {
         };
 
         if !settings.enabled {
-            return Ok(AutonomousDecision {
+            let decision = AutonomousDecision {
                 should_act: false,
                 intensity: 0.0,
                 gain: 0.0,
@@ -1049,11 +1149,13 @@ impl AutonomousService {
                 reason: "autonomous_disabled".into(),
                 selected: None,
                 ranked_candidates: Vec::new(),
-            });
+            };
+            self.record_decision(&decision, force).await;
+            return Ok(decision);
         }
 
         if !crate::ws::has_ready_provider(&self.state).await.unwrap_or(false) {
-            return Ok(AutonomousDecision {
+            let decision = AutonomousDecision {
                 should_act: false,
                 intensity: 0.0,
                 gain: 0.0,
@@ -1061,14 +1163,17 @@ impl AutonomousService {
                 reason: "no_ready_provider".into(),
                 selected: None,
                 ranked_candidates: Vec::new(),
-            });
+            };
+            self.record_decision(&decision, force).await;
+            return Ok(decision);
         }
 
         let now = Utc::now();
         let providers = collect_provider_usage_facts(&self.state).await?;
         let today_autonomous_tokens = self.state.store.today_autonomous_tokens().await?;
         let active_workspaces = self.state.store.active_task_workspaces().await?;
-        let active_autonomous_tasks = self.state.store.count_active_autonomous_tasks().await?;
+        let active_autonomous_tasks = self.state.store.count_active_autonomous_cycles().await?;
+        let running_tasks = self.state.store.list_running_task_briefs(16).await?;
         let active_items = self
             .state
             .store
@@ -1105,7 +1210,25 @@ impl AutonomousService {
             workspace_policies: workspace_policies.clone(),
         };
 
-        let decision = evaluate(&input);
+        let mut decision = evaluate(&input);
+        if force && !decision.should_act {
+            let hard_block = matches!(
+                decision.reason.as_str(),
+                "autonomous_disabled"
+                    | "critical_battery_guard"
+                    | "daily_token_budget_reached"
+                    | "autonomous_task_already_running"
+                    | "all_workspaces_ignored"
+            );
+            if !hard_block {
+                let prior = decision.reason.clone();
+                decision.should_act = true;
+                decision.reason = format!("manual_trigger ({prior})");
+            }
+        }
+
+        self.record_decision(&decision, force).await;
+
         if decision.should_act {
             let hub_dir = self.state.store.ensure_autonomous_hub_dir().await?;
             let host_patterns = if settings.host_telemetry_enabled {
@@ -1119,6 +1242,7 @@ impl AutonomousService {
                 known_workspaces: &known_workspaces,
                 workspace_policies: &workspace_policies,
                 active_workspaces: &active_workspaces,
+                running_tasks: &running_tasks,
                 decision: &decision,
                 providers: &providers,
                 host: host.as_ref(),
@@ -1154,6 +1278,7 @@ impl AutonomousService {
                     info!(
                         %task_id,
                         hub = %hub_dir.display(),
+                        forced = force,
                         trigger_reason = %decision.reason,
                         candidates = decision.ranked_candidates.len(),
                         "spawned global autonomous patrol brain"
@@ -1165,6 +1290,22 @@ impl AutonomousService {
                     warn!(%error, hub = %hub_dir.display(), "failed to start global autonomous patrol task");
                 }
             }
+        } else if force {
+            info!(
+                reason = %decision.reason,
+                gain = decision.gain,
+                cost = decision.cost,
+                candidates = decision.ranked_candidates.len(),
+                "manual autonomous cycle blocked by safety guard"
+            );
+        } else {
+            debug!(
+                reason = %decision.reason,
+                gain = decision.gain,
+                cost = decision.cost,
+                candidates = decision.ranked_candidates.len(),
+                "skipped autonomous cycle"
+            );
         }
         Ok(decision)
     }
@@ -1482,6 +1623,7 @@ mod tests {
             known_workspaces: &known_workspaces,
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
+            running_tasks: &[],
             decision: &decision,
             providers: &[],
             host: None,
@@ -1500,5 +1642,78 @@ mod tests {
         assert!(dossier.contains("autonomous_probe_workspace"));
         assert!(dossier.contains("autonomous_set_workspace_policy"));
         assert!(!dossier.contains("Adaptive intensity hint:"));
+    }
+
+    #[test]
+    fn summarize_usage_groups_keeps_group_min_but_takes_best_available_group() {
+        use polaris_protocol::{AgentUsageBucket, AgentUsageGroup};
+
+        let reset_soon = DateTime::from_timestamp(1_700_003_600, 0);
+        let reset_later = DateTime::from_timestamp(1_700_020_000, 0);
+
+        // Group A (Claude) is exhausted (0%), Group B (Gemini) has 5h=80% and 7d=95%,
+        // Group C (Helium) has 100% resetting later.
+        let groups = vec![
+            AgentUsageGroup {
+                name: "Claude".into(),
+                models: None,
+                buckets: vec![AgentUsageBucket {
+                    name: "5h".into(),
+                    remaining_fraction: Some(0.0),
+                    reset_time: DateTime::from_timestamp(1_700_000_600, 0),
+                }],
+            },
+            AgentUsageGroup {
+                name: "Gemini".into(),
+                models: None,
+                buckets: vec![
+                    AgentUsageBucket {
+                        name: "5h".into(),
+                        remaining_fraction: Some(0.80),
+                        reset_time: reset_soon,
+                    },
+                    AgentUsageBucket {
+                        name: "7d".into(),
+                        remaining_fraction: Some(0.95),
+                        reset_time: reset_later,
+                    },
+                ],
+            },
+            AgentUsageGroup {
+                name: "Helium".into(),
+                models: None,
+                buckets: vec![AgentUsageBucket {
+                    name: "5h".into(),
+                    remaining_fraction: Some(1.0),
+                    reset_time: reset_later,
+                }],
+            },
+        ];
+
+        let (rem, reset) = summarize_usage_groups(&groups);
+        assert_eq!(rem, Some(1.0));
+        // Should pick earliest reset among surplus groups (>15%), not the already-empty group.
+        assert_eq!(reset, reset_soon);
+
+        // Single group with two windows still respects the tighter binding bucket.
+        let single_group = vec![AgentUsageGroup {
+            name: "Codex".into(),
+            models: None,
+            buckets: vec![
+                AgentUsageBucket {
+                    name: "5h".into(),
+                    remaining_fraction: Some(0.20),
+                    reset_time: reset_soon,
+                },
+                AgentUsageBucket {
+                    name: "7d".into(),
+                    remaining_fraction: Some(0.85),
+                    reset_time: reset_later,
+                },
+            ],
+        }];
+        let (single_rem, single_reset) = summarize_usage_groups(&single_group);
+        assert_eq!(single_rem, Some(0.20));
+        assert_eq!(single_reset, reset_soon);
     }
 }
