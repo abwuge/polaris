@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import {
     ArrowDown,
     AlertCircle,
@@ -117,12 +117,17 @@
   let resendError = $state<{ key: string; message: string } | null>(null);
   let showBrief = $state(false);
   let viewport: HTMLDivElement;
+  let messageList: HTMLDivElement;
   let detailViewport = $state<HTMLPreElement>();
   const qualityDM = $derived(mode === "dm" && agentNode?.role === "quality_gate");
   // A new channel mounts a new thread. Start quality DMs at the report until
   // the reader scrolls to the conversation or sends a follow-up.
   let follow = $state<boolean>();
   const following = $derived(follow ?? !qualityDM);
+  const followDistance = 90;
+  let moreBelow = $state(false);
+  let sourceAnchor = $state<HTMLElement | null>(null);
+  let lastScrollTop = 0;
 
   let contextMenu = $state<{
     x: number;
@@ -139,7 +144,7 @@
   let menuFirstItem = $state<HTMLButtonElement>();
   let jumpBottomEl = $state<HTMLButtonElement>();
   let selectionToolbarEl = $state<HTMLDivElement>();
-  let selectionToolbar = $state<{
+  let selectionToolbar = $state.raw<{
     x: number;
     y: number;
     placement: "above" | "below";
@@ -174,19 +179,71 @@
     void tick().then(() => {
       if (session.sourceMessage !== id) return;
       const target = document.getElementById(`chat-message-${id}`);
-      if (!target) return;
+      if (!target || !viewport?.contains(target)) return;
+      follow = false;
+      sourceAnchor = target;
       target.focus({ preventScroll: true });
-      target.scrollIntoView({ block: "center" });
+      revealSource(target);
       flashElement(target);
       session.sourceMessage = null;
     });
   });
 
+  function updateScrollPosition(): void {
+    moreBelow = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight >= followDistance;
+    lastScrollTop = viewport.scrollTop;
+  }
+
+  function revealSource(target: HTMLElement, behavior: ScrollBehavior = "auto"): void {
+    const block = target.offsetHeight > viewport.clientHeight ? "start" : "center";
+    target.scrollIntoView({ block, behavior });
+    updateScrollPosition();
+  }
+
+  function pinLatest(): void {
+    sourceAnchor = null;
+    viewport.scrollTop = viewport.scrollHeight;
+    updateScrollPosition();
+  }
+
   function stickToBottom(): void {
     void tick().then(() => {
-      if (viewport) viewport.scrollTop = viewport.scrollHeight;
+      // A source link can take priority during the same render as a new snapshot.
+      if (!viewport || !following) return;
+      pinLatest();
       if (detailViewport) detailViewport.scrollTop = detailViewport.scrollHeight;
     });
+  }
+
+  onMount(() => {
+    const observer = new ResizeObserver((entries) => {
+      if (!viewport) return;
+      if (!contextMenu && !selectionToolbar && !isPointerSelecting) {
+        if (sourceAnchor && document.activeElement === sourceAnchor && viewport.scrollTop === lastScrollTop) {
+          revealSource(sourceAnchor);
+          return;
+        }
+        // Follow late images, cards and commit subjects. Changing just the
+        // composer or keyboard height must not move the reader's current line.
+        if (following && entries.some(({ target }) => target === messageList)) {
+          pinLatest();
+          return;
+        }
+      }
+      updateScrollPosition();
+      if (!moreBelow && !sourceAnchor && follow === false) follow = true;
+    });
+    observer.observe(messageList);
+    observer.observe(viewport);
+    return () => observer.disconnect();
+  });
+
+  function onDisclosure(event: Event): void {
+    if (event.target instanceof Element && event.target.closest("summary, [aria-expanded]")) {
+      // Opening a section is an explicit request to read it from the start.
+      sourceAnchor = null;
+      follow = false;
+    }
   }
 
   $effect(() => {
@@ -212,6 +269,7 @@
   }
 
   function scrollToBottom(): void {
+    sourceAnchor = null;
     follow = true;
     if (viewport) {
       viewport.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
@@ -234,7 +292,9 @@
           : `chat-message-${source.message_id}`;
     const el = document.getElementById(domId);
     if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    sourceAnchor = null;
+    follow = false;
+    revealSource(el, "smooth");
     flashElement(el);
   }
 
@@ -764,31 +824,7 @@
   {/if}
 
   <div class="chat-body-wrap">
-    <div
-      class="chat-stream"
-      bind:this={viewport}
-      onscrollcapture={(event) => {
-        if (!selectionToolbar) return;
-        if (event.target === viewport) {
-          if (
-            viewport.scrollTop !== selectionToolbar.scrollTop ||
-            viewport.scrollLeft !== selectionToolbar.scrollLeft
-          ) {
-            closeSelectionToolbar();
-          }
-        } else {
-          closeSelectionToolbar();
-        }
-      }}
-      onscroll={() => {
-        if (!viewport) return;
-        // The browser may deliver a scroll event already queued before the menu opened.
-        if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
-          viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
-        follow =
-          viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight < 90;
-      }}
-    >
+    {#snippet threadContent()}
       {#if qualityDM && agentNode}
         <QualityHistory {session} reviewer={agentNode} />
       {/if}
@@ -979,9 +1015,47 @@
           </div>
         </article>
       {/if}
+    {/snippet}
+
+    <div
+      class="chat-stream"
+      class:locating={sourceAnchor !== null}
+      bind:this={viewport}
+      onfocusout={(event) => {
+        if (event.target === sourceAnchor) sourceAnchor = null;
+      }}
+      onclickcapture={onDisclosure}
+      onkeydowncapture={(event) => {
+        if (event.key === "Enter" || event.key === " ") onDisclosure(event);
+      }}
+      onscrollcapture={(event) => {
+        if (!selectionToolbar) return;
+        if (event.target === viewport) {
+          if (
+            viewport.scrollTop !== selectionToolbar.scrollTop ||
+            viewport.scrollLeft !== selectionToolbar.scrollLeft
+          ) {
+            closeSelectionToolbar();
+          }
+        } else {
+          closeSelectionToolbar();
+        }
+      }}
+      onscroll={() => {
+        if (!viewport) return;
+        // The browser may deliver a scroll event already queued before the menu opened.
+        if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
+          viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
+        if (viewport.scrollTop === lastScrollTop) return;
+        sourceAnchor = null;
+        updateScrollPosition();
+        follow = !moreBelow;
+      }}
+    >
+      <div class="chat-content" bind:this={messageList}>{@render threadContent()}</div>
     </div>
 
-    {#if !following && (messages.length > 3 || generation?.text || generation?.detail)}
+    {#if moreBelow}
       <button
         type="button"
         class="jump-bottom"
@@ -1264,6 +1338,15 @@
     flex: 1;
     overflow-y: auto;
     padding: 14px 0 22px;
+  }
+
+  /* Native anchoring emits a scroll on reflow, just like a reader scrolling
+     away. While locating a source, let the observer keep that row in view. */
+  .chat-stream.locating {
+    overflow-anchor: none;
+  }
+
+  .chat-content {
     display: flex;
     flex-direction: column;
   }
