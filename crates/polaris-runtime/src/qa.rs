@@ -13,7 +13,7 @@ use crate::llm::{LlmClient, LlmError, Message, ModelId, Role, TokenUsage};
 use crate::roles::{message_request, parse_response, RoleError, RoleResult};
 use polaris_core::{AgentId, Verification, EventSeq, TaskId};
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, path::Path, sync::Arc};
+use std::{collections::{HashMap, HashSet}, path::Path, sync::Arc};
 use tokio::sync::Mutex;
 
 pub struct AcceptanceEvidence<'a> {
@@ -70,7 +70,7 @@ pub struct QualityGate {
     model: ModelId,
     store: Arc<crate::Store>,
     quality: AgentId,
-    serial: Mutex<()>,
+    subject_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
     limits: Option<polaris_core::ModelLimits>,
     context: Option<polaris_core::ContextSettings>,
 }
@@ -86,6 +86,14 @@ struct ReviewHistory {
     last_event: Option<EventSeq>,
     #[serde(default)]
     last_output_ids: Vec<String>,
+    #[serde(default)]
+    output_aliases: HashMap<String, String>,
+    #[serde(default)]
+    check_aliases: HashMap<String, String>,
+    #[serde(default)]
+    next_output_id: u32,
+    #[serde(default)]
+    next_check_id: u32,
     goal: String,
     evidence_ids: HashSet<String>,
     last_verdict: Option<(String, ReviewVerdict)>,
@@ -99,6 +107,7 @@ pub(crate) struct PendingReview {
     command: String,
     history: ReviewHistory,
     checks: HashSet<String>,
+    check_digests: HashSet<String>,
 }
 
 fn signature(value: impl Serialize) -> String {
@@ -110,7 +119,24 @@ fn signature(value: impl Serialize) -> String {
 
 impl QualityGate {
     pub fn new(client: Arc<dyn LlmClient>, model: ModelId, store: Arc<crate::Store>, quality: AgentId) -> Self {
-        Self { client, model, store, quality, serial: Mutex::new(()), limits: None, context: None }
+        Self {
+            client,
+            model,
+            store,
+            quality,
+            subject_locks: std::sync::Mutex::new(HashMap::new()),
+            limits: None,
+            context: None,
+        }
+    }
+
+    fn subject_lock(&self, subject: &str) -> Arc<Mutex<()>> {
+        self.subject_locks
+            .lock()
+            .unwrap()
+            .entry(subject.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 
     pub(crate) fn with_limits(mut self, limits: Option<polaris_core::ModelLimits>) -> Self {
@@ -152,8 +178,9 @@ impl QualityGate {
         let missing_checks: Vec<_> = dod.checks.iter().filter(|command|
             !check_results.iter().any(|result| &result.command == *command)
         ).cloned().collect();
-        let _guard = self.serial.lock().await;
         let subject = evidence.subject.map_or_else(|| "none".into(), |id| id.to_string());
+        let subject_lock = self.subject_lock(&subject);
+        let _guard = subject_lock.lock().await;
         let stream = format!("review:{subject}");
         let mut history = if previous.is_some() {
             ReviewHistory::default()
@@ -205,21 +232,14 @@ impl QualityGate {
                     .await.map_err(|e|RoleError::new(e.to_string()))?
             } else {None}
         } else {None};
-        let checks: Vec<_> = check_results
+        let raw_checks: Vec<_> = check_results
             .iter()
             .map(|check| {
-                let mut value = serde_json::to_value(check).expect("check result is serializable");
-                let id = format!("check:{}", signature(&value));
-                value["evidence_id"] = id.clone().into();
-                (id, value)
+                let value = serde_json::to_value(check).expect("check result is serializable");
+                let digest = signature(&value);
+                (digest, value)
             })
             .collect();
-        let outputs: Vec<_> = evidence
-            .tool_output
-            .iter()
-            .map(|output| (format!("output:{}", crate::util::hash(output)), output.as_str()))
-            .collect();
-        let receipts = Receipts { outputs: &outputs, checks: &checks };
         let mut spent = TokenUsage::default();
         // References may be chosen for new evidence before its first send.
         // An earlier review request and reply are never replaced by a new one.
@@ -232,32 +252,65 @@ impl QualityGate {
             reviewer.is_some() && prior.scope == scope
                 && check_results.last().is_some_and(|check|
                     check.review_intent.is_some() && check.command == prior.command)
-                && prior.checks.iter().all(|id| checks.iter().any(|(now, _)| now == id))
+                && prior.check_digests.iter().all(|digest| raw_checks.iter().any(|(now, _)| now == digest))
         }) {
             history = prior.history;
             known_checks = prior.checks;
             agent_session = Some(prior.session);
         }
-        let new_outputs = history.additions(&outputs, boundary).unwrap_or_else(|| {
+        let assign_ids = |history: &mut ReviewHistory, raw_checks: &[(String, serde_json::Value)]| {
+            let checks: Vec<_> = raw_checks
+                .iter()
+                .map(|(digest, value)| {
+                    let mut value = value.clone();
+                    let id = history.check_id_for_digest(digest);
+                    value["evidence_id"] = id.clone().into();
+                    (id, value)
+                })
+                .collect();
+            let outputs: Vec<_> = evidence
+                .tool_output
+                .iter()
+                .map(|output| (history.output_id(output), output.as_str()))
+                .collect();
+            (checks, outputs)
+        };
+        let (mut checks, mut outputs) = assign_ids(&mut history, &raw_checks);
+        if history.additions(&outputs, boundary).is_none() && agent_session.take().is_some() {
             // Withdrawal or reordering invalidates a live agent's scope.
-            if agent_session.take().is_some() { history = ReviewHistory::default(); }
-            outputs.iter().collect()
-        });
+            history = ReviewHistory::default();
+            known_checks.clear();
+            let (fresh_checks, fresh_outputs) = assign_ids(&mut history, &raw_checks);
+            checks = fresh_checks;
+            outputs = fresh_outputs;
+        }
+        let new_outputs = history
+            .additions(&outputs, boundary)
+            .unwrap_or_else(|| outputs.iter().collect());
+        let check_digests: HashSet<String> = raw_checks.into_iter().map(|(digest, _)| digest).collect();
+        let receipts = Receipts { outputs: &outputs, checks: &checks };
         let continuing = agent_session.is_some();
         let new_bytes = new_outputs.iter().filter(|(id, _)| !history.evidence_ids.contains(id))
             .map(|(_, text)| text.len() as u64).sum::<u64>();
         let mut by_reference = new_bytes > initial_receipt_room;
+        let mut force_reference = false;
         let mut opened = HashSet::new();
         let mut requested: Option<Vec<serde_json::Value>> = None;
         let mut repair: Option<String> = None;
         let mut continuations: u32 = 0;
         let mut unconfirmed = false;
         let parsed = loop {
+            let can_reduce_to_reference = !new_outputs.is_empty()
+                && (!by_reference
+                    || (!force_reference
+                        && new_outputs.iter().any(|(_, text)| {
+                            text.starts_with("Runtime-validated attachment bytes for this delivery:")
+                        })));
             let from_history = recovered.is_some();
             let submission = || history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted,
                 SubmissionOptions {
                     tuning: &tuning, review_reasons, preferred_language, prior_published,
-                    by_reference, workspace: execution.is_some(), unconfirmed,
+                    by_reference, force_reference, workspace: execution.is_some(), unconfirmed,
                     fresh_session: reviewer.is_some() && !continuing,
                     known_checks: continuing.then_some(&known_checks),
                 });
@@ -285,6 +338,7 @@ impl QualityGate {
                                 preferred_language,
                                 prior_published,
                                 by_reference,
+                                force_reference,
                                 workspace: execution.is_some(),
                                 unconfirmed,
                                 fresh_session,
@@ -344,11 +398,17 @@ impl QualityGate {
                     // references. Never throw away the accepted review timeline.
                     Err(error @ LlmError::TaskBudget { remaining, embedding_tokens, .. }) => {
                         spent.embedding_tokens = spent.embedding_tokens.saturating_add(embedding_tokens);
-                        if remaining > 0 && requested.is_none() && repair.is_none() && !by_reference && !new_outputs.is_empty() {
-                            by_reference = true; continue;
+                        if remaining > 0 && requested.is_none() && repair.is_none() && can_reduce_to_reference {
+                            by_reference = true;
+                            force_reference = true;
+                            continue;
                         } else { return Err(RoleError::from_model(error, spent)); }
                     }
-                    Err(LlmError::ContextLength) if requested.is_none() && repair.is_none() && !by_reference && !new_outputs.is_empty() => {by_reference=true;continue;},
+                    Err(LlmError::ContextLength) if requested.is_none() && repair.is_none() && can_reduce_to_reference => {
+                        by_reference = true;
+                        force_reference = true;
+                        continue;
+                    },
                     Err(error) => return Err(RoleError::from_model(error, spent)),
                 }
             };
@@ -434,8 +494,12 @@ impl QualityGate {
                     if let Some(session) = agent_session {
                         history.record_submission(task_id, &evidence, boundary, &outputs);
                         *pending = Some(Box::new(PendingReview {
-                            session, scope, history, command: run_check.command.clone(),
+                            session,
+                            scope,
+                            history,
+                            command: run_check.command.clone(),
                             checks: checks.into_iter().map(|(id, _)| id).collect(),
+                            check_digests,
                         }));
                     }
                     return Ok((ReviewStep::Check(run_check), spent));
@@ -514,13 +578,96 @@ struct SubmissionOptions<'a> {
     preferred_language: Option<&'a str>,
     prior_published: &'a [String],
     by_reference: bool,
+    force_reference: bool,
     workspace: bool,
     unconfirmed: bool,
     fresh_session: bool,
     known_checks: Option<&'a HashSet<String>>,
 }
 
+fn compact_review_event(event: &polaris_core::Event) -> serde_json::Value {
+    use polaris_core::EventKind;
+    let mut obj = serde_json::Map::new();
+    match &event.kind {
+        EventKind::ToolCall(call) => {
+            obj.insert("tool".into(), call.tool.clone().into());
+            if let Some(file) = &call.file {
+                obj.insert("file".into(), file.clone().into());
+            }
+            if let Some(command) = &call.command {
+                obj.insert("command".into(), command.clone().into());
+            }
+            if let Some(lines) = call.lines_changed {
+                obj.insert("lines_changed".into(), lines.into());
+            }
+            if let Some(code) = call.exit_code {
+                obj.insert("exit_code".into(), code.into());
+            }
+            if let Some(error) = &call.error {
+                obj.insert("error".into(), error.clone().into());
+            }
+            if let Some(required) = call.required {
+                obj.insert("required".into(), required.into());
+            }
+        }
+        EventKind::SelfReport {
+            current_action,
+            completed,
+            blocked,
+            self_assessment,
+            ..
+        } => {
+            obj.insert("type".into(), "self_report".into());
+            obj.insert("current_action".into(), current_action.clone().into());
+            if !completed.is_empty() {
+                obj.insert("completed".into(), serde_json::json!(completed));
+            }
+            if let Some(blocked) = blocked {
+                obj.insert("blocked".into(), blocked.clone().into());
+            }
+            if let Some(assessment) = self_assessment {
+                obj.insert("self_assessment".into(), assessment.clone().into());
+            }
+        }
+        EventKind::ExecutorExited { exit_code, reason } => {
+            obj.insert("type".into(), "executor_exited".into());
+            obj.insert("exit_code".into(), (*exit_code).into());
+            obj.insert("reason".into(), reason.clone().into());
+        }
+        other => {
+            if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(other) {
+                obj = map;
+            }
+        }
+    }
+    if let Some(intent) = &event.executor_intent {
+        obj.insert("intent".into(), intent.clone().into());
+    }
+    serde_json::Value::Object(obj)
+}
+
 impl ReviewHistory {
+    fn output_id(&mut self, text: &str) -> String {
+        let digest = crate::util::hash(text);
+        if let Some(id) = self.output_aliases.get(&digest) {
+            return id.clone();
+        }
+        self.next_output_id = self.next_output_id.saturating_add(1);
+        let id = format!("O{}", self.next_output_id);
+        self.output_aliases.insert(digest, id.clone());
+        id
+    }
+
+    fn check_id_for_digest(&mut self, digest: &str) -> String {
+        if let Some(id) = self.check_aliases.get(digest) {
+            return id.clone();
+        }
+        self.next_check_id = self.next_check_id.saturating_add(1);
+        let id = format!("C{}", self.next_check_id);
+        self.check_aliases.insert(digest.to_owned(), id.clone());
+        id
+    }
+
     fn record_submission(
         &mut self, task: TaskId, evidence: &AcceptanceEvidence<'_>,
         boundary: Option<uuid::Uuid>, outputs: &[(String, &str)],
@@ -561,6 +708,7 @@ impl ReviewHistory {
             .events
             .iter()
             .filter(|event| last_event.is_none_or(|last_seq| event.seq > last_seq))
+            .map(compact_review_event)
             .collect();
         // The tool timeline already carries each run's observation. The
         // decision needs the status of every current check, even if the same
@@ -596,7 +744,9 @@ impl ReviewHistory {
             if self.evidence_ids.contains(id) {
                 return serde_json::json!({"evidence_id": id});
             }
-            if !by_reference {
+            let inline_attachment_manifest = !options.force_reference
+                && text.starts_with("Runtime-validated attachment bytes for this delivery:");
+            if !by_reference || inline_attachment_manifest {
                 return serde_json::json!({"evidence_id": id, "excerpt": text});
             }
             let original = serde_json::from_str::<serde_json::Value>(text).ok();
@@ -650,8 +800,6 @@ impl ReviewHistory {
             update["dod"] = serde_json::json!(evidence.dod);
             update["executor_summary"] = evidence.proposal.into();
             update["workspace_evidence"] = evidence.workspace_changes.into();
-            update["current_event_seqs"] = serde_json::json!(
-                evidence.events.iter().map(|event| event.seq).collect::<Vec<_>>());
         }
         if options.unconfirmed {
             update["interrupted_review"] = "A prior check decision has no confirmed result. Reassess the actual state before choosing your next action.".into();
@@ -864,7 +1012,8 @@ mod tests {
         assert_eq!(requests[0].prompt_cache_key, requests[1].prompt_cache_key);
         let update: serde_json::Value =
             serde_json::from_str(&requests[1].messages.last().unwrap().content).unwrap();
-        assert_eq!(update["new_tool_output_excerpts"][0]["excerpt"], "new");
+        assert_eq!(update["new_tool_output_excerpts"][0]["operation"], "new");
+        assert_eq!(update["new_tool_output_excerpts"][0]["evidence_id"], "O3");
         assert_eq!(update["new_tool_output_excerpts"].as_array().unwrap().len(), 1);
         assert!(update.get("goal").is_none());
 
@@ -880,7 +1029,7 @@ mod tests {
             independent["new_tool_output_excerpts"][0],
             original["new_tool_output_excerpts"][0]
         );
-        assert_eq!(independent["new_tool_output_excerpts"][1]["excerpt"], "integrated");
+        assert_eq!(independent["new_tool_output_excerpts"][1]["operation"], "integrated");
     }
 
     #[tokio::test]
@@ -907,6 +1056,7 @@ mod tests {
         let (_dir,gate,task)=gate(client.clone(),"finite-window").await;
         let mut settings=gate.store.load_app_settings().await.unwrap();
         settings.context.enabled=false;
+        settings.tuning.review_receipt_kib=64;
         gate.store.save_app_settings(&settings).await.unwrap();
         let subject = Some(AgentId::new());
         let dod = Verification {
@@ -1045,7 +1195,7 @@ mod tests {
         let quality=AgentId::new();
         let provider=Arc::new(NativeFixture::default());
         let body=format!("{}ORIGINAL_RECEIPT_END","receipt line\n".repeat(6000));
-        let id=format!("output:{}",crate::util::hash(&body));
+        let id="O1";
         provider.answers.lock().unwrap().extend([
             serde_json::json!({"open_evidence":[id,id]}).to_string(),
             serde_json::json!({"passed":true,"reason":"checked original"}).to_string(),
@@ -1088,7 +1238,7 @@ mod tests {
             stdout: format!("ORIGINAL_BODY{}", "测".repeat(24_000)),
             stderr: "specific failure".into(), truncated: false,
         };
-        let id = format!("check:{}", crate::util::hash(&serde_json::to_value(&check).unwrap().to_string()));
+        let id = "C1";
         provider.answers.lock().unwrap().extend([
             serde_json::json!({"open_evidence":[id]}).to_string(),
             serde_json::json!({"passed":false,"reason":"Missing result"}).to_string(),
@@ -1122,8 +1272,155 @@ mod tests {
         assert_eq!(opened["opened_evidence"][0]["stderr"], check.stderr);
         let revision = parse(&requests[2]);
         assert_eq!(revision["new_tool_output_excerpts"].as_array().unwrap().len(),1);
-        assert_eq!(revision["new_tool_output_excerpts"][0]["excerpt"], "next result");
+        assert_eq!(revision["new_tool_output_excerpts"][0]["operation"], "next result");
         assert!(!revision.to_string().contains("ORIGINAL_BODY"));
+    }
+
+    #[tokio::test]
+    async fn distinct_subjects_review_concurrently_while_same_subject_serializes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Barrier;
+
+        struct ConcurrentClient {
+            barrier: Arc<Barrier>,
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+        }
+
+        #[async_trait::async_trait]
+        impl LlmClient for ConcurrentClient {
+            async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                let payload: serde_json::Value =
+                    serde_json::from_str(&request.messages.last().unwrap().content).unwrap();
+                // Compact event & short ID invariants: never expose current_event_seqs or 64-hex hashes.
+                assert!(payload.get("current_event_seqs").is_none());
+                assert_eq!(payload["new_tool_output_excerpts"][0]["evidence_id"], "O1");
+                assert_eq!(payload["check_results"][0]["evidence_id"], "C1");
+                // Both distinct subjects must reach this barrier simultaneously.
+                self.barrier.wait().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(LlmResponse {
+                    tool_calls: vec![],
+                    replay: None,
+                    text: r#"{"passed":true,"reason":"并发质检通过"}"#.into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+
+        let client = Arc::new(ConcurrentClient {
+            barrier: Arc::new(Barrier::new(2)),
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        });
+        let (_dir, gate, task) = gate(client.clone(), "review").await;
+        let gate = Arc::new(gate);
+        let dod = Verification::default();
+        let check = CheckResult {
+            command: "cargo test".into(),
+            review_intent: None,
+            exit_code: 0,
+            stdout: "ok".into(),
+            stderr: String::new(),
+            truncated: false,
+        };
+        let outputs = ["small receipt".to_owned()];
+
+        let eval_subject = |gate: Arc<QualityGate>, subject: AgentId, proposal: &'static str| {
+            let dod = dod.clone();
+            let check = check.clone();
+            let outputs = outputs.clone();
+            tokio::spawn(async move {
+                gate.evaluate(
+                    task,
+                    AcceptanceEvidence {
+                        subject: Some(subject),
+                        goal: "parallel check",
+                        dod: &dod,
+                        proposal,
+                        workspace_changes: Some("modified: src/lib.rs"),
+                        tool_output: &outputs,
+                        events: &[],
+                    },
+                    &[check],
+                )
+                .await
+            })
+        };
+
+        let first = AgentId::new();
+        let second = AgentId::new();
+        let (r1, r2) = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            async {
+                tokio::join!(
+                    eval_subject(gate.clone(), first, "child A"),
+                    eval_subject(gate.clone(), second, "child B"),
+                )
+            },
+        )
+        .await
+        .expect("distinct subjects must not block each other behind a global QA lock");
+        assert!(r1.unwrap().unwrap().0.passed);
+        assert!(r2.unwrap().unwrap().0.passed);
+        assert_eq!(client.max_in_flight.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn same_subject_reviews_remain_serialized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct SerialCheck {
+            in_flight: AtomicUsize,
+            max_in_flight: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl LlmClient for SerialCheck {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                Ok(LlmResponse {
+                    tool_calls: vec![],
+                    replay: None,
+                    text: r#"{"passed":true,"reason":"串行核对通过"}"#.into(),
+                    usage: TokenUsage::default(),
+                })
+            }
+        }
+        let client = Arc::new(SerialCheck {
+            in_flight: AtomicUsize::new(0),
+            max_in_flight: AtomicUsize::new(0),
+        });
+        let (_dir, gate, task) = gate(client.clone(), "review").await;
+        let gate = Arc::new(gate);
+        let subject = AgentId::new();
+        let dod = Verification::default();
+        let run_one = |gate: Arc<QualityGate>, proposal: &'static str| {
+            let dod = dod.clone();
+            tokio::spawn(async move {
+                gate.evaluate(
+                    task,
+                    AcceptanceEvidence {
+                        subject: Some(subject),
+                        goal: "same subject",
+                        dod: &dod,
+                        proposal,
+                        workspace_changes: None,
+                        tool_output: &[],
+                        events: &[],
+                    },
+                    &[],
+                )
+                .await
+            })
+        };
+        let (a, b) = tokio::join!(run_one(gate.clone(), "v1"), run_one(gate.clone(), "v2"));
+        assert!(a.unwrap().unwrap().0.passed);
+        assert!(b.unwrap().unwrap().0.passed);
+        assert_eq!(client.max_in_flight.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

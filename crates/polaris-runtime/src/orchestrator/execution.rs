@@ -905,6 +905,17 @@ impl RunContext {
                                 .ok_or_else(|| RoleError::new("任务缺少质检模型配置"))?;
                             Some(if self.all_roles { plan.assistant } else { plan.quality_gate })
                         } else { None };
+                        let routine_passing_review = is_routine_passing_review(
+                            self.all_roles,
+                            control.review.reasoning_effort.is_some(),
+                            selection.is_some_and(|s| s.settings.quality_gate.reasoning_effort.is_some()),
+                            control.review.rejected.is_some(),
+                            review_saved_work && answer_status.is_none(),
+                            unsupported_claim,
+                            &review_verification,
+                            check_results,
+                            &review_reasons,
+                        );
                         if let Some(effort) = control.review.reasoning_effort.as_ref().filter(|_| !self.all_roles) {
                             if let (Some(selection), Some(role)) = (selection, review_assignment.as_mut()) {
                                 role.reasoning_effort = Some(effort.clone());
@@ -912,6 +923,18 @@ impl RunContext {
                                     .map_err(|e| RoleError::new(e.to_string()))?;
                             } else {
                                 binding.model.effort = effort.clone();
+                            }
+                        } else if routine_passing_review {
+                            if let (Some(selection), Some(role)) = (selection, review_assignment.as_ref()) {
+                                binding.model.effort = selection
+                                    .models
+                                    .routine_review_effort(role, &binding.model)
+                                    .await;
+                            } else {
+                                binding.model.effort = crate::llm::models::resolve_routine_review_effort(
+                                    None,
+                                    &binding.model.effort,
+                                );
                             }
                         }
                         if let Some(assignment) = review_assignment.as_mut() {
@@ -1013,10 +1036,13 @@ impl RunContext {
                             Some(binding.model.id.clone()),
                         );
                         self.save_node(node).await?;
-                        // Serialize the shared role's running/completed pair and verdict,
-                        // not just the model calls inside QualityGate.
-                        let mut review_role = self.qa_node.lock().await;
-                        let mut quality = self.quality_node(&mut review_role).await?;
+                        // Initialize the shared QualityGate node under a brief lock, then
+                        // release it so parallel delegated subjects can be reviewed
+                        // concurrently (QualityGate serializes per subject).
+                        let mut quality = {
+                            let mut review_role = self.qa_node.lock().await;
+                            self.quality_node(&mut review_role).await?
+                        };
                         // Use the selected assignment for this call's limits,
                         // but keep the last successful assignment on disk until it responds.
                         if review_assignment.is_some() {
@@ -1082,10 +1108,13 @@ impl RunContext {
                                 },
                             )
                             .await?;
-                        if let (Some(assignment), Some(reviewer)) = (review_assignment, review_role.as_mut()) {
-                            if reviewer.model_binding.as_ref() != Some(&assignment) {
-                                reviewer.model_binding = Some(assignment);
-                                self.save_node(reviewer).await?;
+                        if let Some(assignment) = review_assignment {
+                            let mut review_role = self.qa_node.lock().await;
+                            if let Some(reviewer) = review_role.as_mut() {
+                                if reviewer.model_binding.as_ref() != Some(&assignment) {
+                                    reviewer.model_binding = Some(assignment);
+                                    self.save_node(reviewer).await?;
+                                }
                             }
                         }
                         let outcome = match outcome {
@@ -1853,8 +1882,7 @@ impl RunContext {
         let checks = check_results.iter().map(|check| {
             format!("{}（退出码：{}）", redact(&check.command), check.exit_code)
         }).collect();
-        let mut evidence: Vec<_> = events.iter().map(|event| format!("事件 #{}", event.seq)).collect();
-        evidence.extend(paths.unwrap_or_default().lines().map(redact));
+        let evidence = summarize_review_evidence(events, paths, redact);
         self.emit(reviewer, EventKind::QualityReview {
             subject,
             passed: outcome.passed,
@@ -2384,6 +2412,99 @@ fn format_owned_task_target(title: Option<&str>, goal: Option<&str>, task: TaskI
     task.to_string().chars().take(8).collect()
 }
 
+fn is_routine_passing_review(
+    all_roles: bool,
+    has_explicit_effort: bool,
+    has_manual_qa_effort: bool,
+    had_rejection: bool,
+    recovering_unfinished: bool,
+    unsupported_claim: bool,
+    verification: &Verification,
+    check_results: &[CheckResult],
+    review_reasons: &[String],
+) -> bool {
+    if all_roles
+        || has_explicit_effort
+        || has_manual_qa_effort
+        || had_rejection
+        || recovering_unfinished
+        || unsupported_claim
+        || !verification.criteria.is_empty()
+        || check_results.is_empty()
+    {
+        return false;
+    }
+    let all_checks_passed = check_results.iter().all(|check| check.exit_code == 0)
+        && verification.checks.iter().all(|required| {
+            check_results
+                .iter()
+                .any(|check| &check.command == required && check.exit_code == 0)
+        });
+    if !all_checks_passed {
+        return false;
+    }
+    let high_risk_reason = review_reasons.iter().any(|reason| {
+        matches!(
+            reason.as_str(),
+            "workspace changes not covered by verified writes"
+                | "write has no verified receipt"
+                | "write attempt without verified receipt"
+                | "write receipts do not match a current workspace delta"
+                | "unresolved independent review rejection"
+                | "completion claim without supporting operation evidence"
+                | "recovery of unfinished work"
+        )
+    });
+    !high_risk_reason
+}
+
+fn summarize_review_evidence(
+    events: &[Event],
+    paths: Option<&str>,
+    redact: impl Fn(&str) -> String,
+) -> Vec<String> {
+    let mut evidence: Vec<String> = paths
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(&redact)
+        .collect();
+    if !events.is_empty() {
+        let mut writes = 0usize;
+        let mut commands = 0usize;
+        let mut reads = 0usize;
+        for event in events {
+            if let EventKind::ToolCall(call) = &event.kind {
+                match call.tool.as_str() {
+                    "edit" | "replace" | "write" => writes += 1,
+                    "run" => commands += 1,
+                    "read" | "inspect" | "recall" | "search" => reads += 1,
+                    _ if call.command.is_some() => commands += 1,
+                    _ => {}
+                }
+            }
+        }
+        let mut breakdown = Vec::new();
+        if writes > 0 {
+            breakdown.push(format!("{writes} 次文件改动"));
+        }
+        if commands > 0 {
+            breakdown.push(format!("{commands} 次命令执行"));
+        }
+        if reads > 0 {
+            breakdown.push(format!("{reads} 次代码查阅"));
+        }
+        let summary = if breakdown.is_empty() {
+            format!("执行轨迹：共 {} 条记录", events.len())
+        } else {
+            format!("执行轨迹：共 {} 条记录（{}）", events.len(), breakdown.join(" · "))
+        };
+        evidence.push(summary);
+    }
+    evidence
+}
+
 #[cfg(test)]
 mod wait_target_tests {
     use super::*;
@@ -2441,5 +2562,98 @@ mod wait_target_tests {
         let short_id = format_owned_task_target(None, Some("   \n  "), task);
         assert_eq!(short_id, task.to_string().chars().take(8).collect::<String>());
         assert_eq!(short_id.len(), 8);
+    }
+
+    #[test]
+    fn summarize_review_evidence_replaces_event_id_spam_with_files_and_trace_summary() {
+        let task = TaskId::new();
+        let mk = |seq: u64, tool: &str, command: Option<&str>| Event {
+            seq: EventSeq(seq),
+            task_id: task,
+            agent_id: None,
+            timestamp: chrono::Utc::now(),
+            kind: EventKind::ToolCall(ToolCall {
+                tool: tool.into(),
+                file: None,
+                command: command.map(str::to_owned),
+                lines_changed: None,
+                exit_code: Some(0),
+                error: None,
+                required: None,
+            }),
+            executor_intent: None,
+        };
+        let events = vec![
+            mk(11, "read", None),
+            mk(12, "inspect", None),
+            mk(13, "replace", None),
+            mk(14, "run", Some("cargo test")),
+        ];
+        let evidence = summarize_review_evidence(
+            &events,
+            Some("modified: crates/polaris-runtime/src/qa.rs\nadded: docs/note.md\n"),
+            |s| s.to_owned(),
+        );
+        assert_eq!(
+            evidence,
+            vec![
+                "modified: crates/polaris-runtime/src/qa.rs",
+                "added: docs/note.md",
+                "执行轨迹：共 4 条记录（1 次文件改动 · 1 次命令执行 · 2 次代码查阅）",
+            ]
+        );
+        assert!(evidence.iter().all(|line| !line.contains("事件 #")));
+    }
+
+    #[test]
+    fn routine_passing_review_policy_requires_clean_passing_checks_and_no_overrides() {
+        let passing = [CheckResult {
+            command: "cargo test".into(),
+            review_intent: None,
+            exit_code: 0,
+            stdout: "ok".into(),
+            stderr: String::new(),
+            truncated: false,
+        }];
+        let dod = Verification {
+            criteria: vec![],
+            checks: vec!["cargo test".into()],
+        };
+        let normal_reasons = vec![
+            "source, configuration or non-document edit requires semantic verification".to_owned(),
+        ];
+        assert!(is_routine_passing_review(
+            false, false, false, false, false, false, &dod, &passing, &normal_reasons
+        ));
+        // Any override, manual QA effort, prior rejection, explicit criteria, failed/missing check, or risky reason disables downgrade.
+        assert!(!is_routine_passing_review(
+            true, false, false, false, false, false, &dod, &passing, &normal_reasons
+        ));
+        assert!(!is_routine_passing_review(
+            false, true, false, false, false, false, &dod, &passing, &normal_reasons
+        ));
+        assert!(!is_routine_passing_review(
+            false, false, true, false, false, false, &dod, &passing, &normal_reasons
+        ));
+        assert!(!is_routine_passing_review(
+            false, false, false, true, false, false, &dod, &passing, &normal_reasons
+        ));
+        let mut with_criteria = dod.clone();
+        with_criteria.criteria.push("verify UX".into());
+        assert!(!is_routine_passing_review(
+            false, false, false, false, false, false, &with_criteria, &passing, &normal_reasons
+        ));
+        let mut failed = passing.clone();
+        failed[0].exit_code = 1;
+        assert!(!is_routine_passing_review(
+            false, false, false, false, false, false, &dod, &failed, &normal_reasons
+        ));
+        assert!(!is_routine_passing_review(
+            false, false, false, false, false, false, &dod, &[], &normal_reasons
+        ));
+        let risky = vec!["workspace changes not covered by verified writes".to_owned()];
+        assert!(!is_routine_passing_review(
+            false, false, false, false, false, false, &dod, &passing, &risky
+        ));
     }
 }

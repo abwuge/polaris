@@ -74,6 +74,42 @@ fn resolve_reflection_effort(
         .unwrap_or_default()
 }
 
+/// Routine QA reviews where every required check already passed and no explicit
+/// review effort or semantic criteria were requested can safely use a lighter
+/// reasoning tier without upgrading an already-light effort or picking a tier
+/// outside the provider's advertised catalog.
+pub(crate) fn resolve_routine_review_effort(
+    option: Option<&ModelOption>,
+    current: &ReasoningEffort,
+) -> ReasoningEffort {
+    let levels: Vec<_> = option
+        .and_then(|m| m.reasoning_efforts.as_deref())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|v| ReasoningEffort::new(v).ok())
+        .collect();
+    if !levels.is_empty() {
+        let current_pos = levels.iter().position(|level| level == current);
+        if let Some(low_pos) = levels
+            .iter()
+            .position(|level| level.as_str().eq_ignore_ascii_case("low"))
+        {
+            if current_pos.is_none_or(|pos| pos > low_pos) {
+                return levels[low_pos].clone();
+            }
+            return current.clone();
+        }
+        if let Some(pos) = current_pos {
+            return levels[pos.saturating_sub(1)].clone();
+        }
+        return levels[0].clone();
+    }
+    match current.as_str().to_ascii_lowercase().as_str() {
+        "high" | "xhigh" | "max" => ReasoningEffort::default(),
+        _ => current.clone(),
+    }
+}
+
 struct Catalog {
     fetched: Instant,
     options: Result<Arc<Vec<ModelOption>>, String>,
@@ -309,6 +345,22 @@ impl Models {
         self.select_model(&profile, role, Some(inherited)).await
     }
 
+    pub(crate) async fn routine_review_effort(
+        &self,
+        role: &RoleSettings,
+        current: &ModelId,
+    ) -> ReasoningEffort {
+        let option = match self.profile(&role.profile_id).await {
+            Ok(profile) => tokio::time::timeout(self.discovery_timeout(), self.catalog(&profile))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .and_then(|items| items.iter().find(|item| item.id == current.id).cloned()),
+            Err(_) => None,
+        };
+        resolve_routine_review_effort(option.as_ref(), &current.effort)
+    }
+
     async fn build_role(
         &self, provider: &ProviderProfile, role: &RoleSettings, inherited: Option<&ReasoningEffort>,
     ) -> Result<RoleClient> {
@@ -448,6 +500,50 @@ mod tests {
         let deep = ReasoningEffort::new("deep").unwrap();
         assert_eq!(resolve_reflection_effort(Some(&custom), None, Some(&deep)).as_str(), "light");
         assert_eq!(resolve_reflection_effort(None, None, Some(&high)).as_str(), "medium");
+    }
+
+    #[test]
+    fn routine_review_effort_lowers_heavy_tiers_without_upgrading_or_leaving_catalog() {
+        let neon = ModelOption {
+            id: "gemini-4-neon".into(),
+            name: "Neon".into(),
+            capabilities: None,
+            cost_hint: None,
+            limits: None,
+            reasoning_efforts: Some(vec!["minimal".into(), "low".into(), "medium".into(), "high".into()]),
+            default_reasoning_effort: Some("high".into()),
+        };
+        let minimal = ReasoningEffort::new("minimal").unwrap();
+        let low = ReasoningEffort::new("low").unwrap();
+        let medium = ReasoningEffort::new("medium").unwrap();
+        let high = ReasoningEffort::new("high").unwrap();
+        assert_eq!(resolve_routine_review_effort(Some(&neon), &high).as_str(), "low");
+        assert_eq!(resolve_routine_review_effort(Some(&neon), &medium).as_str(), "low");
+        assert_eq!(resolve_routine_review_effort(Some(&neon), &low).as_str(), "low");
+        assert_eq!(resolve_routine_review_effort(Some(&neon), &minimal).as_str(), "minimal");
+
+        let custom = ModelOption {
+            reasoning_efforts: Some(vec!["light".into(), "normal".into(), "deep".into()]),
+            default_reasoning_effort: Some("deep".into()),
+            ..neon.clone()
+        };
+        let deep = ReasoningEffort::new("deep").unwrap();
+        let normal = ReasoningEffort::new("normal").unwrap();
+        let light = ReasoningEffort::new("light").unwrap();
+        assert_eq!(resolve_routine_review_effort(Some(&custom), &deep).as_str(), "normal");
+        assert_eq!(resolve_routine_review_effort(Some(&custom), &normal).as_str(), "light");
+        assert_eq!(resolve_routine_review_effort(Some(&custom), &light).as_str(), "light");
+
+        let single = ModelOption {
+            reasoning_efforts: Some(vec!["high".into()]),
+            default_reasoning_effort: Some("high".into()),
+            ..neon
+        };
+        assert_eq!(resolve_routine_review_effort(Some(&single), &high).as_str(), "high");
+
+        assert_eq!(resolve_routine_review_effort(None, &high).as_str(), "medium");
+        assert_eq!(resolve_routine_review_effort(None, &medium).as_str(), "medium");
+        assert_eq!(resolve_routine_review_effort(None, &low).as_str(), "low");
     }
 
     #[tokio::test]

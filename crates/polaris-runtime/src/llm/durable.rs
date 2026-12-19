@@ -9,7 +9,7 @@ use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::{collections::BTreeMap, sync::{Arc, Mutex}};
+use std::{collections::{BTreeMap, HashMap}, sync::{Arc, Mutex}};
 use uuid::Uuid;
 
 #[cfg(test)]
@@ -24,7 +24,7 @@ pub(crate) struct DurableTransport {
     pub(crate) store: Arc<Store>,
     pub(crate) task: TaskId,
     pub(crate) agent: AgentId,
-    cache: Mutex<Option<Timeline>>,
+    cache: Mutex<HashMap<String, Timeline>>,
 }
 
 impl DurableTransport {
@@ -443,7 +443,7 @@ impl DurableTransport {
         if let Some(receipt) = state.receipt.as_ref().filter(|r| r.id == turn.id) {
             *turn.reused.lock().unwrap() = true;
             let response = LlmResponse { tool_calls: receipt.call.clone().into_iter().collect(), text: receipt.text.clone(), usage: receipt.usage, replay: None };
-            *self.cache.lock().unwrap() = Some(state);
+            self.cache.lock().unwrap().insert(stream, state);
             return Ok((response, true));
         }
         if state.measured.as_ref().is_some_and(|u|u.model != addition.model.id)
@@ -534,7 +534,7 @@ impl DurableTransport {
         }
         let event = json!({"turn":turn.id,"text":response.text,"provider":actual,"usage":response.usage});
         self.commit_window(&stream, ("response", &event), &mut state, &updates, offset).await?;
-        *self.cache.lock().unwrap() = Some(state);
+        self.cache.lock().unwrap().insert(stream, state);
         Ok((response, false))
     }
 }

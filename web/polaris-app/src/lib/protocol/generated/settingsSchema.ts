@@ -109,7 +109,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "diff_cells": 250000,
     "document_edit_bytes": 4096,
     "child_idle_secs": 90,
-    "review_receipt_kib": 64,
+    "review_receipt_kib": 0,
     "review_tail_bytes": 512,
     "review_operation_bytes": 240,
     "workspace_summary_paths": 100,

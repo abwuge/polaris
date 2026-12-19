@@ -125,7 +125,11 @@ async fn quality_acquires_against_the_current_goal_in_its_execution_workspace() 
             .unwrap();
         assert_eq!(current["goal"], "popover layout");
         assert_eq!(
-            current["new_tool_output_excerpts"][0]["excerpt"],
+            current["new_tool_output_excerpts"][0]["evidence_id"],
+            "O1"
+        );
+        assert_eq!(
+            current["new_tool_output_excerpts"][0]["operation"],
             outputs[0]
         );
     }
@@ -305,7 +309,7 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
     }
 
     let outputs = ["nginx production server".to_owned()];
-    let id = format!("output:{}", crate::util::hash(&outputs[0]));
+    let id = "O1";
     let script = Script::new(
         ["first", "second"]
             .into_iter()

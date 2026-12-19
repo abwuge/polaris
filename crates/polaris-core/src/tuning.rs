@@ -157,7 +157,7 @@ runtime_tuning! {
     review(review) {
         document_edit_bytes: 4_096, 0..=1_048_576, "B", round;
         child_idle_secs: 90, 5..=86_400, "s";
-        review_receipt_kib: 64, 0..=4_096, "KiB";
+        review_receipt_kib: 0, 0..=4_096, "KiB";
         review_tail_bytes: 512, 0..=65_536, "B";
         review_operation_bytes: 240, 16..=8_192, "B";
         workspace_summary_paths: 100, 1..=4_096, "";

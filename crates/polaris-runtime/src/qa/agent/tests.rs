@@ -29,7 +29,7 @@ async fn gate(client: Arc<Script>) -> (tempfile::TempDir, QualityGate, TaskId) {
 #[tokio::test]
 async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revision() {
     let outputs = [format!("{}ORIGINAL BODY", "check\n".repeat(12_000))];
-    let output_id = format!("output:{}", crate::util::hash(&outputs[0]));
+    let output_id = "O1";
     let check = CheckResult {
         command: "verify".into(),
         review_intent: Some("verify independent work".into()),
@@ -38,10 +38,7 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
         stderr: "warning".into(),
         truncated: false,
     };
-    let check_id = format!(
-        "check:{}",
-        crate::util::hash(&serde_json::to_value(&check).unwrap().to_string())
-    );
+    let check_id = "C1";
     let client = Script::new(vec![
         vec![
             Text("I will open the originals.".into()),
@@ -296,7 +293,7 @@ fn check_result(command: &str) -> CheckResult {
 #[tokio::test]
 async fn first_independent_check_can_supply_the_sessions_first_receipt() {
     let check = check_result("verify");
-    let id = format!("check:{}", crate::util::hash(&serde_json::to_value(&check).unwrap().to_string()));
+    let id = "C1";
     let client = Script::new(vec![vec![
         Text(r#"{"run_check":{"command":"verify","intent":"verify"}}"#.into()),
         finish(),
@@ -338,11 +335,8 @@ async fn first_independent_check_can_supply_the_sessions_first_receipt() {
 async fn agent_continues_after_each_check_and_opens_each_original_once() {
     let checks = [check_result("first"), check_result("second")];
     let original = format!("Original\n{}", "evidence".repeat(10_000));
-    let original_id = format!("output:{}", crate::util::hash(&original));
-    let check_id = format!(
-        "check:{}",
-        crate::util::hash(&serde_json::to_value(&checks[0]).unwrap().to_string())
-    );
+    let original_id = "O1";
+    let check_id = "C1";
     let client = Script::new(vec![vec![
         open("initial", &[&original_id]),
         Text(r#"{"run_check":{"command":"first","intent":"verify first"}}"#.into()),
@@ -430,7 +424,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
         assert!(!text.contains("descendant report") && !text.contains(&original_id));
         let added = message["new_tool_output_excerpts"].as_array().unwrap();
         assert_eq!(added.len(), 1);
-        assert_eq!(added[0]["excerpt"], format!("observation {i}"));
+        assert_eq!(added[0]["operation"], format!("observation {i}"));
         assert_eq!(message["check_results"][i]["stdout_tail"], checks[i].stdout);
         if i > 0 {
             assert_eq!(message["check_results"][0]["evidence_id"], check_id);

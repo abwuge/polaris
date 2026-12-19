@@ -32,7 +32,11 @@ impl OperationVerification {
             ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } => {
                 self.attempted_write = true;
             }
-            ExecutorStep::Run { .. } => self.require("opaque shell effects"),
+            ExecutorStep::Run { command, required, .. } => {
+                if *required || !is_read_only_shell_command(command) {
+                    self.require("opaque shell effects");
+                }
+            }
             ExecutorStep::Delegate { .. } => self.require("delegated work and integration"),
             ExecutorStep::Conversation { action: ConversationAction::Send { .. }
                 | ConversationAction::RecordTodo { .. }
@@ -187,5 +191,476 @@ impl ReviewVerdict {
                 }).collect(),
             check_results: checks.to_vec(),
         }
+    }
+}
+
+/// Strictly conservative allowlist for read-only shell inspection commands.
+/// Any unknown command, shell redirection, subshell, command substitution,
+/// background operator, or potentially mutating flag returns `false` so the
+/// caller falls back to full independent verification.
+pub(crate) fn is_read_only_shell_command(command: &str) -> bool {
+    let Some(segments) = split_safe_shell_segments(command) else {
+        return false;
+    };
+    !segments.is_empty() && segments.iter().all(|tokens| is_read_only_segment(tokens))
+}
+
+fn split_safe_shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
+    let trimmed = command.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let mut segments: Vec<Vec<String>> = Vec::new();
+    let mut current_tokens: Vec<String> = Vec::new();
+    let mut current_word = String::new();
+    let mut in_word = false;
+    let mut quote: Option<char> = None;
+    let mut chars = trimmed.chars().peekable();
+
+    let flush_word = |tokens: &mut Vec<String>, word: &mut String, active: &mut bool| {
+        if *active {
+            tokens.push(std::mem::take(word));
+            *active = false;
+        }
+    };
+
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                } else if ch == '\n' || ch == '\r' {
+                    return None;
+                } else {
+                    current_word.push(ch);
+                }
+            }
+            Some('"') => match ch {
+                '"' => quote = None,
+                '\\' => {
+                    let next = chars.next()?;
+                    if next == '\n' || next == '\r' {
+                        return None;
+                    }
+                    current_word.push(next);
+                }
+                '`' | '\n' | '\r' => return None,
+                '$' => {
+                    if matches!(chars.peek(), Some('(' | '{')) {
+                        return None;
+                    }
+                    current_word.push(ch);
+                }
+                _ => current_word.push(ch),
+            },
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    in_word = true;
+                }
+                '\\' => {
+                    let next = chars.next()?;
+                    if next == '\n' || next == '\r' {
+                        return None;
+                    }
+                    current_word.push(next);
+                    in_word = true;
+                }
+                c if c.is_ascii_whitespace() => {
+                    if c == '\n' || c == '\r' {
+                        return None;
+                    }
+                    flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                }
+                ';' | '>' | '<' | '`' | '(' | ')' => return None,
+                '$' => {
+                    if matches!(chars.peek(), Some('(' | '{')) {
+                        return None;
+                    }
+                    current_word.push(ch);
+                    in_word = true;
+                }
+                '&' => {
+                    if chars.next() != Some('&') {
+                        return None;
+                    }
+                    flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                    if current_tokens.is_empty() {
+                        return None;
+                    }
+                    segments.push(std::mem::take(&mut current_tokens));
+                }
+                '|' => {
+                    if matches!(chars.peek(), Some('&')) {
+                        return None;
+                    }
+                    if matches!(chars.peek(), Some('|')) {
+                        chars.next();
+                    }
+                    flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+                    if current_tokens.is_empty() {
+                        return None;
+                    }
+                    segments.push(std::mem::take(&mut current_tokens));
+                }
+                _ => {
+                    current_word.push(ch);
+                    in_word = true;
+                }
+            },
+            Some(_) => unreachable!(),
+        }
+    }
+
+    if quote.is_some() {
+        return None;
+    }
+    flush_word(&mut current_tokens, &mut current_word, &mut in_word);
+    if current_tokens.is_empty() {
+        return None;
+    }
+    segments.push(current_tokens);
+    Some(segments)
+}
+
+fn is_read_only_segment(tokens: &[String]) -> bool {
+    let Some((program, args)) = tokens.split_first() else {
+        return false;
+    };
+    if program.is_empty() || program.contains('=') {
+        return false;
+    }
+    let bin = std::path::Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or(program.as_str());
+
+    match bin {
+        "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep"
+        | "stat" | "file" | "which" | "whereis" | "type" | "uname" | "whoami"
+        | "id" | "hostname" | "du" | "df" | "realpath" | "readlink" | "dirname" | "basename"
+        | "diff" | "cmp" | "comm" | "cut" | "tr" | "nl" | "echo" | "printf" | "true"
+        | "false" | "test" | "[" | "md5" | "md5sum" | "shasum" | "sha256sum" | "cksum" | "ps"
+        | "uptime" | "printenv" | "jq" => true,
+        "rg" => !has_option_before_terminator(args, |arg| {
+            arg == "--pre" || arg.starts_with("--pre=")
+        }),
+        "fd" => !has_option_before_terminator(args, |arg| {
+            arg == "--exec"
+                || arg.starts_with("--exec=")
+                || arg == "--exec-batch"
+                || arg.starts_with("--exec-batch=")
+                || short_flag_contains(arg, 'x')
+                || short_flag_contains(arg, 'X')
+        }),
+        "tree" => !has_option_before_terminator(args, |arg| {
+            short_flag_contains(arg, 'o')
+        }),
+        "uniq" => is_read_only_uniq(args),
+        "env" => args.is_empty(),
+        "date" => !has_option_before_terminator(args, |arg| {
+            arg == "-s" || arg == "--set" || arg.starts_with("--set=")
+        }),
+        "sort" => !has_option_before_terminator(args, |arg| {
+            short_flag_contains(arg, 'o') || arg == "--output" || arg.starts_with("--output=")
+        }),
+        "find" => !args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "-exec"
+                    | "-execdir"
+                    | "-ok"
+                    | "-okdir"
+                    | "-delete"
+                    | "-fprint"
+                    | "-fprint0"
+                    | "-fprintf"
+                    | "-fls"
+            )
+        }),
+        "git" => is_read_only_git(args),
+        "rustc" | "node" | "npm" | "pnpm" | "python" | "python3" => {
+            matches!(args, [flag] if matches!(flag.as_str(), "--version" | "-V" | "-v"))
+        }
+        "go" => matches!(args, [sub] if sub == "version"),
+        "cargo" => match args.first().map(String::as_str) {
+            Some("--version" | "-V") => args.len() == 1,
+            Some("metadata" | "tree" | "pkgid") => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn has_option_before_terminator(args: &[String], predicate: impl Fn(&str) -> bool) -> bool {
+    for arg in args {
+        if arg == "--" {
+            break;
+        }
+        if predicate(arg) {
+            return true;
+        }
+    }
+    false
+}
+
+fn short_flag_contains(arg: &str, needle: char) -> bool {
+    arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 && arg[1..].contains(needle)
+}
+
+/// `uniq [OPTION]... [INPUT [OUTPUT]]`: writing to a second positional OUTPUT
+/// file (potentially outside the workspace) must never be treated as read-only.
+fn is_read_only_uniq(args: &[String]) -> bool {
+    let mut positional = 0usize;
+    let mut i = 0;
+    let mut after_terminator = false;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if after_terminator {
+            positional += 1;
+            i += 1;
+            continue;
+        }
+        if arg == "--" {
+            after_terminator = true;
+            i += 1;
+            continue;
+        }
+        if matches!(
+            arg,
+            "-f" | "-s" | "-w" | "--skip-fields" | "--skip-chars" | "--check-chars"
+        ) {
+            i += 2;
+            continue;
+        }
+        if arg.starts_with('-') && arg != "-" {
+            i += 1;
+            continue;
+        }
+        positional += 1;
+        i += 1;
+    }
+    positional <= 1
+}
+
+fn is_read_only_git(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        match arg {
+            "-C" | "--git-dir" | "--work-tree" => {
+                i += 2;
+            }
+            "--no-pager" | "-P" | "--paginate" | "-p" | "--no-optional-locks"
+            | "--literal-pathspecs" => {
+                i += 1;
+            }
+            _ if arg.starts_with("--git-dir=") || arg.starts_with("--work-tree=") => {
+                i += 1;
+            }
+            _ if arg.starts_with('-') => return false,
+            _ => break,
+        }
+    }
+    let Some((sub, rest)) = args.get(i..).and_then(|slice| slice.split_first()) else {
+        return false;
+    };
+    let has_output_flag = rest
+        .iter()
+        .any(|arg| arg == "--output" || arg.starts_with("--output="));
+    if has_output_flag {
+        return false;
+    }
+    match sub.as_str() {
+        "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree"
+        | "cat-file" | "describe" | "shortlog" | "blame" | "grep" | "merge-base" | "name-rev"
+        | "show-ref" | "for-each-ref" => true,
+        "worktree" => matches!(rest.first().map(String::as_str), Some("list")),
+        "stash" => matches!(rest.first().map(String::as_str), Some("list" | "show")),
+        "remote" => {
+            rest.is_empty()
+                || matches!(
+                    rest.first().map(String::as_str),
+                    Some("-v" | "--verbose" | "show" | "get-url")
+                )
+        }
+        "branch" => rest.iter().all(|arg| {
+            matches!(
+                arg.as_str(),
+                "-a" | "--all"
+                    | "-r"
+                    | "--remotes"
+                    | "-v"
+                    | "-vv"
+                    | "--verbose"
+                    | "-l"
+                    | "--list"
+                    | "--show-current"
+                    | "--merged"
+                    | "--no-merged"
+                    | "--color"
+                    | "--no-color"
+                    | "--abbrev"
+                    | "--no-abbrev"
+            ) || arg.starts_with("--sort=")
+                || arg.starts_with("--format=")
+                || arg.starts_with("--contains=")
+                || arg.starts_with("--no-contains=")
+                || arg.starts_with("--points-at=")
+        }),
+        "tag" => {
+            rest.is_empty()
+                || (rest.iter().any(|arg| arg == "-l" || arg == "--list")
+                    && !rest.iter().any(|arg| {
+                        matches!(arg.as_str(), "-d" | "--delete" | "-a" | "-s" | "-f" | "-m")
+                    }))
+        }
+        "config" => {
+            let query = rest.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--get" | "--get-all" | "--get-regexp" | "--list" | "-l"
+                )
+            });
+            let mutating = rest.iter().any(|arg| {
+                matches!(
+                    arg.as_str(),
+                    "--unset"
+                        | "--unset-all"
+                        | "--add"
+                        | "--replace-all"
+                        | "--remove-section"
+                        | "--rename-section"
+                        | "-e"
+                        | "--edit"
+                )
+            });
+            query && !mutating
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_step(command: &str, required: bool) -> ExecutorStep {
+        ExecutorStep::Run {
+            command: command.to_owned(),
+            intent: "inspect".into(),
+            required,
+        }
+    }
+
+    #[test]
+    fn read_only_shell_allowlist_accepts_safe_inspection_pipelines() {
+        for cmd in [
+            "git status -sb",
+            "git status -sb && git log -n 5 --oneline",
+            "git -C /tmp/repo diff --stat",
+            "git worktree list && git stash list",
+            "git branch --show-current",
+            "git remote -v",
+            "git config --get user.name",
+            "ls -la | wc -l",
+            "rg \"publish_review\" crates/ | head -n 20",
+            "fd -e rs crates/",
+            "tree -L 2 crates/",
+            "uniq -c Cargo.toml",
+            "uniq -f 1 Cargo.toml",
+            "find crates -name '*.rs' | sort | uniq",
+            "cargo metadata --no-deps",
+            "rustc --version && node --version",
+        ] {
+            assert!(is_read_only_shell_command(cmd), "expected read-only: {cmd}");
+        }
+    }
+
+    #[test]
+    fn read_only_shell_allowlist_rejects_mutations_and_shell_escapes() {
+        for cmd in [
+            "",
+            "   ",
+            "git commit -m 'msg'",
+            "git push origin main",
+            "git checkout main",
+            "git branch new-branch",
+            "git branch -D old",
+            "git -c core.fsmonitor=evil status",
+            "git diff --output=patch.diff",
+            "git config user.name foo",
+            "echo hi > out.txt",
+            "cat foo >> bar",
+            "ls $(rm -rf /tmp/x)",
+            "ls `whoami`",
+            "ls; rm -f a",
+            "ls &",
+            "find . -delete",
+            "find . -exec rm {} +",
+            "fd -x rm {}",
+            "fd -X rm",
+            "fd -Hx sh -c 'touch /tmp/x'",
+            "fd --exec rm {}",
+            "fd --exec=rm",
+            "fd --exec-batch rm",
+            "fd --exec-batch=rm",
+            "rg --pre sh pattern crates/",
+            "rg --pre=/bin/sh pattern crates/",
+            "tree -o /tmp/tree.txt",
+            "tree -ao /tmp/tree.txt",
+            "uniq in.txt /tmp/out.txt",
+            "uniq -c in.txt /tmp/out.txt",
+            "uniq -- in.txt /tmp/out.txt",
+            "sort -o file.txt file.txt",
+            "sort -uo /tmp/out.txt file.txt",
+            "env rm -f a",
+            "date -s '2026-01-01'",
+            "cargo test",
+            "cargo build",
+            "rm -rf target",
+            "python3 -c 'open(\"x\",\"w\")'",
+            "FOO=bar ls",
+            "ls 'unterminated",
+        ] {
+            assert!(!is_read_only_shell_command(cmd), "expected non-read-only: {cmd}");
+        }
+    }
+
+    #[test]
+    fn read_only_shell_without_changes_exempts_independent_review_but_required_or_changes_keep_it() {
+        let mut ops = OperationVerification::default();
+        ops.begin(&run_step("git status -sb && git log -n 5 --oneline", false));
+        assert!(!ops.has_effect());
+        assert!(ops.review_reasons(None, false).is_empty());
+
+        // Unexpected workspace mutation still triggers independent review (defense in depth).
+        let changed = Changes {
+            files: [(PathBuf::from("a.txt"), Some([1u8; 32]))].into_iter().collect(),
+            paths: "modified: a.txt".into(),
+            fingerprint: [2u8; 32],
+        };
+        let reasons = ops.review_reasons(Some(&changed), false);
+        assert!(reasons
+            .iter()
+            .any(|r| r == "workspace changes not covered by verified writes"));
+
+        // Explicit required acceptance check still requires independent review.
+        let mut required_ops = OperationVerification::default();
+        required_ops.begin(&run_step("git status -sb", true));
+        assert!(required_ops.has_effect());
+        assert!(required_ops
+            .review_reasons(None, true)
+            .iter()
+            .any(|r| r == "opaque shell effects"));
+
+        // Mutating shell command always requires independent review.
+        let mut mutating_ops = OperationVerification::default();
+        mutating_ops.begin(&run_step("cargo test", false));
+        assert!(mutating_ops.has_effect());
+        assert!(mutating_ops
+            .review_reasons(None, false)
+            .iter()
+            .any(|r| r == "opaque shell effects"));
     }
 }

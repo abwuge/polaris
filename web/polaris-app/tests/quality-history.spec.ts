@@ -93,13 +93,17 @@ test('missing records stay unknown even when a different reviewer passed', async
 
 test('opens latest review above long chat, retains old rounds and private follow-ups across channels', async ({ page }) => {
   const { report, sent } = await openGate(page, [activity(1, 'Early process summary'), review(2, false), review(3, true, 'root')]);
-  const latest = report.locator('details').first();
-  await expect(latest.locator('summary')).toContainText(/Round 2.*Passed.*Task Assistant/);
-  await expect(latest.locator('summary')).not.toContainText('(root)');
-  await expect(latest.locator('summary .review-subject')).toHaveAttribute('title', 'root');
-  await expect(latest.locator('time')).toHaveAttribute('datetime', '2026-05-11T08:00:03Z');
+  const latest = report.locator('> details').first();
+  await expect(latest.locator('> summary')).toContainText(/Round 2.*Passed.*Task Assistant/);
+  await expect(latest.locator('> summary')).not.toContainText('(root)');
+  await expect(latest.locator('> summary .review-subject')).toHaveAttribute('title', 'root');
+  await expect(latest.locator('> summary time')).toHaveAttribute('datetime', '2026-05-11T08:00:03Z');
   await expect(latest.getByText('Validation added')).toBeInViewport();
-  for (const text of ['Reject empty input', 'npm test (exit 0)', 'Form receipt']) await expect(latest.getByText(text)).toBeVisible();
+  for (const text of ['Reject empty input', 'npm test (exit 0)']) await expect(latest.getByText(text)).toBeVisible();
+  await expect(latest.locator('.chip.pass')).toContainText('npm test (exit 0)');
+  await expect(latest.getByText('Form receipt')).toBeHidden();
+  await latest.locator('details.evidence-fold > summary').click();
+  await expect(latest.getByText('Form receipt')).toBeVisible();
   const issue = report.getByText('Missing empty check, add tests');
   await expect(issue).toBeHidden();
   await report.locator('summary').filter({ hasText: /Rejected.*Form Executor/ }).click();
@@ -160,4 +164,36 @@ test('a live review remains visible beyond a one-event history limit', async ({ 
   await expect(report.locator('strong')).toHaveText(['Passed', 'Rejected']);
   await report.locator('summary').filter({ hasText: 'Review Activity' }).click();
   await expect(report.getByText('Review after rename')).toBeVisible();
+});
+
+test('renders pass/fail check badges, folds technical evidence, and collapses legacy event IDs', async ({ page }) => {
+  const noisyReview = event(1, {
+    type: 'quality_review',
+    subject: 'worker',
+    passed: true,
+    reason: 'Verified both changed files and unit tests.',
+    criteria: ['No regressions'],
+    checks: ['cargo test qa（退出码：0）', 'npm run lint (exit 1)'],
+    evidence: [
+      'modified: crates/polaris-runtime/src/qa.rs',
+      'modified: prompts/qa.md',
+      '执行轨迹：共 18 条记录（2 次文件改动 · 1 次命令执行）',
+      '事件 #11',
+      '事件 #12',
+      '事件 #13',
+    ],
+  });
+  const { report } = await openGate(page, [noisyReview]);
+  const card = report.locator('> details').first();
+  await expect(card.locator('.chip.pass')).toContainText('cargo test qa（退出码：0）');
+  await expect(card.locator('.chip.fail')).toContainText('npm run lint (exit 1)');
+  await expect(card.locator('.chip.meta')).toContainText('2 file(s) changed');
+  // Technical evidence stays folded by default and never floods the card with raw event IDs.
+  await expect(card.getByText('modified: crates/polaris-runtime/src/qa.rs')).toBeHidden();
+  await expect(card.getByText('事件 #11')).toHaveCount(0);
+  await card.locator('details.evidence-fold > summary').click();
+  await expect(card.getByText('modified: crates/polaris-runtime/src/qa.rs')).toBeVisible();
+  await expect(card.getByText('执行轨迹：共 18 条记录（2 次文件改动 · 1 次命令执行）')).toBeVisible();
+  await expect(card.getByText('Historical event references: 3 items (collapsed)')).toBeVisible();
+  await expect(card.getByText('事件 #11')).toHaveCount(0);
 });

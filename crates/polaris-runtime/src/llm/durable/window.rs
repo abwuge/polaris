@@ -215,7 +215,7 @@ impl DurableTransport {
     }
 
     pub(super) async fn window(&self, stream: &str, revoked: bool) -> Result<Timeline, LlmError> {
-        let cached = self.cache.lock().unwrap().take();
+        let cached = self.cache.lock().unwrap().remove(stream);
         if revoked {
             // Keep the expected version for the atomic replacement, but no old content.
             return Ok(Timeline {

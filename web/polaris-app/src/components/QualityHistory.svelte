@@ -11,6 +11,43 @@
     kind: Extract<EventKind, { type: T }>;
   };
 
+  type CheckBadge = {
+    label: string;
+    state: "pass" | "fail" | "neutral";
+  };
+
+  type EvidenceGroups = {
+    files: string[];
+    details: string[];
+    legacyEventCount: number;
+    summaryCount: number;
+  };
+
+  function parseCheckBadge(entry: string): CheckBadge {
+    const match = entry.match(/(?:退出码[：:]\s*|exit(?:\s+code)?[:\s]+)(-?\d+)/i);
+    if (!match) return { label: entry, state: "neutral" };
+    return { label: entry, state: Number(match[1]) === 0 ? "pass" : "fail" };
+  }
+
+  function partitionEvidence(entries: string[]): EvidenceGroups {
+    const files: string[] = [];
+    const details: string[] = [];
+    let legacyEventCount = 0;
+    for (const raw of entries) {
+      const item = raw.trim();
+      if (!item) continue;
+      if (/^事件\s*#\d+$/.test(item)) {
+        legacyEventCount += 1;
+      } else if (/^(added|modified|deleted|removed|renamed|changed):/i.test(item)) {
+        files.push(item);
+      } else {
+        details.push(item);
+      }
+    }
+    const summaryCount = files.length + details.length + (legacyEventCount > 0 ? 1 : 0);
+    return { files, details, legacyEventCount, summaryCount };
+  }
+
   // Activities have no subject or review ID. Keep them in a separate log rather
   // than attributing adjacent calls to a round (the same gate can serve many agents).
   const history = $derived.by(() => {
@@ -94,6 +131,8 @@
   {/if}
 
   {#each history.reviews as { seq, timestamp: date, kind: review }, index (seq)}
+    {@const checkBadges = review.checks.map(parseCheckBadge)}
+    {@const evidenceGroups = partitionEvidence(review.evidence)}
     <details open={index === 0}>
       <summary>
         {t("qa.round", { round: history.reviews.length - index })}<strong class:passed={review.passed}>{review.passed ? t("qa.passed") : t("qa.rejected")}</strong>
@@ -102,10 +141,43 @@
       </summary>
       <div class="body">
         <h4>{review.passed ? t("qa.passReason") : t("qa.rejectReason")}</h4>
-        <p>{review.reason.trim() || t("qa.noReason")}</p>
+        <p class="reason">{review.reason.trim() || t("qa.noReason")}</p>
+
+        {#if checkBadges.length || evidenceGroups.files.length}
+          <div class="badge-row" aria-label={t("qa.checks")}>
+            {#each checkBadges as badge}
+              <span class="chip" class:pass={badge.state === "pass"} class:fail={badge.state === "fail"}>
+                {#if badge.state === "pass"}<span aria-hidden="true">✓</span>{:else if badge.state === "fail"}<span aria-hidden="true">✕</span>{/if}
+                <code>{badge.label}</code>
+              </span>
+            {/each}
+            {#if evidenceGroups.files.length}
+              <span class="chip meta">{t("qa.changedFilesChip", { count: evidenceGroups.files.length })}</span>
+            {/if}
+          </div>
+        {/if}
+
         {@render items(t("qa.criteria"), review.criteria)}
-        {@render items(t("qa.checks"), review.checks, true)}
-        {@render items(t("qa.evidence"), review.evidence)}
+
+        {#if evidenceGroups.summaryCount > 0}
+          <details class="evidence-fold">
+            <summary>{t("qa.technicalEvidence", { count: evidenceGroups.summaryCount })}</summary>
+            <div class="evidence-body">
+              {@render items(t("qa.changedFiles"), evidenceGroups.files, true)}
+              {#if evidenceGroups.details.length || evidenceGroups.legacyEventCount > 0}
+                <h4>{t("qa.traceSummary")}</h4>
+                <ul>
+                  {#each evidenceGroups.details as detail}
+                    <li>{detail}</li>
+                  {/each}
+                  {#if evidenceGroups.legacyEventCount > 0}
+                    <li class="muted-item">{t("qa.legacyEventTrace", { count: evidenceGroups.legacyEventCount })}</li>
+                  {/if}
+                </ul>
+              {/if}
+            </div>
+          </details>
+        {/if}
       </div>
     </details>
   {/each}
@@ -150,6 +222,7 @@
   h3 { font-size: 15px; margin: 0; }
   h4 { font-size: 12px; margin: 10px 0 2px; }
   p, li { margin: 0; white-space: pre-wrap; }
+  .reason { color: var(--text-primary); }
   ul { margin: 0; padding-left: 18px; }
   code { white-space: pre-wrap; font-size: 12px; }
   details {
@@ -157,6 +230,58 @@
     background: var(--bg-surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
+  }
+  .badge-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 10px 0 4px;
+  }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-sm, 6px);
+    border: 1px solid var(--border);
+    background: var(--bg-elevated, var(--bg-surface));
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+  .chip code { font-size: 11.5px; }
+  .chip.pass {
+    border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+    background: color-mix(in srgb, var(--status-success) 10%, transparent);
+    color: var(--status-success);
+  }
+  .chip.fail {
+    border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+    background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+    color: var(--status-danger);
+  }
+  .chip.meta {
+    color: var(--text-primary);
+    font-weight: 500;
+  }
+  .evidence-fold {
+    margin: 10px 0 2px;
+    background: transparent;
+    border: 1px dashed var(--border);
+  }
+  .evidence-fold > summary {
+    padding: 7px 10px;
+    font-size: 12px;
+    font-weight: 500;
+    color: var(--text-muted);
+  }
+  .evidence-fold[open] > summary {
+    border-bottom: 1px dashed var(--border-subtle);
+  }
+  .evidence-body {
+    padding: 4px 12px 10px;
+  }
+  .muted-item {
+    color: var(--text-muted);
   }
   .note {
     margin: 9px 0;

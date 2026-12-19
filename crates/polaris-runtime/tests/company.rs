@@ -4384,3 +4384,213 @@ async fn rejected_root_delivery_prompts_incremental_correction_and_marks_prior_s
         .unwrap();
     assert_eq!(STANDARD.decode(v2_bytes).unwrap(), b"latency = 42 ms\n");
 }
+
+#[tokio::test]
+async fn read_only_shell_inspection_reply_skips_redundant_independent_qa() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        json!({"step":"run","command":"pwd","intent":"check workspace path","required":false}),
+        json!({"step":"reply","summary":"Workspace path inspected with no workspace edits."}),
+    ]);
+    let quality = Script::new(vec![
+        json!({"passed":true,"reason":"should not be called"}),
+    ]);
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root.clone(),
+        Script::new(vec![]),
+        Script::new(vec![]),
+        quality.clone(),
+    )
+    .await;
+    let task = runner
+        .prepare("看看当前工作目录在哪里".into())
+        .await
+        .unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert!(quality.calls.lock().unwrap().is_empty());
+    assert!(report.verification.is_none());
+    let reviews = store
+        .recent_events(task, 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|e| matches!(e.kind, EventKind::QualityReview { .. }))
+        .count();
+    assert_eq!(reviews, 0);
+}
+
+#[tokio::test]
+async fn parallel_delegated_children_run_qa_concurrently_without_event_id_spam() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Barrier;
+
+    struct ParallelQuality {
+        barrier: Arc<Barrier>,
+        child_reviews: AtomicUsize,
+        max_in_flight: AtomicUsize,
+        in_flight: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl LlmClient for ParallelQuality {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let payload: Value = request
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| serde_json::from_str::<Value>(&m.content).ok())
+                .expect("qa json payload");
+            // Both children have "delegated assignment" in review_reasons; they must enter QA concurrently.
+            let is_child = payload["review_reasons"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|r| r == "delegated assignment"));
+            if is_child {
+                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
+                self.child_reviews.fetch_add(1, Ordering::SeqCst);
+                self.barrier.wait().await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            }
+            Ok(LlmResponse {
+                tool_calls: vec![],
+                replay: None,
+                text: json!({"passed": true, "reason": "改动文件与测试均已核对通过"}).to_string(),
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    struct PerChildWorker;
+    #[async_trait]
+    impl LlmClient for PerChildWorker {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let combined = request
+                .messages
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let filename = if combined.contains("alpha.txt") {
+                "alpha.txt"
+            } else {
+                "beta.txt"
+            };
+            let text = if combined.contains(&format!("wrote ")) {
+                done().to_string()
+            } else {
+                edit(filename, filename).to_string()
+            };
+            Ok(LlmResponse {
+                tool_calls: vec![],
+                replay: None,
+                text,
+                usage: TokenUsage::default(),
+            })
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let root = Script::new(vec![
+        delegate(vec![
+            subtask("alpha", "executor", "Write alpha.txt", ""),
+            subtask("beta", "executor", "Write beta.txt", ""),
+        ]),
+        done(),
+    ]);
+    let quality = Arc::new(ParallelQuality {
+        barrier: Arc::new(Barrier::new(2)),
+        child_reviews: AtomicUsize::new(0),
+        max_in_flight: AtomicUsize::new(0),
+        in_flight: AtomicUsize::new(0),
+    });
+    let (runner, store) = setup(
+        &work,
+        &db,
+        root,
+        Arc::new(PerChildWorker),
+        Script::new(vec![]),
+        quality.clone(),
+    )
+    .await;
+    let task = runner
+        .prepare("并行生成 alpha.txt 和 beta.txt".into())
+        .await
+        .unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(15), runner.run_prepared(task))
+        .await
+        .expect("parallel children must not deadlock behind a global qa_node lock")
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    assert_eq!(quality.child_reviews.load(Ordering::SeqCst), 2);
+    assert_eq!(quality.max_in_flight.load(Ordering::SeqCst), 2);
+
+    let reviews: Vec<_> = store
+        .recent_events(task, 1)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|e| match e.kind {
+            EventKind::QualityReview { evidence, .. } => Some(evidence),
+            _ => None,
+        })
+        .collect();
+    assert!(!reviews.is_empty());
+    for evidence in reviews {
+        assert!(!evidence.is_empty());
+        assert!(
+            evidence.iter().all(|line| !line.contains("事件 #")),
+            "QualityReview.evidence must not spam raw event IDs: {evidence:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn routine_passing_check_delivery_lowers_default_qa_reasoning_effort() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let check_cmd = check_file("ok.txt");
+    let root = Script::new(vec![
+        edit("ok.txt", "verified"),
+        verify(&check_cmd),
+        done(),
+    ]);
+    let quality = Script::new(vec![
+        json!({"passed": true, "reason": "检查已通过"}),
+    ]);
+    let store = Arc::new(Store::open(db.path().join("state.db")).await.unwrap());
+    let runner = Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().to_owned(),
+            budget: Budget::default(),
+            context: ContextSettings::default(),
+            files: FileSettings::default(),
+            preview_formats: vec![],
+            max_revisions: Some(2),
+            roles: RoleClients::static_roles(
+                RoleClient { client: root, model: ModelId::new("test") },
+                RoleClient { client: Script::new(vec![]), model: ModelId::new("test") },
+                RoleClient { client: Script::new(vec![]), model: ModelId::new("test") },
+                RoleClient {
+                    client: quality.clone(),
+                    model: ModelId::new("qa-model")
+                        .with_effort(polaris_core::ReasoningEffort::new("high").unwrap()),
+                },
+            ),
+        },
+    );
+    let task = runner
+        .prepare("写入 ok.txt 并执行检查".into())
+        .await
+        .unwrap();
+    let report = runner.run_prepared(task).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let qa_calls = quality.calls.lock().unwrap();
+    assert_eq!(qa_calls.len(), 1);
+    assert_eq!(qa_calls[0].model.effort.as_str(), "medium");
+}
