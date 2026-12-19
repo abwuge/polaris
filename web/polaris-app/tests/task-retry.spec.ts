@@ -1,6 +1,6 @@
-import { expect, test } from '@playwright/test';
-import type { Command } from '../src/lib/protocol/generated';
-import { openFixtureApp, runningTask } from './app-fixture';
+import { expect, test, type WebSocketRoute } from '@playwright/test';
+import type { Command, ServerEvent } from '../src/lib/protocol/generated';
+import { openFixtureApp, respond, runningTask } from './app-fixture';
 
 for (const canResume of [true, false]) {
   test(`failed task retries in place with checkpoint availability ${canResume}`, async ({ page }) => {
@@ -27,8 +27,26 @@ for (const canResume of [true, false]) {
 
 test('paused work retains interrupted messages, lifetime metering and same-task continuation', async ({ page }) => {
   const sent: Command[] = [];
-  await openFixtureApp(page, { command(command) {
+  let ws: WebSocketRoute | undefined;
+  let seq = 100;
+  const push = (payload: ServerEvent) => ws?.send(JSON.stringify({ seq: seq++, correlation: null, payload }));
+  const partialTaskUsage = { metered_events: 2, input_tokens: 60, output_tokens: 10, cached_input_tokens: 40, input_tokens_without_cache_breakdown: 5 };
+  const partialSubtreeUsage = { metered_events: 5, input_tokens: 100, output_tokens: 20, cached_input_tokens: 50, input_tokens_without_cache_breakdown: 10 };
+  await openFixtureApp(page, { command(command, _attempt, socket, frameSeq) {
+    if (command.type === 'list_tasks') {
+      const base = respond(command, frameSeq);
+      if (base.type === 'task_list') {
+        return {
+          type: 'task_list',
+          tasks: [
+            base.tasks[0],
+            { id: 'layout-subtask-0', owner: { task_id: 'layout-task-0', agent_id: 'root' }, temporary: false, archived_at: null, unread: null, status: 'succeeded', title: null, goal_text: 'Owned subtask', workspace: '/workspace/layout', updated_at: '2026-12-03T00:00:00Z' },
+          ],
+        };
+      }
+    }
     if (command.type === 'subscribe_task') {
+      ws = socket;
       return { type: 'task_snapshot', title: null, task_id: command.task_id,
         recent_events: [], models: [], agents: [], use_memory: true,
         decisions: [], can_resume: true, status: 'halted', goal_text: runningTask,
@@ -36,7 +54,7 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
           sender:{type:'user'},recipients:['root'],kind:'message',content:'Keep this request on resume.',
           reply_to:null,quote:null,private:false,deliveries:[{role:'root',status:'interrupted',error:'Interrupted'}] }],
         progress: { steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0,
-          recorded_usage: { metered_events: 5, input_tokens: 100, output_tokens: 20, cached_input_tokens: 50, input_tokens_without_cache_breakdown: 10 }, subtree_usage: { metered_events: 5, input_tokens: 100, output_tokens: 20, cached_input_tokens: 50, input_tokens_without_cache_breakdown: 10 } } };
+          recorded_usage: partialTaskUsage, subtree_usage: partialSubtreeUsage } };
     }
     if (command.type === 'resume_task') {
       sent.push(command);
@@ -51,8 +69,36 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
   const tokenKpi = page.locator('.kpi-token');
   await expect(tokenKpi).toContainText('120 tok');
   await tokenKpi.click();
-  await expect(page.locator('.kpi-detail')).toContainText('10 tok');
-  await expect(page.getByText('Uncategorized 10')).toBeVisible();
+  const detail = page.locator('.kpi-detail');
+  const chips = page.locator('.ws-metrics .metric-chip');
+  await expect(detail).toContainText('10 tok');
+  // Partial unknown (subtree vs current task)
+  await expect(detail).toContainText('Subtree total');
+  await expect(chips).toHaveText(['↓ In 100', '↑ Out 20', 'Cached 50', 'Uncached 40', 'Uncategorized 10']);
+  await page.getByRole('button', { name: 'Task only' }).click();
+  await expect(detail).toContainText('Task total');
+  await expect(tokenKpi).toContainText('70 tok');
+  await expect(chips).toHaveText(['↓ In 60', '↑ Out 10', 'Cached 40', 'Uncached 15', 'Uncategorized 5']);
+  await page.getByRole('button', { name: 'Include subtasks' }).click();
+
+  // All unknown: do not show unknown as uncached or 0% hit
+  const allUnknown = { metered_events: 2, input_tokens: 100, output_tokens: 20, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 100 };
+  push({ type: 'task_progress', task_id: 'layout-task-0', progress: {
+    steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0, recorded_usage: allUnknown, subtree_usage: allUnknown,
+  } });
+  await expect(chips).toHaveText(['↓ In 100', '↑ Out 20', 'Uncategorized 100']);
+  await expect(detail).not.toContainText('Cached');
+  await expect(detail).not.toContainText('Uncached');
+  await expect(detail).not.toContainText('0%');
+
+  // Full cache hit: 0 uncached and no unknown chip
+  const fullHit = { metered_events: 3, input_tokens: 100, output_tokens: 20, cached_input_tokens: 100, input_tokens_without_cache_breakdown: 0 };
+  push({ type: 'task_progress', task_id: 'layout-task-0', progress: {
+    steps: 1, tokens_used: 10, wall_clock_secs: 1, pct_used: 0, recorded_usage: fullHit, subtree_usage: fullHit,
+  } });
+  await expect(chips).toHaveText(['↓ In 100', '↑ Out 20', 'Cached 100', 'Uncached 0']);
+  await expect(detail).not.toContainText('Uncategorized');
+
   await page.getByRole('button', { name: 'Resume Task' }).click();
   await expect.poll(() => sent.map(({ type }) => type)).toEqual(['resume_task']);
   expect(sent[0]).toMatchObject({task_id:'layout-task-0'});

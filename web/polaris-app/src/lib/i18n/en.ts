@@ -306,6 +306,8 @@ export const enMessages = {
   "ws.kpi.input": "↓ In {count}",
   "ws.kpi.output": "↑ Out {count}",
   "ws.kpi.cached": "Cached {count}",
+  "ws.kpi.uncached": "Uncached {count}",
+  "ws.kpi.uncachedTitle": "Reported input tokens that did not hit cache",
   "ws.kpi.cacheUnknown": "Uncategorized {count}",
   "ws.kpi.cacheUnknownTitle": "Provider did not report cache breakdown for these input tokens",
   "ws.kpi.budgetUsed": "Budget used: {pct}%",

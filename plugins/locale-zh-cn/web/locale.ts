@@ -306,6 +306,8 @@ const messages: Record<string, string> = {
   "ws.kpi.input": "↓ 输入 {count}",
   "ws.kpi.output": "↑ 输出 {count}",
   "ws.kpi.cached": "缓存 {count}",
+  "ws.kpi.uncached": "未缓存 {count}",
+  "ws.kpi.uncachedTitle": "已报告且未命中缓存的输入 token",
   "ws.kpi.cacheUnknown": "缓存未知 {count}",
   "ws.kpi.cacheUnknownTitle": "这些输入没有提供缓存命中量，不能视为未缓存",
   "ws.kpi.budgetUsed": "预算已使用 {pct}%",

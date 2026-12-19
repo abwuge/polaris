@@ -41,6 +41,17 @@
   let usagePinned = $state(false);
   let usageHovered = $state(false);
   const displayedUsage = $derived(showTreeUsage ? session.progress.subtree_usage : session.progress.recorded_usage);
+  const uncachedInputTokens = $derived(
+    Math.max(
+      0,
+      displayedUsage.input_tokens -
+        displayedUsage.cached_input_tokens -
+        displayedUsage.input_tokens_without_cache_breakdown,
+    ),
+  );
+  const hasCacheBreakdown = $derived(
+    displayedUsage.cached_input_tokens > 0 || uncachedInputTokens > 0,
+  );
   // An agent may finish many tools before its first turn reports usage.
   const missingUsage = $derived(session.status === "running" ? t("ws.usagePending") : t("ws.usageUnrecorded"));
   const isAbnormalTaskStatus = $derived(
@@ -648,7 +659,12 @@
                     <div class="ws-metrics" aria-label={t("ws.kpi.cumulativeLabel")} title={t("ws.kpi.cumulativeTitle")}>
                       <span class="metric-chip tabular">{t("ws.kpi.input", { count: formatTokens(displayedUsage.input_tokens) })}</span>
                       <span class="metric-chip tabular">{t("ws.kpi.output", { count: formatTokens(displayedUsage.output_tokens) })}</span>
-                      <span class="metric-chip tabular">{t("ws.kpi.cached", { count: formatTokens(displayedUsage.cached_input_tokens) })}</span>
+                      {#if hasCacheBreakdown}
+                        <span class="metric-chip tabular">{t("ws.kpi.cached", { count: formatTokens(displayedUsage.cached_input_tokens) })}</span>
+                        <span class="metric-chip tabular" title={t("ws.kpi.uncachedTitle")}>
+                          {t("ws.kpi.uncached", { count: formatTokens(uncachedInputTokens) })}
+                        </span>
+                      {/if}
                       {#if displayedUsage.input_tokens_without_cache_breakdown > 0}
                         <span class="metric-chip tabular" title={t("ws.kpi.cacheUnknownTitle")}>
                           {t("ws.kpi.cacheUnknown", { count: formatTokens(displayedUsage.input_tokens_without_cache_breakdown) })}
