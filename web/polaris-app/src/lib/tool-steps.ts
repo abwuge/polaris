@@ -153,7 +153,6 @@ const READONLY_COMMANDS = new Set([
   "fgrep",
   "ag",
   "fd",
-  "find",
   "cat",
   "head",
   "tail",
@@ -162,26 +161,79 @@ const READONLY_COMMANDS = new Set([
   "pwd",
   "uname",
   "which",
+  "whereis",
+  "where",
+  "type",
+  "command",
   "stat",
   "file",
   "nl",
   "cut",
+  "paste",
   "sort",
   "uniq",
   "tr",
   "echo",
   "printf",
   "ps",
+  "pgrep",
   "lsof",
   "env",
   "printenv",
   "date",
   "tree",
   "realpath",
+  "readlink",
   "dirname",
   "basename",
   "test",
   "[",
+  "[[",
+  "true",
+  "false",
+  ":",
+  "id",
+  "whoami",
+  "hostname",
+  "sw_vers",
+  "arch",
+  "nproc",
+  "sysctl",
+  "df",
+  "du",
+  "free",
+  "uptime",
+  "jq",
+  "yq",
+  "strings",
+  "nm",
+  "otool",
+  "ldd",
+  "objdump",
+  "readelf",
+  "hexdump",
+  "xxd",
+  "od",
+  "shasum",
+  "sha256sum",
+  "md5",
+  "md5sum",
+  "cksum",
+  "diff",
+  "comm",
+  "less",
+  "more",
+  "bat",
+  "man",
+  "info",
+  "dig",
+  "nslookup",
+  "host",
+  "ss",
+  "netstat",
+  "mdfind",
+  "mdls",
+  "scutil",
 ]);
 
 const READONLY_GIT_SUBCOMMANDS = new Set([
@@ -189,11 +241,137 @@ const READONLY_GIT_SUBCOMMANDS = new Set([
   "diff",
   "log",
   "show",
-  "branch",
   "rev-parse",
   "ls-files",
+  "ls-tree",
+  "cat-file",
+  "for-each-ref",
   "describe",
-  "tag",
+  "blame",
+  "shortlog",
+]);
+
+const GIT_OPTIONS_WITH_VALUE = new Set([
+  "-C",
+  "-c",
+  "--git-dir",
+  "--work-tree",
+  "--namespace",
+  "--super-prefix",
+  "--config-env",
+]);
+
+const READONLY_CLI_SUBCOMMANDS = new Set([
+  "version",
+  "help",
+  "usage",
+  "status",
+  "info",
+  "list",
+  "ls",
+  "show",
+  "describe",
+  "inspect",
+  "whoami",
+  "models",
+  "ps",
+  "images",
+  "logs",
+  "view",
+  "outdated",
+  "freeze",
+  "doctor",
+  "env",
+]);
+
+const READONLY_CLI_FLAGS = new Set([
+  "--version",
+  "-V",
+  "--help",
+  "-h",
+  "--status",
+  "--print-path",
+  "--prefix",
+]);
+
+const MUTATING_COMMANDS = new Set([
+  "rm",
+  "rmdir",
+  "mv",
+  "cp",
+  "mkdir",
+  "touch",
+  "chmod",
+  "chown",
+  "chgrp",
+  "ln",
+  "unlink",
+  "truncate",
+  "tee",
+  "dd",
+  "mkfs",
+  "kill",
+  "pkill",
+  "killall",
+  "sudo",
+  "su",
+  "install",
+]);
+
+const MUTATING_SUBCOMMANDS = new Set([
+  "add",
+  "apply",
+  "checkout",
+  "clean",
+  "commit",
+  "create",
+  "delete",
+  "deploy",
+  "down",
+  "edit",
+  "exec",
+  "init",
+  "install",
+  "kill",
+  "merge",
+  "migrate",
+  "publish",
+  "pull",
+  "push",
+  "rebase",
+  "remove",
+  "reset",
+  "restart",
+  "revert",
+  "rm",
+  "rmi",
+  "set",
+  "start",
+  "stash",
+  "stop",
+  "switch",
+  "uninstall",
+  "up",
+  "update",
+  "upgrade",
+  "write",
+]);
+
+const SUBCOMMAND_TOOL_HEADS = new Set([
+  "npm",
+  "pnpm",
+  "yarn",
+  "bun",
+  "pip",
+  "pip3",
+  "cargo",
+  "brew",
+  "apt",
+  "apt-get",
+  "docker",
+  "kubectl",
+  "launchctl",
+  "rustup",
 ]);
 
 const VERIFY_BUILD_PATTERNS = [
@@ -205,44 +383,264 @@ const VERIFY_BUILD_PATTERNS = [
   /\bcmp\s+/,
 ];
 
-function isReadonlySegment(segment: string): boolean {
-  const cleaned = segment
+const INVESTIGATE_INTENT_PATTERN =
+  /排查|检查|查看|探测|探查|查询|搜索|查找|定位|核对|读取|列出|获取|分析|诊断|只读|打印|确认.*(?:版本|路径|状态|存在|返回|输出|配置|是否)|\b(?:inspect|investigate|check|probe|query|search|find|locate|read|list|show|diagnose|explore|discover|print|dump|fetch|get|verify\s+(?:whether|if)|see\s+if|read-only)\b/i;
+
+const NON_INVESTIGATE_INTENT_PATTERN =
+  /修改|编辑|写入|更新|替换|删除|移除|清理|创建|新建|生成|安装|卸载|构建|打包|编译|运行测试|执行测试|跑测试|单测|回归测试|提交|推送|合并|发布|部署|重启|启动服务|停止服务|修复|格式化|迁移|初始化|\b(?:edit|modify|write|update|replace|delete|remove|clean|create|generate|install|uninstall|build|bundle|package|compile|run\s+tests?|test\s+suite|unit\s+test|e2e|commit|push|merge|rebase|deploy|publish|restart|start\s+server|stop\s+server|fix|format|migrate|init|bootstrap)\b/i;
+
+function splitShellSegments(command: string): string[] {
+  const segments: string[] = [];
+  let current = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  const flush = () => {
+    const trimmed = current.trim();
+    if (trimmed) segments.push(trimmed);
+    current = "";
+  };
+
+  for (let i = 0; i < command.length; i += 1) {
+    const ch = command[i];
+    if (escaped) {
+      current += ch;
+      escaped = false;
+      continue;
+    }
+    if (!inSingle && ch === "\\") {
+      current += ch;
+      escaped = true;
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      current += ch;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      current += ch;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      if ((ch === "&" && command[i + 1] === "&") || (ch === "|" && command[i + 1] === "|")) {
+        flush();
+        i += 1;
+        continue;
+      }
+      if (ch === ";" || ch === "|" || ch === "\n") {
+        flush();
+        continue;
+      }
+    }
+    current += ch;
+  }
+  flush();
+  return segments;
+}
+
+function stripQuotedStrings(input: string): string {
+  let out = "";
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+
+  for (let i = 0; i < input.length; i += 1) {
+    const ch = input[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (!inSingle && ch === "\\") {
+      if (inDouble) {
+        escaped = true;
+      } else {
+        out += ch;
+      }
+      continue;
+    }
+    if (!inDouble && ch === "'") {
+      inSingle = !inSingle;
+      continue;
+    }
+    if (!inSingle && ch === '"') {
+      inDouble = !inDouble;
+      continue;
+    }
+    if (!inSingle && !inDouble) {
+      out += ch;
+    }
+  }
+  return out;
+}
+
+function hasFileWriteRedirect(segment: string): boolean {
+  const unquoted = stripQuotedStrings(segment)
+    .replace(/\d*>&(?:\d+|-)/g, " ")
+    .replace(/(?:&|\d*)?>>?\s*\/dev\/null\b/g, " ");
+  return />>?/.test(unquoted);
+}
+
+function cleanSegmentPrefix(segment: string): string {
+  return segment
     .replace(/^\s*(?:set\s+-[a-zA-Z]+\s*;?\s*)*/, "")
     .replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*/, "")
     .trim();
-  if (!cleaned) return true;
-  if (cleaned.startsWith("cd ")) return true;
-  if (/(?:^|[^0-9])>>?(?!&)/.test(cleaned)) return false;
+}
 
-  const tokens = cleaned.split(/\s+/);
-  const head = tokens[0];
-  if (!head) return true;
-  if (READONLY_COMMANDS.has(head)) return true;
-  if (head === "sed") {
-    return !tokens.some((tok) => tok === "-i" || tok.startsWith("-i"));
+function commandBasename(token: string): string {
+  const slash = token.lastIndexOf("/");
+  return slash >= 0 ? token.slice(slash + 1) : token;
+}
+
+function extractGitSubcommand(tokens: string[]): { sub: string | null; index: number } {
+  for (let i = 1; i < tokens.length; i += 1) {
+    const tok = tokens[i];
+    if (GIT_OPTIONS_WITH_VALUE.has(tok)) {
+      i += 1;
+      continue;
+    }
+    if (tok.startsWith("-")) continue;
+    return { sub: tok, index: i };
   }
-  if (head === "git") {
-    const sub = tokens.slice(1).find((tok) => !tok.startsWith("-"));
-    return Boolean(sub && READONLY_GIT_SUBCOMMANDS.has(sub));
+  return { sub: null, index: -1 };
+}
+
+function isReadonlyGitCommand(tokens: string[]): boolean {
+  const { sub, index } = extractGitSubcommand(tokens);
+  if (!sub) {
+    return tokens.slice(1).some((tok) => READONLY_CLI_FLAGS.has(tok) || tok === "-v");
   }
-  if (head === "sqlite3") {
-    return cleaned.includes("-readonly") || /\b(?:select|pragma)\b/i.test(cleaned);
+  if (READONLY_GIT_SUBCOMMANDS.has(sub)) return true;
+  const rest = tokens.slice(index + 1);
+  if (sub === "branch") {
+    if (rest.some((tok) => /^-(?:[dDmMcC]|-delete|-move|-copy)$/.test(tok))) return false;
+    return rest.length === 0 || rest.includes("--list") || rest.includes("-l") || rest.every((tok) => tok.startsWith("-"));
+  }
+  if (sub === "tag") {
+    if (rest.some((tok) => /^-(?:[dasf]|-delete|-annotate|-sign|-force)$/.test(tok))) return false;
+    return rest.length === 0 || rest.includes("--list") || rest.includes("-l") || rest.every((tok) => tok.startsWith("-"));
+  }
+  if (sub === "remote") {
+    return (
+      rest.length === 0 ||
+      rest.every((tok) => tok === "-v" || tok === "--verbose") ||
+      rest[0] === "show" ||
+      rest[0] === "get-url"
+    );
+  }
+  if (sub === "worktree") return rest[0] === "list";
+  if (sub === "config") {
+    return rest.some(
+      (tok) =>
+        tok === "--get" ||
+        tok === "--get-all" ||
+        tok === "--list" ||
+        tok === "-l" ||
+        tok === "--show-origin",
+    );
   }
   return false;
 }
 
-function classifyRunCommand(command: string, required?: boolean): string {
+function isReadonlySegment(segment: string): boolean {
+  const cleaned = cleanSegmentPrefix(segment);
+  if (!cleaned) return true;
+  if (cleaned === "cd" || cleaned.startsWith("cd ")) return true;
+  if (hasFileWriteRedirect(cleaned)) return false;
+
+  const tokens = cleaned.split(/\s+/);
+  const head = tokens[0];
+  if (!head) return true;
+  const headBase = commandBasename(head);
+
+  if (READONLY_COMMANDS.has(headBase)) return true;
+  if (headBase === "find") {
+    return !tokens.some(
+      (tok) =>
+        tok === "-delete" ||
+        tok === "-exec" ||
+        tok === "-execdir" ||
+        tok === "-ok" ||
+        tok === "-okdir",
+    );
+  }
+  if (headBase === "sed") {
+    return !tokens.some((tok) => tok === "-i" || tok.startsWith("-i"));
+  }
+  if (headBase === "git") {
+    return isReadonlyGitCommand(tokens);
+  }
+  if (headBase === "sqlite3") {
+    return cleaned.includes("-readonly") || /\b(?:select|pragma)\b/i.test(cleaned);
+  }
+  if (headBase === "defaults") {
+    return tokens[1] === "read" || tokens[1] === "domains" || tokens[1] === "find";
+  }
+  if (headBase === "launchctl") {
+    return tokens[1] === "list" || tokens[1] === "print";
+  }
+  if (MUTATING_COMMANDS.has(headBase)) return false;
+
+  const args = tokens.slice(1);
+  if (args.some((tok) => MUTATING_SUBCOMMANDS.has(tok))) return false;
+  if (args.some((tok) => READONLY_CLI_FLAGS.has(tok))) return true;
+  if (tokens.length === 2 && tokens[1] === "-v") return true;
+  const sub = args.find((tok) => !tok.startsWith("-"));
+  if (sub && READONLY_CLI_SUBCOMMANDS.has(sub)) return true;
+  return false;
+}
+
+function isClearlyMutatingSegment(segment: string): boolean {
+  const cleaned = cleanSegmentPrefix(segment);
+  if (!cleaned || cleaned === "cd" || cleaned.startsWith("cd ")) return false;
+  if (hasFileWriteRedirect(cleaned)) return true;
+
+  const tokens = cleaned.split(/\s+/);
+  const head = tokens[0];
+  if (!head) return false;
+  const headBase = commandBasename(head);
+
+  if (MUTATING_COMMANDS.has(headBase)) return true;
+  if (headBase === "sed" && tokens.some((tok) => tok === "-i" || tok.startsWith("-i"))) {
+    return true;
+  }
+  if (headBase === "git") {
+    const { sub } = extractGitSubcommand(tokens);
+    return Boolean(sub && !READONLY_GIT_SUBCOMMANDS.has(sub) && MUTATING_SUBCOMMANDS.has(sub));
+  }
+  if (SUBCOMMAND_TOOL_HEADS.has(headBase)) {
+    const sub = tokens.slice(1).find((tok) => !tok.startsWith("-"));
+    return Boolean(sub && MUTATING_SUBCOMMANDS.has(sub));
+  }
+  return false;
+}
+
+function isInvestigateIntent(intent?: string): boolean {
+  const trimmed = intent?.trim();
+  if (!trimmed) return false;
+  if (NON_INVESTIGATE_INTENT_PATTERN.test(trimmed)) return false;
+  return INVESTIGATE_INTENT_PATTERN.test(trimmed);
+}
+
+function classifyRunCommand(command: string, required?: boolean, intent?: string): string {
   if (required) return t("tool.chapter.verify");
   const compact = command.replace(/\s+/g, " ").trim();
   if (!compact) return t("tool.chapter.run");
   if (VERIFY_BUILD_PATTERNS.some((pattern) => pattern.test(compact))) {
     return t("tool.chapter.verify");
   }
-  const segments = compact
-    .split(/\s*(?:&&|\|\||;|\|)\s*/)
-    .map((part) => part.trim())
-    .filter(Boolean);
+  const segments = splitShellSegments(command);
   if (segments.length > 0 && segments.every(isReadonlySegment)) {
+    return t("tool.chapter.investigate");
+  }
+  if (
+    segments.length > 0 &&
+    !segments.some(isClearlyMutatingSegment) &&
+    isInvestigateIntent(intent)
+  ) {
     return t("tool.chapter.investigate");
   }
   return t("tool.chapter.run");
@@ -263,7 +661,7 @@ function inferAutoPhase(step: ToolStepView): string {
     case "conversation":
       return t("tool.chapter.delegate");
     case "run":
-      return classifyRunCommand(step.tool?.command ?? "", step.tool?.required);
+      return classifyRunCommand(step.tool?.command ?? "", step.tool?.required, step.intent);
     default:
       return t("tool.chapter.steps");
   }

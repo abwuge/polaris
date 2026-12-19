@@ -1,5 +1,5 @@
-import { expect, test } from '@playwright/test';
-import type { AgentNode, ChatMessage } from '../src/lib/protocol/generated';
+import { expect, test, type WebSocketRoute } from '@playwright/test';
+import type { AgentNode, ChatMessage, Frame, ServerEvent } from '../src/lib/protocol/generated';
 import { openFixtureApp, runningTask } from './app-fixture';
 
 const taskId = 'layout-task-0';
@@ -23,11 +23,14 @@ function toolMsg(
   tool: NonNullable<ChatMessage['tool']>,
   content = 'legacy fallback',
 ): ChatMessage {
+  const suffix = String(seq).padStart(4, '0');
+  const sec = String(seq % 60).padStart(2, '0');
+  const min = String(20 + Math.floor(seq / 60)).padStart(2, '0');
   return {
-    id: `00000000-0000-4000-8000-00000000010${seq}`,
+    id: `00000000-0000-4000-8000-00000000${suffix}`,
     seq,
     task_id: taskId,
-    timestamp: `2026-12-12T12:20:0${seq}Z`,
+    timestamp: `2026-12-12T12:${min}:${sec}Z`,
     sender: { type: 'role', role: assistantId },
     recipients: [],
     kind: 'tool',
@@ -38,6 +41,11 @@ function toolMsg(
     private: false,
     deliveries: [],
   };
+}
+
+function pushEvent(socket: WebSocketRoute, seq: number, payload: ServerEvent): void {
+  const frame: Frame<ServerEvent> = { seq, correlation: null, payload };
+  socket.send(JSON.stringify(frame));
 }
 
 test('living phase-rail groups model phases, supports chip quick-peek, and separates intent from command output', async ({ page }) => {
@@ -336,4 +344,306 @@ test('long unnamed tool runs auto-group into workflow phases', async ({ page }) 
   await expect(page.locator('.chapter-title', { hasText: 'Implementation' })).toBeVisible();
   await expect(page.locator('.chapter-title', { hasText: 'Verification & Build' })).toBeVisible();
   await expect(page.locator('.chapter-item').nth(0)).toContainText('3 steps');
+});
+
+test('investigative shell commands merge into Investigation instead of fragmenting into Run Commands', async ({ page }) => {
+  const messages: ChatMessage[] = [
+    toolMsg(1, {
+      kind: 'inspect',
+      intent: '列出工作区根目录结构',
+      target: '.',
+      duration_ms: 8,
+      output: 'plugins/\nweb/',
+    }),
+    toolMsg(2, {
+      kind: 'run',
+      intent: '检查本机 agy CLI 路径与版本',
+      command: 'which agy && agy --version',
+      exit_code: 1,
+      duration_ms: 15,
+      stdout: '',
+    }),
+    toolMsg(3, {
+      kind: 'read',
+      intent: '查看 antigravity-agent 模型获取逻辑',
+      target: 'plugins/antigravity-agent/src/account.rs',
+      duration_ms: 9,
+      output: 'pub fn list_models()',
+    }),
+    toolMsg(4, {
+      kind: 'run',
+      intent: '检查 ~/.local/bin/agy 版本与存在性',
+      command: '~/.local/bin/agy --version; ls -la ~/.local/bin/agy 2>&1 || true',
+      exit_code: 0,
+      duration_ms: 21,
+      stdout: '1.6.1',
+    }),
+    toolMsg(5, {
+      kind: 'run',
+      intent: '通过只读 ACP 探测本机 agy 实际返回的模型与 thought_level 列表',
+      command: "python3 -c '\nimport json, subprocess\n(profile / \"settings.json\").write_text(…",
+      exit_code: 1,
+      duration_ms: 58,
+      stderr: 'SyntaxError',
+    }),
+    toolMsg(6, {
+      kind: 'run',
+      intent: '查看 agy usage --json 输出的模型分组',
+      command: '~/.local/bin/agy usage --json 2>&1 || true',
+      exit_code: 0,
+      duration_ms: 42,
+      stdout: '{"status":"SUCCESS"}',
+    }),
+    toolMsg(7, {
+      kind: 'run',
+      intent: '检查 PATH 中是否存在多个 agy 可执行文件',
+      command: 'echo "$PATH"; which -a agy 2>&1 || true',
+      exit_code: 0,
+      duration_ms: 11,
+      stdout: '/usr/local/bin',
+    }),
+    toolMsg(8, {
+      kind: 'run',
+      intent: '核对工作区状态并搜索关键字',
+      command: "git -C ../other status -sb && rg -n 'foo|bar' src >/dev/null 2>&1 || true",
+      exit_code: 0,
+      duration_ms: 16,
+      stdout: '',
+    }),
+    toolMsg(9, {
+      kind: 'run',
+      intent: '清理旧构建目录',
+      command: 'rm -rf dist',
+      exit_code: 0,
+      duration_ms: 12,
+      stdout: '',
+    }),
+    toolMsg(10, {
+      kind: 'run',
+      intent: '运行前端测试',
+      command: 'cd web/polaris-app && npm test',
+      exit_code: 0,
+      duration_ms: 820,
+      stdout: 'passed',
+    }),
+  ];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: '排查命令归类回归',
+          task_id: taskId,
+          status: 'running',
+          goal_text: runningTask,
+          use_memory: true,
+          initial_images: [],
+          can_resume: false,
+          decisions: [],
+          models: [],
+          agents: [assistantNode],
+          messages,
+          recent_events: [],
+          progress: {
+            steps: messages.length,
+            tokens_used: 500,
+            wall_clock_secs: 20,
+            pct_used: 0,
+            recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+            subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+          },
+        };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: taskId, messages };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+
+  // All 8 investigative steps (inspect + read + probe/readonly run commands) collapse into one Investigation chapter
+  const crumbs = page.locator('.summary-breadcrumbs .crumb-item');
+  await expect(crumbs).toHaveCount(3);
+  await expect(crumbs.nth(0)).toContainText('Investigation');
+  await expect(crumbs.nth(0)).toContainText('(8)');
+  await expect(crumbs.nth(1)).toContainText('Run Commands');
+  await expect(crumbs.nth(1)).toContainText('(1)');
+  await expect(crumbs.nth(2)).toContainText('Verification & Build');
+  await expect(crumbs.nth(2)).toContainText('(1)');
+});
+
+test('overflowing summary breadcrumbs keep each title intact, scroll horizontally, and auto-pin to the right on updates', async ({ page }) => {
+  let wsSocket: WebSocketRoute | undefined;
+  let serverSeq = 600;
+  const phaseNames = [
+    '排查工作区根目录结构',
+    '阅读模型注册表配置',
+    '定位前端状态缓存逻辑',
+    '检查插件协议响应字段',
+    '核对会话订阅刷新时机',
+    '调整组件横向滚动样式',
+    '补充交互状态边界处理',
+    '编写前端回归测试用例',
+    '执行类型检查与静态分析',
+  ];
+  let messages: ChatMessage[] = phaseNames.map((phase, idx) =>
+    toolMsg(idx + 1, {
+      kind: 'inspect',
+      phase,
+      intent: `${phase}步骤`,
+      target: `src/step-${idx + 1}.ts`,
+      duration_ms: 10,
+      output: 'ok',
+    }),
+  );
+
+  await openFixtureApp(page, {
+    connect(socket) {
+      wsSocket = socket;
+    },
+    command(command) {
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: '多阶段小标题横向滚动',
+          task_id: taskId,
+          status: 'running',
+          goal_text: runningTask,
+          use_memory: true,
+          initial_images: [],
+          can_resume: false,
+          decisions: [],
+          models: [],
+          agents: [assistantNode],
+          messages,
+          recent_events: [
+            {
+              seq: 20,
+              task_id: taskId,
+              agent_id: assistantId,
+              timestamp: '2026-12-12T12:20:30Z',
+              kind: {
+                type: 'role_activity',
+                role: 'assistant',
+                status: 'running',
+                model: 'gpt-6.3-astra',
+                summary: '继续运行测试',
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: null,
+              },
+              executor_intent: null,
+            },
+          ],
+          progress: {
+            steps: messages.length,
+            tokens_used: 600,
+            wall_clock_secs: 25,
+            pct_used: 0,
+            recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+            subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+          },
+        };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: taskId, messages };
+      }
+    },
+  });
+
+  await page.locator('.task-item').first().click();
+
+  const summaryBar = page.locator('.rail-summary-bar');
+  const breadcrumbs = page.locator('.summary-breadcrumbs');
+  const crumbItems = breadcrumbs.locator('.crumb-item');
+
+  await expect(crumbItems).toHaveCount(phaseNames.length);
+
+  // Every breadcrumb item renders completely without shrinking or truncating, and the strip overflows horizontally
+  const initialMetrics = await breadcrumbs.evaluate((el) => {
+    const items = Array.from(el.querySelectorAll<HTMLElement>('.crumb-item'));
+    return {
+      clientWidth: el.clientWidth,
+      scrollWidth: el.scrollWidth,
+      scrollLeft: el.scrollLeft,
+      maxScroll: Math.max(0, el.scrollWidth - el.clientWidth),
+      allUnclipped: items.every(
+        (item) =>
+          item.scrollWidth <= item.clientWidth + 1 &&
+          getComputedStyle(item).flexShrink === '0',
+      ),
+      fadeLeft: el.classList.contains('fade-left'),
+      fadeRight: el.classList.contains('fade-right'),
+    };
+  });
+
+  expect(initialMetrics.scrollWidth).toBeGreaterThan(initialMetrics.clientWidth);
+  expect(initialMetrics.allUnclipped).toBe(true);
+  expect(Math.abs(initialMetrics.scrollLeft - initialMetrics.maxScroll)).toBeLessThanOrEqual(2);
+  expect(initialMetrics.fadeLeft).toBe(true);
+  expect(initialMetrics.fadeRight).toBe(false);
+
+  // User can scroll horizontally to the left to inspect earlier sub-titles
+  await breadcrumbs.evaluate((el) => {
+    el.scrollLeft = 0;
+    el.dispatchEvent(new Event('scroll'));
+  });
+
+  await expect(breadcrumbs).not.toHaveClass(/fade-left/);
+  await expect(breadcrumbs).toHaveClass(/fade-right/);
+
+  const scrolledLeft = await breadcrumbs.evaluate((el) => el.scrollLeft);
+  expect(scrolledLeft).toBe(0);
+
+  // Dragging horizontally scrolls without toggling the summary bar open/closed state
+  const expandedBeforeDrag = await summaryBar.getAttribute('aria-expanded');
+  const box = await breadcrumbs.boundingBox();
+  expect(box).not.toBeNull();
+  await page.mouse.move(box!.x + box!.width - 20, box!.y + box!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(box!.x + 20, box!.y + box!.height / 2, { steps: 6 });
+  await page.mouse.up();
+
+  await expect(summaryBar).toHaveAttribute('aria-expanded', expandedBeforeDrag!);
+  const afterDragLeft = await breadcrumbs.evaluate((el) => el.scrollLeft);
+  expect(afterDragLeft).toBeGreaterThan(0);
+
+  // Scroll back to the far left, then push a new chapter update -> auto-scrolls to the rightmost edge
+  await breadcrumbs.evaluate((el) => {
+    el.scrollLeft = 0;
+    el.dispatchEvent(new Event('scroll'));
+  });
+  expect(await breadcrumbs.evaluate((el) => el.scrollLeft)).toBe(0);
+
+  const nextStep = toolMsg(phaseNames.length + 1, {
+    kind: 'run',
+    phase: '最终回归验证与收尾',
+    intent: '运行最终验证',
+    command: 'npm run check',
+    exit_code: 0,
+    required: true,
+    duration_ms: 420,
+    stdout: '0 errors',
+  });
+  messages = [...messages, nextStep];
+  pushEvent(wsSocket!, ++serverSeq, {
+    type: 'task_chat',
+    task_id: taskId,
+    messages: [nextStep],
+  });
+
+  await expect(crumbItems).toHaveCount(phaseNames.length + 1);
+  await expect(crumbItems.last()).toContainText('最终回归验证与收尾');
+
+  const updatedMetrics = await breadcrumbs.evaluate((el) => ({
+    scrollLeft: el.scrollLeft,
+    maxScroll: Math.max(0, el.scrollWidth - el.clientWidth),
+    fadeLeft: el.classList.contains('fade-left'),
+    fadeRight: el.classList.contains('fade-right'),
+  }));
+  expect(Math.abs(updatedMetrics.scrollLeft - updatedMetrics.maxScroll)).toBeLessThanOrEqual(2);
+  expect(updatedMetrics.fadeLeft).toBe(true);
+  expect(updatedMetrics.fadeRight).toBe(false);
 });

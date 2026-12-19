@@ -53,6 +53,146 @@
   const latest = $derived(views.at(-1)!);
   const hasUnhealedError = $derived(chapters.some((chapter) => chapter.unhealed));
   const retryCount = $derived(views.filter((view) => view.failed).length);
+  const breadcrumbSignature = $derived(
+    chapters
+      .map((chapter) => `${chapter.key}:${chapter.label ?? ""}:${chapter.steps.length}`)
+      .join("|"),
+  );
+
+  let breadcrumbsEl = $state<HTMLDivElement>();
+  let breadcrumbsCanScrollLeft = $state(false);
+  let breadcrumbsCanScrollRight = $state(false);
+  let breadcrumbsDragging = $state(false);
+  let breadcrumbsPinnedRight = true;
+  let suppressSummaryClick = false;
+
+  function syncBreadcrumbScrollState(el: HTMLElement): void {
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    breadcrumbsCanScrollLeft = el.scrollLeft > 2;
+    breadcrumbsCanScrollRight = maxScroll - el.scrollLeft > 2;
+  }
+
+  function scrollBreadcrumbsToEnd(el: HTMLElement): void {
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    el.scrollLeft = maxScroll;
+    breadcrumbsPinnedRight = true;
+    syncBreadcrumbScrollState(el);
+  }
+
+  function onBreadcrumbsScroll(): void {
+    const el = breadcrumbsEl;
+    if (!el) return;
+    const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+    breadcrumbsPinnedRight = maxScroll - el.scrollLeft <= 2;
+    syncBreadcrumbScrollState(el);
+  }
+
+  function dragScrollBreadcrumbs(node: HTMLElement) {
+    let dragPointerId: number | null = null;
+    let dragStartX = 0;
+    let dragStartScrollLeft = 0;
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse" || event.button !== 0) return;
+      if (node.scrollWidth <= node.clientWidth + 1) return;
+      dragPointerId = event.pointerId;
+      dragStartX = event.clientX;
+      dragStartScrollLeft = node.scrollLeft;
+      suppressSummaryClick = false;
+    };
+
+    const onPointerMove = (event: PointerEvent) => {
+      if (dragPointerId !== event.pointerId) return;
+      const dx = event.clientX - dragStartX;
+      if (!breadcrumbsDragging && Math.abs(dx) > 4) {
+        breadcrumbsDragging = true;
+        suppressSummaryClick = true;
+        try {
+          node.setPointerCapture(event.pointerId);
+        } catch {
+          // Pointer capture may not be available in synthetic events.
+        }
+      }
+      if (breadcrumbsDragging) {
+        node.scrollLeft = dragStartScrollLeft - dx;
+        onBreadcrumbsScroll();
+      }
+    };
+
+    const finishDrag = (event: PointerEvent) => {
+      if (dragPointerId !== event.pointerId) return;
+      const wasDragging = breadcrumbsDragging;
+      if (wasDragging) {
+        try {
+          if (node.hasPointerCapture(event.pointerId)) {
+            node.releasePointerCapture(event.pointerId);
+          }
+        } catch {
+          // Ignore release errors when pointer capture was not active.
+        }
+        window.setTimeout(() => {
+          suppressSummaryClick = false;
+        }, 0);
+      }
+      dragPointerId = null;
+      breadcrumbsDragging = false;
+    };
+
+    node.addEventListener("pointerdown", onPointerDown);
+    node.addEventListener("pointermove", onPointerMove);
+    node.addEventListener("pointerup", finishDrag);
+    node.addEventListener("pointercancel", finishDrag);
+
+    return {
+      destroy() {
+        node.removeEventListener("pointerdown", onPointerDown);
+        node.removeEventListener("pointermove", onPointerMove);
+        node.removeEventListener("pointerup", finishDrag);
+        node.removeEventListener("pointercancel", finishDrag);
+        breadcrumbsDragging = false;
+      },
+    };
+  }
+
+  function handleSummaryClick(): void {
+    if (suppressSummaryClick) {
+      suppressSummaryClick = false;
+      return;
+    }
+    toggleRoot();
+  }
+
+  function handleSummaryKeydown(event: KeyboardEvent): void {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      toggleRoot();
+    }
+  }
+
+  $effect(() => {
+    const el = breadcrumbsEl;
+    if (!el || !phaseMode) {
+      breadcrumbsCanScrollLeft = false;
+      breadcrumbsCanScrollRight = false;
+      return;
+    }
+    void breadcrumbSignature;
+    scrollBreadcrumbsToEnd(el);
+  });
+
+  $effect(() => {
+    const el = breadcrumbsEl;
+    if (!el || !phaseMode || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (breadcrumbsPinnedRight) {
+        scrollBreadcrumbsToEnd(el);
+      } else {
+        syncBreadcrumbScrollState(el);
+      }
+    });
+    observer.observe(el);
+    return () => observer.disconnect();
+  });
 
   function isAutoExpanded(id: string, chapterKey?: string): boolean {
     if (!recentRuns?.has(id)) return false;
@@ -401,11 +541,13 @@
   {:else}
     <div class="phase-rail-root">
       <!-- Compact Fluid Header -->
-      <button
-        type="button"
+      <div
+        role="button"
+        tabindex="0"
         class="rail-summary-bar"
         aria-expanded={rootOpen}
-        onclick={toggleRoot}
+        onclick={handleSummaryClick}
+        onkeydown={handleSummaryKeydown}
       >
         <span class="rail-summary-left">
           {#if isRunning}
@@ -424,7 +566,15 @@
           </span>
 
           {#if phaseMode}
-            <span class="summary-breadcrumbs">
+            <div
+              class="summary-breadcrumbs"
+              class:fade-left={breadcrumbsCanScrollLeft}
+              class:fade-right={breadcrumbsCanScrollRight}
+              class:is-dragging={breadcrumbsDragging}
+              bind:this={breadcrumbsEl}
+              use:dragScrollBreadcrumbs
+              onscroll={onBreadcrumbsScroll}
+            >
               {#each chapters as chapter, idx (chapter.key)}
                 {#if idx > 0}
                   <span class="crumb-sep" aria-hidden="true"><ArrowRight size={10} /></span>
@@ -437,7 +587,7 @@
                   <span class="crumb-count tabular">({chapter.steps.length})</span>
                 </span>
               {/each}
-            </span>
+            </div>
           {:else}
             <span class="summary-latest">
               {isRunning && liveSummary ? liveSummary : latest.intent}
@@ -454,7 +604,7 @@
           </time>
           <span class="rail-chevron" class:is-open={rootOpen}><ChevronDown size={14} /></span>
         </span>
-      </button>
+      </div>
 
       <!-- Expandable Rail Content -->
       {#if rootOpen}
@@ -627,6 +777,7 @@
   /* Top compact summary bar */
   .rail-summary-bar {
     width: 100%;
+    box-sizing: border-box;
     border: none;
     background: transparent;
     display: flex;
@@ -708,15 +859,54 @@
   }
 
   .summary-breadcrumbs {
-    display: inline-flex;
+    display: flex;
     align-items: center;
     gap: 5px;
     font-size: 12px;
     color: var(--text-muted);
-    overflow: hidden;
+    overflow-x: auto;
+    overflow-y: hidden;
     white-space: nowrap;
     min-width: 0;
     flex: 1;
+    scrollbar-width: none;
+    overscroll-behavior-x: contain;
+    -webkit-overflow-scrolling: touch;
+  }
+
+  .summary-breadcrumbs::-webkit-scrollbar {
+    display: none;
+  }
+
+  .summary-breadcrumbs.is-dragging {
+    cursor: grabbing;
+  }
+
+  .summary-breadcrumbs.fade-left:not(.fade-right) {
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+    mask-image: linear-gradient(to right, transparent 0, #000 18px, #000 100%);
+  }
+
+  .summary-breadcrumbs.fade-right:not(.fade-left) {
+    -webkit-mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+    mask-image: linear-gradient(to right, #000 0, #000 calc(100% - 18px), transparent 100%);
+  }
+
+  .summary-breadcrumbs.fade-left.fade-right {
+    -webkit-mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 18px,
+      #000 calc(100% - 18px),
+      transparent 100%
+    );
+    mask-image: linear-gradient(
+      to right,
+      transparent 0,
+      #000 18px,
+      #000 calc(100% - 18px),
+      transparent 100%
+    );
   }
 
   .crumb-sep {
@@ -729,9 +919,8 @@
     display: inline-flex;
     align-items: center;
     gap: 2px;
-    min-width: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    flex-shrink: 0;
+    white-space: nowrap;
   }
 
   .crumb-item.is-live {
@@ -742,6 +931,7 @@
   .crumb-count {
     opacity: 0.72;
     font-size: 11px;
+    flex-shrink: 0;
   }
 
   /* Outer & flat rails */
