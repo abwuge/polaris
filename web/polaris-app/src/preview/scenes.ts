@@ -606,6 +606,8 @@ export function createMockResponder(state: MockState) {
         };
       case "get_task_models":
         return { type: "task_models", task_id: command.task_id, models: state.models };
+      case "resolve_git_commits":
+        return { type: "git_commits_resolved", workspace: command.workspace, commits: {} };
       case "get_artifact_chunk": {
         const data = state.artifactData[command.artifact_id];
         if (!data) return { type: "err", correlation: seq, message: "Artifact not found in preview scene" };

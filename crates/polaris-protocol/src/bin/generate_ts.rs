@@ -11,8 +11,8 @@ use polaris_core::{
     TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind, Verification,
 };
 use polaris_protocol::{
-    AlertKind, ClientKind, Command, Frame, PendingAccountLogin, ProgressView, ProviderListItem,
-    ServerEvent, TaskRow, PROTOCOL_VERSION,
+    AlertKind, ClientKind, Command, Frame, GitCommitSummary, PendingAccountLogin, ProgressView,
+    ProviderListItem, ServerEvent, TaskRow, PROTOCOL_VERSION,
 };
 use ts_rs::{Config, TS};
 
@@ -73,6 +73,7 @@ fn main() -> anyhow::Result<()> {
     export_all::<Command>(&cfg)?;
     export::<Frame<Command>>(&cfg)?;
     export::<Frame<ServerEvent>>(&cfg)?;
+    export::<GitCommitSummary>(&cfg)?;
     export::<ProgressView>(&cfg)?;
     export::<PendingAccountLogin>(&cfg)?;
     export::<polaris_protocol::AccountLoginMode>(&cfg)?;

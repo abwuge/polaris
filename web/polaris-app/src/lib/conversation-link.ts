@@ -1,4 +1,6 @@
+import { isCandidateGitHash, normalizeCommitSubject } from "./git-commits";
 import { t } from "./i18n";
+import type { GitCommitSummary } from "./protocol/generated";
 
 declare global {
   interface Window {
@@ -14,8 +16,44 @@ const maxLinkTitleChars = 80;
 
 export const conversationEvent = "polaris-conversation";
 export const conversationTitleContext = Symbol("polaris-conversation-title");
+export const conversationReferenceContext = Symbol("polaris-conversation-reference");
 
 export type ConversationTitleResolver = (id: string) => string | null;
+
+export type ConversationMatch = {
+  id: string;
+  title: string;
+  matchedBy: "uuid" | "prefix";
+};
+
+export type ConversationReferenceResolver = (ref: string) => ConversationMatch | null;
+
+export type DocumentEntityPart =
+  | { kind: "text"; text: string }
+  | {
+      kind: "conversation";
+      id: string;
+      href: string;
+      text: string;
+      title: string;
+      matchedBy: "link" | "uuid" | "prefix";
+      raw: string;
+    }
+  | {
+      kind: "commit";
+      commit: GitCommitSummary;
+      text: string;
+      title: string;
+      copyHash: string;
+    };
+
+export type DocumentEntityOptions = {
+  desktop: boolean;
+  resolveTitle?: ConversationTitleResolver;
+  resolveReference?: ConversationReferenceResolver;
+  resolveGitCommit?: (hash: string) => GitCommitSummary | null | undefined;
+  onCandidateGitHash?: (hash: string) => void;
+};
 
 export type ConversationTextPart = {
   text: string;
@@ -267,4 +305,208 @@ export function pastedConversationLink(
   const plainNormalized = normalizeConversationTitle(plain);
   if (plainNormalized && plainNormalized !== anchorText) return null;
   return { href, title: anchorText };
+}
+
+function isBoundaryBeforeEntity(text: string, start: number): boolean {
+  if (start === 0) return true;
+  return !/[a-zA-Z0-9_#./:-]/.test(text[start - 1]);
+}
+
+function isBoundaryAfterEntity(text: string, end: number, allowUuidTrailing: boolean): boolean {
+  if (end >= text.length) return true;
+  const next = text[end];
+  if (/[a-zA-Z0-9_-]/.test(next)) return false;
+  if (allowUuidTrailing && next === "?" && end + 1 < text.length && /[a-zA-Z0-9]/.test(text[end + 1])) {
+    return false;
+  }
+  if (next === "." && end + 1 < text.length && /[a-zA-Z0-9.]/.test(text[end + 1])) return false;
+  if (next === "/" && end + 1 < text.length && /[a-zA-Z0-9]/.test(text[end + 1])) return false;
+  return true;
+}
+
+export function resolveInlineCodeEntity(
+  rawCode: string,
+  location: Location,
+  options: DocumentEntityOptions,
+): Exclude<DocumentEntityPart, { kind: "text" }> | null {
+  const trimmed = rawCode.trim();
+  if (!trimmed || /\s/.test(trimmed)) return null;
+
+  const linkConvId = conversationFromLink(trimmed, location);
+  if (linkConvId) {
+    const resolved = normalizeConversationTitle(options.resolveTitle?.(linkConvId));
+    return {
+      kind: "conversation",
+      id: linkConvId,
+      href: trimmed,
+      text: resolved || trimmed,
+      title: trimmed,
+      matchedBy: "link",
+      raw: trimmed,
+    };
+  }
+
+  if (conversationId(trimmed)) {
+    const match = options.resolveReference?.(trimmed);
+    if (!match) return null;
+    const href = conversationUrl(match.id, location, options.desktop);
+    if (!href) return null;
+    return {
+      kind: "conversation",
+      id: match.id,
+      href,
+      text: match.title,
+      title: t("markdown.taskIdTooltip", { id: match.id }),
+      matchedBy: match.matchedBy,
+      raw: trimmed,
+    };
+  }
+
+  if (trimmed.length === 8 && /^[0-9a-f]{8}$/i.test(trimmed)) {
+    const match = options.resolveReference?.(trimmed);
+    if (match) {
+      const href = conversationUrl(match.id, location, options.desktop);
+      if (href) {
+        return {
+          kind: "conversation",
+          id: match.id,
+          href,
+          text: match.title,
+          title: t("markdown.taskIdTooltip", { id: match.id }),
+          matchedBy: match.matchedBy,
+          raw: trimmed,
+        };
+      }
+    }
+  }
+
+  if (isCandidateGitHash(trimmed)) {
+    const normalized = trimmed.toLowerCase();
+    options.onCandidateGitHash?.(normalized);
+    const commit = options.resolveGitCommit?.(normalized);
+    const subject = normalizeCommitSubject(commit?.subject);
+    if (commit && subject) {
+      return {
+        kind: "commit",
+        commit,
+        text: subject,
+        title: t("markdown.commitBadgeTooltip", { hash: commit.short_hash }),
+        copyHash: trimmed,
+      };
+    }
+  }
+
+  return null;
+}
+
+export function documentEntityParts(
+  text: string,
+  location: Location,
+  options: DocumentEntityOptions,
+): DocumentEntityPart[] {
+  if (!text) return [];
+  const base = webBase(location);
+  const prefixes = [escapeRegExp(desktopPrefix)];
+  if (base) prefixes.push(escapeRegExp(base + routePrefix));
+  const pattern = new RegExp(
+    `(?:${prefixes.join("|")})(${uuidSource})|(${uuidSource})|([0-9a-f]{7,40})`,
+    "gi",
+  );
+
+  const parts: DocumentEntityPart[] = [];
+  let offset = 0;
+
+  const pushPart = (start: number, end: number, entity: Exclude<DocumentEntityPart, { kind: "text" }>) => {
+    if (start > offset) {
+      parts.push({ kind: "text", text: text.slice(offset, start) });
+    }
+    parts.push(entity);
+    offset = end;
+  };
+
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index;
+    const raw = match[0];
+    const end = start + raw.length;
+
+    if (match[1]) {
+      // Group 1: Bare conversation URL
+      if (start > 0 && /[a-zA-Z0-9+.:/-]/.test(text[start - 1])) continue;
+      if (end < text.length && /[a-zA-Z0-9?#/-]/.test(text[end])) continue;
+      const id = conversationFromLink(raw, location);
+      if (!id) continue;
+      const resolved = normalizeConversationTitle(options.resolveTitle?.(id));
+      pushPart(start, end, {
+        kind: "conversation",
+        id,
+        href: raw,
+        text: resolved || raw,
+        title: raw,
+        matchedBy: "link",
+        raw,
+      });
+      continue;
+    }
+
+    if (match[2]) {
+      // Group 2: Standalone full 36-char UUID
+      if (!isBoundaryBeforeEntity(text, start) || !isBoundaryAfterEntity(text, end, true)) continue;
+      const refMatch = options.resolveReference?.(raw);
+      if (!refMatch) continue;
+      const href = conversationUrl(refMatch.id, location, options.desktop);
+      if (!href) continue;
+      pushPart(start, end, {
+        kind: "conversation",
+        id: refMatch.id,
+        href,
+        text: refMatch.title,
+        title: t("markdown.taskIdTooltip", { id: refMatch.id }),
+        matchedBy: refMatch.matchedBy,
+        raw,
+      });
+      continue;
+    }
+
+    if (match[3]) {
+      // Group 3: Standalone 7–40 hex token (task 8-char short prefix or Git commit hash)
+      if (!isBoundaryBeforeEntity(text, start) || !isBoundaryAfterEntity(text, end, false)) continue;
+      if (raw.length === 8) {
+        const refMatch = options.resolveReference?.(raw);
+        if (refMatch) {
+          const href = conversationUrl(refMatch.id, location, options.desktop);
+          if (href) {
+            pushPart(start, end, {
+              kind: "conversation",
+              id: refMatch.id,
+              href,
+              text: refMatch.title,
+              title: t("markdown.taskIdTooltip", { id: refMatch.id }),
+              matchedBy: refMatch.matchedBy,
+              raw,
+            });
+            continue;
+          }
+        }
+      }
+      if (!isCandidateGitHash(raw)) continue;
+      const normalized = raw.toLowerCase();
+      options.onCandidateGitHash?.(normalized);
+      const commit = options.resolveGitCommit?.(normalized);
+      const subject = normalizeCommitSubject(commit?.subject);
+      if (commit && subject) {
+        pushPart(start, end, {
+          kind: "commit",
+          commit,
+          text: subject,
+          title: t("markdown.commitBadgeTooltip", { hash: commit.short_hash }),
+          copyHash: raw,
+        });
+      }
+    }
+  }
+
+  if (offset < text.length) {
+    parts.push({ kind: "text", text: text.slice(offset) });
+  }
+  return parts;
 }

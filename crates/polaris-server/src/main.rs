@@ -289,6 +289,7 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
         memory: memory.clone(),
         store: store.clone(),
         pool: Arc::new(RuntimePool::new()),
+        git_commits: Arc::new(polaris_server::git_commits::GitCommitCache::new()),
         global_tx,
         token: token.clone(),
         server_id,

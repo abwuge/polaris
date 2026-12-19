@@ -280,3 +280,142 @@ test('fallback execCommand copy still writes both plain URL and HTML title hyper
   expect(copied.html).toContain(`href="${expectedUrl}"`);
   expect(copied.html).toContain(`>${title}</a>`);
 });
+
+test('titleizes backticked conversation links, task UUIDs/unique short prefixes, and renders copyable Git commit badges while skipping fenced blocks', async ({ page, context, browserName }) => {
+  const hostId = '11111111-2222-4333-8444-555555555555';
+  const targetAId = '3420c3f0-d40f-407c-9b82-96214db90cbc';
+  const targetBId = 'e1d635a6-9570-4684-97dd-b8783e597bc9';
+  const dupPrefix1 = 'abcd1234-1111-4111-8111-111111111111';
+  const dupPrefix2 = 'abcd1234-2222-4222-8222-222222222222';
+  const targetATitle = '排查「最新消息」按钮点击避让原因';
+  const targetBTitle = '对话链接粘贴后显示为标题超链接';
+  const workspace = '/workspace/polaris-demo';
+
+  const commit1Full = '5dfc9b468f10edf1aa75a7d29144f3ad43825974';
+  const commit1Short = '5dfc9b4';
+  const commit1Subject = '排查「最新消息」按钮点击避让原因';
+  const commit2Full = 'eea64a749d6f35414e531672c6a7644154c0fa72';
+  const commit2Short = 'eea64a7';
+  const commit2Subject = 'feat(ui): add floating Quote + Copy selection toolbar';
+
+  const opened: string[] = [];
+  const gitQueries: { workspace: string; hashes: string[] }[] = [];
+
+  const assistantContent = [
+    `已完成任务（\`3420c3f0\` → \`${commit1Short}\`、${targetBId} → ${commit2Full}），详见 \`polaris://conversation/${targetAId}\`。`,
+    `歧义短前缀 abcd1234、未知哈希 \`dead1234\`、纯字母词 \`deadbeef\`、命令 \`git show ${commit2Short}\`、色值 #${commit1Short} 与范围 ${commit1Short}..${commit2Short} 保持原样。`,
+    '',
+    '```sh',
+    `git show ${commit1Short}`,
+    `echo 3420c3f0 polaris://conversation/${targetAId}`,
+    '```',
+  ].join('\n\n');
+
+  const messages: ChatMessage[] = [
+    {
+      id: 'assistant-entity-msg',
+      seq: 1,
+      task_id: hostId,
+      timestamp: '2026-12-19T14:55:00Z',
+      sender: { type: 'role', role: 'assistant' },
+      kind: 'message',
+      content: assistantContent,
+      recipients: [],
+      reply_to: null,
+      quote: null,
+      private: false,
+      deliveries: [],
+    },
+  ];
+
+  await context.grantPermissions(browserName === 'webkit' ? ['clipboard-read'] : ['clipboard-read', 'clipboard-write']);
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') {
+        return {
+          type: 'task_list',
+          tasks: [
+            { ...makeTask(hostId, '主任务'), workspace },
+            { ...makeTask(targetAId, targetATitle), workspace },
+            { ...makeTask(targetBId, targetBTitle), workspace },
+            { ...makeTask(dupPrefix1, '重名前缀任务 A'), workspace },
+            { ...makeTask(dupPrefix2, '重名前缀任务 B'), workspace },
+          ],
+        };
+      }
+      if (command.type === 'subscribe_task') {
+        opened.push(command.task_id);
+        if (command.task_id === hostId) {
+          return makeSnapshot(hostId, '主任务', '主任务', messages);
+        }
+        return makeSnapshot(command.task_id, targetATitle, targetATitle, []);
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: command.task_id, messages: command.task_id === hostId ? messages : [] };
+      }
+      if (command.type === 'resolve_git_commits') {
+        gitQueries.push({ workspace: command.workspace, hashes: command.hashes });
+        const commits: Record<string, { hash: string; short_hash: string; subject: string }> = {};
+        if (command.hashes.includes(commit1Short)) {
+          commits[commit1Short] = { hash: commit1Full, short_hash: commit1Short, subject: commit1Subject };
+        }
+        if (command.hashes.includes(commit2Full)) {
+          commits[commit2Full] = { hash: commit2Full, short_hash: commit2Short, subject: commit2Subject };
+        }
+        return { type: 'git_commits_resolved', workspace: command.workspace, commits };
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: '主任务' }).click();
+  const assistantRow = page.locator('#chat-message-assistant-entity-msg');
+
+  // 1. Batched Git commit resolution fires once for the active task's workspace.
+  await expect.poll(() => gitQueries.length).toBe(1);
+  expect(gitQueries[0].workspace).toBe(workspace);
+  expect(gitQueries[0].hashes).toEqual(expect.arrayContaining([commit1Short, commit2Full, 'dead1234']));
+  // Task short prefix, full UUID, and all-letter words are not sent as Git commits.
+  expect(gitQueries[0].hashes).not.toContain('3420c3f0');
+  expect(gitQueries[0].hashes).not.toContain(targetBId);
+  expect(gitQueries[0].hashes).not.toContain('deadbeef');
+
+  // 2. Backticked link, unique 8-char task prefix, and full task UUID render as clickable title chips.
+  const convChips = assistantRow.locator('a.entity-chip-conv');
+  await expect(convChips).toHaveCount(3);
+  await expect(convChips.nth(0)).toHaveText(targetATitle);
+  await expect(convChips.nth(0)).toHaveAttribute('title', `Task ID: ${targetAId}`);
+  await expect(convChips.nth(1)).toHaveText(targetBTitle);
+  await expect(convChips.nth(1)).toHaveAttribute('title', `Task ID: ${targetBId}`);
+  await expect(convChips.nth(2)).toHaveText(targetATitle);
+  await expect(convChips.nth(2)).toHaveAttribute('href', `polaris://conversation/${targetAId}`);
+
+  // 3. Resolved Git commit hashes render as copyable subject badges with raw hash in tooltip.
+  const commitBadges = assistantRow.locator('.entity-chip-commit');
+  await expect(commitBadges).toHaveCount(2);
+  await expect(commitBadges.nth(0)).toHaveText(commit1Subject);
+  await expect(commitBadges.nth(0)).toHaveAttribute('title', `Commit ${commit1Short} · Click to copy hash`);
+  await expect(commitBadges.nth(1)).toHaveText(commit2Subject);
+  await expect(commitBadges.nth(1)).toHaveAttribute('title', `Commit ${commit2Short} · Click to copy hash`);
+
+  // Clicking a commit badge copies its raw hash and announces status.
+  await commitBadges.nth(0).click();
+  await expect(page.getByRole('status')).toContainText(`Commit hash ${commit1Short} copied`);
+  const copiedCommit = await page.evaluate(() => navigator.clipboard.readText());
+  expect(copiedCommit).toBe(commit1Short);
+
+  // 4. Ambiguous prefix, unknown hash, inline commands, CSS colors, ranges, and fenced code blocks stay literal.
+  await expect(assistantRow).toContainText('歧义短前缀 abcd1234');
+  await expect(assistantRow.locator('code', { hasText: 'dead1234' })).toHaveCount(1);
+  await expect(assistantRow.locator('code', { hasText: 'deadbeef' })).toHaveCount(1);
+  await expect(assistantRow.locator('code', { hasText: `git show ${commit2Short}` })).toHaveCount(1);
+  await expect(assistantRow).toContainText(`色值 #${commit1Short}`);
+  await expect(assistantRow).toContainText(`范围 ${commit1Short}..${commit2Short}`);
+  const preBlock = assistantRow.locator('pre code');
+  await expect(preBlock).toContainText(`git show ${commit1Short}`);
+  await expect(preBlock).toContainText(`echo 3420c3f0 polaris://conversation/${targetAId}`);
+  await expect(preBlock.locator('a, .entity-chip')).toHaveCount(0);
+
+  // 5. Clicking a resolved task short-prefix chip navigates to that task.
+  await convChips.nth(0).click();
+  await expect.poll(() => opened).toEqual([hostId, targetAId]);
+});

@@ -6,6 +6,7 @@
 pub mod app;
 pub mod autonomous;
 pub mod autonomous_notify;
+pub mod git_commits;
 pub mod maintenance;
 pub mod paths;
 pub mod runtime_pool;

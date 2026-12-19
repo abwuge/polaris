@@ -4,12 +4,22 @@
   import { marked } from "marked";
   import {
     conversationFromLink,
+    conversationReferenceContext,
     conversationTextParts,
     conversationTitleContext,
+    copyPlainText,
     desktopConversationId,
+    documentEntityParts,
     followConversationLink,
+    resolveInlineCodeEntity,
+    type ConversationReferenceResolver,
     type ConversationTitleResolver,
+    type DocumentEntityPart,
   } from "../lib/conversation-link";
+  import {
+    gitCommitContext,
+    type GitCommitResolverContext,
+  } from "../lib/git-commits";
   import { parseRichMarkdown } from "../lib/rich-markdown";
   import { openExternal } from "../lib/session.svelte";
   import { userMarkdownParts } from "../lib/user-markdown";
@@ -21,16 +31,24 @@
     text,
     mode = "document",
     rich = false,
+    workspace,
     onSelectChoice,
   }: {
     text: string;
     mode?: "document" | "user";
     rich?: boolean;
+    workspace?: string;
     onSelectChoice?: (choice: string, detail?: string) => void;
   } = $props();
 
   const resolveConversationTitle = getContext<ConversationTitleResolver | undefined>(
     conversationTitleContext,
+  );
+  const resolveConversationRef = getContext<ConversationReferenceResolver | undefined>(
+    conversationReferenceContext,
+  );
+  const gitContext = getContext<GitCommitResolverContext | undefined>(
+    gitCommitContext,
   );
 
   const BASE_ALLOWED_TAGS = [
@@ -51,12 +69,51 @@
     caution: "Caution",
   };
 
-  const blocks = $derived(
-    mode === "document" && rich ? parseRichMarkdown(text) : [],
+  type RenderedMarkdown = {
+    html: string;
+    gitCandidates: string[];
+  };
+
+  const resolvedWorkspace = $derived(
+    (workspace ?? gitContext?.defaultWorkspace() ?? "").trim(),
   );
-  const plainHtml = $derived(
-    mode === "document" && !rich ? renderMarkdown(text, false) : "",
+
+  const richBlocks = $derived.by(() => {
+    if (mode !== "document" || !rich) return [];
+    return parseRichMarkdown(text).map((block) =>
+      block.type === "markdown"
+        ? { ...block, rendered: renderMarkdown(block.content, true) }
+        : block,
+    );
+  });
+
+  const plainRendered = $derived<RenderedMarkdown>(
+    mode === "document" && !rich
+      ? renderMarkdown(text, false)
+      : { html: "", gitCandidates: [] },
   );
+
+  const gitCandidates = $derived.by(() => {
+    if (mode !== "document") return [];
+    const set = new Set<string>();
+    if (rich) {
+      for (const block of richBlocks) {
+        if (block.type === "markdown") {
+          for (const hash of block.rendered.gitCandidates) set.add(hash);
+        }
+      }
+    } else {
+      for (const hash of plainRendered.gitCandidates) set.add(hash);
+    }
+    return [...set];
+  });
+
+  $effect(() => {
+    if (mode !== "document" || !gitContext || !resolvedWorkspace) return;
+    if (!gitContext.connected() || gitCandidates.length === 0) return;
+    gitContext.requestCommits(resolvedWorkspace, gitCandidates);
+  });
+
   const parts = $derived(
     mode === "user"
       ? userMarkdownParts(text, window.location, resolveConversationTitle)
@@ -110,7 +167,41 @@
     }
   }
 
-  function renderMarkdown(raw: string, allowRich: boolean): string {
+  function buildEntityElement(
+    part: Exclude<DocumentEntityPart, { kind: "text" }>,
+    fromCode = false,
+  ): HTMLElement {
+    if (part.kind === "conversation") {
+      const anchor = document.createElement("a");
+      anchor.setAttribute("href", part.href);
+      anchor.setAttribute("title", part.title);
+      anchor.setAttribute("target", "_blank");
+      anchor.setAttribute("rel", "noopener noreferrer");
+      anchor.classList.add("conversation-link");
+      if (part.matchedBy !== "link" || fromCode || part.text !== part.href) {
+        anchor.classList.add("entity-chip", "entity-chip-conv");
+      }
+      anchor.dataset.entityKind = "conversation";
+      anchor.dataset.matchedBy = part.matchedBy;
+      anchor.textContent = part.text;
+      return anchor;
+    }
+
+    const badge = document.createElement("span");
+    badge.className = "entity-chip entity-chip-commit";
+    badge.setAttribute("role", "button");
+    badge.setAttribute("tabindex", "0");
+    badge.setAttribute("title", part.title);
+    badge.setAttribute("aria-label", `${part.text} (${part.title})`);
+    badge.dataset.entityKind = "commit";
+    badge.dataset.commitHash = part.commit.hash;
+    badge.dataset.commitShort = part.commit.short_hash;
+    badge.dataset.copyHash = part.copyHash;
+    badge.textContent = part.text;
+    return badge;
+  }
+
+  function renderMarkdown(raw: string, allowRich: boolean): RenderedMarkdown {
     const input = allowRich ? normalizeDetailsBlocks(raw) : raw;
     const content = DOMPurify.sanitize(marked.parse(input, { async: false }), {
       ALLOWED_TAGS: allowRich ? RICH_ALLOWED_TAGS : BASE_ALLOWED_TAGS,
@@ -122,25 +213,23 @@
     if (allowRich) {
       enhanceCallouts(content);
     }
-    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
-    const plainText: Text[] = [];
-    while (walker.nextNode()) {
-      const node = walker.currentNode as Text;
-      if (!node.parentElement?.closest("a, code, pre")) plainText.push(node);
-    }
-    for (const node of plainText) {
-      const segments = conversationTextParts(node.data, window.location, resolveConversationTitle);
-      if (!segments.some((part) => Boolean(part.href))) continue;
-      node.replaceWith(...segments.map((part) => {
-        if (!part.href) return document.createTextNode(part.text);
-        const anchor = document.createElement("a");
-        anchor.setAttribute("href", part.href);
-        anchor.setAttribute("title", part.href);
-        anchor.classList.add("conversation-link");
-        anchor.textContent = part.text;
-        return anchor;
-      }));
-    }
+
+    const candidateSet = new Set<string>();
+    const activeWs = resolvedWorkspace;
+    const entityOptions = {
+      desktop: Boolean(window.__POLARIS_BOOTSTRAP__),
+      resolveTitle: resolveConversationTitle,
+      resolveReference: resolveConversationRef,
+      resolveGitCommit: activeWs && gitContext
+        ? (hash: string) => gitContext.getCommit(activeWs, hash)
+        : undefined,
+      onCandidateGitHash: activeWs && gitContext
+        ? (hash: string) => {
+            candidateSet.add(hash);
+          }
+        : undefined,
+    };
+
     for (const anchor of Array.from(content.querySelectorAll("a[href]"))) {
       const href = anchor.getAttribute("href")!;
       let decodedHref = href;
@@ -164,6 +253,7 @@
             next.setAttribute("href", part.href);
             next.setAttribute("title", part.href);
             next.classList.add("conversation-link");
+            if (part.replaced) next.classList.add("entity-chip", "entity-chip-conv");
             next.setAttribute("target", "_blank");
             next.setAttribute("rel", "noopener noreferrer");
             next.textContent = part.text;
@@ -180,7 +270,10 @@
         const trimmed = currentText.trim();
         if (!trimmed || trimmed === href) {
           const resolved = resolveConversationTitle?.(convId);
-          if (resolved) anchor.textContent = resolved;
+          if (resolved) {
+            anchor.textContent = resolved;
+            anchor.classList.add("entity-chip", "entity-chip-conv");
+          }
         }
         if (!anchor.getAttribute("title")) {
           anchor.setAttribute("title", href);
@@ -189,14 +282,78 @@
       anchor.setAttribute("target", "_blank");
       anchor.setAttribute("rel", "noopener noreferrer");
     }
+
+    // Upgrade standalone inline <code> elements (skipping multi-line <pre> blocks and existing links).
+    for (const codeEl of Array.from(content.querySelectorAll("code"))) {
+      if (codeEl.closest("pre, a")) continue;
+      const entity = resolveInlineCodeEntity(
+        codeEl.textContent ?? "",
+        window.location,
+        entityOptions,
+      );
+      if (!entity) continue;
+      codeEl.replaceWith(buildEntityElement(entity, true));
+    }
+
+    // Upgrade bare conversation links, matched task UUIDs/8-char prefixes, and Git commit hashes in prose.
+    const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+    const plainText: Text[] = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode as Text;
+      if (!node.parentElement?.closest("a, code, pre, .entity-chip")) plainText.push(node);
+    }
+    for (const node of plainText) {
+      const segments = documentEntityParts(node.data, window.location, entityOptions);
+      if (!segments.some((part) => part.kind !== "text")) continue;
+      node.replaceWith(...segments.map((part) =>
+        part.kind === "text"
+          ? document.createTextNode(part.text)
+          : buildEntityElement(part, false),
+      ));
+    }
+
     const container = document.createElement("div");
     container.append(content);
-    return container.innerHTML;
+    return {
+      html: container.innerHTML,
+      gitCandidates: [...candidateSet],
+    };
   }
 
-  function interceptLinks(node: HTMLElement) {
+  const copiedTimers = new WeakMap<HTMLElement, number>();
+
+  function copyCommitBadge(badge: HTMLElement): void {
+    const copyHash = badge.dataset.copyHash || badge.dataset.commitShort || badge.dataset.commitHash;
+    const shortHash = badge.dataset.commitShort || copyHash;
+    if (!copyHash) return;
+    void copyPlainText(copyHash)
+      .then(() => {
+        badge.dataset.copied = "1";
+        const prev = copiedTimers.get(badge);
+        if (prev) window.clearTimeout(prev);
+        const timer = window.setTimeout(() => {
+          delete badge.dataset.copied;
+          copiedTimers.delete(badge);
+        }, 1400);
+        copiedTimers.set(badge, timer);
+        if (shortHash) gitContext?.notifyCopied?.(shortHash);
+      })
+      .catch(() => {
+        // Ignore clipboard errors in restricted environments.
+      });
+  }
+
+  function interceptInteractions(node: HTMLElement) {
     const onClick = (event: MouseEvent) => {
-      const anchor = (event.target as HTMLElement | null)?.closest("a");
+      const target = event.target as HTMLElement | null;
+      const commitBadge = target?.closest<HTMLElement>(".entity-chip-commit");
+      if (commitBadge) {
+        if (window.getSelection()?.toString()) return;
+        event.preventDefault();
+        copyCommitBadge(commitBadge);
+        return;
+      }
+      const anchor = target?.closest("a");
       if (!anchor) return;
       const href = anchor.getAttribute("href");
       if (href && followConversationLink(event, href)) return;
@@ -205,10 +362,19 @@
         openExternal(href);
       }
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      const commitBadge = (event.target as HTMLElement | null)?.closest<HTMLElement>(".entity-chip-commit");
+      if (!commitBadge) return;
+      event.preventDefault();
+      copyCommitBadge(commitBadge);
+    };
     node.addEventListener("click", onClick);
+    node.addEventListener("keydown", onKeyDown);
     return {
       destroy() {
         node.removeEventListener("click", onClick);
+        node.removeEventListener("keydown", onKeyDown);
       },
     };
   }
@@ -241,8 +407,8 @@
     {/each}
   </p>
 {:else if rich}
-  <div class="markdown rich-markdown" use:interceptLinks>
-    {#each blocks as block, idx (`${block.type}:${idx}`)}
+  <div class="markdown rich-markdown" use:interceptInteractions>
+    {#each richBlocks as block, idx (`${block.type}:${idx}`)}
       {#if block.type === "summary"}
         <SummaryCard data={block.data} pending={block.pending} />
       {:else if block.type === "mermaid"}
@@ -255,12 +421,12 @@
           {onSelectChoice}
         />
       {:else}
-        <div class="md-segment">{@html renderMarkdown(block.content, true)}</div>
+        <div class="md-segment">{@html block.rendered.html}</div>
       {/if}
     {/each}
   </div>
 {:else}
-  <div class="markdown" use:interceptLinks>{@html plainHtml}</div>
+  <div class="markdown" use:interceptInteractions>{@html plainRendered.html}</div>
 {/if}
 
 <style>
@@ -307,6 +473,54 @@
   .markdown :global(th), .markdown :global(td) { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
   .markdown :global(th) { background: var(--bg-surface-2); font-weight: 600; }
   .markdown :global(a) { color: var(--link-color); text-decoration: underline; text-underline-offset: 2px; }
+
+  .markdown :global(.entity-chip) {
+    display: inline;
+    padding: 0.06em 0.44em;
+    border-radius: 5px;
+    font-size: 0.92em;
+    font-weight: 500;
+    line-height: 1.45;
+    box-decoration-break: clone;
+    -webkit-box-decoration-break: clone;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .markdown :global(a.entity-chip-conv) {
+    color: var(--link-color);
+    background: var(--status-info-soft);
+    border: 1px solid color-mix(in srgb, var(--link-color) 28%, transparent);
+    text-decoration: none;
+  }
+
+  .markdown :global(a.entity-chip-conv:hover),
+  .markdown :global(a.entity-chip-conv:focus-visible) {
+    background: color-mix(in srgb, var(--link-color) 18%, transparent);
+    border-color: color-mix(in srgb, var(--link-color) 48%, transparent);
+  }
+
+  .markdown :global(.entity-chip-commit) {
+    color: var(--status-success);
+    background: var(--status-success-soft);
+    border: 1px solid color-mix(in srgb, var(--status-success) 30%, transparent);
+    cursor: pointer;
+  }
+
+  .markdown :global(.entity-chip-commit:hover),
+  .markdown :global(.entity-chip-commit:focus-visible) {
+    background: color-mix(in srgb, var(--status-success) 20%, transparent);
+    border-color: color-mix(in srgb, var(--status-success) 52%, transparent);
+  }
+
+  .markdown :global(.entity-chip-commit[data-copied="1"]) {
+    border-color: var(--status-success);
+    box-shadow: 0 0 0 2px var(--status-success-soft);
+  }
+
+  .markdown :global(.entity-chip:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
 
   /* Rich-only progressive disclosure blocks (human-facing assistant replies) */
   .rich-markdown :global(details) {

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.61";
+pub const PROTOCOL_VERSION: &str = "0.62";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -196,6 +196,11 @@ pub enum Command {
         task_id: TaskId,
         artifact_id: Uuid,
         offset: u32,
+    },
+    /// Batch-resolve short or full Git commit hashes to commit subjects within a workspace.
+    ResolveGitCommits {
+        workspace: String,
+        hashes: Vec<String>,
     },
 
     // ---- Memory (autonomous by default, always editable) ----
@@ -445,6 +450,13 @@ pub struct ProgressView {
     pub subtree_usage: polaris_core::RecordedUsage,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct GitCommitSummary {
+    pub hash: String,
+    pub short_hash: String,
+    pub subject: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum AlertKind {
@@ -591,6 +603,10 @@ pub enum ServerEvent {
         offset: u32,
         data: String,
         eof: bool,
+    },
+    GitCommitsResolved {
+        workspace: String,
+        commits: BTreeMap<String, GitCommitSummary>,
     },
 
     // ---- Global alerts ----
@@ -765,6 +781,50 @@ mod tests {
         assert!(matches!(
             ignore,
             Command::SetIgnoreCrossServiceSwitchWarning { ignore: true }
+        ));
+    }
+
+    #[test]
+    fn resolve_git_commits_round_trips() {
+        let cmd = Command::ResolveGitCommits {
+            workspace: "/repo/demo".into(),
+            hashes: vec!["eea64a7".into(), "5dfc9b4".into()],
+        };
+        let wire = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "type": "resolve_git_commits",
+                "workspace": "/repo/demo",
+                "hashes": ["eea64a7", "5dfc9b4"],
+            })
+        );
+        let decoded: Command = serde_json::from_value(wire).unwrap();
+        assert!(matches!(
+            decoded,
+            Command::ResolveGitCommits { workspace, hashes }
+                if workspace == "/repo/demo" && hashes == vec!["eea64a7", "5dfc9b4"]
+        ));
+
+        let mut commits = BTreeMap::new();
+        commits.insert(
+            "eea64a7".into(),
+            GitCommitSummary {
+                hash: "eea64a749d6f35414e531672c6a7644154c0fa72".into(),
+                short_hash: "eea64a7".into(),
+                subject: "feat(ui): add floating Quote + Copy selection toolbar".into(),
+            },
+        );
+        let ev = ServerEvent::GitCommitsResolved {
+            workspace: "/repo/demo".into(),
+            commits: commits.clone(),
+        };
+        let ev_wire = serde_json::to_value(&ev).unwrap();
+        let ev_decoded: ServerEvent = serde_json::from_value(ev_wire).unwrap();
+        assert!(matches!(
+            ev_decoded,
+            ServerEvent::GitCommitsResolved { workspace, commits: map }
+                if workspace == "/repo/demo" && map == commits
         ));
     }
 

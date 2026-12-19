@@ -6,6 +6,7 @@ use polaris_protocol::{PendingAccountLogin, ServerEvent};
 use polaris_runtime::Store;
 use tokio::sync::broadcast;
 
+use crate::git_commits::GitCommitCache;
 use crate::runtime_pool::RuntimePool;
 
 pub struct PendingLogin {
@@ -22,6 +23,7 @@ pub struct AppState {
     pub models: Arc<polaris_runtime::llm::models::Models>,
     pub memory: Arc<polaris_runtime::memory::MemoryService>,
     pub pool: Arc<RuntimePool>,
+    pub git_commits: Arc<GitCommitCache>,
     pub login: Arc<tokio::sync::Mutex<Option<PendingLogin>>>,
     /// Global broadcast channel for alerts + config-change notifications.
     pub global_tx: broadcast::Sender<ServerEvent>,

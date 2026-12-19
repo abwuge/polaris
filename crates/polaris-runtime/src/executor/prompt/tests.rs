@@ -183,3 +183,16 @@ fn prompts_require_user_language_for_inter_role_communication_without_leaking_to
     assert!(!worker.contains("delegate"));
     assert!(!worker.contains("handoff"));
 }
+
+#[test]
+fn prompts_forbid_raw_hashes_and_machine_ids_in_human_facing_prose() {
+    let policy = Policy::default();
+    let root = policy.render("model", Format::Functions, AgentRole::Assistant, true, true);
+    let worker = policy.render("model", Format::Functions, AgentRole::Executor, false, false);
+
+    assert!(root.contains("never wrapped in backticks"));
+    assert!(root.contains("Never put raw machine IDs or hashes"));
+    for prompt in [&root, &worker] {
+        assert!(prompt.contains("name tasks, conversations, and commits by readable titles or descriptions rather than bare hashes or internal machine IDs"));
+    }
+}

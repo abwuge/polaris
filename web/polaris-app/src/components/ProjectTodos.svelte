@@ -302,7 +302,7 @@
 
                   {#if todo.description}
                     <div class="todo-desc">
-                      <Markdown text={todo.description} />
+                      <Markdown text={todo.description} workspace={todo.workspace} />
                     </div>
                   {/if}
                 </div>
@@ -358,7 +358,7 @@
 
                 {#if expanded && todo.description}
                   <div class="closed-detail">
-                    <Markdown text={todo.description} />
+                    <Markdown text={todo.description} workspace={todo.workspace} />
                   </div>
                 {/if}
               </article>

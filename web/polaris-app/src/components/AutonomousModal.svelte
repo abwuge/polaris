@@ -574,7 +574,12 @@
       <div class="mini-chat-body" bind:this={chatViewport}>
         {#if liveItem?.summary && visibleMessages.length === 0 && !liveGeneration?.text}
           <div class="chat-bubble is-assistant">
-            <Markdown text={liveItem.summary} rich onSelectChoice={applyInlineChoice} />
+            <Markdown
+              text={liveItem.summary}
+              rich
+              workspace={liveItem.workspace ?? undefined}
+              onSelectChoice={applyInlineChoice}
+            />
           </div>
         {/if}
 
@@ -594,6 +599,7 @@
                 text={msg.content}
                 mode={msg.sender.type === "user" ? "user" : "document"}
                 rich={msg.sender.type !== "user"}
+                workspace={liveItem?.workspace ?? undefined}
                 onSelectChoice={msg.sender.type !== "user" ? applyInlineChoice : undefined}
               />
             </div>
@@ -601,13 +607,22 @@
 
           {#if fallbackAssistantResult}
             <div class="chat-bubble is-assistant">
-              <Markdown text={fallbackAssistantResult} rich onSelectChoice={applyInlineChoice} />
+              <Markdown
+                text={fallbackAssistantResult}
+                rich
+                workspace={liveItem?.workspace ?? undefined}
+                onSelectChoice={applyInlineChoice}
+              />
             </div>
           {/if}
 
           {#if liveGeneration?.text}
             <div class="chat-bubble is-assistant is-streaming">
-              <Markdown text={liveGeneration.text} rich />
+              <Markdown
+                text={liveGeneration.text}
+                rich
+                workspace={liveItem?.workspace ?? undefined}
+              />
             </div>
           {:else if isAssistantThinking}
             <div class="chat-status-row">
@@ -695,7 +710,7 @@
 
         {#if liveItem.summary}
           <div class="item-summary">
-            <Markdown text={liveItem.summary} />
+            <Markdown text={liveItem.summary} workspace={liveItem.workspace ?? undefined} />
           </div>
         {/if}
 

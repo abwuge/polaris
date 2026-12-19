@@ -4,11 +4,13 @@
     conversationEvent,
     conversationFromHash,
     conversationId,
+    conversationReferenceContext,
     conversationTitleContext,
     conversationUrl,
     copyConversationLink,
     copyPlainText,
   } from "./lib/conversation-link";
+  import { gitCommitContext, type GitCommitResolverContext } from "./lib/git-commits";
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
     MessageSquare,
@@ -44,6 +46,14 @@
   const session = new Session();
   const theme = new Theme();
   setContext(conversationTitleContext, (id: string) => session.conversationTitle(id));
+  setContext(conversationReferenceContext, (ref: string) => session.resolveConversationReference(ref));
+  setContext<GitCommitResolverContext>(gitCommitContext, {
+    defaultWorkspace: () => session.activeWorkspace,
+    connected: () => session.connected,
+    getCommit: (workspace: string, hash: string) => session.getGitCommit(workspace, hash),
+    requestCommits: (workspace: string, hashes: string[]) => session.requestGitCommits(workspace, hashes),
+    notifyCopied: (shortHash: string) => session.notifyCommitCopied(shortHash),
+  });
 
   let pendingConversation = $state<string | null>(null);
   let routedConversation = false;

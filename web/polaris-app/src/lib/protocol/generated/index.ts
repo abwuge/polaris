@@ -44,6 +44,7 @@ export * from "./EventKind";
 export * from "./EventSeq";
 export * from "./FileSettings";
 export * from "./Frame";
+export * from "./GitCommitSummary";
 export * from "./Goal";
 export * from "./GoalId";
 export * from "./HostTelemetrySample";

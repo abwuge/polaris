@@ -639,6 +639,7 @@ mod tests {
             store: store.clone(),
             login: Default::default(),
             pool: Default::default(),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),

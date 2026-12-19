@@ -40,6 +40,7 @@ export function respond(command: Command, seq: number): ServerEvent {
       progress: { steps: 3, tokens_used: 420, wall_clock_secs: 38, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
     };
     case 'get_task_chat': return { type: 'task_chat', task_id: command.task_id, messages: [] };
+    case 'resolve_git_commits': return { type: 'git_commits_resolved', workspace: command.workspace, commits: {} };
     case 'get_memories': return { type: 'memory_snapshot', snapshot: {
       records: [], revisions: [], changes: [], usages: [], evidence: [], index_status: 'disabled',
       jobs: [{ id: 'layout-job', task_id: tasks[0].id, status: 'failed', attempts: 1, message: 'Fixture job failed', tokens_used: 0, input_tokens: null, output_tokens: null, cached_input_tokens: null, unconfirmed_tokens: 0 }],

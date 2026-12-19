@@ -43,6 +43,7 @@ async fn setup(dir: &Path) -> AppState {
         plugins: None,
         login: Default::default(),
         pool: Default::default(),
+        git_commits: Default::default(),
         global_tx: tokio::sync::broadcast::channel(16).0,
         token: "token".into(),
         server_id: Uuid::new_v4(),

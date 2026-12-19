@@ -104,6 +104,7 @@ pub async fn handle_text_connection(
     let conn_started = Instant::now();
 
     let mut provider_requests = tokio::task::JoinSet::new();
+    let mut git_requests = tokio::task::JoinSet::new();
     let tuning = state.store.tuning();
     let write_timeout = Duration::from_secs(tuning.client_write_secs.into());
     let hello_timeout = Duration::from_secs(tuning.client_hello_secs.into());
@@ -700,6 +701,21 @@ pub async fn handle_text_connection(
                     Err(error) => reply.error(error),
                 }
             }
+            Command::ResolveGitCommits { workspace, hashes } => {
+                drop(reply);
+                while git_requests.try_join_next().is_some() {}
+                if git_requests.len() >= 4 {
+                    git_requests.join_next().await;
+                }
+                let cache = state.git_commits.clone();
+                let out_tx = out_tx.clone();
+                git_requests.spawn(async move {
+                    let commits = cache.resolve(&workspace, hashes).await;
+                    let Ok(permit) = out_tx.reserve().await else { return };
+                    let reply = Reply { permit, correlation };
+                    reply.send(ServerEvent::GitCommitsResolved { workspace, commits });
+                });
+            }
             Command::SubscribeTask { task_id } => {
                 if let Some(prev) = task_subs.remove(&task_id) { prev.abort(); }
                 let updates = state.store.subscribe_updates();
@@ -1169,6 +1185,7 @@ pub async fn handle_text_connection(
         g.abort();
     }
     provider_requests.shutdown().await;
+    git_requests.shutdown().await;
     drop(out_tx);
     let _ = writer.await;
     info!(
@@ -2213,7 +2230,7 @@ mod memory_protocol_tests {
             let state = AppState {
                 models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(ConversationModel::default())])),
                 memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
-                store: store.clone(), plugins: None, login: Default::default(), pool: Default::default(),
+                store: store.clone(), plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(),
                 global_tx: broadcast::channel(16).0, token: "token".into(),
                 server_id: Uuid::new_v4(), server_version: "test".into(),
             };
@@ -2254,6 +2271,98 @@ mod memory_protocol_tests {
             drop(tx);
             connection.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn resolve_git_commits_over_ws_returns_subjects() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let run_git = |args: &[&str]| -> String {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .output()
+                .expect("git should run");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_owned()
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Polaris Test"]);
+        run_git(&["config", "user.email", "test@polaris.invalid"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "feat(ui): render git commit badges"]);
+        let short = run_git(&["rev-parse", "--short", "HEAD"]);
+        let full = run_git(&["rev-parse", "HEAD"]);
+
+        let store = Arc::new(Store::open(dir.path().join("polaris.db")).await.unwrap());
+        let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store,
+            plugins: None,
+            login: Default::default(),
+            pool: Default::default(),
+            git_commits: Default::default(),
+            global_tx: broadcast::channel(16).0,
+            token: "token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+        let (tx, receiver) = mpsc::channel(4);
+        let (out, mut rx) = mpsc::channel(8);
+        let connection = tokio::spawn(handle_text_connection(receiver, out, state, "git-commits-test"));
+        assert!(matches!(
+            roundtrip(
+                &tx,
+                &mut rx,
+                1,
+                Command::Hello {
+                    token: "token".into(),
+                    client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web,
+                    protocol_version: PROTOCOL_VERSION.into(),
+                }
+            )
+            .await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+
+        let workspace = repo.display().to_string();
+        let ServerEvent::GitCommitsResolved {
+            workspace: returned_ws,
+            commits,
+        } = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::ResolveGitCommits {
+                workspace: workspace.clone(),
+                hashes: vec![short.clone(), "deadbeef".into()],
+            },
+        )
+        .await
+        else {
+            panic!("expected GitCommitsResolved");
+        };
+        assert_eq!(returned_ws, workspace);
+        let summary = commits.get(&short).expect("short hash resolved");
+        assert_eq!(summary.hash, full);
+        assert_eq!(summary.short_hash, short);
+        assert_eq!(summary.subject, "feat(ui): render git commit badges");
+        assert!(!commits.contains_key("deadbeef"));
+
+        drop(tx);
+        connection.await.unwrap();
     }
 
     async fn start_checked_fixture(
@@ -2347,7 +2456,7 @@ mod memory_protocol_tests {
         let make_state = |store: Arc<Store>| AppState {
             models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), workspace.clone()),
-            store, plugins: None, login: Default::default(), pool: Default::default(),
+            store, plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(),
             global_tx: broadcast::channel(16).0, token: "token".into(),
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
@@ -2484,7 +2593,7 @@ mod memory_protocol_tests {
         let make_state = |store: Arc<Store>| AppState {
             models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), workspace.clone()),
-            store, plugins: None, login: Default::default(), pool: Default::default(),
+            store, plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(),
             global_tx: broadcast::channel(16).0, token: "token".into(),
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
@@ -2601,6 +2710,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -2782,6 +2892,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -2968,6 +3079,7 @@ mod memory_protocol_tests {
                 store,
                 login: Arc::new(tokio::sync::Mutex::new(None)),
                 pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
                 global_tx,
                 token: "test-token".into(),
                 server_id: Uuid::new_v4(),
@@ -3406,6 +3518,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -3593,6 +3706,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -4194,7 +4308,7 @@ mod memory_protocol_tests {
             plugins:None,
             models:Arc::new(polaris_runtime::llm::models::Models::new(store.clone(),vec![Arc::new(model.clone())])),
             memory:polaris_runtime::memory::MemoryService::new(store.clone(),dir.path().into()),
-            store:store.clone(),login:Default::default(),pool:Default::default(),global_tx,
+            store:store.clone(),login:Default::default(),pool:Default::default(),git_commits:Default::default(),global_tx,
             token:"test".into(),server_id:Uuid::new_v4(),server_version:"test".into(),
         };
         let parent=start_task(&state,(TaskId::new(),"owned-test"),"OWNED_PARENT_MARKER".into(),workspace.clone(),false,false,InitialImages::Pasted(&[]),None).await.unwrap();
@@ -4278,7 +4392,7 @@ mod memory_protocol_tests {
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
             store: store.clone(),
             login: Default::default(),
-            pool: Default::default(),
+            pool: Default::default(), git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -4394,7 +4508,7 @@ mod memory_protocol_tests {
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), path.into()),
             store,
             login: Default::default(),
-            pool: Default::default(),
+            pool: Default::default(), git_commits: Default::default(),
             global_tx: broadcast::channel(16).0,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -4543,7 +4657,7 @@ mod memory_protocol_tests {
             ]));
             while memory.index_one(&settings.memory.embedding).await.unwrap() {}
             let state=AppState {
-                plugins:None, models,memory,store:store.clone(),login:Default::default(),pool:Default::default(),
+                plugins:None, models,memory,store:store.clone(),login:Default::default(),pool:Default::default(),git_commits:Default::default(),
                 global_tx:broadcast::channel(16).0,token:"local-wholly-synthetic".into(),
                 server_id:Uuid::new_v4(),server_version:"test".into(),
             };
@@ -4903,6 +5017,7 @@ mod memory_protocol_tests {
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -5027,6 +5142,7 @@ mod memory_protocol_tests {
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -5707,6 +5823,7 @@ mod memory_protocol_tests {
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+            git_commits: Default::default(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),

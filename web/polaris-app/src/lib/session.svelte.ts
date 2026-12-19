@@ -12,7 +12,11 @@ import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
 import { backgroundReconnectDelayMs, reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
 import { RecentRunTracker } from "./recent-runs.svelte";
-import { normalizeConversationTitle } from "./conversation-link";
+import {
+  conversationId,
+  normalizeConversationTitle,
+  type ConversationMatch,
+} from "./conversation-link";
 import { sanitizeTaskGoal, taskDisplayTitle } from "./sidebar-tasks";
 import {
   isTerminalTaskStatus,
@@ -47,6 +51,7 @@ import type {
   ChatQuote,
   Decision,
   Event,
+  GitCommitSummary,
   MemorySettings,
   MemorySnapshot,
   ModelAssignment,
@@ -342,6 +347,153 @@ export class Session {
 
   conversationTitle(id: string): string | null {
     return this.conversationTitles.get(id.toLowerCase()) ?? null;
+  }
+
+  conversationPrefixIndex = $derived.by(() => {
+    const index = new Map<string, string | null>();
+    for (const id of this.conversationTitles.keys()) {
+      if (!conversationId(id)) continue;
+      const prefix = id.slice(0, 8);
+      if (index.has(prefix)) {
+        index.set(prefix, null);
+      } else {
+        index.set(prefix, id);
+      }
+    }
+    return index;
+  });
+
+  resolveConversationReference(ref: string): ConversationMatch | null {
+    const key = ref.trim().toLowerCase();
+    if (!key) return null;
+    if (conversationId(key)) {
+      const title = this.conversationTitles.get(key);
+      return title ? { id: key, title, matchedBy: "uuid" } : null;
+    }
+    if (key.length === 8 && /^[0-9a-f]{8}$/.test(key)) {
+      const fullId = this.conversationPrefixIndex.get(key);
+      if (typeof fullId === "string") {
+        const title = this.conversationTitles.get(fullId);
+        return title ? { id: fullId, title, matchedBy: "prefix" } : null;
+      }
+    }
+    return null;
+  }
+
+  activeWorkspace = $derived.by(() => {
+    const selectedTask = this.selected
+      ? this.tasks.find((task) => task.id === this.selected)
+      : undefined;
+    return selectedTask?.workspace?.trim() || this.projectWorkspace;
+  });
+
+  #gitCommits = new SvelteMap<string, GitCommitSummary | null>();
+  #gitCommitMissAt = new Map<string, number>();
+  #gitCommitPending = new Map<string, Set<string>>();
+  #gitCommitInflight = new Set<string>();
+  #gitCommitTimer = 0;
+
+  #gitCommitKey(workspace: string, hash: string): string {
+    return `${workspace}\0${hash}`;
+  }
+
+  #clearGitCommitCache(): void {
+    if (this.#gitCommitTimer) {
+      window.clearTimeout(this.#gitCommitTimer);
+      this.#gitCommitTimer = 0;
+    }
+    this.#gitCommits.clear();
+    this.#gitCommitMissAt.clear();
+    this.#gitCommitPending.clear();
+    this.#gitCommitInflight.clear();
+  }
+
+  getGitCommit(workspace: string, hash: string): GitCommitSummary | null | undefined {
+    const ws = workspace.trim();
+    const normalized = hash.trim().toLowerCase();
+    if (!ws || !normalized) return undefined;
+    return this.#gitCommits.get(this.#gitCommitKey(ws, normalized));
+  }
+
+  requestGitCommits(workspace: string, hashes: string[]): void {
+    const ws = workspace.trim();
+    if (!ws || !this.connected || !this.client || hashes.length === 0) return;
+    const now = Date.now();
+    let queued = false;
+    for (const raw of hashes) {
+      const normalized = raw.trim().toLowerCase();
+      if (!normalized) continue;
+      const key = this.#gitCommitKey(ws, normalized);
+      if (this.#gitCommitInflight.has(key)) continue;
+      const cached = untrack(() => this.#gitCommits.get(key));
+      if (cached) continue;
+      if (cached === null) {
+        const seenAt = this.#gitCommitMissAt.get(key) ?? 0;
+        if (now - seenAt < 30_000) continue;
+      }
+      let set = this.#gitCommitPending.get(ws);
+      if (!set) {
+        set = new Set();
+        this.#gitCommitPending.set(ws, set);
+      }
+      if (!set.has(normalized)) {
+        set.add(normalized);
+        queued = true;
+      }
+    }
+    if (queued && !this.#gitCommitTimer) {
+      this.#gitCommitTimer = window.setTimeout(() => {
+        this.#gitCommitTimer = 0;
+        this.#flushGitCommitQueue();
+      }, 15);
+    }
+  }
+
+  #flushGitCommitQueue(): void {
+    const client = this.client;
+    if (!client || !this.connected) {
+      this.#gitCommitPending.clear();
+      return;
+    }
+    const generation = this.#generation;
+    const entries = [...this.#gitCommitPending.entries()];
+    this.#gitCommitPending.clear();
+    for (const [workspace, hashSet] of entries) {
+      const all = [...hashSet];
+      for (let i = 0; i < all.length; i += 64) {
+        const batch = all.slice(i, i + 64);
+        const keys = batch.map((hash) => this.#gitCommitKey(workspace, hash));
+        for (const key of keys) this.#gitCommitInflight.add(key);
+        void client
+          .request({ type: "resolve_git_commits", workspace, hashes: batch })
+          .then((event) => {
+            if (generation !== this.#generation) return;
+            if (event.type !== "git_commits_resolved") return;
+            const fetchedAt = Date.now();
+            for (const hash of batch) {
+              const key = this.#gitCommitKey(workspace, hash);
+              const resolved = event.commits[hash];
+              if (resolved) {
+                this.#gitCommitMissAt.delete(key);
+                this.#gitCommits.set(key, resolved);
+              } else {
+                this.#gitCommitMissAt.set(key, fetchedAt);
+                this.#gitCommits.set(key, null);
+              }
+            }
+          })
+          .catch(() => {
+            // Silently ignore transient lookup errors; raw hash remains readable.
+          })
+          .finally(() => {
+            for (const key of keys) this.#gitCommitInflight.delete(key);
+          });
+      }
+    }
+  }
+
+  notifyCommitCopied(shortHash: string): void {
+    this.notice = t("markdown.commitCopied", { hash: shortHash });
   }
 
   // A conversation has one place in the sidebar, including when a linked
@@ -700,6 +852,7 @@ export class Session {
       this.focusTaskGoal = false;
       this.#taskViews.clear();
       this.#todoDrafts = new Map();
+      this.#clearGitCommitCache();
       this.archiveOpen = false;
     }
     this.connectionProfileId = profile.id;
