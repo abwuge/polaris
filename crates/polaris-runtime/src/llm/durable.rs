@@ -9,6 +9,7 @@ use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::{collections::{BTreeMap, HashMap}, sync::{Arc, Mutex}};
 use uuid::Uuid;
 
@@ -55,6 +56,7 @@ pub(crate) struct Turn {
     compaction: Mutex<TokenUsage>,
     compacted: Mutex<bool>,
     reused: Mutex<bool>,
+    review_delta: OnceLock<ReviewDelta>,
     settling: AtomicBool,
 }
 
@@ -62,7 +64,7 @@ impl Turn {
     pub(crate) fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, updates: Default::default(), revocation: Default::default(),
             compaction: Default::default(), compacted: Default::default(), reused:Default::default(),
-            settling: AtomicBool::new(false) })
+            review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
     }
 
     pub(crate) fn settling(&self) -> bool {
@@ -93,6 +95,21 @@ pub(crate) fn stage<T: Serialize>(stream: String, state: &T) -> Result<(), LlmEr
     let value = serde_json::to_value(state).map_err(|e| LlmError::Parse(e.to_string()))?;
     TURN.try_with(|turn| { turn.updates.lock().unwrap().insert(stream, value); })
         .map_err(|_| LlmError::Provider("context generation transaction missing".into()))
+}
+
+// Only the owner of the actual dispatch window can tell whether a review's
+// preceding check decision is still present. Keep the complete message as
+// the default, including for clients that do not use this transport.
+struct ReviewDelta {
+    previous: Uuid,
+    full: String,
+    update: String,
+}
+
+pub(crate) fn stage_review_delta(previous: Uuid, full: &str, update: String) {
+    TURN.with(|turn| {
+        turn.review_delta.get_or_init(|| ReviewDelta { previous, full: full.to_owned(), update });
+    });
 }
 
 /// Revocation is not a routine compaction or a relevance/budget decision.
@@ -470,8 +487,18 @@ impl DurableTransport {
             )
             .await?;
         }
-        let normalized = state.normalize(addition, &instruction_hash);
-        let added = normalized.response_input();
+        let mut normalized = state.normalize(addition, &instruction_hash);
+        let original = turn.review_delta.get().and_then(|delta| {
+            // Compaction retains the receipt for recovery but clears measured.
+            if state.measured.is_none() || state.receipt.as_ref()?.id != delta.previous {
+                return None;
+            }
+            let (index, message) = normalized.messages.iter_mut().enumerate().find(|(_, m)|
+                m.role == Role::User && m.content == delta.full
+            )?;
+            Some((index, std::mem::replace(&mut message.content, delta.update.clone())))
+        });
+        let mut added = normalized.response_input();
         let mut response = loop {
             let sent = state.request(normalized.clone());
             let native_prefix = state.replay.as_ref().map_or(0, |r| r.input.len());
@@ -492,6 +519,10 @@ impl DurableTransport {
                         task_tokens_left,
                     )
                     .await?;
+                    if let Some((index, full)) = &original {
+                        normalized.messages[*index].content.clone_from(full);
+                        added = normalized.response_input();
+                    }
                 }
                 result => break result?,
             }

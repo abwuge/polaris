@@ -2,6 +2,9 @@
 
 mod agent;
 
+#[cfg(test)]
+mod api_tests;
+
 const PROMPT: &str = concat!(
     include_str!("../../../prompts/qa.md"),
     r#"
@@ -104,12 +107,17 @@ struct ReviewHistory {
 /// Kept only by the executing subject while its requested check runs.
 /// No prompt reconstruction or native session survives the current delivery.
 pub(crate) struct PendingReview {
-    session: crate::llm::agent_evidence::Session,
+    session: ReviewSession,
     scope: String,
     command: String,
     history: ReviewHistory,
     checks: HashSet<String>,
     check_digests: HashSet<String>,
+}
+
+enum ReviewSession {
+    Agent(crate::llm::agent_evidence::Session),
+    Api(uuid::Uuid),
 }
 
 fn signature(value: impl Serialize) -> String {
@@ -174,6 +182,7 @@ impl QualityGate {
         pending: &mut Option<Box<PendingReview>>,
     ) -> RoleResult<ReviewStep> {
         let previous = pending.take();
+        let reviewer = self.client.agent();
         let dod = evidence.dod;
         // Report facts even on a failed or missing check. Only the reviewer
         // can judge their relevance and whether other evidence resolves them.
@@ -184,7 +193,7 @@ impl QualityGate {
         let subject_lock = self.subject_lock(&subject);
         let _guard = subject_lock.lock().await;
         let stream = format!("review:{subject}");
-        let mut history = if previous.is_some() {
+        let mut history = if reviewer.is_some() && previous.is_some() {
             ReviewHistory::default()
         } else {
             self.store.context_state(task_id, self.quality, &stream).await
@@ -204,14 +213,17 @@ impl QualityGate {
         let prior_published = execution.as_ref().map_or(&[][..], |context| context.prior_published);
         // Hash directly from borrowed inputs. A review can contain megabytes of
         // receipts, which do not need a second JSON tree and a temporary string.
+        // API effort is a per-request setting. A native agent's session, by
+        // contrast, was started with a specific effort and cannot change it.
+        let session_model = (&model.id, reviewer.map(|_| &model.effort));
         let scope = signature((
-            task_id, evidence.subject, boundary, model, dod, evidence.goal, evidence.proposal,
+            task_id, evidence.subject, boundary, session_model, dod, evidence.goal, evidence.proposal,
             evidence.workspace_changes, evidence.events, preferred_language, prior_published,
             execution.as_ref().map(|context|
-                (context.workspace.as_os_str().as_encoded_bytes(), context.information_need)),
+                (context.workspace.as_os_str().as_encoded_bytes(), context.information_need, context.root_delivery)),
         ));
         let evidence_signature = signature((
-            &scope, review_reasons, evidence.tool_output, check_results,
+            &scope, &model.effort, review_reasons, evidence.tool_output, check_results,
         ));
         if let Some((signature, verdict)) = &history.last_verdict {
             if signature == &evidence_signature {
@@ -222,7 +234,6 @@ impl QualityGate {
                 history.last_turn = None;
             }
         }
-        let reviewer = self.client.agent();
         if reviewer.is_some() {
             // Persisted cursors never imply that a native reviewer still has
             // the original prompt. Only a live continuation can supply them.
@@ -249,16 +260,23 @@ impl QualityGate {
         let initial_receipt_room = (u64::from(tuning.review_receipt_kib) * 1024)
             .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
         let mut agent_session = None;
+        let mut api_receipt = None;
         let mut known_checks = HashSet::new();
         if let Some(prior) = previous.filter(|prior| {
-            reviewer.is_some() && prior.scope == scope
+            matches!(prior.session, ReviewSession::Agent(_)) == reviewer.is_some()
+                && prior.scope == scope
                 && check_results.last().is_some_and(|check|
                     check.review_intent.is_some() && check.command == prior.command)
                 && prior.check_digests.iter().all(|digest| raw_checks.iter().any(|(now, _)| now == digest))
         }) {
-            history = prior.history;
             known_checks = prior.checks;
-            agent_session = Some(prior.session);
+            match prior.session {
+                ReviewSession::Agent(session) => {
+                    history = prior.history;
+                    agent_session = Some(session);
+                }
+                ReviewSession::Api(id) => api_receipt = Some(id),
+            }
         }
         let assign_ids = |history: &mut ReviewHistory, raw_checks: &[(String, serde_json::Value)]| {
             let checks: Vec<_> = raw_checks
@@ -278,13 +296,14 @@ impl QualityGate {
             (checks, outputs)
         };
         let (mut checks, mut outputs) = assign_ids(&mut history, &raw_checks);
-        if history.additions(&outputs, boundary).is_none() && agent_session.take().is_some() {
+        if history.additions(&outputs, boundary).is_none() {
             // Withdrawal or reordering invalidates a live agent's scope.
-            history = ReviewHistory::default();
-            known_checks.clear();
-            let (fresh_checks, fresh_outputs) = assign_ids(&mut history, &raw_checks);
-            checks = fresh_checks;
-            outputs = fresh_outputs;
+            api_receipt = None;
+            if agent_session.take().is_some() {
+                history = ReviewHistory::default();
+                known_checks.clear();
+                (checks, outputs) = assign_ids(&mut history, &raw_checks);
+            }
         }
         let new_outputs = history
             .additions(&outputs, boundary)
@@ -292,6 +311,12 @@ impl QualityGate {
         let check_digests: HashSet<String> = raw_checks.into_iter().map(|(digest, _)| digest).collect();
         let receipts = Receipts { outputs: &outputs, checks: &checks };
         let continuing = agent_session.is_some();
+        if api_receipt.is_some() {
+            // Even an identical rerun is a newly observed check, not a stale status.
+            if let Some((id, _)) = checks.last() {
+                known_checks.remove(id);
+            }
+        }
         let new_bytes = new_outputs.iter().filter(|(id, _)| !history.evidence_ids.contains(id))
             .map(|(_, text)| text.len() as u64).sum::<u64>();
         let mut by_reference = new_bytes > initial_receipt_room;
@@ -309,13 +334,6 @@ impl QualityGate {
                             text.starts_with("Runtime-validated attachment bytes for this delivery:")
                         })));
             let from_history = recovered.is_some();
-            let submission = || history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted,
-                SubmissionOptions {
-                    tuning: &tuning, review_reasons, preferred_language, prior_published,
-                    by_reference, force_reference, workspace: execution.is_some(), unconfirmed,
-                    fresh_session: reviewer.is_some() && !continuing,
-                    known_checks: continuing.then_some(&known_checks),
-                });
             let parsed_step = if let Some(response) = recovered.take() {
                 parse_response::<ReviewDecision>(response)
             } else if let Some(reviewer) = reviewer {
@@ -356,6 +374,7 @@ impl QualityGate {
                 )
                 .await?)
             } else {
+                let mut delta = None;
                 let submission = if let Some(prompt) = &repair {
                     Message { role: Role::User, images: vec![], content: prompt.clone() }
                 } else if let Some(originals) = &requested {
@@ -368,7 +387,31 @@ impl QualityGate {
                     }
                     Message { role: Role::User, images: vec![], content: body.to_string() }
                 } else {
-                    submission()
+                    let options = SubmissionOptions {
+                        tuning: &tuning, review_reasons, preferred_language, prior_published,
+                        by_reference, force_reference, workspace: execution.is_some(), unconfirmed,
+                        fresh_session: false, known_checks: None,
+                    };
+                    if let Some(previous) = api_receipt {
+                        let update = history.submission(
+                            &evidence, &checks, &missing_checks, &new_outputs, accepted,
+                            SubmissionOptions { known_checks: Some(&known_checks), prior_published: &[], ..options },
+                        );
+                        delta = Some((previous, update.content));
+                        // Compaction or permission changes can replace the window
+                        // after this point. The fallback needs the current originals.
+                        let all = outputs.iter().collect::<Vec<_>>();
+                        let bytes = outputs.iter().map(|(_, text)| text.len() as u64).sum::<u64>();
+                        ReviewHistory::default().submission(
+                            &evidence, &checks, &missing_checks, &all, accepted,
+                            SubmissionOptions {
+                                by_reference: by_reference || bytes > initial_receipt_room,
+                                fresh_session: true, ..options
+                            },
+                        )
+                    } else {
+                        history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted, options)
+                    }
                 };
                 let request=message_request(model,PROMPT,Some(cache_key.clone()),vec![submission]);
                 let turn_id=uuid::Uuid::new_v4();
@@ -383,6 +426,9 @@ impl QualityGate {
                 }
                 let call=crate::llm::durable::complete_window(&context_settings,self.limits,turn_id,async {
                     crate::llm::durable::stage(stream.clone(),&next)?;
+                    if let Some((previous, update)) = delta {
+                        crate::llm::durable::stage_review_delta(previous, &request.messages[0].content, update);
+                    }
                     self.client.complete(request).await
                 });
                 let (result, compact_usage,_) = if let Some(context) = &execution {
@@ -459,7 +505,7 @@ impl QualityGate {
                 ReviewDecision::Check { run_check } => {
                     // A stored model response is not authorization for a second
                     // dispatch. Consume the decision before releasing the lock.
-                    history.last_turn = None;
+                    let decision_turn = history.last_turn.take();
                     history.last_verdict = None;
                     if !continuing {
                         self.store.put_context_state(task_id, self.quality, &stream, &history).await
@@ -493,7 +539,10 @@ impl QualityGate {
                         return Err(RoleError { message: "Review check needs a command and purpose".into(),
                             usage: spent, budget_blocked: false });
                     }
-                    if let Some(session) = agent_session {
+                    let continuation = agent_session.map(ReviewSession::Agent).or_else(|| {
+                        decision_turn.map(|(_, id)| ReviewSession::Api(id))
+                    });
+                    if let Some(session) = continuation {
                         history.record_submission(task_id, &evidence, boundary, &outputs);
                         *pending = Some(Box::new(PendingReview {
                             session,
@@ -944,7 +993,7 @@ fn no_new_evidence_repair_prompt(
 mod tests {
     use super::*;
     use crate::llm::{LlmError, LlmRequest, LlmResponse};
-    async fn gate(client: Arc<dyn LlmClient>, model: &str) -> (tempfile::TempDir, QualityGate, TaskId) {
+    pub(super) async fn gate(client: Arc<dyn LlmClient>, model: &str) -> (tempfile::TempDir, QualityGate, TaskId) {
         let dir=tempfile::tempdir().unwrap();
         let store=Arc::new(crate::Store::open(dir.path().join("review.db")).await.unwrap());
         let task=store.queue_task("review".into(),dir.path().to_str().unwrap(),true).await.unwrap();
