@@ -146,7 +146,7 @@ function buildBridgeScript(token: string): string {
   window.__polarisPreviewBridgeInstalled = true;
 
   var TOKEN = ${tokenJson};
-  var explicitMode = false;
+  var explicitSelection = false;
   var lastPostedKey = "";
 
   var CHOICE_ATTRS = [
@@ -205,19 +205,27 @@ function buildBridgeScript(token: string): string {
     } catch (_) {}
   }
 
+  // Explicit choices take precedence over DOM inference for this interaction only.
+  function beginInteraction() {
+    explicitSelection = false;
+  }
+  window.addEventListener("click", beginInteraction, true);
+  window.addEventListener("keydown", beginInteraction, true);
+
+  function select(choice, detail) {
+    // Preview scripts also pass internal state objects. Only forward display text.
+    if (typeof choice !== "string" || !choice.trim()) return;
+    explicitSelection = true;
+    postSelect(choice, detail, "user");
+  }
+
   try {
     Object.defineProperty(window, "polarisPreview", {
       value: Object.freeze({
-        select: function (choice, detail) {
-          explicitMode = true;
-          postSelect(String(choice == null ? "" : choice), detail == null ? "" : String(detail), "user");
-        },
-        confirm: function (choice, detail) {
-          explicitMode = true;
-          postSelect(String(choice == null ? "" : choice), detail == null ? "" : String(detail), "user");
-        },
+        select: select,
+        confirm: select,
         clear: function () {
-          explicitMode = true;
+          explicitSelection = true;
           postClear();
         }
       }),
@@ -404,7 +412,7 @@ function buildBridgeScript(token: string): string {
   document.addEventListener(
     "change",
     function (event) {
-      if (explicitMode) return;
+      if (explicitSelection) return;
       var target = event.target;
       if (!target || target.nodeType !== 1) return;
       var tag = target.tagName;
@@ -430,9 +438,9 @@ function buildBridgeScript(token: string): string {
     "click",
     function (event) {
       var target = event.target;
-      if (!target) return;
+      if (!target || explicitSelection) return;
       setTimeout(function () {
-        if (explicitMode) return;
+        if (explicitSelection) return;
         var el = target.nodeType === 1 ? target : target.parentElement;
         if (!el) return;
         var radio = el.tagName === "INPUT" && el.type === "radio" ? el : (el.closest ? el.closest("label") && el.closest("label").querySelector('input[type="radio"]:checked') : null);
@@ -454,7 +462,7 @@ function buildBridgeScript(token: string): string {
   );
 
   function detectInitialSelection() {
-    if (explicitMode) return;
+    if (explicitSelection) return;
 
     var checkedRadio = document.querySelector('input[type="radio"]:checked');
     if (checkedRadio) {

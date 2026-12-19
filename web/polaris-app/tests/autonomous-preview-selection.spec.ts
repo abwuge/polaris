@@ -1,4 +1,4 @@
-import { expect, test } from '@playwright/test';
+import { expect, test, type Page } from '@playwright/test';
 import type { AutonomousItem, AutonomousSnapshot, Command, ServerEvent } from '../src/lib/protocol/generated';
 import { fixtureSettings, openFixtureApp } from './app-fixture';
 
@@ -78,11 +78,36 @@ function makeTaskSnapshot(taskId: string, title: string): ServerEvent {
   };
 }
 
+async function openPreview(page: Page, item: AutonomousItem) {
+  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
+      }
+      if (command.type === 'act_on_autonomous_item') {
+        if (command.action === 'open') {
+          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
+        }
+        actions.push(command);
+        return { type: 'task_started', task_id: 'patrol-task-1' };
+      }
+      if (command.type === 'subscribe_task' && command.task_id === 'patrol-task-1') {
+        return makeTaskSnapshot('patrol-task-1', item.title);
+      }
+    },
+  });
+
+  await page.locator('.orbit-bubble').first().click();
+  const dialog = page.getByRole('dialog', { name: item.title });
+  await expect(dialog).toBeVisible();
+  return { dialog, actions };
+}
+
 test('syncs explicit iframe option selection with quick-reply chips and forwards choice + note on Accept', async ({ page }) => {
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
-  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
   const item = makeItem({
     id: 'preview-bridge-1',
     title: 'Reconnect self-healing',
@@ -102,28 +127,7 @@ test('syncs explicit iframe option selection with quick-reply chips and forwards
       </body></html>`,
   });
 
-  await openFixtureApp(page, {
-    command(command) {
-      if (command.type === 'get_autonomous_snapshot') {
-        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
-      }
-      if (command.type === 'act_on_autonomous_item') {
-        if (command.action === 'open') {
-          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
-        }
-        actions.push(command);
-        return { type: 'task_started', task_id: 'patrol-task-1' };
-      }
-      if (command.type === 'subscribe_task' && command.task_id === 'patrol-task-1') {
-        return makeTaskSnapshot('patrol-task-1', 'Reconnect self-healing');
-      }
-    },
-  });
-
-  await page.locator('.orbit-bubble').first().click();
-  const dialog = page.getByRole('dialog', { name: 'Reconnect self-healing' });
-  await expect(dialog).toBeVisible();
-
+  const { dialog, actions } = await openPreview(page, item);
   // Select Plan B inside the sandboxed preview iframe.
   const frame = dialog.frameLocator('iframe.preview-frame');
   await frame.locator('#opt-b').click();
@@ -148,11 +152,43 @@ test('syncs explicit iframe option selection with quick-reply chips and forwards
   expect(pageErrors).toEqual([]);
 });
 
+test('keeps preview state out of the user reply and honors the last option across selection methods', async ({ page }) => {
+  const item = makeItem({
+    quick_replies: ['方案 A：小修', '方案 B：完整改版'],
+    preview_html: `<button id="first" data-polaris-choice="ignored"
+        onclick="window.polarisPreview.select('方案 A', { selected: 'A' })">A</button>
+      <button id="second" data-polaris-choice="方案 B：完整改版" data-polaris-detail="分组与置顶">B</button>
+      <button id="invalid" data-polaris-choice="自定义"
+        onclick="window.polarisPreview.select({ id: 'opaque' }, ['internal'])">Custom</button>
+      <button id="confirm" onclick="window.polarisPreview.confirm('方案 B',
+        { plan: 'B', previewState: { mode: 'test' } })">Confirm B</button>`,
+  });
+
+  const { dialog, actions } = await openPreview(page, item);
+  const frame = dialog.frameLocator('iframe.preview-frame');
+  const accept = dialog.getByRole('button', { name: 'Accept selected' });
+  await frame.locator('#first').click();
+  await expect(accept).toHaveAttribute('title', '方案 A：小修');
+  await frame.locator('#second').click();
+  await expect(accept).toHaveAttribute('title', '方案 B：完整改版 — 分组与置顶');
+  await frame.locator('#invalid').click();
+  await expect(accept).toHaveAttribute('title', '自定义');
+  await frame.locator('#confirm').click();
+  await expect(accept).toHaveAttribute('title', '方案 B：完整改版');
+
+  await dialog.locator('.decision-note-input').fill('用线条图标');
+  await accept.click();
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0]).toMatchObject({
+    action: 'accept',
+    note: '方案 B：完整改版\n用线条图标',
+  });
+});
+
 test('auto-detects plain HTML radio selections and lets the user clear or switch options without Polaris JS', async ({ page }) => {
   const pageErrors: string[] = [];
   page.on('pageerror', (err) => pageErrors.push(err.message));
 
-  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
   const item = makeItem({
     id: 'preview-radio-1',
     title: 'Cache eviction policy',
@@ -174,28 +210,7 @@ test('auto-detects plain HTML radio selections and lets the user clear or switch
       </body></html>`,
   });
 
-  await openFixtureApp(page, {
-    command(command) {
-      if (command.type === 'get_autonomous_snapshot') {
-        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
-      }
-      if (command.type === 'act_on_autonomous_item') {
-        if (command.action === 'open') {
-          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
-        }
-        actions.push(command);
-        return { type: 'task_started', task_id: 'patrol-task-1' };
-      }
-      if (command.type === 'subscribe_task') {
-        return makeTaskSnapshot('patrol-task-1', 'Cache eviction policy');
-      }
-    },
-  });
-
-  await page.locator('.orbit-bubble').first().click();
-  const dialog = page.getByRole('dialog', { name: 'Cache eviction policy' });
-  await expect(dialog).toBeVisible();
-
+  const { dialog, actions } = await openPreview(page, item);
   // Initial checked radio is automatically detected and reflected in the selected pill.
   const selectedPill = dialog.locator('[data-selected-choice]');
   await expect(selectedPill).toHaveAttribute('data-selected-choice', 'Plan A: LRU cap');
@@ -223,7 +238,6 @@ test('auto-detects plain HTML radio selections and lets the user clear or switch
 });
 
 test('auto-detects clickable option cards toggling .active class without radio inputs', async ({ page }) => {
-  const actions: Array<Extract<Command, { type: 'act_on_autonomous_item' }>> = [];
   const item = makeItem({
     id: 'preview-cards-1',
     title: 'Reload strategy',
@@ -243,26 +257,7 @@ test('auto-detects clickable option cards toggling .active class without radio i
       </body></html>`,
   });
 
-  await openFixtureApp(page, {
-    command(command) {
-      if (command.type === 'get_autonomous_snapshot') {
-        return { type: 'autonomous_snapshot', snapshot: makeSnapshot([item]) };
-      }
-      if (command.type === 'act_on_autonomous_item') {
-        if (command.action === 'open') {
-          return { type: 'autonomous_item_updated', item: { ...item, unread: false }, started_task_id: null };
-        }
-        actions.push(command);
-        return { type: 'task_started', task_id: 'patrol-task-1' };
-      }
-      if (command.type === 'subscribe_task') {
-        return makeTaskSnapshot('patrol-task-1', 'Reload strategy');
-      }
-    },
-  });
-
-  await page.locator('.orbit-bubble').first().click();
-  const dialog = page.getByRole('dialog', { name: 'Reload strategy' });
+  const { dialog, actions } = await openPreview(page, item);
   const frame = dialog.frameLocator('iframe.preview-frame');
   const pill = dialog.locator('[data-selected-choice]');
   await expect(pill).toHaveAttribute('data-selected-choice', 'Option A: Restart on idle');
