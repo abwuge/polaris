@@ -369,6 +369,7 @@ export const enMessages = {
   "composer.updating": "Polaris is updating; sending messages is temporarily disabled.",
   "composer.mentionList": "Mention a member",
   "composer.selectedRecipients": "Selected recipients",
+  "composer.referencedConversations": "Linked conversations",
   "composer.allMembersTag": "@All",
   "composer.cancelAllBroadcast": "Remove broadcast to all",
   "composer.removeRecipient": "Remove {who}",

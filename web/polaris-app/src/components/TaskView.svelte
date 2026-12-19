@@ -8,10 +8,16 @@
     AlertTriangle,
     WifiOff,
     LoaderCircle,
+    Link2,
   } from "@lucide/svelte";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
+  import {
+    followConversationLink,
+    pastedConversationLink,
+  } from "../lib/conversation-link";
   import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
+  import { extractUserConversationLinks } from "../lib/user-markdown";
   import AutonomousLaunchpad from "./AutonomousLaunchpad.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
@@ -105,6 +111,26 @@
     Boolean(draft.goal.trim() || clipboard.images.length) && !clipboard.reading &&
     Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
+
+  const draftLinks = $derived(
+    extractUserConversationLinks(draft.goal, window.location, (id) => session.conversationTitle(id)),
+  );
+
+  function handleGoalPaste(event: ClipboardEvent): void {
+    void clipboard.paste(event, busy);
+    if (busy || event.defaultPrevented || !event.clipboardData) return;
+    const link = pastedConversationLink(event.clipboardData, window.location);
+    if (!link) return;
+    event.preventDefault();
+    const start = goalInput?.selectionStart ?? draft.goal.length;
+    const end = goalInput?.selectionEnd ?? start;
+    draft.goal = draft.goal.slice(0, start) + link.href + draft.goal.slice(end);
+    const nextCaret = start + link.href.length;
+    void tick().then(() => {
+      goalInput?.focus();
+      goalInput?.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
 
   async function start(): Promise<void> {
     if (!canStart) return;
@@ -264,7 +290,7 @@
             rows="4"
             bind:value={draft.goal}
             readonly={busy}
-            onpaste={(event) => void clipboard.paste(event, busy)}
+            onpaste={handleGoalPaste}
             placeholder={t("launch.goalPlaceholder")}
             onkeydown={(e) => {
               if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
@@ -273,6 +299,21 @@
               }
             }}
           ></textarea>
+          {#if draftLinks.length > 0}
+            <div class="draft-links" aria-label={t("composer.referencedConversations")}>
+              {#each draftLinks as link (link.id)}
+                <a
+                  class="draft-link-chip"
+                  href={link.href}
+                  title={link.href}
+                  onclick={(event) => followConversationLink(event, link.href)}
+                >
+                  <Link2 size={11} />
+                  <span>{link.title}</span>
+                </a>
+              {/each}
+            </div>
+          {/if}
           <ImagePreviews images={clipboard.images} remove={(index) => clipboard.remove(index)} disabled={busy} />
           {#if clipboard.error}<div role="alert">{clipboard.error}</div>{/if}
         </div>
@@ -412,6 +453,39 @@
     line-height: 1.65;
     min-height: 112px;
     resize: none;
+  }
+
+  .draft-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .draft-link-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 12px;
+    font-weight: 500;
+    background: var(--link-soft);
+    color: var(--link-color);
+    border: 1px solid color-mix(in srgb, var(--link-color) 28%, transparent);
+    text-decoration: none;
+  }
+
+  .draft-link-chip:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .draft-link-chip span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .composer-footer {

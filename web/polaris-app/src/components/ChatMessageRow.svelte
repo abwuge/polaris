@@ -25,6 +25,7 @@
   import { memberLabel, senderLabel } from "../lib/chat";
   import { agentStatusDetail, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
+  import { formatConversationLinksPlainText } from "../lib/conversation-link";
   import Markdown from "./Markdown.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import ArtifactAttachment from "./ArtifactAttachment.svelte";
@@ -149,7 +150,9 @@
     {#if quoteSender}
       <span class="quote-sender">{quoteSender}</span>
     {/if}
-    <blockquote class="message-quote">{quote.text}</blockquote>
+    <blockquote class="message-quote">
+      {formatConversationLinksPlainText(quote.text, window.location, (id) => session.conversationTitle(id))}
+    </blockquote>
   </button>
 {/snippet}
 

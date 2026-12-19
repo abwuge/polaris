@@ -1,21 +1,53 @@
 import { Lexer, type Tokens } from "marked";
-import { conversationTextParts } from "./conversation-link";
+import {
+  conversationTextParts,
+  type ConversationTitleResolver,
+} from "./conversation-link";
 
 type Part = {
   start: number;
   text: string;
   code?: boolean;
   href?: string;
+  title?: string;
+  conversationId?: string;
+  atomic?: boolean;
   syntax?: { start: number; end: number };
 };
 
-export function userMarkdownParts(text: string, location: Location): Part[] {
+export type ReferencedConversationLink = {
+  id: string;
+  href: string;
+  title: string;
+};
+
+export function userMarkdownParts(
+  text: string,
+  location: Location,
+  resolveTitle?: ConversationTitleResolver,
+): Part[] {
   const parts: Part[] = [];
   let cursor = 0;
   const plain = (until: number) => {
-    for (const part of conversationTextParts(text.slice(cursor, until), location)) {
-      if (part.text) parts.push({ start: cursor, ...part });
-      cursor += part.text.length;
+    for (const part of conversationTextParts(text.slice(cursor, until), location, resolveTitle)) {
+      if (part.rawLength === 0) continue;
+      if (part.href) {
+        const rawStart = cursor;
+        const rawEnd = cursor + part.rawLength;
+        const hasSyntax = part.replaced || part.labelOffset > 0;
+        parts.push({
+          start: part.replaced ? rawStart : rawStart + part.labelOffset,
+          text: part.text,
+          href: part.href,
+          title: part.href,
+          conversationId: part.conversationId,
+          atomic: part.replaced,
+          syntax: hasSyntax ? { start: rawStart, end: rawEnd } : undefined,
+        });
+      } else if (part.text) {
+        parts.push({ start: cursor, text: part.text });
+      }
+      cursor += part.rawLength;
     }
   };
 
@@ -77,10 +109,32 @@ export function userMarkdownParts(text: string, location: Location): Part[] {
   return parts;
 }
 
+export function extractUserConversationLinks(
+  text: string,
+  location: Location,
+  resolveTitle?: ConversationTitleResolver,
+): ReferencedConversationLink[] {
+  if (!text) return [];
+  const seen = new Set<string>();
+  const links: ReferencedConversationLink[] = [];
+  for (const part of userMarkdownParts(text, location, resolveTitle)) {
+    if (!part.href || !part.conversationId || seen.has(part.conversationId)) continue;
+    if (part.text === part.href) continue;
+    seen.add(part.conversationId);
+    links.push({
+      id: part.conversationId,
+      href: part.href,
+      title: part.text,
+    });
+  }
+  return links;
+}
+
 export function userMarkdownQuote(root: Element, range: Range, source: string): string {
   let first: { visible: number; source: number } | undefined;
   let last: typeof first;
   let parts = 0;
+  let hasAtomic = false;
   for (const part of root.querySelectorAll<HTMLElement>("[data-source-start]")) {
     const node = part.firstChild;
     if (!(node instanceof Text) || !range.intersectsNode(node)) continue;
@@ -88,19 +142,27 @@ export function userMarkdownQuote(root: Element, range: Range, source: string): 
     const high = range.endContainer === node ? range.endOffset : node.length;
     if (low >= high) continue;
     const start = Number(part.dataset.sourceStart);
-    first ??= {
-      visible: start + low,
-      source: low === 0 && part.dataset.syntaxStart ? Number(part.dataset.syntaxStart) : start + low,
-    };
-    last = {
-      visible: start + high,
-      source: high === node.length && part.dataset.syntaxEnd ? Number(part.dataset.syntaxEnd) : start + high,
-    };
+    if (part.dataset.atomic === "1" && part.dataset.syntaxStart && part.dataset.syntaxEnd) {
+      const syntaxStart = Number(part.dataset.syntaxStart);
+      const syntaxEnd = Number(part.dataset.syntaxEnd);
+      first ??= { visible: syntaxStart, source: syntaxStart };
+      last = { visible: syntaxEnd, source: syntaxEnd };
+      hasAtomic = true;
+    } else {
+      first ??= {
+        visible: start + low,
+        source: low === 0 && part.dataset.syntaxStart ? Number(part.dataset.syntaxStart) : start + low,
+      };
+      last = {
+        visible: start + high,
+        source: high === node.length && part.dataset.syntaxEnd ? Number(part.dataset.syntaxEnd) : start + high,
+      };
+    }
     parts++;
   }
   if (!first || !last) return "";
-  // A selection within one inline run quotes just its visible characters.
-  // Across runs, keep whole boundary delimiters when fully selected, so the
-  // exact original substring still reads as code. Copy Selection stays visual.
-  return (parts === 1 ? source.slice(first.visible, last.visible) : source.slice(first.source, last.source)).trim();
+  // A selection within one non-atomic inline run quotes just its visible characters.
+  // Across runs (or on a resolved-title link), keep the exact original source slice
+  // so code delimiters and conversation URLs remain intact. Copy Selection stays visual.
+  return (parts === 1 && !hasAtomic ? source.slice(first.visible, last.visible) : source.slice(first.source, last.source)).trim();
 }

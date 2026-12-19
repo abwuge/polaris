@@ -369,6 +369,7 @@ const messages: Record<string, string> = {
   "composer.updating": "Polaris 正在更新，暂时无法发送消息。",
   "composer.mentionList": "选择提及成员",
   "composer.selectedRecipients": "已选接收对象",
+  "composer.referencedConversations": "关联的对话",
   "composer.allMembersTag": "@全体成员",
   "composer.cancelAllBroadcast": "取消全体成员广播",
   "composer.removeRecipient": "移除 {who}",

@@ -7,6 +7,7 @@
     Megaphone,
     Compass,
     Layers,
+    Link2,
     ShieldCheck,
     Terminal,
   } from "@lucide/svelte";
@@ -18,8 +19,14 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
+  import {
+    followConversationLink,
+    formatConversationLinksPlainText,
+    pastedConversationLink,
+  } from "../lib/conversation-link";
   import { agentStatusLabel, t } from "../lib/i18n";
   import { ClipboardImages } from "../lib/clipboard-images.svelte";
+  import { extractUserConversationLinks } from "../lib/user-markdown";
   import ImagePreviews from "./ImagePreviews.svelte";
   import RuntimeModelMenu from "./RuntimeModelMenu.svelte";
 
@@ -279,6 +286,26 @@
       !busy &&
       !resending,
   );
+
+  const draftLinks = $derived(
+    extractUserConversationLinks(draft, window.location, (id) => session.conversationTitle(id)),
+  );
+
+  function handlePaste(event: ClipboardEvent): void {
+    void clipboard.paste(event, busy);
+    if (busy || event.defaultPrevented || !event.clipboardData) return;
+    const link = pastedConversationLink(event.clipboardData, window.location);
+    if (!link) return;
+    event.preventDefault();
+    const start = composer?.selectionStart ?? draft.length;
+    const end = composer?.selectionEnd ?? start;
+    draft = draft.slice(0, start) + link.href + draft.slice(end);
+    const nextCaret = start + link.href.length;
+    void tick().then(() => {
+      composer?.focus();
+      composer?.setSelectionRange(nextCaret, nextCaret);
+    });
+  }
 </script>
 
 <form
@@ -294,7 +321,9 @@
         {#if quoteSender}
           <span class="draft-quote-sender">{t("composer.replyTo", { who: quoteSender })}</span>
         {/if}
-        <blockquote class="message-quote">{draftQuote.text}</blockquote>
+        <blockquote class="message-quote">
+          {formatConversationLinksPlainText(draftQuote.text, window.location, (id) => session.conversationTitle(id))}
+        </blockquote>
       </div>
       <button
         type="button"
@@ -388,13 +417,29 @@
         </div>
       {/if}
 
+      {#if draftLinks.length > 0}
+        <div class="draft-links" aria-label={t("composer.referencedConversations")}>
+          {#each draftLinks as link (link.id)}
+            <a
+              class="draft-link-chip"
+              href={link.href}
+              title={link.href}
+              onclick={(event) => followConversationLink(event, link.href)}
+            >
+              <Link2 size={11} />
+              <span>{link.title}</span>
+            </a>
+          {/each}
+        </div>
+      {/if}
+
       <textarea
         aria-label={t("composer.inputLabel")}
         rows="1"
         bind:this={composer}
         bind:value={draft}
         oninput={detectMentionTrigger}
-        onpaste={(event) => void clipboard.paste(event, busy)}
+        onpaste={handlePaste}
         placeholder={placeholderText}
         onkeydown={handleKeyDown}
       ></textarea>
@@ -702,6 +747,39 @@
   .selected-chip button:hover {
     opacity: 1;
     background: transparent;
+  }
+
+  .draft-links {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 8px 11px 0;
+  }
+
+  .draft-link-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11.5px;
+    font-weight: 500;
+    background: var(--link-soft);
+    color: var(--link-color);
+    border: 1px solid color-mix(in srgb, var(--link-color) 28%, transparent);
+    text-decoration: none;
+  }
+
+  .draft-link-chip:hover {
+    text-decoration: underline;
+    text-underline-offset: 2px;
+  }
+
+  .draft-link-chip span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .composer-box textarea {

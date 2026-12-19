@@ -1,6 +1,14 @@
 <script lang="ts">
-  import { onMount, tick, untrack } from "svelte";
-  import { conversationEvent, conversationFromHash, conversationId, conversationUrl, copyConversationUrl } from "./lib/conversation-link";
+  import { onMount, setContext, tick, untrack } from "svelte";
+  import {
+    conversationEvent,
+    conversationFromHash,
+    conversationId,
+    conversationTitleContext,
+    conversationUrl,
+    copyConversationLink,
+    copyPlainText,
+  } from "./lib/conversation-link";
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
     MessageSquare,
@@ -35,6 +43,7 @@
 
   const session = new Session();
   const theme = new Theme();
+  setContext(conversationTitleContext, (id: string) => session.conversationTitle(id));
 
   let pendingConversation = $state<string | null>(null);
   let routedConversation = false;
@@ -111,7 +120,7 @@
     await session.perform(async () => {
       const url = conversationUrl(task.id, window.location, Boolean(window.__POLARIS_BOOTSTRAP__));
       if (!url) throw new Error(t("app.error.copyLinkFailed"));
-      await copyConversationUrl(url);
+      await copyConversationLink(url, taskDisplayTitle(task));
     }, t("app.notice.linkCopied"));
   }
 
@@ -120,7 +129,7 @@
     await session.perform(async () => {
       const workspace = task.workspace?.trim();
       if (!workspace) throw new Error(t("app.error.copyPathFailed"));
-      await copyConversationUrl(workspace);
+      await copyPlainText(workspace);
     }, t("app.notice.workspacePathCopied"));
   }
 

@@ -12,7 +12,8 @@ import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
 import { backgroundReconnectDelayMs, reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
 import { RecentRunTracker } from "./recent-runs.svelte";
-import { taskDisplayTitle } from "./sidebar-tasks";
+import { normalizeConversationTitle } from "./conversation-link";
+import { sanitizeTaskGoal, taskDisplayTitle } from "./sidebar-tasks";
 import {
   isTerminalTaskStatus,
   shouldNotifyTaskCompletion,
@@ -319,8 +320,29 @@ export class Session {
   // Only project the current outcome as completed; never change execution history.
   tasks = $derived(this.#rows.map((row): TaskRow =>
     this.#ignored.get(row.id) === row.status ? { ...row, status: "succeeded" } : row));
+  conversationTitles = $derived.by(() => {
+    const titles = new Map<string, string>();
+    for (const row of this.tasks) {
+      const label = normalizeConversationTitle(taskDisplayTitle(row));
+      if (label) titles.set(row.id.toLowerCase(), label);
+    }
+    if (this.selected) {
+      const selectedKey = this.selected.toLowerCase();
+      if (!titles.has(selectedKey)) {
+        const label = normalizeConversationTitle(
+          this.taskTitle?.trim() || sanitizeTaskGoal(this.goal),
+        );
+        if (label) titles.set(selectedKey, label);
+      }
+    }
+    return titles;
+  });
   status = $derived(this.selected && this.#ignored.get(this.selected) === this.#status
     ? "succeeded" : this.#status);
+
+  conversationTitle(id: string): string | null {
+    return this.conversationTitles.get(id.toLowerCase()) ?? null;
+  }
 
   // A conversation has one place in the sidebar, including when a linked
   // child is opened directly. Keep all tasks available to the workspace.

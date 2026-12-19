@@ -1,7 +1,15 @@
 <script lang="ts">
+  import { getContext } from "svelte";
   import DOMPurify from "dompurify";
   import { marked } from "marked";
-  import { conversationTextParts, desktopConversationId, followConversationLink } from "../lib/conversation-link";
+  import {
+    conversationFromLink,
+    conversationTextParts,
+    conversationTitleContext,
+    desktopConversationId,
+    followConversationLink,
+    type ConversationTitleResolver,
+  } from "../lib/conversation-link";
   import { parseRichMarkdown } from "../lib/rich-markdown";
   import { openExternal } from "../lib/session.svelte";
   import { userMarkdownParts } from "../lib/user-markdown";
@@ -20,6 +28,10 @@
     rich?: boolean;
     onSelectChoice?: (choice: string, detail?: string) => void;
   } = $props();
+
+  const resolveConversationTitle = getContext<ConversationTitleResolver | undefined>(
+    conversationTitleContext,
+  );
 
   const BASE_ALLOWED_TAGS = [
     "p", "br", "strong", "em", "del", "code", "pre", "ul", "ol", "li",
@@ -45,7 +57,11 @@
   const plainHtml = $derived(
     mode === "document" && !rich ? renderMarkdown(text, false) : "",
   );
-  const parts = $derived(mode === "user" ? userMarkdownParts(text, window.location) : []);
+  const parts = $derived(
+    mode === "user"
+      ? userMarkdownParts(text, window.location, resolveConversationTitle)
+      : [],
+  );
 
   function normalizeDetailsBlocks(source: string): string {
     // Ensure a blank line after </summary> and before </details> so inner
@@ -113,20 +129,62 @@
       if (!node.parentElement?.closest("a, code, pre")) plainText.push(node);
     }
     for (const node of plainText) {
-      const segments = conversationTextParts(node.data, window.location);
-      if (segments.length === 1) continue;
+      const segments = conversationTextParts(node.data, window.location, resolveConversationTitle);
+      if (!segments.some((part) => Boolean(part.href))) continue;
       node.replaceWith(...segments.map((part) => {
         if (!part.href) return document.createTextNode(part.text);
         const anchor = document.createElement("a");
         anchor.setAttribute("href", part.href);
+        anchor.setAttribute("title", part.href);
+        anchor.classList.add("conversation-link");
         anchor.textContent = part.text;
         return anchor;
       }));
     }
-    for (const anchor of content.querySelectorAll("a[href]")) {
+    for (const anchor of Array.from(content.querySelectorAll("a[href]"))) {
       const href = anchor.getAttribute("href")!;
+      let decodedHref = href;
+      try {
+        decodedHref = decodeURI(href);
+      } catch {
+        // Keep raw href when percent-encoding is malformed.
+      }
+      const currentText = anchor.textContent ?? "";
+      // Marked's GFM autolinker greedily consumes trailing CJK/punctuation after
+      // a bare http(s)://.../#conversation/<uuid> URL. Split it back cleanly.
+      if (
+        !conversationFromLink(href, window.location) &&
+        (decodedHref === currentText || href === currentText)
+      ) {
+        const segments = conversationTextParts(currentText, window.location, resolveConversationTitle);
+        if (segments.length > 0 && segments[0].href) {
+          anchor.replaceWith(...segments.map((part) => {
+            if (!part.href) return document.createTextNode(part.text);
+            const next = document.createElement("a");
+            next.setAttribute("href", part.href);
+            next.setAttribute("title", part.href);
+            next.classList.add("conversation-link");
+            next.setAttribute("target", "_blank");
+            next.setAttribute("rel", "noopener noreferrer");
+            next.textContent = part.text;
+            return next;
+          }));
+          continue;
+        }
+      }
+      const convId = conversationFromLink(href, window.location);
       if (!/^https?:\/\//i.test(href) && !desktopConversationId(href)) {
         anchor.removeAttribute("href");
+      } else if (convId) {
+        anchor.classList.add("conversation-link");
+        const trimmed = currentText.trim();
+        if (!trimmed || trimmed === href) {
+          const resolved = resolveConversationTitle?.(convId);
+          if (resolved) anchor.textContent = resolved;
+        }
+        if (!anchor.getAttribute("title")) {
+          anchor.setAttribute("title", href);
+        }
       }
       anchor.setAttribute("target", "_blank");
       anchor.setAttribute("rel", "noopener noreferrer");
@@ -165,8 +223,13 @@
           data-syntax-end={part.syntax?.end}
         >{part.text}</code>
       {:else if part.href}<a
+          class:conversation-link={Boolean(part.conversationId)}
           data-source-start={part.start}
+          data-syntax-start={part.syntax?.start}
+          data-syntax-end={part.syntax?.end}
+          data-atomic={part.atomic ? "1" : undefined}
           href={part.href}
+          title={part.title}
           onclick={(event) => followConversationLink(event, part.href!)}
         >{part.text}</a>
       {:else}<span
