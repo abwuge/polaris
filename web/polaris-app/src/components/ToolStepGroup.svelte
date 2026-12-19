@@ -707,6 +707,7 @@
                     {#if !expanded && peekStep}
                       <article
                         class="msg is-tool chapter-peek"
+                        data-quote-message-id={peekStep.message.id}
                         tabindex="-1"
                         oncontextmenu={(event) => openMenu(event, peekStep)}
                       >

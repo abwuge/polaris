@@ -6,6 +6,7 @@
     CheckCircle2,
     Info,
     Copy,
+    Quote,
     Reply,
     RotateCcw,
     Compass,
@@ -22,7 +23,11 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
-  import { userMarkdownQuote } from "../lib/user-markdown";
+  import {
+    computeSelectionToolbarPosition,
+    extractArticleSelection,
+    findSelectedArticle,
+  } from "../lib/selection-toolbar";
   import {
     agentStatusDetail,
     agentStatusLabel,
@@ -132,6 +137,20 @@
     targetAgent?: AgentId;
   } | null>(null);
   let menuFirstItem = $state<HTMLButtonElement>();
+  let jumpBottomEl = $state<HTMLButtonElement>();
+  let selectionToolbarEl = $state<HTMLDivElement>();
+  let selectionToolbar = $state<{
+    x: number;
+    y: number;
+    placement: "above" | "below";
+    scrollTop: number;
+    scrollLeft: number;
+    selectedText: string;
+    selectedQuote: string;
+    source: ChatQuoteSource;
+  } | null>(null);
+  let isPointerSelecting = false;
+  let selectionFrame = 0;
 
   const targets = $derived(
     mode === "dm" && role
@@ -331,6 +350,176 @@
     }
   }
 
+  const DEFAULT_TOOLBAR_WIDTH = 152;
+  const DEFAULT_TOOLBAR_HEIGHT = 36;
+
+  function cancelSelectionSync(): void {
+    if (selectionFrame) {
+      window.cancelAnimationFrame(selectionFrame);
+      selectionFrame = 0;
+    }
+  }
+
+  function closeSelectionToolbar(): void {
+    cancelSelectionSync();
+    selectionToolbar = null;
+  }
+
+  function resolveArticleQuoteMeta(
+    article: HTMLElement,
+  ): { fullText: string; source: ChatQuoteSource } | null {
+    if (article.id === "chat-message-goal") {
+      return initialMessage
+        ? { fullText: initialMessage, source: { type: "goal" } }
+        : null;
+    }
+    if (article.id === "chat-message-result") {
+      return result ? { fullText: result, source: { type: "result" } } : null;
+    }
+    const msgId =
+      article.dataset.quoteMessageId ??
+      (article.id.startsWith("chat-message-")
+        ? article.id.slice("chat-message-".length)
+        : "");
+    if (!msgId) return null;
+    const found =
+      messages.find((m) => m.id === msgId) ??
+      session.messages.find((m) => m.id === msgId);
+    if (!found) return null;
+    return {
+      fullText: found.content,
+      source: { type: "message", message_id: found.id },
+    };
+  }
+
+  function syncSelectionToolbar(): void {
+    selectionFrame = 0;
+    if (!viewport || contextMenu || isPointerSelecting) {
+      selectionToolbar = null;
+      return;
+    }
+    const selection = window.getSelection();
+    const article = findSelectedArticle(viewport, selection);
+    if (!article) {
+      selectionToolbar = null;
+      return;
+    }
+    const meta = resolveArticleQuoteMeta(article);
+    if (!meta) {
+      selectionToolbar = null;
+      return;
+    }
+    const extracted = extractArticleSelection(article, meta.fullText, selection);
+    if (!extracted) {
+      selectionToolbar = null;
+      return;
+    }
+
+    const rangeRect = extracted.range.getBoundingClientRect();
+    const viewportRect = viewport.getBoundingClientRect();
+    const avoidRect = jumpBottomEl?.getBoundingClientRect() ?? null;
+    const pos = computeSelectionToolbarPosition({
+      rangeRect,
+      viewportRect,
+      windowWidth: window.innerWidth,
+      windowHeight: window.innerHeight,
+      toolbarWidth: selectionToolbarEl?.offsetWidth || DEFAULT_TOOLBAR_WIDTH,
+      toolbarHeight: selectionToolbarEl?.offsetHeight || DEFAULT_TOOLBAR_HEIGHT,
+      avoidRect,
+    });
+    if (!pos) {
+      selectionToolbar = null;
+      return;
+    }
+
+    const next = {
+      x: pos.x,
+      y: pos.y,
+      placement: pos.placement,
+      scrollTop: viewport.scrollTop,
+      scrollLeft: viewport.scrollLeft,
+      selectedText: extracted.selectedText,
+      selectedQuote: extracted.selectedQuote,
+      source: meta.source,
+    };
+    selectionToolbar = next;
+
+    void tick().then(() => {
+      if (selectionToolbar !== next || !selectionToolbarEl || !viewport || contextMenu) {
+        return;
+      }
+      const measuredWidth = selectionToolbarEl.offsetWidth;
+      const measuredHeight = selectionToolbarEl.offsetHeight;
+      if (!measuredWidth || !measuredHeight) return;
+      const currentSelection = window.getSelection();
+      if (!currentSelection || currentSelection.isCollapsed || currentSelection.rangeCount !== 1) {
+        return;
+      }
+      const refined = computeSelectionToolbarPosition({
+        rangeRect: currentSelection.getRangeAt(0).getBoundingClientRect(),
+        viewportRect: viewport.getBoundingClientRect(),
+        windowWidth: window.innerWidth,
+        windowHeight: window.innerHeight,
+        toolbarWidth: measuredWidth,
+        toolbarHeight: measuredHeight,
+        avoidRect: jumpBottomEl?.getBoundingClientRect() ?? null,
+      });
+      if (!refined) {
+        selectionToolbar = null;
+        return;
+      }
+      if (
+        Math.abs(refined.x - next.x) >= 1 ||
+        Math.abs(refined.y - next.y) >= 1 ||
+        refined.placement !== next.placement
+      ) {
+        selectionToolbar = {
+          ...next,
+          x: refined.x,
+          y: refined.y,
+          placement: refined.placement,
+        };
+      }
+    });
+  }
+
+  function scheduleSelectionSync(): void {
+    cancelSelectionSync();
+    selectionFrame = window.requestAnimationFrame(() => {
+      syncSelectionToolbar();
+    });
+  }
+
+  function handleSelectionChange(): void {
+    if (contextMenu || isPointerSelecting || !viewport) {
+      closeSelectionToolbar();
+      return;
+    }
+    const selection = window.getSelection();
+    const article = findSelectedArticle(viewport, selection);
+    if (!article) {
+      closeSelectionToolbar();
+      return;
+    }
+    scheduleSelectionSync();
+  }
+
+  $effect(() => {
+    taskId;
+    channel;
+    untrack(() => {
+      isPointerSelecting = false;
+      closeSelectionToolbar();
+      closeMessageMenu();
+    });
+  });
+
+  $effect(() => {
+    return () => {
+      cancelSelectionSync();
+    };
+  });
+
   function openMessageMenu(
     event: MouseEvent,
     opts: {
@@ -342,23 +531,11 @@
   ): void {
     event.preventDefault();
     event.stopPropagation();
-    let selectedText = "";
-    let selectedQuote = "";
-    const selection = window.getSelection();
-    if (selection && !selection.isCollapsed && selection.rangeCount === 1) {
-      const range = selection.getRangeAt(0);
-      const article = (event.currentTarget as HTMLElement | null)?.closest("article");
-      const contentNodes = article?.querySelectorAll("[data-quote-content]");
-      const raw = selection.toString().trim();
-      const content = Array.from(contentNodes ?? []).find((element) =>
-        element.contains(range.startContainer) && element.contains(range.endContainer));
-      if (raw && content) {
-        selectedText = raw;
-        selectedQuote = content.hasAttribute("data-user-markdown")
-          ? userMarkdownQuote(content, range, opts.text)
-          : raw;
-      }
-    }
+    closeSelectionToolbar();
+    const article = (event.currentTarget as HTMLElement | null)?.closest("article") ?? null;
+    const extracted = extractArticleSelection(article, opts.text, window.getSelection());
+    const selectedText = extracted?.selectedText ?? "";
+    const selectedQuote = extracted?.selectedQuote ?? "";
     const anchorRect = (event.currentTarget as HTMLElement | null)?.getBoundingClientRect();
     const rawX =
       Number.isFinite(event.clientX) && event.clientX > 0
@@ -392,6 +569,7 @@
   function applyQuote(source: ChatQuoteSource, text: string): void {
     draft.quote = { source, text };
     window.getSelection()?.removeAllRanges();
+    closeSelectionToolbar();
     closeMessageMenu();
     composerRef?.focus();
   }
@@ -404,6 +582,7 @@
   }
 
   async function copyText(text: string): Promise<void> {
+    closeSelectionToolbar();
     closeMessageMenu();
     try {
       await navigator.clipboard.writeText(text);
@@ -424,20 +603,54 @@
   );
 </script>
 
+<svelte:document onselectionchange={handleSelectionChange} />
+
 <svelte:window
   onpointerdown={(event) => {
+    const targetEl = event.target instanceof Element ? event.target : null;
     if (
       contextMenu &&
-      event.target instanceof Element &&
-      !event.target.closest(".msg-context-menu")
+      (!targetEl || !targetEl.closest(".msg-context-menu"))
     ) {
       closeMessageMenu();
     }
+    if (targetEl?.closest(".selection-quote-bar")) {
+      return;
+    }
+    if (selectionToolbar) {
+      closeSelectionToolbar();
+    }
+    if (
+      event.button === 0 &&
+      !event.ctrlKey &&
+      event.target instanceof Node &&
+      viewport?.contains(event.target)
+    ) {
+      isPointerSelecting = true;
+    }
+  }}
+  onpointerup={() => {
+    if (!isPointerSelecting) return;
+    isPointerSelecting = false;
+    scheduleSelectionSync();
+  }}
+  onpointercancel={() => {
+    if (!isPointerSelecting) return;
+    isPointerSelecting = false;
+    closeSelectionToolbar();
+  }}
+  onresize={() => {
+    if (selectionToolbar) closeSelectionToolbar();
   }}
   onkeydown={(event) => {
-    if (event.key === "Escape" && contextMenu) {
-      event.preventDefault();
-      closeMessageMenu();
+    if (event.key === "Escape") {
+      if (contextMenu) {
+        event.preventDefault();
+        closeMessageMenu();
+      } else if (selectionToolbar) {
+        event.preventDefault();
+        closeSelectionToolbar();
+      }
     }
   }}
 />
@@ -554,6 +767,19 @@
     <div
       class="chat-stream"
       bind:this={viewport}
+      onscrollcapture={(event) => {
+        if (!selectionToolbar) return;
+        if (event.target === viewport) {
+          if (
+            viewport.scrollTop !== selectionToolbar.scrollTop ||
+            viewport.scrollLeft !== selectionToolbar.scrollLeft
+          ) {
+            closeSelectionToolbar();
+          }
+        } else {
+          closeSelectionToolbar();
+        }
+      }}
       onscroll={() => {
         if (!viewport) return;
         // The browser may deliver a scroll event already queued before the menu opened.
@@ -759,6 +985,7 @@
       <button
         type="button"
         class="jump-bottom"
+        bind:this={jumpBottomEl}
         onclick={scrollToBottom}
         aria-label={t("chat.scrollToLatest")}
       >
@@ -786,6 +1013,41 @@
     onsubmit={submit}
   />
 </section>
+
+{#if selectionToolbar && !contextMenu}
+  <div
+    class="selection-quote-bar"
+    role="toolbar"
+    tabindex="-1"
+    aria-label={t("chat.selectionActions")}
+    data-placement={selectionToolbar.placement}
+    bind:this={selectionToolbarEl}
+    style:left={`${selectionToolbar.x}px`}
+    style:top={`${selectionToolbar.y}px`}
+    onpointerdown={(event) => event.preventDefault()}
+    oncontextmenu={(event) => event.preventDefault()}
+  >
+    <button
+      type="button"
+      class="selection-bar-btn is-primary"
+      disabled={draft.busy}
+      onclick={() =>
+        selectionToolbar &&
+        applyQuote(selectionToolbar.source, selectionToolbar.selectedQuote)}
+    >
+      <Quote size={12} />
+      <span>{t("chat.quote")}</span>
+    </button>
+    <button
+      type="button"
+      class="selection-bar-btn"
+      onclick={() => selectionToolbar && void copyText(selectionToolbar.selectedText)}
+    >
+      <Copy size={12} />
+      <span>{t("chat.copy")}</span>
+    </button>
+  </div>
+{/if}
 
 {#if contextMenu}
   <div
@@ -1090,6 +1352,76 @@
     100% {
       background: transparent;
     }
+  }
+
+  .selection-quote-bar {
+    position: fixed;
+    z-index: 50;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 4px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-glass);
+    backdrop-filter: blur(12px);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    animation: selection-bar-in-above 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .selection-quote-bar[data-placement="below"] {
+    animation-name: selection-bar-in-below;
+  }
+
+  @keyframes selection-bar-in-above {
+    from {
+      opacity: 0;
+      transform: translateY(4px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  @keyframes selection-bar-in-below {
+    from {
+      opacity: 0;
+      transform: translateY(-4px) scale(0.97);
+    }
+    to {
+      opacity: 1;
+      transform: translateY(0) scale(1);
+    }
+  }
+
+  .selection-bar-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 4px 10px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    line-height: 1.3;
+  }
+
+  .selection-bar-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: transparent;
+  }
+
+  .selection-bar-btn.is-primary {
+    background: var(--accent);
+    color: var(--accent-ink);
+    font-weight: 600;
+  }
+
+  .selection-bar-btn.is-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
   }
 
   .msg-context-menu {
