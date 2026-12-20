@@ -1912,7 +1912,7 @@ async fn insert_message_with_deliveries(
     Ok(message)
 }
 
-async fn insert_message(
+pub(crate) async fn insert_message(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     mut message: ChatMessage,
 ) -> Result<ChatMessage> {

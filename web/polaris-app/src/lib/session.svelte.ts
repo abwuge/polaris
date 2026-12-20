@@ -19,7 +19,13 @@ import {
 } from "./draft-storage";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
-import { DEFAULT_SETTINGS, type ArtifactRef, type ImageAttachment } from "./protocol/generated";
+import {
+  DEFAULT_SETTINGS,
+  type ArtifactRef,
+  type ConversationSearchHit,
+  type ImageAttachment,
+  type TaskStatus,
+} from "./protocol/generated";
 import { backgroundReconnectDelayMs, reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
 import { RecentRunTracker } from "./recent-runs.svelte";
@@ -397,6 +403,7 @@ export class Session {
   #archiveOpen = $state(false);
   #navigationRevision = 0;
   sourceMessage = $state<string | null>(null);
+  pendingFindQuery = $state<string | null>(null);
   focusTaskGoal = $state(false);
   updating = $state(false);
 
@@ -1305,10 +1312,22 @@ export class Session {
     this.clearTask();
     this.view = "tasks";
   }
-  openTask(id: string, message: string | null = null): void {
+  openTask(
+    id: string,
+    message: string | null = null,
+    findQuery: string | null = null,
+  ): void {
     this.#navigationRevision++;
     this.view = "tasks";
-    this.sourceMessage = message;
+    if (this.selected === id && message && this.sourceMessage === message) {
+      this.sourceMessage = null;
+      queueMicrotask(() => {
+        if (this.selected === id) this.sourceMessage = message;
+      });
+    } else {
+      this.sourceMessage = message;
+    }
+    this.pendingFindQuery = findQuery?.trim() ? findQuery.trim() : null;
     this.focusTaskGoal = false;
     if (this.miniChat) {
       this.closeMiniChat(undefined, this.miniChat.taskId !== id);
@@ -1320,6 +1339,38 @@ export class Session {
     this.selected = id;
     if (this.selectedRoot) this.archiveOpen = Boolean(this.selectedRoot.archived_at);
     this.#subscribeTask(id);
+  }
+  async searchConversations(params: {
+    query: string;
+    workspace?: string | null;
+    status?: TaskStatus | null;
+    archived?: boolean | null;
+    limit?: number;
+  }): Promise<{
+    query: string;
+    hits: ConversationSearchHit[];
+    total_matches: number;
+    elapsed_ms: number;
+  }> {
+    const response = await this.request({
+      type: "search_conversations",
+      query: params.query,
+      ...(params.workspace ? { workspace: params.workspace } : {}),
+      ...(params.status ? { status: params.status } : {}),
+      ...(params.archived !== undefined && params.archived !== null
+        ? { archived: params.archived }
+        : {}),
+      ...(params.limit ? { limit: params.limit } : {}),
+    });
+    if (response.type !== "conversation_search_results") {
+      throw new Error("Unexpected search response");
+    }
+    return {
+      query: response.query,
+      hits: response.hits,
+      total_matches: response.total_matches,
+      elapsed_ms: response.elapsed_ms,
+    };
   }
   #subscribeTask(id: string): void {
     void this.request({ type: "subscribe_task", task_id: id })

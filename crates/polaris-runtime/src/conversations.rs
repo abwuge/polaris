@@ -802,26 +802,60 @@ impl Store {
         offset: u32,
         room: usize,
     ) -> Result<Value> {
-        let sql = format!(
-            "SELECT t.id, t.workspace, t.status, t.updated_at, t.autonomous_kind,
-                    CASE WHEN t.owner_task_id IS NOT NULL THEN 'delegated'
-                         WHEN t.autonomous=1 THEN 'autonomous' END AS origin,
-                    coalesce(nullif(t.title,''),{PUBLIC_GOAL_SQL}) AS title
-             FROM tasks t JOIN goals g ON g.id=t.goal_id
-             WHERE t.id!=?1 AND (
-                 ?2='' OR instr(lower(t.title), lower(?2))>0
-                 OR instr(lower({PUBLIC_GOAL_SQL}), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
-                 OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.task_id=t.id
-                            AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
-                            AND {PUBLIC_TRANSCRIPT})
-             )
-             ORDER BY t.updated_at DESC, t.id DESC LIMIT -1 OFFSET ?3"
-        );
-        let mut rows = sqlx::query(&sql)
+        let trimmed = query.trim();
+        let fts_phrase = crate::search_fts::fts5_single_phrase(trimmed);
+        let sql = if fts_phrase.is_some() {
+            format!(
+                "SELECT t.id, t.workspace, t.status, t.updated_at, t.autonomous_kind,
+                        CASE WHEN t.owner_task_id IS NOT NULL THEN 'delegated'
+                             WHEN t.autonomous=1 THEN 'autonomous' END AS origin,
+                        coalesce(nullif(t.title,''),{PUBLIC_GOAL_SQL}) AS title
+                 FROM tasks t JOIN goals g ON g.id=t.goal_id
+                 WHERE t.id!=?1 AND (
+                     t.rowid IN (SELECT rowid FROM tasks_fts WHERE tasks_fts MATCH ?4)
+                     OR EXISTS (SELECT 1 FROM chat_messages_fts f
+                                JOIN chat_messages m ON m.seq=f.rowid
+                                WHERE f.chat_messages_fts MATCH ?4 AND m.task_id=t.id
+                                  AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
+                                  AND {PUBLIC_TRANSCRIPT})
+                 )
+                 AND (
+                     instr(lower(coalesce(t.title,'')), lower(?2))>0
+                     OR instr(lower({PUBLIC_GOAL_SQL}), lower(?2))>0
+                     OR instr(lower(t.workspace), lower(?2))>0
+                     OR EXISTS (SELECT 1 FROM chat_messages_fts f
+                                JOIN chat_messages m ON m.seq=f.rowid
+                                WHERE f.chat_messages_fts MATCH ?4 AND m.task_id=t.id
+                                  AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
+                                  AND {PUBLIC_TRANSCRIPT})
+                 )
+                 ORDER BY t.updated_at DESC, t.id DESC LIMIT -1 OFFSET ?3"
+            )
+        } else {
+            format!(
+                "SELECT t.id, t.workspace, t.status, t.updated_at, t.autonomous_kind,
+                        CASE WHEN t.owner_task_id IS NOT NULL THEN 'delegated'
+                             WHEN t.autonomous=1 THEN 'autonomous' END AS origin,
+                        coalesce(nullif(t.title,''),{PUBLIC_GOAL_SQL}) AS title
+                 FROM tasks t JOIN goals g ON g.id=t.goal_id
+                 WHERE t.id!=?1 AND (
+                     ?2='' OR instr(lower(coalesce(t.title,'')), lower(?2))>0
+                     OR instr(lower({PUBLIC_GOAL_SQL}), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
+                     OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.task_id=t.id
+                                AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
+                                AND {PUBLIC_TRANSCRIPT})
+                 )
+                 ORDER BY t.updated_at DESC, t.id DESC LIMIT -1 OFFSET ?3"
+            )
+        };
+        let mut q = sqlx::query(&sql)
             .bind(current.to_string())
-            .bind(query.trim())
-            .bind(i64::from(offset))
-            .fetch(&self.pool);
+            .bind(trimmed)
+            .bind(i64::from(offset));
+        if let Some(phrase) = fts_phrase {
+            q = q.bind(phrase);
+        }
+        let mut rows = q.fetch(&self.pool);
         let mut page = OffsetPage::new("conversations", offset, room)?;
         let list_limit = self.tuning().conversation_list_kib as usize * 1024;
         let mut pending = rows.try_next().await?;
@@ -853,7 +887,14 @@ impl Store {
     /// of its transcript. The returned cursor opens exactly one source record.
     async fn locate_messages(&self, task: TaskId, owner: Option<AgentId>, query: &str, offset: u32, room: usize) -> Result<Value> {
         let mut page = OffsetPage::new("matches", offset, room)?;
-        if query.trim().is_empty() { return Ok(page.finish()); }
+        let trimmed = query.trim();
+        if trimmed.is_empty() { return Ok(page.finish()); }
+        let fts_phrase = crate::search_fts::fts5_single_phrase(trimmed);
+        let msg_from = if fts_phrase.is_some() {
+            "FROM chat_messages_fts f JOIN chat_messages m ON m.seq=f.rowid WHERE f.chat_messages_fts MATCH ?7 AND m.task_id=?1"
+        } else {
+            "FROM chat_messages m WHERE m.task_id=?1"
+        };
         let sql = format!(
             "SELECT '' AS id,0 AS seq,'original_request' AS kind,{GOAL_SENDER_SQL} AS sender,
                 substr({PUBLIC_GOAL_SQL},max(1,instr(lower({PUBLIC_GOAL_SQL}),lower(?2))-?5),?6) AS excerpt
@@ -863,7 +904,7 @@ impl Store {
              json_extract(m.body,'$.sender') AS sender,
              substr(json_extract(m.body,'$.content'),
                max(1,instr(lower(json_extract(m.body,'$.content')),lower(?2))-?5),?6) AS excerpt
-             FROM chat_messages m WHERE m.task_id=?1
+             {msg_from}
                AND instr(lower(json_extract(m.body,'$.content')),lower(?2))>0
                AND (({PUBLIC_TRANSCRIPT}) OR (?3 IS NOT NULL AND (
                     m.sender_role=?3 OR
@@ -871,9 +912,13 @@ impl Store {
              ORDER BY seq LIMIT -1 OFFSET ?4"
         );
         let width = self.tuning().match_excerpt_chars;
-        let mut rows = sqlx::query(&sql).bind(task.to_string()).bind(query.trim())
+        let mut q = sqlx::query(&sql).bind(task.to_string()).bind(trimmed)
             .bind(owner.map(|r|r.to_string())).bind(i64::from(offset))
-            .bind(width * 3 / 10).bind(width).fetch(&self.pool);
+            .bind(width * 3 / 10).bind(width);
+        if let Some(phrase) = fts_phrase {
+            q = q.bind(phrase);
+        }
+        let mut rows = q.fetch(&self.pool);
         let mut pending = rows.try_next().await?;
         while let Some(row) = pending {
             let seq:i64 = row.get("seq");

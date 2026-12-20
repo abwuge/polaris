@@ -140,6 +140,23 @@ pub enum Command {
 
     // ---- Queries ----
     ListTasks,
+    /// Full-text search across conversations (title, goal, workspace, and message bodies).
+    SearchConversations {
+        query: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        workspace: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        status: Option<TaskStatus>,
+        /// None = both active and archived; Some(true) = archived only; Some(false) = active only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        archived: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        limit: Option<u32>,
+    },
     ListProviders,
     ListPlugins,
     BeginPluginInstall { bytes: u32 },
@@ -518,6 +535,36 @@ pub enum AlertKind {
     AutonomousItemReady,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ConversationSearchMatchKind {
+    Title,
+    Goal,
+    Workspace,
+    Message,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ConversationSearchHit {
+    pub task_id: TaskId,
+    pub title: String,
+    pub workspace: String,
+    pub status: TaskStatus,
+    pub archived: bool,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
+    pub match_kind: ConversationSearchMatchKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub message_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub excerpt: Option<String>,
+    pub message_match_count: u32,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerEvent {
@@ -553,6 +600,12 @@ pub enum ServerEvent {
     ProjectTodoSaved { todo: polaris_core::ProjectTodo },
     TaskList {
         tasks: Vec<TaskRow>,
+    },
+    ConversationSearchResults {
+        query: String,
+        hits: Vec<ConversationSearchHit>,
+        total_matches: u32,
+        elapsed_ms: u32,
     },
     ProviderList {
         providers: Vec<ProviderListItem>,

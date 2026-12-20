@@ -33,6 +33,7 @@
     selectedRootId = null,
     tasksViewActive = true,
     activeMenuTaskId = null,
+    highlightedTaskId = null,
     onSelectTask,
     onOpenTaskMenu,
     onNewTaskInWorkspace,
@@ -46,6 +47,7 @@
     selectedRootId?: string | null;
     tasksViewActive?: boolean;
     activeMenuTaskId?: string | null;
+    highlightedTaskId?: string | null;
     onSelectTask: (id: string) => void;
     onOpenTaskMenu: (task: TaskRow, event: MouseEvent) => void;
     onNewTaskInWorkspace: (workspace: string) => void;
@@ -122,6 +124,8 @@
         type="button"
         class="task-item"
         class:selected={isExactSelected}
+        class:keyboard-active={highlightedTaskId === task.id}
+        data-sidebar-task-id={task.id}
         class:unread={entry.unread}
         aria-describedby={entry.unread ? unreadLabel : undefined}
         class:child-selected={isChildSelected}

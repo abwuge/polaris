@@ -37,6 +37,11 @@ pub use secrets::{redact_json_fields, redact_with_secrets};
 pub mod chat;
 mod conversations;
 pub use conversations::TaskDispatch;
+mod search_fts;
+pub use search_fts::{
+    ConversationSearchMatchKind, UiConversationSearch, UiConversationSearchHit,
+    UiConversationSearchPage,
+};
 mod project_peers;
 mod state_awareness;
 

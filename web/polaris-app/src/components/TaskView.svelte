@@ -11,6 +11,8 @@
     LoaderCircle,
     Link2,
     Paperclip,
+    PanelLeftOpen,
+    Search,
   } from "@lucide/svelte";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import {
@@ -29,7 +31,21 @@
   import WorkspacePicker from "./WorkspacePicker.svelte";
   import TaskWorkspace from "./TaskWorkspace.svelte";
 
-  let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
+  let {
+    session,
+    onOpen,
+    sidebarCollapsed = false,
+    shortcutMod = "⌘",
+    onExpandSidebar,
+    onOpenPalette,
+  }: {
+    session: Session;
+    onOpen: (id: string) => void;
+    sidebarCollapsed?: boolean;
+    shortcutMod?: string;
+    onExpandSidebar?: () => void;
+    onOpenPalette?: () => void;
+  } = $props();
 
   const temporaryHintId = $props.id();
   const draft = $derived(session.taskDraft);
@@ -220,9 +236,39 @@
 
 {#if session.selected}
   {#key session.selected}
-    <TaskWorkspace {session} {onOpen} />
+    <TaskWorkspace
+      {session}
+      {onOpen}
+      {sidebarCollapsed}
+      {shortcutMod}
+      {onExpandSidebar}
+    />
   {/key}
 {:else}
+  {#if sidebarCollapsed && onExpandSidebar}
+    <div class="desktop-collapsed-float">
+      <button
+        type="button"
+        class="icon-btn desktop-sidebar-expand-btn"
+        aria-label={t("sidebar.expandRail", { shortcut: `${shortcutMod}B` })}
+        title={t("sidebar.expandRail", { shortcut: `${shortcutMod}B` })}
+        onclick={onExpandSidebar}
+      >
+        <PanelLeftOpen size={15} />
+      </button>
+      {#if onOpenPalette}
+        <button
+          type="button"
+          class="icon-btn desktop-sidebar-expand-btn"
+          aria-label={t("sidebar.openSearch", { shortcut: `${shortcutMod}K` })}
+          title={t("sidebar.openSearch", { shortcut: `${shortcutMod}K` })}
+          onclick={onOpenPalette}
+        >
+          <Search size={15} />
+        </button>
+      {/if}
+    </div>
+  {/if}
   <AutonomousLaunchpad {session} {onOpen}>
       {#if !session.connected && session.connection !== "connecting"}
         <section class="setup-callout">

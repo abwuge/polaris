@@ -746,6 +746,79 @@ export function createMockResponder(state: MockState) {
             today_autonomous_tokens: 0,
           },
         };
+      case "search_conversations": {
+        const started = performance.now();
+        const terms = command.query
+          .trim()
+          .split(/\s+/)
+          .map((t) => t.trim().toLowerCase())
+          .filter(Boolean);
+        const hits = state.tasks
+          .filter((task) => {
+            if (task.autonomous_background) return false;
+            if (command.workspace && task.workspace !== command.workspace) return false;
+            if (command.status) {
+              if (command.status === "running") {
+                if (task.status !== "running" && task.status !== "pending") return false;
+              } else if (task.status !== command.status) {
+                return false;
+              }
+            }
+            if (command.archived === true && !task.archived_at) return false;
+            if (command.archived === false && task.archived_at) return false;
+            return true;
+          })
+          .flatMap((task) => {
+            const title = task.title?.trim() || task.goal_text;
+            const taskMessages = task.id === "task-preview-main" ? state.messages : [];
+            const matchedMsgs = terms.length
+              ? taskMessages.filter((m) =>
+                  terms.every((term) => (m.content ?? "").toLowerCase().includes(term)),
+                )
+              : [];
+            const titleMatch = terms.length > 0 && terms.every((term) => title.toLowerCase().includes(term));
+            const goalMatch = terms.length > 0 && terms.every((term) => task.goal_text.toLowerCase().includes(term));
+            const wsMatch = terms.length > 0 && terms.every((term) => task.workspace.toLowerCase().includes(term));
+            if (terms.length > 0 && !titleMatch && !goalMatch && !wsMatch && matchedMsgs.length === 0) {
+              return [];
+            }
+            const rep =
+              [...matchedMsgs].reverse().find((m) => m.kind !== "tool") ??
+              matchedMsgs.at(-1);
+            return [
+              {
+                task_id: task.id,
+                title,
+                workspace: task.workspace,
+                status: task.status,
+                archived: Boolean(task.archived_at),
+                updated_at: task.updated_at,
+                match_kind: (titleMatch
+                  ? "title"
+                  : goalMatch
+                    ? "goal"
+                    : rep
+                      ? "message"
+                      : "workspace") as "title" | "goal" | "workspace" | "message",
+                ...(rep
+                  ? {
+                      message_id: rep.id,
+                      message_kind: rep.kind,
+                      excerpt: rep.content.slice(0, 160),
+                    }
+                  : {}),
+                message_match_count: matchedMsgs.length,
+              },
+            ];
+          });
+        return {
+          type: "conversation_search_results",
+          query: command.query,
+          hits: hits.slice(0, command.limit ?? 30),
+          total_matches: hits.length,
+          elapsed_ms: Math.max(1, Math.round(performance.now() - started)),
+        };
+      }
       case "subscribe_task": {
         const task = state.tasks.find((t) => t.id === command.task_id) ?? state.tasks[0];
         const isMain = task.id === "task-preview-main";

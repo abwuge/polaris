@@ -203,7 +203,7 @@ function messageSearchSegments(message: ChatMessage): string[] {
   return segments;
 }
 
-function buildToolLocationIndex(
+export function buildToolLocationIndex(
   channelMessages: ChatMessage[],
   groupSeconds?: number,
 ): Map<string, ToolStepLocation> {

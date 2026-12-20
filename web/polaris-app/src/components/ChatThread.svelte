@@ -31,6 +31,7 @@
   import {
     applyDomSearchHighlight,
     buildConversationOutline,
+    buildToolLocationIndex,
     clearDomSearchHighlight,
     revealToolStepForSearch,
     scrollSearchMatchIntoView,
@@ -263,7 +264,16 @@
 
   $effect(() => {
     const id = session.sourceMessage;
-    if (!id || !messages.some((message) => message.id === id)) return;
+    const matched = id ? messages.find((message) => message.id === id) : undefined;
+    if (!id || !matched) return;
+    if (matched.kind === "tool") {
+      const toolLoc = untrack(() =>
+        buildToolLocationIndex(messages, session.settings?.tuning.chat_group_secs).get(id),
+      );
+      if (toolLoc) {
+        untrack(() => revealToolStepForSearch(session, toolLoc));
+      }
+    }
     void tick().then(() => {
       if (session.sourceMessage !== id) return;
       const target = document.getElementById(`chat-message-${id}`);

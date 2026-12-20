@@ -42,6 +42,8 @@ export * from "./CommandTimeout";
 export * from "./ContextItem";
 export * from "./ContextPacket";
 export * from "./ContextSettings";
+export * from "./ConversationSearchHit";
+export * from "./ConversationSearchMatchKind";
 export * from "./Decision";
 export * from "./DecisionId";
 export * from "./DeliveryStatus";

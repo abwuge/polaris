@@ -7,12 +7,13 @@ use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use polaris_core::{AppSettings, RoleSettings, TaskId, TaskStatus};
 use polaris_protocol::{
-    Command, Frame, PendingAccountLogin, ProviderListItem,
-    ServerEvent, TaskReasoning, TaskRow, PROTOCOL_VERSION, AlertKind,
+    AlertKind, Command, ConversationSearchHit, ConversationSearchMatchKind, Frame,
+    PendingAccountLogin, ProviderListItem, ServerEvent, TaskReasoning, TaskRow, PROTOCOL_VERSION,
 };
 use polaris_runtime::{
-    llm::models::ModelPlan, store::InitialImages, Orchestrator, OrchestratorConfig,
-    RoleClients, Store,
+    llm::models::ModelPlan, store::InitialImages,
+    ConversationSearchMatchKind as RuntimeSearchMatchKind, Orchestrator, OrchestratorConfig,
+    RoleClients, Store, UiConversationSearch,
 };
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -296,6 +297,62 @@ pub async fn handle_text_connection(
                 }
                 Err(e) => reply.error(e),
             },
+            Command::SearchConversations {
+                query,
+                workspace,
+                status,
+                archived,
+                limit,
+            } => {
+                let search = UiConversationSearch {
+                    query: query.clone(),
+                    workspace,
+                    status,
+                    archived,
+                    limit: limit.unwrap_or(30) as usize,
+                };
+                match state.store.search_ui_conversations(search).await {
+                    Ok(page) => {
+                        let hits = page
+                            .hits
+                            .into_iter()
+                            .map(|hit| ConversationSearchHit {
+                                task_id: hit.task_id,
+                                title: hit.title,
+                                workspace: hit.workspace,
+                                status: hit.status,
+                                archived: hit.archived,
+                                updated_at: hit.updated_at,
+                                match_kind: match hit.match_kind {
+                                    RuntimeSearchMatchKind::Title => {
+                                        ConversationSearchMatchKind::Title
+                                    }
+                                    RuntimeSearchMatchKind::Goal => {
+                                        ConversationSearchMatchKind::Goal
+                                    }
+                                    RuntimeSearchMatchKind::Workspace => {
+                                        ConversationSearchMatchKind::Workspace
+                                    }
+                                    RuntimeSearchMatchKind::Message => {
+                                        ConversationSearchMatchKind::Message
+                                    }
+                                },
+                                message_id: hit.message_id,
+                                message_kind: hit.message_kind,
+                                excerpt: hit.excerpt,
+                                message_match_count: hit.message_match_count,
+                            })
+                            .collect();
+                        reply.send(ServerEvent::ConversationSearchResults {
+                            query,
+                            hits,
+                            total_matches: page.total_matches,
+                            elapsed_ms: page.elapsed_ms,
+                        });
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
             Command::ListPlugins => {
                 let plugins = match &state.plugins {
                     Some(manager) => manager.list().await,
@@ -6557,6 +6614,85 @@ mod memory_protocol_tests {
             panic!("expected Settings");
         };
         assert!(settings.ignore_cross_service_switch_warning);
+
+        drop(tx);
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn search_conversations_rpc_returns_fts_hits_and_applies_filters() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let t1 = store
+            .queue_task(
+                "Optimize desktop smooth restart pipeline".into(),
+                "/projects/polaris",
+                false,
+            )
+            .await
+            .unwrap();
+        let t2 = store
+            .queue_task(
+                "Audit MCP CORS headers".into(),
+                "/projects/mcp-target-ops",
+                false,
+            )
+            .await
+            .unwrap();
+        store.set_task_status(t1, TaskStatus::Succeeded).await.unwrap();
+        store.set_task_status(t2, TaskStatus::Failed).await.unwrap();
+        store.set_task_archived(t2, true).await.unwrap();
+        store.rename_task(t1, "平滑重启优化记录").await.unwrap();
+
+        let (tx, mut rx, connection) = connect_test_client(state).await;
+
+        let ServerEvent::ConversationSearchResults {
+            query,
+            hits,
+            total_matches,
+            ..
+        } = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::SearchConversations {
+                query: "平滑重启".into(),
+                workspace: None,
+                status: None,
+                archived: None,
+                limit: Some(20),
+            },
+        )
+        .await
+        else {
+            panic!("expected ConversationSearchResults");
+        };
+        assert_eq!(query, "平滑重启");
+        assert_eq!(total_matches, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task_id, t1);
+        assert_eq!(hits[0].match_kind, ConversationSearchMatchKind::Title);
+
+        let ServerEvent::ConversationSearchResults { hits, .. } = roundtrip(
+            &tx,
+            &mut rx,
+            3,
+            Command::SearchConversations {
+                query: "CORS".into(),
+                workspace: Some("/projects/mcp-target-ops".into()),
+                status: Some(TaskStatus::Failed),
+                archived: Some(true),
+                limit: Some(20),
+            },
+        )
+        .await
+        else {
+            panic!("expected ConversationSearchResults");
+        };
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].task_id, t2);
+        assert!(hits[0].archived);
 
         drop(tx);
         connection.await.unwrap();

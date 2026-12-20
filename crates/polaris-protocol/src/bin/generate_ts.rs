@@ -100,6 +100,8 @@ fn main() -> anyhow::Result<()> {
     export::<polaris_protocol::PluginManifest>(&cfg)?;
     export::<polaris_protocol::PreviewPluginMeta>(&cfg)?;
     export::<polaris_protocol::LocalePluginMeta>(&cfg)?;
+    export::<polaris_protocol::ConversationSearchHit>(&cfg)?;
+    export::<polaris_protocol::ConversationSearchMatchKind>(&cfg)?;
     export::<ProviderListItem>(&cfg)?;
     export_all::<ServerEvent>(&cfg)?;
     export::<TaskRow>(&cfg)?;

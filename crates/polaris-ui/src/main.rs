@@ -65,6 +65,14 @@ enum DesktopEvent {
     FindInConversation,
     #[cfg(target_os = "macos")]
     FindTitle(String),
+    #[cfg(target_os = "macos")]
+    OpenCommandPalette,
+    #[cfg(target_os = "macos")]
+    SearchTitle(String),
+    #[cfg(target_os = "macos")]
+    ToggleSidebar,
+    #[cfg(target_os = "macos")]
+    SidebarTitle(String),
 }
 
 fn main() -> Result<()> {
@@ -84,7 +92,7 @@ fn main() -> Result<()> {
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     let event_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
-    let (edit_menu_target, find_item) = {
+    let (edit_menu_target, find_item, search_item, sidebar_item) = {
         macos_open_urls::install();
         macos_edit_menu::install(event_proxy.clone())
     };
@@ -146,6 +154,20 @@ fn main() -> Result<()> {
             if let Ok(FindTitle { find_title }) = serde_json::from_str(request.body()) {
                 if find_title.len() <= 128 && !find_title.contains(char::is_control) {
                     let _ = ipc_proxy.send_event(DesktopEvent::FindTitle(find_title));
+                }
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(SearchTitle { search_title }) = serde_json::from_str(request.body()) {
+                if search_title.len() <= 128 && !search_title.contains(char::is_control) {
+                    let _ = ipc_proxy.send_event(DesktopEvent::SearchTitle(search_title));
+                }
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(SidebarTitle { sidebar_title }) = serde_json::from_str(request.body()) {
+                if sidebar_title.len() <= 128 && !sidebar_title.contains(char::is_control) {
+                    let _ = ipc_proxy.send_event(DesktopEvent::SidebarTitle(sidebar_title));
                 }
                 return;
             }
@@ -345,6 +367,26 @@ fn main() -> Result<()> {
                     tracing::warn!(%error, "could not dispatch desktop find event");
                 }
             }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::SearchTitle(title)) => {
+                search_item.setTitle(&objc2_foundation::NSString::from_str(&title));
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::OpenCommandPalette) => {
+                if let Err(error) = webview.evaluate_script(open_command_palette_script()) {
+                    tracing::warn!(%error, "could not dispatch desktop command palette event");
+                }
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::SidebarTitle(title)) => {
+                sidebar_item.setTitle(&objc2_foundation::NSString::from_str(&title));
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::ToggleSidebar) => {
+                if let Err(error) = webview.evaluate_script(toggle_sidebar_script()) {
+                    tracing::warn!(%error, "could not dispatch desktop toggle sidebar event");
+                }
+            }
             Event::NewEvents(StartCause::Init) => info!("desktop event loop started"),
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
@@ -514,6 +556,8 @@ fn desktop_profile_script(server: &ServerJson) -> String {
             };
 
             window.__POLARIS_FIND_TITLE__ = find_title => window.ipc.postMessage(JSON.stringify({ find_title }));
+            window.__POLARIS_SEARCH_TITLE__ = search_title => window.ipc.postMessage(JSON.stringify({ search_title }));
+            window.__POLARIS_SIDEBAR_TITLE__ = sidebar_title => window.ipc.postMessage(JSON.stringify({ sidebar_title }));
             let saving = false;
             window.__POLARIS_SAVE_CONVERSATION__ = (filename, content) => {
                 if (saving) return Promise.resolve(null);
@@ -573,6 +617,16 @@ fn find_in_conversation_script() -> &'static str {
     "window.dispatchEvent(new CustomEvent('polaris-find'));"
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn open_command_palette_script() -> &'static str {
+    "window.dispatchEvent(new CustomEvent('polaris-command-palette'));"
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn toggle_sidebar_script() -> &'static str {
+    "window.dispatchEvent(new CustomEvent('polaris-toggle-sidebar'));"
+}
+
 #[cfg(target_os = "macos")]
 mod macos_edit_menu {
     use std::sync::OnceLock;
@@ -605,6 +659,20 @@ mod macos_edit_menu {
                     let _ = proxy.send_event(DesktopEvent::FindInConversation);
                 }
             }
+
+            #[unsafe(method(openCommandPalette:))]
+            fn open_command_palette(&self, _sender: Option<&AnyObject>) {
+                if let Some(proxy) = EDIT_MENU_PROXY.get() {
+                    let _ = proxy.send_event(DesktopEvent::OpenCommandPalette);
+                }
+            }
+
+            #[unsafe(method(toggleSidebar:))]
+            fn toggle_sidebar(&self, _sender: Option<&AnyObject>) {
+                if let Some(proxy) = EDIT_MENU_PROXY.get() {
+                    let _ = proxy.send_event(DesktopEvent::ToggleSidebar);
+                }
+            }
         }
     );
 
@@ -617,7 +685,12 @@ mod macos_edit_menu {
 
     pub(crate) fn install(
         proxy: EventLoopProxy<DesktopEvent>,
-    ) -> (Retained<EditMenuTarget>, Retained<NSMenuItem>) {
+    ) -> (
+        Retained<EditMenuTarget>,
+        Retained<NSMenuItem>,
+        Retained<NSMenuItem>,
+        Retained<NSMenuItem>,
+    ) {
         let _ = EDIT_MENU_PROXY.set(proxy);
         let target = EditMenuTarget::new();
         let main_thread = MainThreadMarker::new().expect("install menu on the main thread");
@@ -679,8 +752,36 @@ mod macos_edit_menu {
         unsafe {
             find_item.setTarget(Some(&target));
         }
+        let search_item = unsafe {
+            edit.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Search Conversations…"),
+                Some(sel!(openCommandPalette:)),
+                &NSString::from_str("k"),
+            )
+        };
+        search_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        unsafe {
+            search_item.setTarget(Some(&target));
+        }
         edit_item.setSubmenu(Some(&edit));
         main.addItem(&edit_item);
+
+        let view_item = NSMenuItem::new(main_thread);
+        let view_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("View"));
+        let sidebar_item = unsafe {
+            view_menu.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Toggle Sidebar"),
+                Some(sel!(toggleSidebar:)),
+                &NSString::from_str("b"),
+            )
+        };
+        sidebar_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        unsafe {
+            sidebar_item.setTarget(Some(&target));
+        }
+        view_item.setSubmenu(Some(&view_menu));
+        main.addItem(&view_item);
 
         let window_item = NSMenuItem::new(main_thread);
         let window_menu =
@@ -697,19 +798,33 @@ mod macos_edit_menu {
         main.addItem(&window_item);
 
         app.setMainMenu(Some(&main));
-        (target, find_item)
+        (target, find_item, search_item, sidebar_item)
     }
 }
 
 #[cfg(test)]
 mod find_menu_tests {
-    use super::find_in_conversation_script;
+    use super::{
+        find_in_conversation_script, open_command_palette_script, toggle_sidebar_script,
+    };
 
     #[test]
     fn find_script_dispatches_polaris_find_event() {
         assert_eq!(
             find_in_conversation_script(),
             "window.dispatchEvent(new CustomEvent('polaris-find'));"
+        );
+    }
+
+    #[test]
+    fn command_palette_and_sidebar_scripts_dispatch_expected_events() {
+        assert_eq!(
+            open_command_palette_script(),
+            "window.dispatchEvent(new CustomEvent('polaris-command-palette'));"
+        );
+        assert_eq!(
+            toggle_sidebar_script(),
+            "window.dispatchEvent(new CustomEvent('polaris-toggle-sidebar'));"
         );
     }
 }
@@ -766,6 +881,18 @@ fn save_conversation(
 #[derive(serde::Deserialize)]
 struct FindTitle {
     find_title: String,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct SearchTitle {
+    search_title: String,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct SidebarTitle {
+    sidebar_title: String,
 }
 
 #[cfg(target_os = "macos")]

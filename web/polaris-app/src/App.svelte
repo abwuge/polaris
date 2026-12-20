@@ -29,10 +29,12 @@
     CheckCircle2,
     ChevronRight,
     WifiOff,
+    PanelLeftClose,
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import { compactPercent, primaryBucket, quotaTone } from "./lib/agent-usage";
-  import { taskDisplayTitle } from "./lib/sidebar-tasks";
+  import { buildSidebarTaskSections, taskDisplayTitle } from "./lib/sidebar-tasks";
+  import { uiPreferences } from "./lib/ui-preferences.svelte";
   import {
     assistantMainMessages,
     memberLabel,
@@ -55,10 +57,17 @@
   import AutonomousAlertHost from "./components/AutonomousAlertHost.svelte";
   import SettingsView from "./components/SettingsView.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
+  import CommandPalette from "./components/CommandPalette.svelte";
 
   const session = new Session();
   $effect(() => window.__POLARIS_FIND_TITLE__?.(t("find.barLabel")));
+  $effect(() => window.__POLARIS_SEARCH_TITLE__?.(t("palette.menuTitle")));
+  $effect(() => window.__POLARIS_SIDEBAR_TITLE__?.(t("sidebar.toggleMenuTitle")));
   const theme = new Theme();
+  const isMacPlatform =
+    typeof navigator !== "undefined" &&
+    /mac|iphone|ipad|ipod/i.test(navigator.platform || navigator.userAgent);
+  const shortcutMod = isMacPlatform ? "⌘" : "Ctrl+";
   setContext(conversationTitleContext, (id: string) => session.conversationTitle(id));
   setContext(conversationReferenceContext, (ref: string) => session.resolveConversationReference(ref));
   setContext<GitCommitResolverContext>(gitCommitContext, {
@@ -72,6 +81,14 @@
   let pendingConversation = $state<string | null>(null);
   let routedConversation = false;
   let taskQuery = $state("");
+  let paletteOpen = $state(false);
+  let sidebarSearchInput = $state<HTMLInputElement>();
+  let sidebarSearchIndex = $state(-1);
+  let isMobileViewport = $state(
+    typeof window !== "undefined"
+      ? window.matchMedia("(max-width: 900px)").matches
+      : false,
+  );
   let reconnectNowMs = $state(Date.now());
   const showReconnectBanner = $derived(
     session.hasConnectedOnce && !session.connected && session.connection !== "idle",
@@ -416,12 +433,78 @@
       : [],
   );
 
+  const desktopSidebarCollapsed = $derived(
+    !isFullStage && !isMobileViewport && uiPreferences.sidebarCollapsed,
+  );
+
+  const sidebarFilteredEntries = $derived(
+    taskQuery.trim()
+      ? buildSidebarTaskSections(
+          session.tasks,
+          taskQuery,
+          session.archiveOpen,
+          session.settings?.tuning.recent_tasks_limit,
+        ).all
+      : [],
+  );
+
+  const sidebarHighlightedTaskId = $derived(
+    sidebarSearchIndex >= 0 && sidebarSearchIndex < sidebarFilteredEntries.length
+      ? sidebarFilteredEntries[sidebarSearchIndex].task.id
+      : null,
+  );
+
+  $effect(() => {
+    taskQuery;
+    session.archiveOpen;
+    sidebarSearchIndex = -1;
+  });
+
   function showConversations(archive: boolean): void {
     const switching = archive !== session.archiveOpen;
     session.view = "tasks";
     session.archiveOpen = archive;
-    if (switching) taskQuery = "";
-    else mobileNavOpen = false;
+    if (!switching) mobileNavOpen = false;
+  }
+
+  function handleSidebarSearchKeydown(event: KeyboardEvent): void {
+    if (event.isComposing) return;
+    if (event.key === "Escape") {
+      event.preventDefault();
+      if (taskQuery) {
+        taskQuery = "";
+        sidebarSearchIndex = -1;
+      } else {
+        sidebarSearchInput?.blur();
+      }
+      return;
+    }
+    if (!taskQuery.trim() || sidebarFilteredEntries.length === 0) return;
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      sidebarSearchIndex = (sidebarSearchIndex + 1) % sidebarFilteredEntries.length;
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      sidebarSearchIndex =
+        sidebarSearchIndex <= 0
+          ? sidebarFilteredEntries.length - 1
+          : sidebarSearchIndex - 1;
+      return;
+    }
+    if (event.key === "Enter") {
+      const target =
+        sidebarFilteredEntries[sidebarSearchIndex >= 0 ? sidebarSearchIndex : 0];
+      if (!target) return;
+      event.preventDefault();
+      selectTask(target.task.id);
+    }
+  }
+
+  function toggleThemeMode(): void {
+    const active = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
+    theme.setMode(active === "dark" ? "light" : "dark");
   }
 
   $effect(() => {
@@ -485,6 +568,39 @@
         closeTaskMenu(true);
         return;
       }
+      if (e.isComposing) return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "k"
+      ) {
+        if (document.querySelector("dialog[open]")) return;
+        e.preventDefault();
+        closeTaskMenu();
+        paletteOpen = !paletteOpen;
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "b"
+      ) {
+        if (document.querySelector("dialog[open]") || paletteOpen || isFullStage) return;
+        e.preventDefault();
+        if (isMobileViewport) {
+          mobileNavOpen = !mobileNavOpen;
+        } else {
+          uiPreferences.toggleSidebarCollapsed();
+        }
+        return;
+      }
+      if (e.key === "Escape" && paletteOpen) {
+        e.preventDefault();
+        paletteOpen = false;
+        return;
+      }
       if (e.key === "Escape" && isFullStage && !e.defaultPrevented) {
         if (document.querySelector("dialog[open]")) return;
         const tag = (e.target as HTMLElement | null)?.tagName;
@@ -493,13 +609,37 @@
         closeFullStage();
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "n" && !e.shiftKey) {
-        const tag = (e.target as HTMLElement | null)?.tagName;
-        if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === "n"
+      ) {
+        if (document.querySelector("dialog[open]")) return;
         e.preventDefault();
+        paletteOpen = false;
         openNewTask();
       }
     };
+    const onDesktopCommandPalette = () => {
+      if (document.querySelector("dialog[open]")) return;
+      closeTaskMenu();
+      paletteOpen = !paletteOpen;
+    };
+    const onDesktopToggleSidebar = () => {
+      if (document.querySelector("dialog[open]") || isFullStage) return;
+      if (isMobileViewport) {
+        mobileNavOpen = !mobileNavOpen;
+      } else {
+        uiPreferences.toggleSidebarCollapsed();
+      }
+    };
+    const mediaQuery = window.matchMedia("(max-width: 900px)");
+    const onMediaChange = (event: MediaQueryListEvent) => {
+      isMobileViewport = event.matches;
+    };
+    isMobileViewport = mediaQuery.matches;
+    mediaQuery.addEventListener("change", onMediaChange);
     const onContextMenu = (event: MouseEvent) => {
       if (event.defaultPrevented) return;
       const target = event.target;
@@ -551,18 +691,23 @@
     window.addEventListener("keydown", onKeyDown);
     window.addEventListener("online", onOnline);
     window.addEventListener("polaris-desktop-notification-click", onDesktopNotificationClick);
+    window.addEventListener("polaris-command-palette", onDesktopCommandPalette);
+    window.addEventListener("polaris-toggle-sidebar", onDesktopToggleSidebar);
     document.addEventListener("visibilitychange", onVisibilityChange);
     document.addEventListener("contextmenu", onContextMenu);
     document.addEventListener("pointerdown", closeOutsideMenu);
     navigator.serviceWorker?.addEventListener?.("message", onServiceWorkerMessage);
     return () => {
       stopTheme();
+      mediaQuery.removeEventListener("change", onMediaChange);
       window.removeEventListener(conversationEvent, openLinkedConversation);
       window.removeEventListener("hashchange", readConversationRoute);
       window.removeEventListener("popstate", readConversationRoute);
       window.removeEventListener("keydown", onKeyDown);
       window.removeEventListener("online", onOnline);
       window.removeEventListener("polaris-desktop-notification-click", onDesktopNotificationClick);
+      window.removeEventListener("polaris-command-palette", onDesktopCommandPalette);
+      window.removeEventListener("polaris-toggle-sidebar", onDesktopToggleSidebar);
       document.removeEventListener("visibilitychange", onVisibilityChange);
       document.removeEventListener("contextmenu", onContextMenu);
       document.removeEventListener("pointerdown", closeOutsideMenu);
@@ -604,11 +749,15 @@
     openNewTaskInWorkspace(todo.workspace);
   }
 
-  function selectTask(id: string, message: string | null = null): void {
+  function selectTask(
+    id: string,
+    message: string | null = null,
+    findQuery: string | null = null,
+  ): void {
     recordConversationRoute(id);
     if (session.connected) {
       pendingConversation = null;
-      session.openTask(id, message);
+      session.openTask(id, message, findQuery);
     } else {
       pendingConversation = conversationId(id);
     }
@@ -644,6 +793,7 @@
   class="app-shell"
   class:full-stage={isFullStage}
   class:compact-sidebar={session.view === "todos"}
+  class:sidebar-collapsed={desktopSidebarCollapsed}
 >
   {#if mobileNavOpen}
     <div
@@ -653,7 +803,12 @@
     ></div>
   {/if}
 
-  <aside class="sidebar" class:open={mobileNavOpen}>
+  <aside
+    class="sidebar"
+    class:open={mobileNavOpen}
+    aria-hidden={desktopSidebarCollapsed ? "true" : undefined}
+    inert={desktopSidebarCollapsed ? true : undefined}
+  >
     <div class="sidebar-top">
       <div class="brand-row">
         <button class="brand-link" onclick={openNewTask} title={t("app.brandHome")}>
@@ -662,19 +817,41 @@
           </span>
           <span class="brand-name">Polaris</span>
         </button>
-        <button
-          type="button"
-          class="brand-memory-btn"
-          class:active={session.view === "memory"}
-          onclick={openMemory}
-          title={memoryNeedsAttention ? t("app.nav.memoryAttention") : t("app.nav.memoryTitle")}
-          aria-label={t("app.nav.memory")}
-        >
-          <BrainCircuit size={15} />
-          {#if memoryNeedsAttention}
-            <span class="nav-alert-dot" aria-hidden="true"></span>
+        <div class="brand-actions">
+          <button
+            type="button"
+            class="brand-icon-btn"
+            onclick={() => (paletteOpen = true)}
+            title={t("sidebar.openSearch", { shortcut: `${shortcutMod}K` })}
+            aria-label={t("sidebar.openSearch", { shortcut: `${shortcutMod}K` })}
+          >
+            <Search size={15} />
+          </button>
+          <button
+            type="button"
+            class="brand-memory-btn"
+            class:active={session.view === "memory"}
+            onclick={openMemory}
+            title={memoryNeedsAttention ? t("app.nav.memoryAttention") : t("app.nav.memoryTitle")}
+            aria-label={t("app.nav.memory")}
+          >
+            <BrainCircuit size={15} />
+            {#if memoryNeedsAttention}
+              <span class="nav-alert-dot" aria-hidden="true"></span>
+            {/if}
+          </button>
+          {#if !isMobileViewport}
+            <button
+              type="button"
+              class="brand-icon-btn"
+              onclick={() => uiPreferences.setSidebarCollapsed(true)}
+              title={t("sidebar.collapseRail", { shortcut: `${shortcutMod}B` })}
+              aria-label={t("sidebar.collapseRail", { shortcut: `${shortcutMod}B` })}
+            >
+              <PanelLeftClose size={15} />
+            </button>
           {/if}
-        </button>
+        </div>
       </div>
 
       <button
@@ -769,10 +946,27 @@
         <div class="search-box">
           <span class="search-icon"><Search size={13} /></span>
           <input
+            bind:this={sidebarSearchInput}
             aria-label={t("app.filterTasks")}
             placeholder={t(session.archiveOpen ? "sidebar.archiveFilter" : "app.filterTasksPlaceholder")}
             bind:value={taskQuery}
+            onkeydown={handleSidebarSearchKeydown}
           />
+          {#if taskQuery}
+            <button
+              type="button"
+              class="icon-btn search-clear-btn"
+              aria-label={t("sidebar.clearFilter")}
+              title={t("sidebar.clearFilter")}
+              onclick={() => {
+                taskQuery = "";
+                sidebarSearchIndex = -1;
+                sidebarSearchInput?.focus();
+              }}
+            >
+              <X size={12} />
+            </button>
+          {/if}
         </div>
       </div>
     {/if}
@@ -787,6 +981,7 @@
       selectedRootId={session.selectedRoot?.id}
       tasksViewActive={session.view === "tasks"}
       activeMenuTaskId={taskMenu?.task.id ?? null}
+      highlightedTaskId={sidebarHighlightedTaskId}
       onSelectTask={(id) => selectTask(id)}
       onOpenTaskMenu={(task, event) => void openTaskMenu(task, event)}
       onNewTaskInWorkspace={openNewTaskInWorkspace}
@@ -876,22 +1071,33 @@
         </button>
         <span class="brand-name">Polaris</span>
       </div>
-      <button
-        class="sm primary mobile-new-task-btn"
-        aria-label={t("app.newTask")}
-        title={session.autonomousUnreadCount > 0
-          ? t("autonomous.unreadBadge", { count: session.autonomousUnreadCount })
-          : undefined}
-        onclick={openNewTask}
-      >
-        <Plus size={14} />
-        {t("app.newTask")}
-        {#if session.autonomousUnreadCount > 0}
-          <span class="autonomous-unread-badge mobile-badge tabular" data-autonomous-unread-badge>
-            {session.autonomousUnreadCount > 99 ? "99+" : session.autonomousUnreadCount}
-          </span>
-        {/if}
-      </button>
+      <div class="row-gap">
+        <button
+          type="button"
+          class="icon-btn"
+          aria-label={t("sidebar.openSearch", { shortcut: `${shortcutMod}K` })}
+          title={t("sidebar.openSearch", { shortcut: `${shortcutMod}K` })}
+          onclick={() => (paletteOpen = true)}
+        >
+          <Search size={16} />
+        </button>
+        <button
+          class="sm primary mobile-new-task-btn"
+          aria-label={t("app.newTask")}
+          title={session.autonomousUnreadCount > 0
+            ? t("autonomous.unreadBadge", { count: session.autonomousUnreadCount })
+            : undefined}
+          onclick={openNewTask}
+        >
+          <Plus size={14} />
+          {t("app.newTask")}
+          {#if session.autonomousUnreadCount > 0}
+            <span class="autonomous-unread-badge mobile-badge tabular" data-autonomous-unread-badge>
+              {session.autonomousUnreadCount > 99 ? "99+" : session.autonomousUnreadCount}
+            </span>
+          {/if}
+        </button>
+      </div>
     </header>
 
     {#if showReconnectBanner}
@@ -965,7 +1171,14 @@
     {#if session.view === "settings"}
       <SettingsView {session} {theme} onBack={closeFullStage} />
     {:else if session.view === "todos"}
-      <ProjectTodos {session} onOpen={selectTask} onRun={draftTodo} />
+      <ProjectTodos
+        {session}
+        onOpen={selectTask}
+        onRun={draftTodo}
+        sidebarCollapsed={desktopSidebarCollapsed}
+        {shortcutMod}
+        onExpandSidebar={() => uiPreferences.setSidebarCollapsed(false)}
+      />
     {:else if session.view === "memory"}
       <MemoryPanel
         snapshot={session.memory}
@@ -979,12 +1192,40 @@
         onBack={closeFullStage}
       />
     {:else}
-      <TaskView {session} onOpen={selectTask} />
+      <TaskView
+        {session}
+        onOpen={selectTask}
+        sidebarCollapsed={desktopSidebarCollapsed}
+        {shortcutMod}
+        onExpandSidebar={() => uiPreferences.setSidebarCollapsed(false)}
+        onOpenPalette={() => (paletteOpen = true)}
+      />
     {/if}
 
     <AutonomousAlertHost {session} />
   </main>
 </div>
+
+<CommandPalette
+  open={paletteOpen}
+  {session}
+  {shortcutMod}
+  onClose={() => (paletteOpen = false)}
+  onSelectHit={(taskId, messageId, findQuery) => selectTask(taskId, messageId, findQuery)}
+  onNewTask={openNewTask}
+  onFindInConversation={() => window.dispatchEvent(new CustomEvent("polaris-find"))}
+  onToggleSidebar={() => {
+    if (isMobileViewport) mobileNavOpen = !mobileNavOpen;
+    else uiPreferences.toggleSidebarCollapsed();
+  }}
+  onOpenMemory={openMemory}
+  onOpenTodos={() => {
+    session.view = "todos";
+    mobileNavOpen = false;
+  }}
+  onOpenSettings={() => openSettings()}
+  onToggleTheme={toggleThemeMode}
+/>
 
 
 {#if taskMenu}

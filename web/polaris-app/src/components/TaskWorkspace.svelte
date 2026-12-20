@@ -17,6 +17,7 @@
     X,
     Search,
     ListTree,
+    PanelLeftOpen,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import { DEFAULT_SETTINGS, type AgentId, type ArtifactRef } from "../lib/protocol/generated";
@@ -81,7 +82,19 @@
   import ArtifactImageLightbox from "./ArtifactImageLightbox.svelte";
   import ArtifactDiffView from "./ArtifactDiffView.svelte";
 
-  let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
+  let {
+    session,
+    onOpen,
+    sidebarCollapsed = false,
+    shortcutMod = "⌘",
+    onExpandSidebar,
+  }: {
+    session: Session;
+    onOpen: (id: string) => void;
+    sidebarCollapsed?: boolean;
+    shortcutMod?: string;
+    onExpandSidebar?: () => void;
+  } = $props();
   const ownTask = $derived(session.tasks.find((task) => task.id === session.selected));
   const parentTask = $derived(session.tasks.find((task) => task.id === ownTask?.owner?.task_id));
   const ownedTasks = $derived(session.tasks.filter((task) => task.owner?.task_id === session.selected));
@@ -858,6 +871,35 @@
     void tick().then(() => findBarRef?.focusInput(true));
   }
 
+  $effect(() => {
+    const pending = session.pendingFindQuery;
+    if (!pending || !session.selected) return;
+    // Wait until the task snapshot has loaded before activating search matches.
+    if (session.taskMemory === null && session.messages.length === 0) return;
+    untrack(() => {
+      session.pendingFindQuery = null;
+      exportOpen = false;
+      findOpen = true;
+      findQuery = pending;
+      if (hasMultipleChannels) {
+        findScope = "all";
+      }
+      void tick().then(() => {
+        findBarRef?.focusInput(false);
+        const preferred = session.sourceMessage;
+        if (preferred && searchResult.occurrences.length > 0) {
+          const idx = searchResult.occurrences.findIndex(
+            (occ) => occ.domId === `chat-message-${preferred}`,
+          );
+          if (idx >= 0) {
+            findActiveIndex = idx;
+            activateSearchMatch(idx);
+          }
+        }
+      });
+    });
+  });
+
   function closeFindBar(): void {
     findOpen = false;
     findQuery = "";
@@ -1034,6 +1076,17 @@
   <header class="ws-header">
     <div class="ws-header-main">
       <div class="ws-title-row">
+        {#if sidebarCollapsed && onExpandSidebar}
+          <button
+            type="button"
+            class="icon-btn desktop-sidebar-expand-btn"
+            aria-label={t("sidebar.expandRail", { shortcut: `${shortcutMod}B` })}
+            title={t("sidebar.expandRail", { shortcut: `${shortcutMod}B` })}
+            onclick={onExpandSidebar}
+          >
+            <PanelLeftOpen size={15} />
+          </button>
+        {/if}
         {#if isAbnormalTaskStatus}
           <span
             class="pill ws-status-pill"

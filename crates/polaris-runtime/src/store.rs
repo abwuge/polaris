@@ -250,6 +250,7 @@ impl Store {
         store.initialize_todo_schema().await?;
         store.initialize_autonomous_schema().await?;
         store.initialize_worktree_schema().await?;
+        store.initialize_search_fts_schema().await?;
         Ok(store)
     }
 

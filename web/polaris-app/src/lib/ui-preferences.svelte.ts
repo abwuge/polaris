@@ -1,5 +1,6 @@
 const STORAGE_CASCADE_COLLAPSE = "polaris.ui.cascadeCollapse";
 const STORAGE_ARTIFACT_PANEL_WIDTH = "polaris.ui.artifactPanelWidth";
+const STORAGE_SIDEBAR_COLLAPSED = "polaris.ui.sidebarCollapsed";
 
 export const DEFAULT_ARTIFACT_PANEL_WIDTH = 520;
 export const MIN_ARTIFACT_PANEL_WIDTH = 360;
@@ -51,6 +52,7 @@ function writeNumber(key: string, value: number): void {
 class UiPreferences {
   cascadeCollapse = $state(readBoolean(STORAGE_CASCADE_COLLAPSE, true));
   artifactPanelWidth = $state(readNumber(STORAGE_ARTIFACT_PANEL_WIDTH, DEFAULT_ARTIFACT_PANEL_WIDTH));
+  sidebarCollapsed = $state(readBoolean(STORAGE_SIDEBAR_COLLAPSED, false));
 
   setCascadeCollapse(enabled: boolean): void {
     this.cascadeCollapse = enabled;
@@ -65,6 +67,15 @@ class UiPreferences {
 
   resetArtifactPanelWidth(): void {
     this.setArtifactPanelWidth(DEFAULT_ARTIFACT_PANEL_WIDTH);
+  }
+
+  setSidebarCollapsed(collapsed: boolean): void {
+    this.sidebarCollapsed = collapsed;
+    writeBoolean(STORAGE_SIDEBAR_COLLAPSED, collapsed);
+  }
+
+  toggleSidebarCollapsed(): void {
+    this.setSidebarCollapsed(!this.sidebarCollapsed);
   }
 }
 

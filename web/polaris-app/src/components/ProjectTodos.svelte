@@ -10,6 +10,7 @@
     ChevronDown,
     ChevronRight,
     FileText,
+    PanelLeftOpen,
   } from "@lucide/svelte";
   import { DEFAULT_SETTINGS, type ProjectTodo } from "../lib/protocol/generated";
   import type { Session, TodoDraft } from "../lib/session.svelte";
@@ -21,10 +22,16 @@
     session,
     onOpen,
     onRun,
+    sidebarCollapsed = false,
+    shortcutMod = "⌘",
+    onExpandSidebar,
   }: {
     session: Session;
     onOpen: (task: string, message: string | null) => void;
     onRun: (todo: ProjectTodo) => void;
+    sidebarCollapsed?: boolean;
+    shortcutMod?: string;
+    onExpandSidebar?: () => void;
   } = $props();
 
   const workspace = $derived(session.projectWorkspace);
@@ -118,6 +125,17 @@
 <section class="todo-studio" aria-label={t("todos.title")}>
   <header class="todo-header">
     <div class="todo-header-left">
+      {#if sidebarCollapsed && onExpandSidebar}
+        <button
+          type="button"
+          class="icon-btn desktop-sidebar-expand-btn"
+          aria-label={t("sidebar.expandRail", { shortcut: `${shortcutMod}B` })}
+          title={t("sidebar.expandRail", { shortcut: `${shortcutMod}B` })}
+          onclick={onExpandSidebar}
+        >
+          <PanelLeftOpen size={15} />
+        </button>
+      {/if}
       <h1>{t("todos.title")}</h1>
       <WorkspacePicker
         {session}
