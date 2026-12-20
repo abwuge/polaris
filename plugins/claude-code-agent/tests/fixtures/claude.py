@@ -4,6 +4,7 @@ real Streamable HTTP MCP (with Bearer authentication) for worker integration tes
 import json
 import os
 import sys
+import time
 import urllib.error
 import urllib.request
 
@@ -154,11 +155,25 @@ def main():
             sys.exit(1)
 
         if "AUDIT_FLAGS" in text:
+            mcp_in_cfg = os.path.commonpath(
+                [os.path.realpath(cfg_dir), os.path.realpath(mcp_path)]
+            ) == os.path.realpath(cfg_dir)
+            mcp_files_in_cfg = [
+                name
+                for name in os.listdir(cfg_dir)
+                if name.startswith("polaris-mcp-") and name.endswith(".json")
+            ]
             audit = {
                 "cwd": os.getcwd(),
                 "config_dir": cfg_dir,
                 "auto_memory": settings.get("autoMemoryEnabled"),
                 "disable_auto_memory": os.environ.get("CLAUDE_CODE_DISABLE_AUTO_MEMORY"),
+                "include_partial_messages": "--include-partial-messages" in flags,
+                "mcp_config_in_config_dir": mcp_in_cfg,
+                "mcp_files_in_config_dir": mcp_files_in_cfg,
+                "has_flushed_on_exit": os.path.isfile(
+                    os.path.join(cfg_dir, "flushed-on-exit.json")
+                ),
                 "strict_mcp": "--strict-mcp-config" in flags,
                 "permission_mode": opts.get("--permission-mode"),
                 "setting_sources": opts.get("--setting-sources"),
@@ -191,6 +206,117 @@ def main():
                 },
             })
             continue
+
+        if "STREAM_MULTI_TOOL" in text:
+            # First assistant message streams incremental deltas, then emits the
+            # assembled assistant frame + message_stop.
+            emit({
+                "type": "stream_event",
+                "event": {"type": "message_start", "message": {"id": "msg_1"}},
+            })
+            emit({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "alpha-"},
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "text_delta", "text": "beta"},
+                },
+            })
+            emit({
+                "type": "assistant",
+                "message": {
+                    "content": [
+                        {"type": "text", "text": "alpha-beta"},
+                        {"type": "tool_use", "name": "mcp__polaris__read", "input": {}},
+                    ]
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "event": {
+                    "type": "content_block_delta",
+                    "delta": {"type": "input_json_delta", "partial_json": "{\"file\":\"a\"}"},
+                },
+            })
+            emit({
+                "type": "stream_event",
+                "event": {"type": "message_stop"},
+            })
+            # Second assistant message in the same turn emits only a finalized assistant block
+            # (no text_delta); it must NOT be swallowed by the earlier streaming flag.
+            emit({
+                "type": "assistant",
+                "message": {
+                    "content": [{"type": "text", "text": ";gamma"}]
+                },
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": session_id,
+                "result": "should-not-duplicate",
+                "usage": {"input_tokens": 20, "output_tokens": 10},
+            })
+            continue
+
+        if "RESULT_FALLBACK_ONLY" in text:
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": session_id,
+                "result": "fallback-only-answer",
+                "usage": {"input_tokens": 5, "output_tokens": 3},
+            })
+            continue
+
+        if "RESULT_ERRORS_ARRAY_TRANSIENT" in text:
+            emit({
+                "type": "result",
+                "subtype": "error_during_execution",
+                "is_error": True,
+                "session_id": session_id,
+                "errors": ["HTTP 503 Service Unavailable", "upstream busy"],
+            })
+            return
+
+        if "RESULT_ERRORS_ARRAY_FATAL" in text:
+            emit({
+                "type": "result",
+                "subtype": "error_max_turns",
+                "is_error": True,
+                "session_id": session_id,
+                "errors": ["custom fatal diagnostic", {"message": "bad schema"}],
+            })
+            return
+
+        if "SHARED_FLUSH_ON_EXIT" in text:
+            emit({
+                "type": "assistant",
+                "message": {"content": [{"type": "text", "text": "scout-ready"}]},
+            })
+            emit({
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "session_id": session_id,
+                "usage": {"input_tokens": 15, "output_tokens": 5},
+            })
+            # Wait for stdin EOF triggered by process.close(), then simulate delayed
+            # session state flush before exiting.
+            for _ in sys.stdin:
+                pass
+            time.sleep(0.08)
+            with open(os.path.join(cfg_dir, "flushed-on-exit.json"), "w", encoding="utf-8") as f:
+                json.dump({"flushed": True}, f)
+            return
 
         if "TOOL_AND_PAGE" in text and polaris_srv:
             url = polaris_srv["url"]

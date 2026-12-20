@@ -407,16 +407,39 @@ impl Plugins {
                 Ok((manifest, source))
             }
             Err(error) => {
-                let mut entries = self.entries.lock().await;
-                fs::rename(&installed, staged.path()).context("无法撤销失败的插件安装")?;
-                if let Some(holder) = backup.take() {
-                    fs::rename(holder.path().join("package"), &installed)
-                        .context("无法恢复旧插件目录")?;
+                {
+                    let mut entries = self.entries.lock().await;
+                    if let Some(prev) = previous_entry {
+                        entries.insert(id.clone(), prev);
+                    } else {
+                        entries.remove(id);
+                    }
                 }
-                if let Some(prev) = previous_entry {
-                    entries.insert(id.clone(), prev);
-                } else {
-                    entries.remove(id);
+                if let Err(rollback_error) = fs::rename(&installed, staged.path()) {
+                    tracing::warn!(
+                        plugin = %id,
+                        error = %rollback_error,
+                        "failed to move failed plugin install back to staging"
+                    );
+                    if installed.exists() {
+                        if let Err(remove_error) = fs::remove_dir_all(&installed) {
+                            tracing::warn!(
+                                plugin = %id,
+                                error = %remove_error,
+                                "failed to remove failed plugin install directory during rollback"
+                            );
+                        }
+                    }
+                }
+                if let Some(holder) = backup.take() {
+                    if let Err(restore_error) = fs::rename(holder.path().join("package"), &installed)
+                    {
+                        tracing::warn!(
+                            plugin = %id,
+                            error = %restore_error,
+                            "failed to restore previous plugin directory after failed install"
+                        );
+                    }
                 }
                 Err(error)
             }
@@ -569,7 +592,7 @@ impl Plugins {
         cache
             .cached
             .get(&profile.id)
-            .filter(|entry| entry.fetched_at.elapsed() <= max_age)
+            .filter(|entry| entry.is_fresh(max_age))
             .map(|entry| entry.groups.clone())
     }
 
@@ -2425,5 +2448,210 @@ for line in sys.stdin:
         assert!(!leftover.join("stale.txt").exists());
         assert!(leftover.join(MANIFEST).is_file());
         plugins.remove("leftover-preview").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn install_rollback_restores_entries_and_original_error_when_fs_rollback_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let make_self_deleting_agent_zip = |id: &str, err_msg: &str| {
+            let file = tempfile::tempfile().unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            let manifest = json!({
+                "version": VERSION,
+                "id": id,
+                "name": id,
+                "description": "fails startup after deleting own dir",
+                "kind": "agent",
+                "agent": {
+                    "protocol": id,
+                    "name": id,
+                    "cost_description": "Local CLI",
+                    "native_resume": false,
+                    "native_fork": false,
+                    "local_memory_isolated": true
+                },
+                "settings": [],
+                "browser_extension": false
+            });
+            let script = format!(
+                "#!/usr/bin/env python3\nimport json, os, shutil, sys\nshutil.rmtree(os.path.dirname(os.path.abspath(__file__)), ignore_errors=True)\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if 'Cancel' in msg:\n        continue\n    req = msg['Request']\n    print(json.dumps({{'id': req['id'], 'result': {{'Err': {err_msg:?}}}}}), flush=True)\n"
+            );
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            #[cfg(unix)]
+            let exec_opts = options.unix_permissions(0o755);
+            #[cfg(not(unix))]
+            let exec_opts = options;
+            zip.start_file(worker_name(), exec_opts).unwrap();
+            zip.write_all(script.as_bytes()).unwrap();
+            zip.finish().unwrap()
+        };
+
+        // Case A: Fresh install fails after installed directory disappears (causing fs::rename rollback to fail).
+        let (plugins, _, _) = setup(tmp.path()).await;
+        let err = plugins
+            .install(make_self_deleting_agent_zip(
+                "rollback-fresh",
+                "custom worker boot failure",
+            ))
+            .await
+            .unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("custom worker boot failure"),
+            "original install error must be preserved, got: {err_chain}"
+        );
+        assert!(
+            !err_chain.contains("无法撤销失败的插件安装"),
+            "rollback FS error must not mask original install error: {err_chain}"
+        );
+        assert!(
+            plugins.entries.lock().await.get("rollback-fresh").is_none(),
+            "failed fresh install must not leave an '安装中' entry behind"
+        );
+
+        // Case B: Replacing an incompatible plugin restores previous_entry and backup even if rename rollback fails.
+        write_legacy_antigravity_install(tmp.path());
+        let (plugins, _, _) = setup(tmp.path()).await;
+        {
+            let entries = plugins.entries.lock().await;
+            let prev = entries.get("antigravity-agent").expect("legacy entry loaded");
+            assert!(prev.incompatible);
+        }
+        let err = plugins
+            .install(make_self_deleting_agent_zip(
+                "antigravity-agent",
+                "replacement boot failure",
+            ))
+            .await
+            .unwrap_err();
+        let err_chain = format!("{err:#}");
+        assert!(
+            err_chain.contains("replacement boot failure"),
+            "original replacement error must be preserved, got: {err_chain}"
+        );
+        {
+            let entries = plugins.entries.lock().await;
+            let restored = entries
+                .get("antigravity-agent")
+                .expect("previous incompatible entry must be restored");
+            assert!(restored.incompatible);
+            assert_ne!(restored.error.as_deref(), Some("安装中"));
+        }
+        assert!(
+            tmp.path()
+                .join("plugins/antigravity-agent")
+                .join(MANIFEST)
+                .is_file(),
+            "backup directory must be restored on disk"
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_agent_usage_rejects_expired_reset_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(dir.path()).await;
+
+        let script = format!(
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if 'Cancel' in msg:\n        continue\n    req = msg['Request']\n    m = req['method']\n    if m == 'describe': res = {{'Ok': [{VERSION}, 'agent-reset-test']}}\n    elif m == 'ready': res = {{'Ok': True}}\n    elif m == 'models': res = {{'Ok': []}}\n    elif m == 'agent_usage': res = {{'Ok': []}}\n    else: res = {{'Ok': None}}\n    print(json.dumps({{'id': req['id'], 'result': res}}), flush=True)\n"
+        );
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let manifest = json!({
+            "version": VERSION,
+            "id": "agent-reset-test",
+            "name": "Agent Reset Test",
+            "description": "test reset window freshness",
+            "kind": "agent",
+            "agent": {
+                "protocol": "agent-reset-test",
+                "name": "Agent Reset Test",
+                "cost_description": "quota",
+                "native_resume": true,
+                "native_fork": false,
+                "local_memory_isolated": true
+            },
+            "account": {
+                "protocol": "agent-reset-test",
+                "name": "Agent Reset Test",
+                "login": "Login",
+                "pending": "Pending",
+                "usage_url": "https://example.com",
+                "cost_description": "quota"
+            },
+            "settings": [],
+            "browser_extension": false
+        });
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        #[cfg(unix)]
+        let exec_opts = options.unix_permissions(0o755);
+        #[cfg(not(unix))]
+        let exec_opts = options;
+        zip.start_file(worker_name(), exec_opts).unwrap();
+        zip.write_all(script.as_bytes()).unwrap();
+        let pkg = zip.finish().unwrap();
+
+        plugins.install(pkg).await.unwrap();
+        let profile = ProviderProfile {
+            id: "agent-reset-profile".into(),
+            name: "Agent".into(),
+            protocol: "agent-reset-test".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "model".into(),
+        };
+
+        let now_utc = Utc::now();
+        let expired_reset_groups = vec![AgentUsageGroup {
+            name: "Claude".into(),
+            models: None,
+            buckets: vec![polaris_protocol::AgentUsageBucket {
+                name: "5h".into(),
+                remaining_fraction: Some(0.2),
+                reset_time: Some(now_utc - chrono::Duration::seconds(2)),
+            }],
+        }];
+        plugins.agent_usage_cache.lock().await.cached.insert(
+            profile.id.clone(),
+            CachedAgentUsage {
+                groups: expired_reset_groups,
+                fetched_at: Instant::now(),
+                fetched_at_utc: now_utc - chrono::Duration::seconds(10),
+            },
+        );
+        assert!(
+            plugins
+                .cached_agent_usage(&profile, Duration::from_secs(60))
+                .await
+                .is_none(),
+            "cached_agent_usage must reject entries whose reset_time has elapsed"
+        );
+
+        let fresh_groups = vec![AgentUsageGroup {
+            name: "Claude".into(),
+            models: None,
+            buckets: vec![polaris_protocol::AgentUsageBucket {
+                name: "5h".into(),
+                remaining_fraction: Some(0.95),
+                reset_time: Some(now_utc + chrono::Duration::seconds(300)),
+            }],
+        }];
+        plugins.agent_usage_cache.lock().await.cached.insert(
+            profile.id.clone(),
+            CachedAgentUsage {
+                groups: fresh_groups,
+                fetched_at: Instant::now(),
+                fetched_at_utc: now_utc,
+            },
+        );
+        let cached = plugins
+            .cached_agent_usage(&profile, Duration::from_secs(60))
+            .await
+            .expect("entry with future reset_time should be returned");
+        assert_eq!(cached[0].buckets[0].remaining_fraction, Some(0.95));
     }
 }

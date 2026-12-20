@@ -14,7 +14,7 @@ use polaris_plugin_sdk::{
     mcp_bridge::{McpBridgeConfig, Server},
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex, OwnedMutexGuard},
+    sync::{mpsc, oneshot, Mutex},
     task::JoinHandle,
     time::timeout,
 };
@@ -29,6 +29,7 @@ pub enum Origin {
 
 pub struct Session {
     pub shared: Option<Arc<SharedProfile>>,
+    pub session_key: Option<String>,
     events: Arc<Events>,
     messages: mpsc::Sender<claude::Message>,
     server: Weak<Server>,
@@ -45,12 +46,16 @@ impl Session {
         profile: ProviderProfile,
         api_key: Option<String>,
         data_dir: PathBuf,
-        key_guard: Option<OwnedMutexGuard<()>>,
         config: Arc<Config>,
     ) -> Result<Self> {
         let (tx, events) = mpsc::channel(config.events);
         let (messages, rx) = mpsc::channel(config.messages);
         let (stop, cancelled) = oneshot::channel();
+        let session_key = if matches!(origin, Origin::Collect(_)) {
+            None
+        } else {
+            assignment.session_key.clone()
+        };
         let bridge_config = McpBridgeConfig {
             server_name: "polaris".to_owned(),
             server_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -75,7 +80,6 @@ impl Session {
         };
         let run_config = config.clone();
         let task = tokio::spawn(async move {
-            let _guard = key_guard;
             let result = claude::run(
                 assignment,
                 origin,
@@ -104,6 +108,7 @@ impl Session {
         });
         Ok(Self {
             shared,
+            session_key,
             events: Arc::new(Events {
                 queue: Mutex::new(events),
                 config,

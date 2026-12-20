@@ -94,7 +94,7 @@ impl Worker {
         worker
     }
 
-    async fn call_raw(&mut self, method: &str, data: Value) -> Value {
+    async fn send_request(&mut self, method: &str, data: Value) -> usize {
         self.seq += 1;
         let id = self.seq;
         let line = format!(
@@ -103,14 +103,27 @@ impl Worker {
         );
         self.input.write_all(line.as_bytes()).await.unwrap();
         self.input.flush().await.unwrap();
+        id
+    }
+
+    async fn read_response(&mut self) -> (usize, Value) {
         let reply = timeout(Duration::from_secs(10), self.output.next_line())
             .await
             .expect("worker response timeout")
             .unwrap()
             .expect("worker closed");
         let parsed: Value = serde_json::from_str(&reply).unwrap();
-        assert_eq!(parsed["id"], id);
-        parsed["result"].clone()
+        (
+            parsed["id"].as_u64().unwrap() as usize,
+            parsed["result"].clone(),
+        )
+    }
+
+    async fn call_raw(&mut self, method: &str, data: Value) -> Value {
+        let id = self.send_request(method, data).await;
+        let (reply_id, result) = self.read_response().await;
+        assert_eq!(reply_id, id);
+        result
     }
 
     async fn call(&mut self, method: &str, data: Value) -> Value {
@@ -175,6 +188,9 @@ async fn hardened_flags_isolation_credentials_and_usage_accounting() {
     let audit: Value = serde_json::from_str(text).unwrap();
     assert_eq!(audit["auto_memory"], false);
     assert_eq!(audit["disable_auto_memory"], "1");
+    assert_eq!(audit["include_partial_messages"], true);
+    assert_eq!(audit["mcp_config_in_config_dir"], false);
+    assert_eq!(audit["mcp_files_in_config_dir"], json!([]));
     assert_eq!(audit["strict_mcp"], true);
     assert_eq!(audit["permission_mode"], "dontAsk");
     assert_eq!(audit["setting_sources"], "user");
@@ -462,4 +478,138 @@ async fn heavy_stderr_does_not_deadlock_and_stderr_exit_is_classified() {
         "expected failed diagnostic containing stderr text, got {events:?}"
     );
     w.call("agent_close", json!(s3)).await;
+}
+
+#[tokio::test]
+async fn streaming_multi_tool_result_fallback_and_errors_array_work_end_to_end() {
+    let mut w = Worker::connect().await;
+
+    // 1. Multi-tool turn: streamed deltas are emitted once, duplicate assistant block is skipped,
+    //    and a subsequent assistant block after tool boundary is NOT swallowed.
+    let s1 = Uuid::new_v4();
+    w.call(
+        "agent_start",
+        json!([s1, w.profile, assignment("STREAM_MULTI_TOOL", vec![], None, false, None)]),
+    )
+    .await;
+    let events = w.poll_until_done(s1).await;
+    let combined: String = events
+        .iter()
+        .filter_map(|e| e.get("text").and_then(Value::as_str))
+        .collect();
+    assert_eq!(combined, "alpha-beta;gamma");
+    assert!(events.iter().any(|e| e.get("finished").is_some()));
+    w.call("agent_close", json!(s1)).await;
+
+    // 2. Successful result frame with non-empty `result` falls back to emitting text when
+    //    no delta or assistant text was emitted during the turn.
+    let s2 = Uuid::new_v4();
+    w.call(
+        "agent_start",
+        json!([s2, w.profile, assignment("RESULT_FALLBACK_ONLY", vec![], None, false, None)]),
+    )
+    .await;
+    let events = w.poll_until_done(s2).await;
+    let texts: Vec<&str> = events
+        .iter()
+        .filter_map(|e| e.get("text").and_then(Value::as_str))
+        .collect();
+    assert_eq!(texts, vec!["fallback-only-answer"]);
+    assert!(events.iter().any(|e| e.get("finished").is_some()));
+    w.call("agent_close", json!(s2)).await;
+
+    // 3. Error result carrying `errors` array classifies transient HTTP 503 properly.
+    let s3 = Uuid::new_v4();
+    w.call(
+        "agent_start",
+        json!([s3, w.profile, assignment("RESULT_ERRORS_ARRAY_TRANSIENT", vec![], None, false, None)]),
+    )
+    .await;
+    let events = w.poll_until_done(s3).await;
+    assert!(
+        events.iter().any(|e| {
+            e.get("transient")
+                .and_then(|t| t.get("kind"))
+                .is_some_and(|k| *k == json!({"Http": 503}))
+        }),
+        "expected transient Http(503) from result.errors, got {events:?}"
+    );
+    w.call("agent_close", json!(s3)).await;
+
+    // 4. Error result carrying non-transient `errors` array preserves diagnostic details.
+    let s4 = Uuid::new_v4();
+    w.call(
+        "agent_start",
+        json!([s4, w.profile, assignment("RESULT_ERRORS_ARRAY_FATAL", vec![], None, false, None)]),
+    )
+    .await;
+    let events = w.poll_until_done(s4).await;
+    assert!(
+        events.iter().any(|e| {
+            e.get("failed")
+                .and_then(Value::as_str)
+                .is_some_and(|msg| msg.contains("custom fatal diagnostic") && msg.contains("bad schema"))
+        }),
+        "expected fatal diagnostic from result.errors, got {events:?}"
+    );
+    w.call("agent_close", json!(s4)).await;
+}
+
+#[tokio::test]
+async fn shared_publish_waits_for_scout_exit_and_concurrent_same_key_start_never_deadlocks() {
+    let mut w = Worker::connect().await;
+
+    // 1. Shared discovery flushes state only after stdin EOF (process.close()); fork must observe
+    //    the flushed file and zero polaris-mcp-*.json files in its isolated config dir.
+    let shared_id = Uuid::new_v4();
+    w.call(
+        "agent_start_shared",
+        json!([shared_id, w.profile, assignment("SHARED_FLUSH_ON_EXIT", vec![], None, false, None)]),
+    )
+    .await;
+    let shared_events = w.poll_until_done(shared_id).await;
+    assert!(shared_events.iter().any(|e| e.get("finished").is_some()));
+
+    let branch_id = Uuid::new_v4();
+    w.call(
+        "agent_start",
+        json!([branch_id, w.profile, assignment("AUDIT_FLAGS", vec![], Some("flushed-branch-key"), false, Some(&shared_id.to_string()))]),
+    )
+    .await;
+    let branch_events = w.poll_until_done(branch_id).await;
+    let audit: Value = serde_json::from_str(
+        branch_events
+            .iter()
+            .find_map(|e| e.get("text").and_then(Value::as_str))
+            .expect("branch audit"),
+    )
+    .unwrap();
+    assert_eq!(audit["has_flushed_on_exit"], true);
+    assert_eq!(audit["mcp_config_in_config_dir"], false);
+    assert_eq!(audit["mcp_files_in_config_dir"], json!([]));
+    w.call("agent_close", json!(branch_id)).await;
+    w.call("agent_close", json!(shared_id)).await;
+
+    // 2. Concurrent agent_start requests on the same session_key must serialize without deadlocking.
+    let c1 = Uuid::new_v4();
+    let c2 = Uuid::new_v4();
+    let req1 = w
+        .send_request(
+            "agent_start",
+            json!([c1, w.profile, assignment("first concurrent", vec![], Some("race-key"), false, None)]),
+        )
+        .await;
+    let req2 = w
+        .send_request(
+            "agent_start",
+            json!([c2, w.profile, assignment("second concurrent", vec![], Some("race-key"), false, None)]),
+        )
+        .await;
+    let (r1_id, r1_res) = w.read_response().await;
+    let (r2_id, r2_res) = w.read_response().await;
+    assert!((r1_id == req1 && r2_id == req2) || (r1_id == req2 && r2_id == req1));
+    assert!(r1_res.get("Ok").is_some(), "req {r1_id} failed: {r1_res}");
+    assert!(r2_res.get("Ok").is_some(), "req {r2_id} failed: {r2_res}");
+
+    w.call("agent_forget", json!("race-key")).await;
 }

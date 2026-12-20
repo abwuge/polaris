@@ -51,29 +51,138 @@ pub fn transient_failure(error: &anyhow::Error) -> Option<&TransientFailure> {
     error.chain().find_map(|cause| cause.downcast_ref::<TransientFailure>())
 }
 
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+fn has_http_error_prefix(before: &str) -> bool {
+    let trimmed = before.trim_end_matches(|c: char| {
+        c.is_ascii_whitespace() || matches!(c, ':' | '=' | '(' | '[' | '"' | '\'' | '#' | '-' | ',')
+    });
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut tokens = trimmed
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '/' | '.')))
+        .filter(|t| !t.is_empty())
+        .rev();
+    let Some(last) = tokens.next() else {
+        return false;
+    };
+    let prev = tokens.next();
+    if last == "http"
+        || (last.starts_with("http/")
+            && last.len() > 5
+            && last[5..].bytes().all(|b| b.is_ascii_digit() || b == b'.'))
+    {
+        return true;
+    }
+    if matches!(
+        last,
+        "status"
+            | "status_code"
+            | "statuscode"
+            | "http_status"
+            | "httpstatus"
+            | "error"
+            | "api_error"
+    ) {
+        return true;
+    }
+    if last == "code" && matches!(prev, Some("status" | "http")) {
+        return true;
+    }
+    false
+}
+
+fn has_http_error_suffix(after: &str, code: u16) -> bool {
+    let trimmed = after.trim_start_matches(|c: char| {
+        c.is_ascii_whitespace()
+            || matches!(c, ':' | '-' | '(' | ')' | '[' | ']' | ',' | '"' | '\'')
+    });
+    if trimmed.starts_with("{\"type\":\"error\"") || trimmed.starts_with("{\"type\": \"error\"") {
+        return true;
+    }
+    let phrases: &[&str] = match code {
+        429 => &["too many requests", "rate limit", "rate_limit", "rate-limit"],
+        500 => &[
+            "internal server error",
+            "internal_server_error",
+            "api_error",
+            "server error",
+        ],
+        502 => &["bad gateway", "bad_gateway"],
+        503 => &[
+            "service unavailable",
+            "service_unavailable",
+            "temporarily unavailable",
+        ],
+        504 => &["gateway timeout", "gateway time-out", "gateway_timeout"],
+        529 => &["overloaded"],
+        _ => &[],
+    };
+    phrases.iter().any(|p| trimmed.starts_with(p))
+}
+
+fn contains_http_status_code(lower: &str, code: u16) -> bool {
+    let needle = code.to_string();
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(&needle) {
+        let start = offset + rel;
+        let end = start + needle.len();
+        let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_ident_byte(bytes[end]);
+        if left_ok
+            && right_ok
+            && (has_http_error_prefix(&lower[..start])
+                || has_http_error_suffix(&lower[end..], code))
+        {
+            return true;
+        }
+        offset = end;
+    }
+    false
+}
+
+fn http_transient(code: u16, text: &str) -> TransientFailure {
+    let label = match code {
+        429 => "Claude Code 触发频率限制",
+        504 => "Claude Code 上游网关超时",
+        _ => "Claude Code 上游服务暂时不可用",
+    };
+    TransientFailure::new(TransientKind::Http(code), format!("{label}：{text}"))
+}
+
 pub fn classify_error_text(text: &str) -> Option<TransientFailure> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("429")
-        || lower.contains("rate limit")
+
+    for code in [429u16, 529, 504, 503, 502, 500] {
+        if contains_http_status_code(&lower, code) {
+            return Some(http_transient(code, text));
+        }
+    }
+
+    if lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
     {
-        return Some(TransientFailure::new(
-            TransientKind::Http(429),
-            format!("Claude Code 触发频率限制：{text}"),
-        ));
+        return Some(http_transient(429, text));
     }
-    if lower.contains("529")
-        || lower.contains("overloaded")
-        || lower.contains("503")
-        || lower.contains("502")
-        || lower.contains("500")
-        || lower.contains("service unavailable")
-    {
-        return Some(TransientFailure::new(
-            TransientKind::Http(529),
-            format!("Claude Code 上游服务暂时不可用：{text}"),
-        ));
+    if lower.contains("overloaded") {
+        return Some(http_transient(529, text));
+    }
+    if lower.contains("gateway timeout") || lower.contains("gateway time-out") {
+        return Some(http_transient(504, text));
+    }
+    if lower.contains("service unavailable") {
+        return Some(http_transient(503, text));
+    }
+    if lower.contains("bad gateway") {
+        return Some(http_transient(502, text));
+    }
+    if lower.contains("internal server error") {
+        return Some(http_transient(500, text));
     }
     if lower.contains("timed out")
         || lower.contains("timeout")
@@ -279,13 +388,77 @@ mod tests {
     use super::*;
 
     #[test]
-    fn classifies_rate_limit_and_overload_as_transient() {
-        let rl = classify_error_text("API Error: 429 rate_limit_error").unwrap();
-        assert_eq!(rl.kind, TransientKind::Http(429));
-        let ov = classify_error_text("529 overloaded_error").unwrap();
-        assert_eq!(ov.kind, TransientKind::Http(529));
-        let net = classify_error_text("fetch failed: ECONNRESET").unwrap();
-        assert_eq!(net.kind, TransientKind::Connection);
-        assert!(classify_error_text("invalid_api_key").is_none());
+    fn classifies_http_status_codes_precisely_and_rejects_non_http_numbers() {
+        assert_eq!(
+            classify_error_text("API Error: 429 rate_limit_error")
+                .unwrap()
+                .kind,
+            TransientKind::Http(429)
+        );
+        assert_eq!(
+            classify_error_text("HTTP 500 Internal Server Error")
+                .unwrap()
+                .kind,
+            TransientKind::Http(500)
+        );
+        assert_eq!(
+            classify_error_text("API Error: 500 {\"type\":\"error\",\"error\":{\"type\":\"api_error\"}}")
+                .unwrap()
+                .kind,
+            TransientKind::Http(500)
+        );
+        assert_eq!(
+            classify_error_text("Request failed with status code 502")
+                .unwrap()
+                .kind,
+            TransientKind::Http(502)
+        );
+        assert_eq!(
+            classify_error_text("HTTP/1.1 503 Service Unavailable")
+                .unwrap()
+                .kind,
+            TransientKind::Http(503)
+        );
+        assert_eq!(
+            classify_error_text("HTTP/2 504 Gateway Timeout")
+                .unwrap()
+                .kind,
+            TransientKind::Http(504)
+        );
+        assert_eq!(
+            classify_error_text("upstream gateway timeout")
+                .unwrap()
+                .kind,
+            TransientKind::Http(504)
+        );
+        assert_eq!(
+            classify_error_text("529 overloaded_error").unwrap().kind,
+            TransientKind::Http(529)
+        );
+        assert_eq!(
+            classify_error_text("fetch failed: ECONNRESET")
+                .unwrap()
+                .kind,
+            TransientKind::Connection
+        );
+
+        // Non-HTTP numbers must never be misclassified as transient HTTP errors.
+        for non_transient in [
+            "invalid_api_key",
+            "Prompt is too long: 250000 tokens > 200000 maximum",
+            "SyntaxError at line 429: unexpected token",
+            "Error: SyntaxError at line 429 in main.rs",
+            "Cannot bind port 5030",
+            "Cannot bind port 503",
+            "Process failed with exit code 500",
+            "Processed 502 files in 500ms",
+            "Invalid offset 529 in buffer",
+            "Error: unknown field at column 504",
+        ] {
+            assert!(
+                classify_error_text(non_transient).is_none(),
+                "must not classify as transient: {non_transient}"
+            );
+        }
     }
 }
