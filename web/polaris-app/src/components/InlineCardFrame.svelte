@@ -1,6 +1,18 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { ArrowUpRight, ChevronDown, ChevronRight, Maximize2, X } from "@lucide/svelte";
+  import { getContext } from "svelte";
+  import {
+    ArrowUpRight,
+    ChevronDown,
+    ChevronRight,
+    Maximize2,
+    PanelRightOpen,
+    X,
+  } from "@lucide/svelte";
+  import {
+    artifactWorkbenchContext,
+    type TaskArtifactWorkbenchController,
+  } from "../lib/artifact-workbench";
+  import { activeTheme } from "../lib/active-theme.svelte";
   import { t } from "../lib/i18n";
   import {
     parsePreviewBridgeMessage,
@@ -23,7 +35,10 @@
     onSelectChoice?: (choice: string, detail?: string) => void;
   } = $props();
 
-  let theme = $state<"dark" | "light">("dark");
+  const workbench = getContext<TaskArtifactWorkbenchController | undefined>(
+    artifactWorkbenchContext,
+  );
+
   let collapsed = $state(false);
   let expanded = $state(false);
   let frameHeight = $state(240);
@@ -32,34 +47,34 @@
   let modalFrame = $state<HTMLIFrameElement>();
   let modal = $state<HTMLDialogElement>();
 
-  const bridgeToken =
+  const cardId =
     typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
       : Math.random().toString(36).slice(2);
+  const bridgeToken = cardId;
 
-  function detectTheme(): "dark" | "light" {
-    if (typeof document === "undefined") return "dark";
-    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
-  }
-
-  onMount(() => {
-    theme = detectTheme();
-    const observer = new MutationObserver(() => {
-      const next = detectTheme();
-      if (next !== theme) theme = next;
-    });
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    return () => observer.disconnect();
-  });
+  const canDock = $derived(Boolean(workbench?.canSplitPanel()));
+  const docked = $derived(Boolean(workbench?.isDockedCard(cardId)));
 
   const srcdoc = $derived(
     pending || !html.trim()
       ? ""
-      : prepareInlineCardDocument(html, { token: bridgeToken, theme }),
+      : prepareInlineCardDocument(html, { token: bridgeToken, theme: activeTheme.current }),
   );
+
+  function dockToPanel() {
+    if (!workbench || !html.trim()) return;
+    workbench.dockCard({
+      id: cardId,
+      title: title || t("rich.interactiveCard"),
+      html,
+      onSelectChoice,
+    });
+  }
+
+  function undockFromPanel() {
+    workbench?.undockCard(cardId);
+  }
 
   $effect(() => {
     if (pending || !srcdoc) return;
@@ -142,6 +157,17 @@
         <span class="card-title">{title || t("rich.interactiveCard")}</span>
       </button>
       <div class="card-head-actions hover-actions">
+        {#if canDock && !docked}
+          <button
+            type="button"
+            class="icon-btn sm-action"
+            aria-label={t("rich.dockCard")}
+            title={t("rich.dockCard")}
+            onclick={dockToPanel}
+          >
+            <PanelRightOpen size={13} />
+          </button>
+        {/if}
         <button
           type="button"
           class="icon-btn sm-action"
@@ -154,7 +180,19 @@
       </div>
     </header>
 
-    {#if !collapsed}
+    {#if docked}
+      <div class="card-docked-notice" data-card-docked>
+        <span>{t("rich.cardDocked")}</span>
+        <div class="card-docked-actions">
+          <button type="button" class="sm ghost" onclick={dockToPanel}>
+            {t("rich.focusDocked")}
+          </button>
+          <button type="button" class="sm ghost" onclick={undockFromPanel}>
+            {t("rich.returnInline")}
+          </button>
+        </div>
+      </div>
+    {:else if !collapsed}
       <iframe
         bind:this={inlineFrame}
         class="card-frame"
@@ -315,6 +353,24 @@
     border: 0;
     background: transparent;
     transition: height 0.14s ease;
+  }
+
+  .card-docked-notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 12px;
+    font-size: 12px;
+    color: var(--text-muted);
+    background: var(--bg-surface);
+  }
+
+  .card-docked-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
   }
 
   .card-selection-bar {

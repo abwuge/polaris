@@ -1,18 +1,52 @@
 <script lang="ts">
-  import { onMount } from "svelte";
-  import { ChevronDown, ChevronRight, Download, Eye, File, Maximize2, X } from "@lucide/svelte";
+  import { getContext, onMount, untrack } from "svelte";
+  import {
+    ChevronDown,
+    ChevronRight,
+    Download,
+    Eye,
+    File,
+    Maximize2,
+    X,
+  } from "@lucide/svelte";
   import type { ArtifactRef } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
-  import { inlineArtifact, readArtifactBytes } from "../lib/artifacts";
+  import {
+    downloadArtifactBytes,
+    formatArtifactSize,
+    getCachedArtifactBytes,
+    inlineArtifact,
+    readArtifactBytes,
+  } from "../lib/artifacts";
+  import {
+    artifactWorkbenchContext,
+    type TaskArtifactWorkbenchController,
+  } from "../lib/artifact-workbench";
+  import { activeTheme } from "../lib/active-theme.svelte";
   import { t, tDynamic } from "../lib/i18n";
-  import { findPreviewPlugin } from "../lib/preview-plugins.svelte";
+  import {
+    findPreviewPlugin,
+    previewDefaultMode,
+    type ArtifactPreviewPlugin,
+  } from "../lib/preview-plugins.svelte";
+  import ArtifactImageLightbox from "./ArtifactImageLightbox.svelte";
 
   let { session, taskId, artifact }: { session: Session; taskId: string; artifact: ArtifactRef } = $props();
+
+  const workbench = getContext<TaskArtifactWorkbenchController | undefined>(
+    artifactWorkbenchContext,
+  );
+
   const visual = $derived(inlineArtifact(artifact));
   const previewMatch = $derived(visual ? null : findPreviewPlugin(artifact, session.plugins));
+  const defaultMode = $derived(
+    previewMatch ? previewDefaultMode(previewMatch.info.config) : "panel",
+  );
   const wantsInline = $derived(
     Boolean(previewMatch && previewMatch.plugin.shouldInline?.(artifact, previewMatch.info.config)),
   );
+  const entry = $derived(workbench?.entryFor(artifact.id));
+  const activeInPanel = $derived(workbench?.activeArtifactId() === artifact.id);
 
   let cachedBytes = $state<Uint8Array | null>(null);
   let url = $state("");
@@ -21,26 +55,36 @@
   let inlineOpen = $state(false);
   let inlineInitialized = $state(false);
   let previewOpen = $state(false);
+  let standaloneLightboxOpen = $state(false);
 
   const controller = new AbortController();
   let figure: HTMLElement;
-  let dialog = $state<HTMLDialogElement>();
   let previewDialog = $state<HTMLDialogElement>();
   let modalHost = $state<HTMLElement>();
   let inlineHost = $state<HTMLElement>();
 
-  function currentTheme(): "dark" | "light" {
-    return document.documentElement.dataset.theme === "light" ? "light" : "dark";
-  }
+  let mountedModalPlugin: ArtifactPreviewPlugin | null = null;
+  let mountedModalHost: HTMLElement | null = null;
+  let mountedInlinePlugin: ArtifactPreviewPlugin | null = null;
+  let mountedInlineHost: HTMLElement | null = null;
 
-  function formatSize(bytes: number): string {
-    return bytes >= 1024 * 1024
-      ? (bytes / (1024 * 1024)).toFixed(1) + " MiB"
-      : (bytes / 1024).toFixed(1) + " KiB";
+  function ensureObjectUrl(bytes: Uint8Array): void {
+    if (visual && !url) {
+      url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: artifact.mime }));
+    }
   }
 
   async function loadBytes(): Promise<Uint8Array | null> {
-    if (cachedBytes) return cachedBytes;
+    if (cachedBytes) {
+      ensureObjectUrl(cachedBytes);
+      return cachedBytes;
+    }
+    const shared = getCachedArtifactBytes(taskId, artifact);
+    if (shared) {
+      cachedBytes = shared;
+      ensureObjectUrl(shared);
+      return shared;
+    }
     if (loading) return null;
     loading = true;
     error = "";
@@ -48,9 +92,7 @@
       const bytes = await readArtifactBytes(session, taskId, artifact, controller.signal);
       if (controller.signal.aborted) return null;
       cachedBytes = bytes;
-      if (visual && !url) {
-        url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: artifact.mime }));
-      }
+      ensureObjectUrl(bytes);
       return bytes;
     } catch (cause) {
       if (!controller.signal.aborted) error = cause instanceof Error ? cause.message : String(cause);
@@ -63,20 +105,10 @@
   async function download() {
     const bytes = cachedBytes ?? (await loadBytes());
     if (!bytes || controller.signal.aborted) return;
-    const downloadUrl =
-      visual && url
-        ? url
-        : URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: "application/octet-stream" }));
-    const anchor = document.createElement("a");
-    anchor.href = downloadUrl;
-    anchor.download = artifact.name;
-    anchor.click();
-    if (!(visual && url)) {
-      window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
-    }
+    downloadArtifactBytes(bytes, artifact.name, visual && url ? url : undefined);
   }
 
-  async function openPreview() {
+  async function openModalPreview() {
     if (!previewMatch) return;
     const bytes = cachedBytes ?? (await loadBytes());
     if (!bytes || controller.signal.aborted) return;
@@ -86,9 +118,26 @@
     });
   }
 
+  async function openPreview() {
+    if (!previewMatch) return;
+    if (defaultMode !== "modal" && workbench?.canSplitPanel()) {
+      workbench.openArtifact(artifact);
+      return;
+    }
+    await openModalPreview();
+  }
+
   function closePreview() {
     previewOpen = false;
     if (previewDialog?.open) previewDialog.close();
+  }
+
+  function openImageViewer() {
+    if (workbench) {
+      workbench.openImageLightbox(artifact.id);
+      return;
+    }
+    standaloneLightboxOpen = true;
   }
 
   async function toggleInline() {
@@ -112,21 +161,29 @@
     if (!previewOpen || !modalHost || !cachedBytes || !previewMatch) return;
     const { plugin, info } = previewMatch;
     const host = modalHost;
+    const bytes = cachedBytes;
+    const initialTheme = untrack(() => activeTheme.current);
     host.replaceChildren();
     let cleanup: (() => void) | void;
     try {
       cleanup = plugin.mount(host, {
         artifact,
-        bytes: cachedBytes,
+        bytes,
         config: info.config,
-        theme: currentTheme(),
+        theme: initialTheme,
         mode: "modal",
         onDownload: () => void download(),
       });
+      mountedModalPlugin = plugin;
+      mountedModalHost = host;
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     }
     return () => {
+      if (mountedModalHost === host) {
+        mountedModalPlugin = null;
+        mountedModalHost = null;
+      }
       try {
         cleanup?.();
       } catch {}
@@ -138,22 +195,30 @@
     if (!inlineOpen || !inlineHost || !cachedBytes || !previewMatch) return;
     const { plugin, info } = previewMatch;
     const host = inlineHost;
+    const bytes = cachedBytes;
+    const initialTheme = untrack(() => activeTheme.current);
     host.replaceChildren();
     let cleanup: (() => void) | void;
     try {
       cleanup = plugin.mount(host, {
         artifact,
-        bytes: cachedBytes,
+        bytes,
         config: info.config,
-        theme: currentTheme(),
+        theme: initialTheme,
         mode: "inline",
         onDownload: () => void download(),
         onExpand: () => void openPreview(),
       });
+      mountedInlinePlugin = plugin;
+      mountedInlineHost = host;
     } catch (cause) {
       error = cause instanceof Error ? cause.message : String(cause);
     }
     return () => {
+      if (mountedInlineHost === host) {
+        mountedInlinePlugin = null;
+        mountedInlineHost = null;
+      }
       try {
         cleanup?.();
       } catch {}
@@ -161,14 +226,31 @@
     };
   });
 
+  // Live theme sync for any mounted modal or inline preview without tearing down iframe state
+  $effect(() => {
+    const nextTheme = activeTheme.current;
+    if (mountedModalPlugin && mountedModalHost && typeof mountedModalPlugin.setTheme === "function") {
+      mountedModalPlugin.setTheme(mountedModalHost, nextTheme);
+    }
+    if (mountedInlinePlugin && mountedInlineHost && typeof mountedInlinePlugin.setTheme === "function") {
+      mountedInlinePlugin.setTheme(mountedInlineHost, nextTheme);
+    }
+  });
+
   onMount(() => {
-    const observer = visual
-      ? new IntersectionObserver(([entry], observer) => {
-          if (!entry.isIntersecting) return;
-          observer.disconnect();
-          void loadBytes();
-        })
-      : null;
+    const shared = getCachedArtifactBytes(taskId, artifact);
+    if (shared) {
+      cachedBytes = shared;
+      ensureObjectUrl(shared);
+    }
+    const observer =
+      visual && !shared
+        ? new IntersectionObserver(([entry], observer) => {
+            if (!entry.isIntersecting) return;
+            observer.disconnect();
+            void loadBytes();
+          })
+        : null;
     observer?.observe(figure);
     return () => {
       observer?.disconnect();
@@ -178,14 +260,14 @@
   });
 </script>
 
-<figure class="artifact" bind:this={figure}>
+<figure class="artifact" class:active-in-panel={activeInPanel} bind:this={figure}>
   {#if visual && url}
     <button
       type="button"
       class="image hover-host"
       aria-label={t("artifact.viewOriginal", { name: artifact.name })}
       title={t("artifact.viewOriginalTitle")}
-      onclick={() => dialog?.showModal()}
+      onclick={openImageViewer}
     >
       <img src={url} alt={artifact.name} />
       <span class="expand hover-actions" aria-hidden="true"><Maximize2 size={14} /></span>
@@ -219,13 +301,21 @@
       <File size={16} />
     {/if}
     <span class="file-name">{artifact.name}</span>
-    <small>{formatSize(artifact.size_bytes)}</small>
+    {#if entry && entry.totalVersions > 1}
+      <span class="version-badge tabular">
+        {t("artifact.versionBadge", { version: entry.version })}
+      </span>
+    {/if}
+    <small>{formatArtifactSize(artifact.size_bytes)}</small>
     {#if previewMatch}
       <button
         type="button"
         class="sm ghost"
+        class:preview-active={activeInPanel}
         aria-label={t("artifact.previewName", { name: artifact.name })}
-        title={t("artifact.preview")}
+        title={defaultMode !== "modal" && workbench?.canSplitPanel()
+          ? t("artifact.openInPanel")
+          : t("artifact.preview")}
         disabled={loading}
         onclick={openPreview}
       >
@@ -245,23 +335,14 @@
   </figcaption>
 </figure>
 
-{#if visual && url}
-  <dialog
-    bind:this={dialog}
-    aria-label={artifact.name}
-    class="original"
-    onclick={(event) => {
-      if (event.target === dialog) dialog?.close();
-    }}
-  >
-    <div class="original-header">
-      <strong>{artifact.name}</strong>
-      <button type="button" class="sm ghost" aria-label={t("artifact.closeOriginal")} onclick={() => dialog?.close()}>
-        <X size={20} />
-      </button>
-    </div>
-    <div class="original-scroll"><img src={url} alt={artifact.name} /></div>
-  </dialog>
+{#if visual && !workbench && standaloneLightboxOpen}
+  <ArtifactImageLightbox
+    {session}
+    items={[{ artifact, taskId }]}
+    activeId={artifact.id}
+    onClose={() => (standaloneLightboxOpen = false)}
+    onSelect={() => {}}
+  />
 {/if}
 
 {#if previewMatch}
@@ -276,7 +357,12 @@
     <div class="preview-header">
       <div class="preview-title">
         <strong>{artifact.name}</strong>
-        <small>{formatSize(artifact.size_bytes)}</small>
+        {#if entry && entry.totalVersions > 1}
+          <span class="version-badge tabular">
+            {t("artifact.versionBadge", { version: entry.version })}
+          </span>
+        {/if}
+        <small>{formatArtifactSize(artifact.size_bytes)}</small>
       </div>
       <div class="preview-actions">
         <button
@@ -304,7 +390,8 @@
 {/if}
 
 <style>
-  .artifact { margin: 10px 0 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; }
+  .artifact { margin: 10px 0 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; transition: border-color 0.14s ease; }
+  .artifact.active-in-panel { border-color: var(--accent, var(--link-color)); }
   .image { display: block; position: relative; padding: 0; border: 0; background: transparent; width: 100%; cursor: zoom-in; text-align: left; }
   .image img { display: block; width: auto; height: auto; max-width: 100%; max-height: 72vh; margin: auto; }
   .expand { position: absolute; right: 8px; bottom: 8px; width: 28px; height: 28px; padding: 0; display: grid; place-items: center; background: var(--bg-glass); color: var(--text-primary); border: 1px solid var(--border); border-radius: 6px; backdrop-filter: blur(8px); }
@@ -314,13 +401,10 @@
   figcaption { display: flex; align-items: center; gap: 7px; padding: 7px 9px; min-width: 0; }
   .icon-toggle { padding: 2px; }
   .file-name { overflow-wrap: anywhere; flex: 1; }
+  .version-badge { font-size: 10.5px; font-weight: 600; padding: 1px 6px; border-radius: 999px; background: var(--bg-surface-2); border: 1px solid var(--border); color: var(--text-secondary); flex-shrink: 0; }
+  .preview-active { background: var(--bg-surface-2); color: var(--accent, var(--text-primary)); }
   small { white-space: nowrap; opacity: .7; }
   .detail { margin: 5px 9px; font-size: 12px; }
-  .original { width: min(96vw, 1600px); max-width: 96vw; max-height: 94vh; padding: 0; color: inherit; background: var(--bg-surface); border: 1px solid var(--border); border-radius: 10px; }
-  .original::backdrop { background: #0009; }
-  .original-header { display: flex; justify-content: space-between; align-items: center; padding: 8px 12px; }
-  .original-scroll { overflow: auto; max-height: 84vh; }
-  .original-scroll img { display: block; max-width: none; height: auto; }
   .preview-modal { width: min(95vw, 1520px); height: min(92vh, 980px); max-width: 96vw; max-height: 94vh; padding: 0; color: var(--text-primary); background: var(--bg-surface); border: 1px solid var(--border); border-radius: 10px; overflow: hidden; }
   .preview-modal[open] { display: flex; flex-direction: column; }
   .preview-modal::backdrop { background: rgba(0, 0, 0, 0.65); }

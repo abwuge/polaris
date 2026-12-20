@@ -51,8 +51,8 @@
     {
       "id": "default-mode",
       "label": "Default preview mode",
-      "placeholder": "modal / inline",
-      "default": "modal"
+      "placeholder": "panel / modal / inline",
+      "default": "panel"
     },
     {
       "id": "inline-max-kib",

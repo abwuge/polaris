@@ -108,14 +108,22 @@ test('HTML attachment stays collapsed by default, renders interactively in stric
   await expect(previewBtn).toBeVisible();
   await previewBtn.click();
 
-  const dialog = page.getByRole('dialog', { name: 'demo.html' });
-  await expect(dialog).toBeVisible();
+  // Default mode on desktop is non-blocking side-by-side split workbench
+  const workbench = page.locator('[data-artifact-workbench]');
+  await expect(workbench).toBeVisible();
+  await expect(workbench).toHaveAttribute('data-workbench-view', 'preview');
 
-  const iframe = dialog.locator('iframe.sandbox-frame');
+  // Chat composer stays interactive while previewing side-by-side
+  const composer = page.getByRole('textbox').last();
+  await expect(composer).toBeVisible();
+  await composer.fill('Please update the counter color');
+  await expect(composer).toHaveValue('Please update the counter color');
+
+  const iframe = workbench.locator('iframe.sandbox-frame');
   await expect(iframe).toBeVisible();
   expect(await iframe.getAttribute('sandbox')).toBe('allow-scripts');
 
-  const frame = dialog.frameLocator('iframe.sandbox-frame');
+  const frame = workbench.frameLocator('iframe.sandbox-frame');
   await expect(frame.locator('#title')).toHaveText('Interactive Preview');
   await expect(frame.locator('#isolation')).toHaveText(
     JSON.stringify({ origin: 'null', storageBlocked: true, parentBlocked: true }),
@@ -124,11 +132,20 @@ test('HTML attachment stays collapsed by default, renders interactively in stric
   await expect(frame.locator('#n')).toHaveText('1');
 
   // Switch viewport to mobile (390px) and verify iframe width updates.
-  await dialog.getByRole('button', { name: 'Mobile viewport (390px)' }).click();
+  await workbench.getByRole('button', { name: 'Mobile viewport (390px)' }).click();
   await expect.poll(async () => iframe.evaluate((el) => getComputedStyle(el).width)).toBe('390px');
 
+  // One-click expand to full modal dialog still works cleanly
+  await workbench.getByRole('button', { name: 'Open full preview for demo.html' }).click();
+  const dialog = page.getByRole('dialog', { name: 'demo.html' });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('iframe.sandbox-frame')).toBeVisible();
   await dialog.getByRole('button', { name: 'Close preview' }).click();
   await expect(dialog).not.toBeVisible();
+
+  // Close the right inspector panel
+  await page.getByRole('button', { name: 'Collapse inspector' }).click();
+  await expect(workbench).not.toBeVisible();
 });
 
 test('preview plugin supports SVG (scriptless), Markdown TOC, JSON tree, CSV table, and PDF; disabled state falls back to download only', async ({ page }) => {
@@ -174,39 +191,37 @@ test('preview plugin supports SVG (scriptless), Markdown TOC, JSON tree, CSV tab
 
   await page.locator('.task-item').first().click();
 
+  const workbench = page.locator('[data-artifact-workbench]');
+
   // SVG: scriptless sandbox=""
   await page.getByRole('button', { name: 'Preview icon.svg' }).click();
-  let dialog = page.getByRole('dialog', { name: 'icon.svg' });
-  await expect(dialog).toBeVisible();
-  expect(await dialog.locator('iframe.sandbox-frame').getAttribute('sandbox')).toBe('');
-  await dialog.getByRole('button', { name: 'Close preview' }).click();
+  await expect(workbench).toBeVisible();
+  expect(await workbench.locator('iframe.sandbox-frame').getAttribute('sandbox')).toBe('');
 
-  // Markdown: renders headings + TOC
+  // Markdown: renders headings + TOC (expand TOC if auto-collapsed for panel width)
   await page.getByRole('button', { name: 'Preview guide.md' }).click();
-  dialog = page.getByRole('dialog', { name: 'guide.md' });
-  await expect(dialog.locator('.md-toc')).toContainText('Architecture');
-  await expect(dialog.locator('.md-body')).toContainText('Sandboxed preview');
-  await dialog.getByRole('button', { name: 'Close preview' }).click();
+  const tocBtn = workbench.getByRole('button', { name: 'Toggle table of contents' });
+  if (!(await workbench.locator('.md-toc').isVisible())) {
+    await tocBtn.click();
+  }
+  await expect(workbench.locator('.md-toc')).toContainText('Architecture');
+  await expect(workbench.locator('.md-body')).toContainText('Sandboxed preview');
 
   // JSON: renders collapsible tree
   await page.getByRole('button', { name: 'Preview config.json' }).click();
-  dialog = page.getByRole('dialog', { name: 'config.json' });
-  await expect(dialog.locator('.json-wrap')).toContainText('"service":');
-  await expect(dialog.locator('.json-wrap')).toContainText('"polaris"');
-  await dialog.getByRole('button', { name: 'Close preview' }).click();
+  await expect(workbench.locator('.json-wrap')).toContainText('"service":');
+  await expect(workbench.locator('.json-wrap')).toContainText('"polaris"');
 
   // CSV: renders sortable table
   await page.getByRole('button', { name: 'Preview metrics.csv' }).click();
-  dialog = page.getByRole('dialog', { name: 'metrics.csv' });
-  await expect(dialog.locator('.csv-table')).toContainText('Alpha');
-  await expect(dialog.locator('.csv-table')).toContainText('95');
-  await dialog.getByRole('button', { name: 'Close preview' }).click();
+  await expect(workbench.locator('.csv-table')).toContainText('Alpha');
+  await expect(workbench.locator('.csv-table')).toContainText('95');
 
   // PDF: renders blob iframe
   await page.getByRole('button', { name: 'Preview report.pdf' }).click();
-  dialog = page.getByRole('dialog', { name: 'report.pdf' });
-  await expect(dialog.locator('iframe.pdf-frame')).toHaveAttribute('src', /^blob:/);
-  await dialog.getByRole('button', { name: 'Close preview' }).click();
+  await expect(workbench.locator('iframe.pdf-frame')).toHaveAttribute('src', /^blob:/);
+  await page.getByRole('button', { name: 'Collapse inspector' }).click();
+  await expect(workbench).not.toBeVisible();
 });
 
 test('without preview plugin enabled, HTML attachment falls back to download only', async ({ page }) => {
@@ -295,16 +310,16 @@ test('built single-file polaris-preview.html is self-contained, verifies on loop
       // Raster PNG artifact passes SHA-256 verification cleanly with no error banner.
       await expect(page.locator('figure img[alt="preview-card.png"]')).toBeVisible();
       await expect(page.getByText('Artifact integrity verification failed')).toHaveCount(0);
-      // Embedded artifact-preview plugin loads cleanly and previews the HTML attachment in a strict sandbox.
+      // Embedded artifact-preview plugin loads cleanly and previews the HTML attachment in the split workbench.
       await page.getByRole('button', { name: 'Preview polaris-ui-demo.html' }).click();
-      const nestedDialog = page.getByRole('dialog', { name: 'polaris-ui-demo.html' });
-      await expect(nestedDialog).toBeVisible();
-      expect(await nestedDialog.locator('iframe.sandbox-frame').getAttribute('sandbox')).toBe('allow-scripts');
-      const nestedFrame = nestedDialog.frameLocator('iframe.sandbox-frame');
+      const nestedWorkbench = page.locator('[data-artifact-workbench]');
+      await expect(nestedWorkbench).toBeVisible();
+      expect(await nestedWorkbench.locator('iframe.sandbox-frame').getAttribute('sandbox')).toBe('allow-scripts');
+      const nestedFrame = nestedWorkbench.frameLocator('iframe.sandbox-frame');
       await nestedFrame.locator('#btn').click();
       await expect(nestedFrame.locator('#count')).toHaveText('1');
-      await nestedDialog.getByRole('button', { name: 'Close preview' }).click();
-      await expect(nestedDialog).not.toBeVisible();
+      await page.getByRole('button', { name: 'Collapse inspector' }).click();
+      await expect(nestedWorkbench).not.toBeVisible();
 
       expect(externalRequests).toEqual([]);
       expect(pageErrors).toEqual([]);
@@ -351,6 +366,10 @@ test('built single-file polaris-preview.html is self-contained, verifies on loop
 
     await page.locator('.task-item').first().click();
     await page.getByRole('button', { name: 'Preview polaris-preview.html' }).click();
+
+    const hostWorkbench = page.locator('[data-artifact-workbench]');
+    await expect(hostWorkbench).toBeVisible();
+    await hostWorkbench.getByRole('button', { name: 'Open full preview for polaris-preview.html' }).click();
 
     const dialog = page.getByRole('dialog', { name: 'polaris-preview.html' });
     await expect(dialog).toBeVisible();

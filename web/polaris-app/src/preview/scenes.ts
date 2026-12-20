@@ -108,7 +108,7 @@ export function createMockState(previewPluginSource?: string): MockState {
             },
             locale: null,
             settings: [
-              { id: "default-mode", label: "Default preview mode", placeholder: "modal / inline", default: "modal" },
+              { id: "default-mode", label: "Default preview mode", placeholder: "panel / modal / inline", default: "panel" },
               { id: "inline-max-kib", label: "Auto-inline max size (KiB)", placeholder: "512", default: "512" },
               { id: "html-allow-scripts", label: "Allow scripts in HTML sandbox", placeholder: "true / false", default: "true" },
               { id: "html-allow-network", label: "Allow external network in HTML", placeholder: "false / true", default: "false" },
@@ -117,7 +117,7 @@ export function createMockState(previewPluginSource?: string): MockState {
           },
           enabled: true,
           config: {
-            "default-mode": "modal",
+            "default-mode": "panel",
             "inline-max-kib": "512",
             "html-allow-scripts": "true",
             "html-allow-network": "false",

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onMount, setContext, tick, untrack } from "svelte";
   import {
     Square,
     Archive,
@@ -9,11 +10,14 @@
     Footprints,
     Users,
     Activity,
+    Files,
     Hash,
+    Download,
+    GitCompare,
     X,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
-  import { DEFAULT_SETTINGS, type AgentId } from "../lib/protocol/generated";
+  import { DEFAULT_SETTINGS, type AgentId, type ArtifactRef } from "../lib/protocol/generated";
   import { observeRead } from "../lib/read-receipt";
   import { connectionDetailLabel, t, tDynamic, taskStatusLabel } from "../lib/i18n";
   import { formatDuration, formatTokens } from "../lib/format";
@@ -27,12 +31,39 @@
     publicGroupMessages,
     rootAssistant,
   } from "../lib/chat";
+  import {
+    artifactWorkbenchContext,
+    collectTaskArtifacts,
+    type DockedCardItem,
+    type TaskArtifactIndex,
+    type TaskArtifactWorkbenchController,
+  } from "../lib/artifact-workbench";
+  import {
+    downloadArtifactBytes,
+    formatArtifactSize,
+    getCachedArtifactBytes,
+    isDiffableArtifact,
+    readArtifactBytes,
+  } from "../lib/artifacts";
+  import { activeTheme } from "../lib/active-theme.svelte";
+  import {
+    findPreviewPlugin,
+    type ArtifactPreviewPlugin,
+  } from "../lib/preview-plugins.svelte";
+  import {
+    MAX_ARTIFACT_PANEL_WIDTH,
+    MIN_ARTIFACT_PANEL_WIDTH,
+    uiPreferences,
+  } from "../lib/ui-preferences.svelte";
   import RoleTree from "./RoleTree.svelte";
   import ActivityFeed from "./ActivityFeed.svelte";
   import ModelUsage from "./ModelUsage.svelte";
   import ChatThread from "./ChatThread.svelte";
   import TaskAssignments from "./TaskAssignments.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
+  import ArtifactWorkbench from "./ArtifactWorkbench.svelte";
+  import ArtifactImageLightbox from "./ArtifactImageLightbox.svelte";
+  import ArtifactDiffView from "./ArtifactDiffView.svelte";
 
   let { session, onOpen }: { session: Session; onOpen: (id: string) => void } = $props();
   const ownTask = $derived(session.tasks.find((task) => task.id === session.selected));
@@ -86,11 +117,344 @@
   }
 
   let activeChannel = $state("assistant");
-  let panel = $state<"team" | "activity" | null>(null);
+  let panel = $state<"team" | "activity" | "artifacts" | null>(null);
+  let artifactViewMode = $state<"list" | "preview" | "card">("list");
+  let selectedArtifactId = $state<string | null>(null);
+  let diffMode = $state(false);
+  let diffBaseId = $state<string | null>(null);
+  let dockedCard = $state<DockedCardItem | null>(null);
+  let lightboxArtifactId = $state<string | null>(null);
+  let modalArtifactId = $state<string | null>(null);
+  let modalDialog = $state<HTMLDialogElement>();
+  let modalHost = $state<HTMLElement>();
+  let modalBytes = $state<Uint8Array | null>(null);
+  let modalBaseBytes = $state<Uint8Array | null>(null);
+  let modalLoading = $state(false);
+  let modalError = $state("");
+  let mountedModalPlugin: ArtifactPreviewPlugin | null = null;
+  let mountedModalHost: HTMLElement | null = null;
+
+  let splitContainer = $state<HTMLDivElement>();
+  let resizing = $state(false);
+  let viewportWidth = $state(typeof window !== "undefined" ? window.innerWidth : 1280);
+  const canSplitPanel = $derived(viewportWidth >= 960);
+
   let retrying = $state(false);
   let retryError = $state("");
   let stopTaskRequestedFor = $state<string | null>(null);
   let stopRequestedFor = $state<AgentId | null>(null);
+
+  const artifactIndex = $derived<TaskArtifactIndex>(
+    session.selected
+      ? collectTaskArtifacts(session.selected, session.initialArtifacts, session.messages)
+      : {
+          entries: [],
+          groups: [],
+          byId: new Map(),
+          groupsByKey: new Map(),
+          images: [],
+        },
+  );
+  const artifactBadgeCount = $derived(artifactIndex.groups.length + (dockedCard ? 1 : 0));
+
+  const effectiveArtifactPanelWidth = $derived.by(() => {
+    const maxAllowed = Math.max(
+      MIN_ARTIFACT_PANEL_WIDTH,
+      Math.min(MAX_ARTIFACT_PANEL_WIDTH, Math.floor(viewportWidth * 0.62)),
+    );
+    return Math.min(maxAllowed, Math.max(MIN_ARTIFACT_PANEL_WIDTH, uiPreferences.artifactPanelWidth));
+  });
+
+  // Reset artifact workbench state when switching to a different task
+  let prevTaskSelection = "";
+  $effect(() => {
+    const currentTaskId = session.selected ?? "";
+    if (currentTaskId === prevTaskSelection) return;
+    prevTaskSelection = currentTaskId;
+    untrack(() => {
+      selectedArtifactId = null;
+      diffMode = false;
+      diffBaseId = null;
+      dockedCard = null;
+      lightboxArtifactId = null;
+      modalArtifactId = null;
+      artifactViewMode = "list";
+      if (panel === "artifacts") panel = null;
+    });
+  });
+
+  onMount(() => {
+    const updateWidth = () => {
+      viewportWidth = window.innerWidth;
+    };
+    window.addEventListener("resize", updateWidth);
+    return () => window.removeEventListener("resize", updateWidth);
+  });
+
+  function locateSourceMessage(messageId: string | null): void {
+    if (messageId === null) {
+      activeChannel = "assistant";
+      closePanelOnCompact();
+      void tick().then(() => {
+        const goal = document.getElementById("chat-message-goal");
+        goal?.scrollIntoView({ behavior: "smooth", block: "center" });
+        goal?.focus({ preventScroll: true });
+      });
+      return;
+    }
+    if (session.messages.some((m) => m.id === messageId)) {
+      activeChannel = findMessageChannel(
+        session.messages,
+        messageId,
+        assistant?.id,
+        deliveredMessage?.id,
+      );
+    }
+    closePanelOnCompact();
+    if (session.sourceMessage === messageId) {
+      session.sourceMessage = null;
+      queueMicrotask(() => {
+        session.sourceMessage = messageId;
+      });
+    } else {
+      session.sourceMessage = messageId;
+    }
+  }
+
+  function selectArtifactForWorkbench(artifactId: string, opts?: { diff?: boolean }): void {
+    selectedArtifactId = artifactId;
+    diffBaseId = null;
+    diffMode = Boolean(opts?.diff);
+    artifactViewMode = "preview";
+    panel = "artifacts";
+  }
+
+  function openArtifactModal(artifactId: string): void {
+    selectedArtifactId = artifactId;
+    modalArtifactId = artifactId;
+    queueMicrotask(() => {
+      if (modalDialog && !modalDialog.open) modalDialog.showModal();
+    });
+  }
+
+  function closeArtifactModal(): void {
+    modalArtifactId = null;
+    if (modalDialog?.open) modalDialog.close();
+  }
+
+  const workbenchController: TaskArtifactWorkbenchController = {
+    openArtifact(artifact: ArtifactRef, options?: { preferModal?: boolean; diff?: boolean }) {
+      if (options?.preferModal || !canSplitPanel) {
+        if (options?.diff !== undefined) diffMode = options.diff;
+        openArtifactModal(artifact.id);
+        return;
+      }
+      selectArtifactForWorkbench(artifact.id, { diff: options?.diff });
+    },
+    openImageLightbox(artifactId: string) {
+      lightboxArtifactId = artifactId;
+    },
+    dockCard(card: DockedCardItem) {
+      dockedCard = card;
+      artifactViewMode = "card";
+      panel = "artifacts";
+    },
+    undockCard(cardId: string) {
+      if (dockedCard?.id !== cardId) return;
+      dockedCard = null;
+      if (artifactViewMode === "card") {
+        artifactViewMode = selectedArtifactId ? "preview" : "list";
+      }
+    },
+    locateMessage: locateSourceMessage,
+    isDockedCard(cardId: string) {
+      return dockedCard?.id === cardId;
+    },
+    activeArtifactId() {
+      return panel === "artifacts" && artifactViewMode === "preview" ? selectedArtifactId : null;
+    },
+    canSplitPanel() {
+      return canSplitPanel;
+    },
+    entryFor(artifactId: string) {
+      return artifactIndex.byId.get(artifactId);
+    },
+  };
+
+  setContext(artifactWorkbenchContext, workbenchController);
+
+  // Drag resize handler for artifact workbench split
+  function startResize(event: PointerEvent): void {
+    if (!canSplitPanel || !splitContainer) return;
+    event.preventDefault();
+    const target = event.currentTarget as HTMLElement;
+    target.setPointerCapture(event.pointerId);
+    resizing = true;
+    const containerRect = splitContainer.getBoundingClientRect();
+    const maxWidth = Math.max(
+      MIN_ARTIFACT_PANEL_WIDTH,
+      Math.min(MAX_ARTIFACT_PANEL_WIDTH, Math.floor(containerRect.width - 340)),
+    );
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const nextWidth = Math.round(containerRect.right - moveEvent.clientX);
+      uiPreferences.setArtifactPanelWidth(
+        Math.min(maxWidth, Math.max(MIN_ARTIFACT_PANEL_WIDTH, nextWidth)),
+      );
+    };
+    const onUp = () => {
+      resizing = false;
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onUp);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onUp);
+  }
+
+  function handleResizerKeydown(event: KeyboardEvent): void {
+    if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      uiPreferences.setArtifactPanelWidth(uiPreferences.artifactPanelWidth + 24);
+    } else if (event.key === "ArrowRight") {
+      event.preventDefault();
+      uiPreferences.setArtifactPanelWidth(uiPreferences.artifactPanelWidth - 24);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      uiPreferences.resetArtifactPanelWidth();
+    }
+  }
+
+  // Fullscreen modal preview state (triggered from workbench expand or compact fallback)
+  const modalEntry = $derived(
+    modalArtifactId ? (artifactIndex.byId.get(modalArtifactId) ?? null) : null,
+  );
+  const modalGroup = $derived(
+    modalEntry ? (artifactIndex.groupsByKey.get(modalEntry.groupKey) ?? null) : null,
+  );
+  const modalVersions = $derived(modalGroup?.versions ?? []);
+  const modalCanCompare = $derived(
+    Boolean(modalEntry && modalVersions.length > 1 && isDiffableArtifact(modalEntry.artifact)),
+  );
+  const modalBaseEntry = $derived.by(() => {
+    if (!modalEntry || modalVersions.length <= 1) return null;
+    if (diffBaseId && diffBaseId !== modalEntry.artifact.id) {
+      const explicit = modalVersions.find((v) => v.artifact.id === diffBaseId);
+      if (explicit) return explicit;
+    }
+    const idx = modalVersions.findIndex((v) => v.artifact.id === modalEntry.artifact.id);
+    if (idx > 0) return modalVersions[idx - 1];
+    return modalVersions[modalVersions.length - 1] ?? null;
+  });
+  const modalPreviewMatch = $derived(
+    modalEntry && !modalEntry.isImage
+      ? findPreviewPlugin(modalEntry.artifact, session.plugins)
+      : null,
+  );
+
+  $effect(() => {
+    const entry = modalEntry;
+    if (!entry) {
+      untrack(() => {
+        modalBytes = null;
+        modalBaseBytes = null;
+        modalLoading = false;
+        modalError = "";
+      });
+      return;
+    }
+
+    const controller = new AbortController();
+    const needDiff = diffMode && modalCanCompare && modalBaseEntry;
+    const base = needDiff ? modalBaseEntry : null;
+
+    const cachedMain = getCachedArtifactBytes(entry.taskId, entry.artifact);
+    const cachedBase = base ? getCachedArtifactBytes(base.taskId, base.artifact) : null;
+
+    if (cachedMain && (!base || cachedBase)) {
+      untrack(() => {
+        modalBytes = cachedMain;
+        modalBaseBytes = cachedBase;
+        modalLoading = false;
+        modalError = "";
+      });
+      return;
+    }
+
+    untrack(() => {
+      modalLoading = true;
+      modalError = "";
+    });
+    const tasks: Array<Promise<Uint8Array>> = [
+      cachedMain ? Promise.resolve(cachedMain) : readArtifactBytes(session, entry.taskId, entry.artifact, controller.signal),
+    ];
+    if (base) {
+      tasks.push(
+        cachedBase ? Promise.resolve(cachedBase) : readArtifactBytes(session, base.taskId, base.artifact, controller.signal),
+      );
+    }
+    void Promise.all(tasks)
+      .then(([mainB, baseB]) => {
+        if (controller.signal.aborted) return;
+        untrack(() => {
+          modalBytes = mainB;
+          modalBaseBytes = baseB ?? null;
+          modalLoading = false;
+          modalError = "";
+        });
+      })
+      .catch((cause) => {
+        if (controller.signal.aborted) return;
+        untrack(() => {
+          modalLoading = false;
+          modalError = cause instanceof Error ? cause.message : String(cause);
+        });
+      });
+
+    return () => controller.abort();
+  });
+
+  $effect(() => {
+    if (!modalEntry || diffMode || !modalHost || !modalBytes || !modalPreviewMatch) return;
+    const { plugin, info } = modalPreviewMatch;
+    const host = modalHost;
+    const bytes = modalBytes;
+    const initialTheme = untrack(() => activeTheme.current);
+    host.replaceChildren();
+    let cleanup: (() => void) | void;
+    try {
+      cleanup = plugin.mount(host, {
+        artifact: modalEntry.artifact,
+        bytes,
+        config: info.config,
+        theme: initialTheme,
+        mode: "modal",
+        onDownload: () => downloadArtifactBytes(bytes, modalEntry.artifact.name),
+      });
+      mountedModalPlugin = plugin;
+      mountedModalHost = host;
+    } catch (cause) {
+      modalError = cause instanceof Error ? cause.message : String(cause);
+    }
+    return () => {
+      if (mountedModalHost === host) {
+        mountedModalPlugin = null;
+        mountedModalHost = null;
+      }
+      try {
+        cleanup?.();
+      } catch {}
+      host.replaceChildren();
+    };
+  });
+
+  $effect(() => {
+    const nextTheme = activeTheme.current;
+    if (mountedModalPlugin && mountedModalHost && typeof mountedModalPlugin.setTheme === "function") {
+      mountedModalPlugin.setTheme(mountedModalHost, nextTheme);
+    }
+  });
 
   const assistant = $derived(rootAssistant(session.agents));
   const pauseReason = $derived.by(() => {
@@ -503,6 +867,32 @@
         </div>
       {/if}
 
+      {#if artifactBadgeCount > 0 || panel === "artifacts"}
+        <button
+          type="button"
+          class="icon-btn ws-tool-btn"
+          class:toolbar-active={panel === "artifacts"}
+          aria-label={t("ws.artifacts")}
+          title={t("ws.artifactsPanel")}
+          aria-pressed={panel === "artifacts"}
+          onclick={() => {
+            if (panel === "artifacts") {
+              panel = null;
+            } else {
+              panel = "artifacts";
+              if (!selectedArtifactId && !dockedCard) {
+                artifactViewMode = "list";
+              }
+            }
+          }}
+        >
+          <Files size={14} />
+          {#if artifactBadgeCount > 0}
+            <span class="ws-tool-badge tabular" data-artifact-badge aria-hidden="true">{artifactBadgeCount}</span>
+          {/if}
+        </button>
+      {/if}
+
       <button
         type="button"
         class="icon-btn ws-tool-btn"
@@ -574,7 +964,14 @@
     {/key}
   {/if}
 
-  <div class="ws-split" class:with-panel={panel !== null}>
+  <div
+    class="ws-split"
+    class:with-panel={panel !== null}
+    class:with-artifacts={panel === "artifacts"}
+    class:resizing
+    bind:this={splitContainer}
+    style={panel === "artifacts" ? `--artifact-panel-width: ${effectiveArtifactPanelWidth}px` : undefined}
+  >
     <section class="ws-stage">
       <div class="ws-chat-host">
         {#key activeChannel}
@@ -610,10 +1007,47 @@
       </div>
     </section>
 
+    {#if session.selected && panel === "artifacts" && canSplitPanel}
+      <button
+        type="button"
+        class="ws-resizer"
+        role="slider"
+        aria-orientation="vertical"
+        aria-label={t("ws.resizeArtifacts")}
+        aria-valuemin={MIN_ARTIFACT_PANEL_WIDTH}
+        aria-valuemax={MAX_ARTIFACT_PANEL_WIDTH}
+        aria-valuenow={effectiveArtifactPanelWidth}
+        onpointerdown={startResize}
+        onkeydown={handleResizerKeydown}
+        ondblclick={() => uiPreferences.resetArtifactPanelWidth()}
+      ></button>
+    {/if}
+
     {#if session.selected}
-      <aside class="ws-inspector" hidden={!panel} aria-label={panel === "team" ? t("ws.teamMembers") : t("ws.runDetails")}>
+      <aside
+        class="ws-inspector"
+        class:artifacts-mode={panel === "artifacts"}
+        hidden={!panel}
+        aria-label={panel === "artifacts"
+          ? t("ws.artifactsPanel")
+          : panel === "team"
+            ? t("ws.teamMembers")
+            : t("ws.runDetails")}
+      >
         <div class="inspector-head">
           <div class="segmented" role="tablist" aria-label={t("ws.sidebarView")}>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={panel === "artifacts"}
+              class:active={panel === "artifacts"}
+              onclick={() => (panel = "artifacts")}
+            >
+              {t("ws.tab.artifacts")}
+              {#if artifactBadgeCount > 0}
+                <span class="tab-count tabular">{artifactBadgeCount}</span>
+              {/if}
+            </button>
             <button
               type="button"
               role="tab"
@@ -643,6 +1077,54 @@
           </button>
         </div>
 
+        {#if panel === "artifacts"}
+          <div class="inspector-workbench">
+            <ArtifactWorkbench
+              {session}
+              index={artifactIndex}
+              {selectedArtifactId}
+              {dockedCard}
+              viewMode={artifactViewMode}
+              {diffMode}
+              {diffBaseId}
+              onSelectArtifact={(id) => {
+                if (!canSplitPanel) {
+                  const target = artifactIndex.byId.get(id);
+                  if (target?.isImage) {
+                    lightboxArtifactId = id;
+                  } else {
+                    openArtifactModal(id);
+                  }
+                  return;
+                }
+                selectArtifactForWorkbench(id);
+              }}
+              onOpenList={() => {
+                artifactViewMode = "list";
+                diffMode = false;
+              }}
+              onToggleDiff={(enabled) => {
+                diffMode = enabled;
+                if (enabled) diffBaseId = null;
+              }}
+              onSelectDiffBase={(id) => {
+                diffBaseId = id;
+              }}
+              onExpandModal={(id) => openArtifactModal(id)}
+              onOpenLightbox={(id) => {
+                lightboxArtifactId = id;
+              }}
+              onLocateMessage={locateSourceMessage}
+              onSelectCard={() => {
+                artifactViewMode = "card";
+              }}
+              onUndockCard={() => {
+                dockedCard = null;
+                artifactViewMode = selectedArtifactId ? "preview" : "list";
+              }}
+            />
+          </div>
+        {:else}
         <div class="inspector-scroll">
           {#if panel === "team"}
             <RoleTree
@@ -765,10 +1247,121 @@
             />
           {/if}
         </div>
+        {/if}
       </aside>
     {/if}
   </div>
 </div>
+
+{#if session.selected}
+  <ArtifactImageLightbox
+    {session}
+    items={artifactIndex.images.map((item) => ({
+      artifact: item.artifact,
+      taskId: item.taskId,
+      messageId: item.messageId,
+      version: item.version,
+      totalVersions: item.totalVersions,
+    }))}
+    activeId={lightboxArtifactId}
+    onClose={() => (lightboxArtifactId = null)}
+    onSelect={(id) => (lightboxArtifactId = id)}
+    onLocate={locateSourceMessage}
+  />
+{/if}
+
+{#if modalEntry}
+  <dialog
+    bind:this={modalDialog}
+    aria-label={modalEntry.artifact.name}
+    class="ws-preview-modal"
+    onclose={() => {
+      modalArtifactId = null;
+    }}
+  >
+    <div class="ws-preview-header">
+      <div class="ws-preview-title">
+        <strong>{modalEntry.artifact.name}</strong>
+        <small class="tabular">{formatArtifactSize(modalEntry.artifact.size_bytes)}</small>
+        {#if modalVersions.length > 1}
+          <select
+            class="ws-modal-version"
+            aria-label={t("artifact.versionSelect")}
+            value={modalEntry.artifact.id}
+            onchange={(event) => {
+              const nextId = (event.currentTarget as HTMLSelectElement).value;
+              modalArtifactId = nextId;
+              selectedArtifactId = nextId;
+              diffBaseId = null;
+            }}
+          >
+            {#each modalVersions as ver (ver.artifact.id)}
+              <option value={ver.artifact.id}>
+                {ver.isLatest
+                  ? t("artifact.versionLatest", { version: ver.version })
+                  : t("artifact.versionBadge", { version: ver.version })}
+              </option>
+            {/each}
+          </select>
+        {/if}
+      </div>
+      <div class="ws-preview-actions">
+        {#if modalCanCompare}
+          <button
+            type="button"
+            class="sm ghost"
+            class:toolbar-active={diffMode}
+            aria-pressed={diffMode}
+            title={diffMode ? t("artifact.exitCompare") : t("artifact.compareTitle")}
+            onclick={() => (diffMode = !diffMode)}
+          >
+            <GitCompare size={15} />
+            <span>{t("artifact.compare")}</span>
+          </button>
+        {/if}
+        <button
+          type="button"
+          class="sm ghost"
+          aria-label={t("artifact.download", { name: modalEntry.artifact.name })}
+          title={t("artifact.downloadTitle")}
+          disabled={!modalBytes}
+          onclick={() => modalBytes && downloadArtifactBytes(modalBytes, modalEntry.artifact.name)}
+        >
+          <Download size={16} />
+        </button>
+        <button
+          type="button"
+          class="sm ghost"
+          aria-label={t("artifact.closePreview")}
+          title={t("artifact.closePreviewTitle")}
+          onclick={closeArtifactModal}
+        >
+          <X size={18} />
+        </button>
+      </div>
+    </div>
+    <div class="ws-preview-body">
+      {#if modalLoading}
+        <div class="ws-modal-state" role="status">{t("artifact.loading")}</div>
+      {:else if modalError}
+        <div class="ws-modal-state error" role="alert">
+          {t("artifact.loadFailed", { error: tDynamic(modalError) })}
+        </div>
+      {:else if diffMode && modalCanCompare && modalBaseEntry && modalBytes && modalBaseBytes}
+        <ArtifactDiffView
+          beforeEntry={modalBaseEntry}
+          afterEntry={modalEntry}
+          beforeBytes={modalBaseBytes}
+          afterBytes={modalBytes}
+          allVersions={modalVersions}
+          onSelectBase={(id) => (diffBaseId = id)}
+        />
+      {:else if modalPreviewMatch && modalBytes}
+        <div class="ws-modal-plugin" bind:this={modalHost}></div>
+      {/if}
+    </div>
+  </dialog>
+{/if}
 
 <style>
   .lifetime-icon { display: inline-flex; color: var(--text-muted); flex: none; }
@@ -937,6 +1530,45 @@
     grid-template-columns: minmax(0, 1fr) minmax(276px, 312px);
   }
 
+  .ws-split.with-panel.with-artifacts {
+    grid-template-columns: minmax(320px, 1fr) 6px var(--artifact-panel-width, 520px);
+  }
+
+  .ws-split.resizing {
+    user-select: none;
+    cursor: col-resize;
+  }
+
+  .ws-split.resizing :global(iframe) {
+    pointer-events: none;
+  }
+
+  .ws-resizer {
+    position: relative;
+    padding: 0;
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    cursor: col-resize;
+    background: transparent;
+    border-left: 1px solid var(--border-subtle);
+    transition: background-color 0.14s ease;
+    touch-action: none;
+  }
+
+  .ws-resizer::after {
+    content: "";
+    position: absolute;
+    inset: 0 -2px;
+  }
+
+  .ws-resizer:hover,
+  .ws-resizer:focus-visible,
+  .ws-split.resizing .ws-resizer {
+    background: color-mix(in srgb, var(--accent, #60a5fa) 32%, transparent);
+    outline: none;
+  }
+
   .ws-stage {
     display: flex;
     flex-direction: column;
@@ -957,8 +1589,120 @@
     display: flex;
     flex-direction: column;
     min-height: 0;
+    min-width: 0;
     border-left: 1px solid var(--border-subtle);
     background: var(--bg-rail);
+  }
+
+  .ws-inspector.artifacts-mode {
+    border-left: 0;
+  }
+
+  .inspector-workbench {
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  .ws-preview-modal {
+    margin: auto;
+    width: min(95vw, 1520px);
+    height: min(92vh, 980px);
+    max-width: 96vw;
+    max-height: 94vh;
+    padding: 0;
+    color: var(--text-primary);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    overflow: hidden;
+  }
+
+  .ws-preview-modal[open] {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ws-preview-modal::backdrop {
+    background: rgba(0, 0, 0, 0.65);
+  }
+
+  .ws-preview-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+  }
+
+  .ws-preview-title {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .ws-preview-title strong {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+  }
+
+  .ws-preview-title small {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .ws-modal-version {
+    height: 24px;
+    padding: 0 22px 0 7px;
+    font-size: 11.5px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .ws-preview-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .ws-preview-body {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+  }
+
+  .ws-modal-plugin {
+    flex: 1;
+    min-height: 0;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .ws-modal-state {
+    margin: auto;
+    padding: 20px;
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+
+  .ws-modal-state.error {
+    color: var(--status-danger);
   }
 
   .inspector-head {
@@ -1142,6 +1886,21 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
+  }
+
+  @media (max-width: 959px) {
+    .ws-split.with-panel.with-artifacts {
+      grid-template-columns: minmax(0, 1fr);
+    }
+    .with-panel.with-artifacts .ws-stage {
+      display: none;
+    }
+    .ws-resizer {
+      display: none;
+    }
+    .ws-inspector.artifacts-mode {
+      border-left: 0;
+    }
   }
 
   @media (max-width: 900px) {

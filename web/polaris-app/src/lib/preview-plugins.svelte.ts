@@ -2,12 +2,14 @@ import { SvelteMap } from "svelte/reactivity";
 import type { ArtifactRef, PluginInfo } from "./protocol/generated";
 import type { Session } from "./session.svelte";
 
+export type PreviewMode = "inline" | "panel" | "modal";
+
 export interface PreviewContext {
   artifact: ArtifactRef;
   bytes: Uint8Array;
   config: Record<string, string>;
   theme: "dark" | "light";
-  mode: "inline" | "modal";
+  mode: PreviewMode;
   onDownload?: () => void;
   onExpand?: () => void;
 }
@@ -19,6 +21,13 @@ export interface ArtifactPreviewPlugin {
   canPreview(artifact: ArtifactRef, config: Record<string, string>): boolean;
   shouldInline?(artifact: ArtifactRef, config: Record<string, string>): boolean;
   mount(host: HTMLElement, ctx: PreviewContext): () => void;
+  setTheme?(host: HTMLElement, theme: "dark" | "light"): void;
+}
+
+export function previewDefaultMode(config: Record<string, string>): PreviewMode {
+  const mode = (config["default-mode"] ?? "panel").trim().toLowerCase();
+  if (mode === "modal" || mode === "inline" || mode === "panel") return mode;
+  return "panel";
 }
 
 const MAX_PLUGIN_WEB_BYTES = 1024 * 1024;

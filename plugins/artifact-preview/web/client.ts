@@ -6,12 +6,14 @@ export interface ArtifactRef {
   sha256: string;
 }
 
+export type PreviewMode = "inline" | "panel" | "modal";
+
 export interface PreviewContext {
   artifact: ArtifactRef;
   bytes: Uint8Array;
   config: Record<string, string>;
   theme: "dark" | "light";
-  mode: "inline" | "modal";
+  mode: PreviewMode;
   onDownload?: () => void;
   onExpand?: () => void;
 }
@@ -23,7 +25,10 @@ export interface ArtifactPreviewPlugin {
   canPreview(artifact: ArtifactRef, config: Record<string, string>): boolean;
   shouldInline?(artifact: ArtifactRef, config: Record<string, string>): boolean;
   mount(host: HTMLElement, ctx: PreviewContext): () => void;
+  setTheme?(host: HTMLElement, theme: "dark" | "light"): void;
 }
+
+const themeListeners = new WeakMap<HTMLElement, (theme: "dark" | "light") => void>();
 
 type FormatKind = "html" | "svg" | "markdown" | "json" | "csv" | "pdf" | "text";
 
@@ -514,7 +519,11 @@ function copyText(text: string, button: HTMLButtonElement): void {
   });
 }
 
-function mountHtml(root: HTMLElement, ctx: PreviewContext): () => void {
+function mountHtml(
+  root: HTMLElement,
+  ctx: PreviewContext,
+  onThemeSync?: (fn: (theme: "dark" | "light") => void) => void,
+): () => void {
   const allowScripts = parseBool(ctx.config["html-allow-scripts"], true);
   const allowNetwork = parseBool(ctx.config["html-allow-network"], false);
   const rawHtml = new TextDecoder("utf-8", { fatal: false }).decode(ctx.bytes);
@@ -522,6 +531,7 @@ function mountHtml(root: HTMLElement, ctx: PreviewContext): () => void {
 
   let viewport: "responsive" | "desktop" | "mobile" = "responsive";
   let backdrop: "dark" | "light" = ctx.theme;
+  let customBackdrop = false;
 
   const toolbar = el("div", { class: "toolbar" });
   const left = el("div", { class: "tb-group" });
@@ -564,15 +574,23 @@ function mountHtml(root: HTMLElement, ctx: PreviewContext): () => void {
     applyViewport();
   });
 
+  const applyBackdrop = (next: "dark" | "light") => {
+    backdrop = next;
+    stage.dataset.backdrop = backdrop;
+    btnTheme.replaceChildren(svgIcon(backdrop === "dark" ? ICONS.sun : ICONS.moon));
+  };
+
   const btnTheme = iconButton(
     backdrop === "dark" ? ICONS.sun : ICONS.moon,
     "Toggle preview backdrop",
     () => {
-      backdrop = backdrop === "dark" ? "light" : "dark";
-      stage.dataset.backdrop = backdrop;
-      btnTheme.replaceChildren(svgIcon(backdrop === "dark" ? ICONS.sun : ICONS.moon));
+      customBackdrop = true;
+      applyBackdrop(backdrop === "dark" ? "light" : "dark");
     },
   );
+  onThemeSync?.((nextTheme) => {
+    if (!customBackdrop) applyBackdrop(nextTheme);
+  });
   const btnReload = iconButton(ICONS.reload, "Reload preview", loadDoc);
 
   left.append(btnResp, btnDesk, btnMob);
@@ -858,9 +876,9 @@ function renderMarkdownDom(source: string): { body: HTMLElement; headings: Array
   return { body, headings };
 }
 
-function mountMarkdown(root: HTMLElement, ctx: PreviewContext): () => void {
+function mountMarkdown(root: HTMLElement, ctx: PreviewContext, hostWidth = 0): () => void {
   const source = new TextDecoder("utf-8", { fatal: false }).decode(ctx.bytes);
-  let showToc = ctx.mode === "modal";
+  let showToc = ctx.mode === "modal" || (ctx.mode === "panel" && hostWidth >= 600);
   let showRaw = false;
 
   const toolbar = el("div", { class: "toolbar" });
@@ -1282,11 +1300,15 @@ const plugin: ArtifactPreviewPlugin = {
   },
 
   shouldInline(artifact: ArtifactRef, config: Record<string, string>): boolean {
-    if ((config["default-mode"] ?? "modal").trim().toLowerCase() !== "inline") {
+    if ((config["default-mode"] ?? "panel").trim().toLowerCase() !== "inline") {
       return false;
     }
     const maxKib = parsePositiveInt(config["inline-max-kib"], 512);
     return artifact.size_bytes <= maxKib * 1024;
+  },
+
+  setTheme(host: HTMLElement, theme: "dark" | "light"): void {
+    themeListeners.get(host)?.(theme);
   },
 
   mount(host: HTMLElement, ctx: PreviewContext): () => void {
@@ -1297,16 +1319,24 @@ const plugin: ArtifactPreviewPlugin = {
     const root = el("div", { class: "root", "data-theme": ctx.theme });
     shadow.append(style, root);
 
+    let extraThemeSync: ((theme: "dark" | "light") => void) | null = null;
+    themeListeners.set(host, (nextTheme) => {
+      root.dataset.theme = nextTheme;
+      extraThemeSync?.(nextTheme);
+    });
+
     let teardown: () => void = () => {};
     switch (format) {
       case "html":
-        teardown = mountHtml(root, ctx);
+        teardown = mountHtml(root, ctx, (fn) => {
+          extraThemeSync = fn;
+        });
         break;
       case "svg":
         teardown = mountSvg(root, ctx);
         break;
       case "markdown":
-        teardown = mountMarkdown(root, ctx);
+        teardown = mountMarkdown(root, ctx, host.clientWidth);
         break;
       case "json":
         teardown = mountJson(root, ctx);
@@ -1325,6 +1355,7 @@ const plugin: ArtifactPreviewPlugin = {
         break;
     }
     return () => {
+      themeListeners.delete(host);
       teardown();
       shadow.replaceChildren();
     };
