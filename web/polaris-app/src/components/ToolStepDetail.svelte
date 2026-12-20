@@ -1,7 +1,12 @@
 <script lang="ts">
   import { Check, Copy, X } from "@lucide/svelte";
   import type { ToolStepView } from "../lib/tool-steps";
-  import { parseDiffLines, toolKindLabel } from "../lib/tool-steps";
+  import {
+    formatCommandTimeoutSummary,
+    runExitLabel,
+    parseDiffLines,
+    toolKindLabel,
+  } from "../lib/tool-steps";
   import { formatShortTime } from "../lib/format";
   import { t } from "../lib/i18n";
 
@@ -59,8 +64,8 @@
           <span class="step-pill tone-info">{t("tool.requiredCheck")}</span>
         {/if}
         {#if step.tool?.exit_code !== undefined}
-          <span class="step-pill tabular" class:tone-ok={step.tool.exit_code === 0} class:tone-err={step.tool.exit_code !== 0}>
-            exit {step.tool.exit_code}
+          <span class="step-pill tabular" class:tone-ok={!step.failed} class:tone-err={step.failed}>
+            {runExitLabel(step.tool)}
           </span>
         {/if}
         {#if onclose}
@@ -72,31 +77,40 @@
     </div>
   {/if}
 
-  {#if step.tool?.kind === "run" && step.tool.command}
+  {#if step.tool?.kind === "run"}
     <div class="code-box">
-      <div class="code-bar">
-        <div class="cmd-line" title={step.tool.command}>
-          <span class="cmd-prompt">$</span>
-          <code class="cmd-text" data-quote-content>{step.tool.command}</code>
+      {#if step.tool.command}
+        <div class="code-bar">
+          <div class="cmd-line" title={step.tool.command}>
+            <span class="cmd-prompt">$</span>
+            <code class="cmd-text" data-quote-content>{step.tool.command}</code>
+          </div>
+          <button
+            type="button"
+            class="copy-btn"
+            class:copied
+            aria-label={copied ? t("tool.copiedCommand") : t("tool.copyCommand")}
+            title={copied ? t("common.copied") : t("tool.copyCommand")}
+            onclick={(event) => {
+              event.stopPropagation();
+              if (step.tool?.command) void copyText(step.tool.command);
+            }}
+          >
+            {#if copied}
+              <Check size={13} />
+            {:else}
+              <Copy size={13} />
+            {/if}
+          </button>
         </div>
-        <button
-          type="button"
-          class="copy-btn"
-          class:copied
-          aria-label={copied ? t("tool.copiedCommand") : t("tool.copyCommand")}
-          title={copied ? t("common.copied") : t("tool.copyCommand")}
-          onclick={(event) => {
-            event.stopPropagation();
-            if (step.tool?.command) void copyText(step.tool.command);
-          }}
-        >
-          {#if copied}
-            <Check size={13} />
-          {:else}
-            <Copy size={13} />
-          {/if}
-        </button>
-      </div>
+      {/if}
+
+      {#if step.tool.timeout}
+        <div class="timeout-notice">
+          <strong>{formatCommandTimeoutSummary(step.tool.timeout)}</strong>
+          {t("tool.timeoutSideEffectsHint")}
+        </div>
+      {/if}
 
       {#if step.tool.stdout || step.tool.stderr || step.tool.error}
         <div class="code-streams">
@@ -114,6 +128,8 @@
             </div>
           {/if}
         </div>
+      {:else if step.tool.timeout}
+        <div class="code-empty">{t("tool.timeoutNoOutput")}</div>
       {:else}
         <div class="code-empty">{t("tool.noOutput")}</div>
       {/if}
@@ -435,6 +451,19 @@
     padding: 8px 11px;
     font-size: 11.5px;
     color: var(--text-muted);
+  }
+
+  .timeout-notice {
+    padding: 8px 11px;
+    border-bottom: 1px solid var(--border-subtle);
+    font-size: 12px;
+    line-height: 1.45;
+    color: var(--text-secondary);
+  }
+
+  .timeout-notice strong {
+    display: block;
+    color: var(--status-danger);
   }
 
   .step-pill {

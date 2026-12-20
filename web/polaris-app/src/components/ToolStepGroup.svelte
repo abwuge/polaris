@@ -21,6 +21,8 @@
   import { t } from "../lib/i18n";
   import { uiPreferences } from "../lib/ui-preferences.svelte";
   import {
+    formatCommandTimeoutSummary,
+    runExitLabel,
     groupToolChapters,
     hasNamedPhases,
     toStepView,
@@ -52,6 +54,7 @@
   const isRunning = $derived(Boolean(liveSummary));
   const latest = $derived(views.at(-1)!);
   const hasUnhealedError = $derived(chapters.some((chapter) => chapter.unhealed));
+  const hasUnhealedTimeout = $derived(chapters.some((chapter) => chapter.unhealedTimedOut));
   const retryCount = $derived(views.filter((view) => view.failed).length);
   const breadcrumbSignature = $derived(
     chapters
@@ -479,11 +482,10 @@
           {#if step.tool?.kind === "run" && step.tool.exit_code !== undefined}
             <span
               class="step-badge tabular"
-              data-tone={step.tool.exit_code === 0 ? "ok" : "err"}
+              data-tone={step.failed ? "err" : "ok"}
+              title={step.tool.timeout && formatCommandTimeoutSummary(step.tool.timeout)}
             >
-              {step.tool.exit_code === 0 && step.tool.required
-                ? t("tool.passed")
-                : `exit ${step.tool.exit_code}`}
+              {runExitLabel(step.tool)}
             </span>
           {:else if step.diffStats}
             <span class="step-diff-badge tabular">
@@ -596,7 +598,9 @@
         </span>
 
         <span class="rail-summary-right">
-          {#if retryCount > 0 && !hasUnhealedError}
+          {#if !isRunning && hasUnhealedTimeout}
+            <span class="step-badge" data-tone="err">{t("tool.timedOut")}</span>
+          {:else if retryCount > 0 && !hasUnhealedError}
             <span class="step-badge tabular" data-tone="warn">{t("tool.retryCount", { count: retryCount })}</span>
           {/if}
           <time class="step-duration tabular" datetime={latest.message.timestamp}>
@@ -660,6 +664,8 @@
                         {/if}
                         {#if chapter.healed}
                           <span class="step-badge" data-tone="warn">{t("tool.retriedPassed")}</span>
+                        {:else if chapter.unhealedTimedOut}
+                          <span class="step-badge" data-tone="err">{t("tool.timedOut")}</span>
                         {:else if chapter.unhealed}
                           <span class="step-badge" data-tone="err">{t("tool.failed")}</span>
                         {/if}
@@ -674,7 +680,7 @@
                               class="mini-chip"
                               class:is-active={peekId === step.message.id}
                               class:is-err={step.failed}
-                              title={step.intent}
+                              title={step.tool?.timeout ? `${step.intent} · ${formatCommandTimeoutSummary(step.tool.timeout)}` : step.intent}
                               onclick={(event) => togglePeek(chapter.key, step.message.id, event)}
                             >
                               {#if step.failed}

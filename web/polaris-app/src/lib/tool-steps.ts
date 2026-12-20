@@ -1,6 +1,18 @@
-import type { ChatMessage, ToolStep, ToolStepKind } from "./protocol/generated";
+import type { ChatMessage, CommandTimeout, ToolStep, ToolStepKind } from "./protocol/generated";
 import { toolSummaryLine } from "./chat";
 import { t } from "./i18n";
+
+export function formatCommandTimeoutSummary({ seconds, shell_exit }: CommandTimeout): string {
+  return shell_exit === null
+    ? t("tool.timeoutAfter", { seconds })
+    : t("tool.timeoutAfterPipes", { seconds, code: shell_exit });
+}
+
+export function runExitLabel(tool: ToolStep): string {
+  if (tool.timeout) return t("tool.timedOut");
+  if (tool.exit_code === 0 && tool.required) return t("tool.passed");
+  return t("tool.exitCode", { code: tool.exit_code ?? "" });
+}
 
 export interface DiffStats {
   added: number;
@@ -31,6 +43,7 @@ export interface PhaseChapter {
   steps: ToolStepView[];
   hasError: boolean;
   unhealed: boolean;
+  unhealedTimedOut: boolean;
   healed: boolean;
   linesChanged: number;
 }
@@ -693,7 +706,7 @@ export function toStepView(message: ChatMessage): ToolStepView {
       : null;
   const chipTitle = tool.command ?? tool.target ?? null;
   const failed = Boolean(
-    tool.error || (tool.exit_code !== undefined && tool.exit_code !== 0),
+    tool.timeout || tool.error || (tool.exit_code !== undefined && tool.exit_code !== 0),
   );
   return {
     message,
@@ -728,6 +741,7 @@ export function groupToolChapters(views: ToolStepView[]): PhaseChapter[] {
         steps: [step],
         hasError: false,
         unhealed: false,
+        unhealedTimedOut: false,
         healed: false,
         linesChanged: 0,
       });
@@ -736,7 +750,15 @@ export function groupToolChapters(views: ToolStepView[]): PhaseChapter[] {
   for (const chapter of chapters) {
     chapter.hasError = chapter.steps.some((step) => step.failed);
     const last = chapter.steps[chapter.steps.length - 1];
-    chapter.unhealed = Boolean(last?.failed);
+    // Reading a file or running an unrelated check cannot confirm a timed-out command.
+    const interrupted = new Set<string>();
+    for (const { tool } of chapter.steps) {
+      if (tool?.kind !== "run") continue;
+      if (tool.timeout) interrupted.add(tool.command ?? "");
+      else if (tool.command && tool.exit_code === 0) interrupted.delete(tool.command);
+    }
+    chapter.unhealedTimedOut = interrupted.size > 0;
+    chapter.unhealed = chapter.unhealedTimedOut || Boolean(last?.failed);
     chapter.healed = chapter.hasError && !chapter.unhealed;
     chapter.linesChanged = chapter.steps.reduce(
       (sum, step) => sum + (step.tool?.lines_changed ?? 0),
