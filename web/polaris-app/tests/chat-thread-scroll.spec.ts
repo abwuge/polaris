@@ -121,6 +121,33 @@ test('a late attachment keeps the end of a mobile delivery visible', async ({ pa
   await expect.poll(() => bottomGap(stream)).toBeLessThanOrEqual(2);
 });
 
+for (const shift of [29, -120]) {
+  const action = shift > 0 ? 'restoring a clamped position' : 'scrolling up to read';
+  test(`a queued scroll during content growth respects ${action}`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 700 });
+    const { stream, jump } = await openThread(page, [
+      message(1, `${longBody}<details><summary>Output</summary>\n\n${longBody}</details>`),
+    ]);
+    await expect.poll(() => bottomGap(stream)).toBeLessThanOrEqual(2);
+    const position = await stream.evaluate((el, offset) => {
+      // Reproduce a scroll delivered after layout grew but before ResizeObserver
+      // ran, without depending on whether the browser decoded an image in time.
+      const previousEnd = el.scrollTop;
+      el.querySelector('details')!.open = true;
+      el.scrollTop = previousEnd + offset;
+      el.dispatchEvent(new Event('scroll'));
+      return el.scrollTop;
+    }, shift);
+    if (shift > 0) {
+      await expect.poll(() => bottomGap(stream)).toBeLessThanOrEqual(2);
+      await expect(jump).toHaveCount(0);
+    } else {
+      await expect(jump).toBeInViewport();
+      expect(await stream.evaluate(el => el.scrollTop)).toBe(position);
+    }
+  });
+}
+
 test('a reader can scroll up in one long message and return to the end after a reflow', async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 700 });
   const { stream, jump, finishLoading } = await openThread(page, [message(1, longBody + revisions)]);

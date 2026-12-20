@@ -128,6 +128,7 @@
   let moreBelow = $state(false);
   let sourceAnchor = $state<HTMLElement | null>(null);
   let lastScrollTop = 0;
+  let lastScrollEnd = 0;
 
   let contextMenu = $state<{
     x: number;
@@ -190,8 +191,9 @@
   });
 
   function updateScrollPosition(): void {
-    moreBelow = viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight >= followDistance;
     lastScrollTop = viewport.scrollTop;
+    lastScrollEnd = viewport.scrollHeight - viewport.clientHeight;
+    moreBelow = lastScrollEnd - lastScrollTop >= followDistance;
   }
 
   function revealSource(target: HTMLElement, behavior: ScrollBehavior = "auto"): void {
@@ -349,7 +351,7 @@
         target.clear();
       }
       if (session.selected === message.task_id) {
-        if (draft === target) {
+        if (viewport?.isConnected && draft === target) {
           follow = true;
           stickToBottom();
         }
@@ -1048,9 +1050,13 @@
         if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
           viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
         if (viewport.scrollTop === lastScrollTop) return;
+        // A loading placeholder can disappear and clamp scrollTop, then an
+        // image can grow before that scroll event reaches us. Measure how far
+        // the reader moved against the previous end as well as the new one.
+        const stayedNearEnd = following && lastScrollEnd - viewport.scrollTop < followDistance;
         sourceAnchor = null;
         updateScrollPosition();
-        follow = !moreBelow;
+        follow = stayedNearEnd || !moreBelow;
       }}
     >
       <div class="chat-content" bind:this={messageList}>{@render threadContent()}</div>
