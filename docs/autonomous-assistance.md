@@ -24,6 +24,7 @@ Autonomous cycles publish typed items linked to their background task (`autonomo
 | `topic` | Conversation starter for active or dormant workspaces |
 | `done` | Completed, verified autonomous work (with optional `commit_sha` for one-click revert) |
 
+- For an exact, verified preview the live tool reply includes the size in bytes in place of a second copy of the submitted HTML. The card and review record retain the original. Changed content and duplicate cards keep their returned details.
 - Preview and topic cards can expose `quick_replies` and mark options with `data-polaris-choice="..."` or call `window.polarisPreview?.select(choice, detail)`. Polaris sends the latest selection, text details and your note. A note alone starts a conversation. Accepting a project preview from the hub starts a task in that project.
 - A response closes the card and any duplicates for that opportunity when Polaris saves the message or task. Other topics from the same patrol stay open. A public reply to the assistant in a project conversation can also answer its only open card. Private messages and general hub conversations leave cards alone.
 - If submission fails, the dialog keeps your input. Retrying an unchanged response reuses its request ID, including after a reconnect. Dismissed cards and cards for deleted tasks leave the active list.
@@ -33,6 +34,7 @@ Autonomous cycles publish typed items linked to their background task (`autonomo
 
 - A patrol starts in a separate hub. The scheduler records which project and opportunity prompted the check. Each card carries the key of the work it actually addresses, so feedback follows the right topic even if the patrol changes focus.
 - Concurrent publications for one opportunity return the same active card. Without a key, only an identical publication from the same task counts as a replay. Replaying a card keeps its read state and sends no new notification.
+- A global patrol can read the full text of an open todo on its current shortlist. Only the root can do this, and only while the task remains a background patrol. Ignoring the project or closing the todo stops access. A project task handles edits within its own workspace.
 - Automatic checks skip ignored projects, busy non-Git workspaces, active cards and work already in progress. Independent tasks in a busy Git repository can run in isolated worktrees. A critical battery level or an exhausted daily budget blocks new cycles.
 - Scheduled and manual checks share a concurrency limit. A manual check can bypass the usual pacing. Recent activity and feedback influence how soon a topic comes up again.
 - For work that spans sessions or depends on a delayed result, `autonomous_set_long_term_task` keeps the task under review. Polaris ranks eligible tasks before limiting how many appear in each patrol. A patrol checks the remaining step, respects pauses and ends tracking when it verifies the outcome.

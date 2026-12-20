@@ -13,6 +13,11 @@ mod corrections;
 pub(super) use corrections::{quoted_rule, CHAT_CORRECTION_PREFIX};
 use corrections::{PRIVATE_KIND, PROJECT_KIND};
 
+pub(super) struct MemoryGoal {
+    pub text: String,
+    user_authored: bool,
+}
+
 impl Store {
     pub(crate) async fn initialize_memory_schema(&self) -> Result<()> {
         for sql in [
@@ -556,6 +561,27 @@ impl Store {
         self.memory_commit(r.record, expected, "user", "恢复历史版本")
             .await
     }
+    // Authorship comes from the submission, never from markers in the text.
+    // An owned task supplies context only. Onboarding and card replies have
+    // an explicit user note independent of the host's private instructions.
+    pub(super) async fn memory_goal(&self, task: TaskId) -> Result<MemoryGoal> {
+        let sql = format!(
+            "SELECT t.owner_task_id IS NOT NULL, {} FROM tasks t JOIN goals g ON g.id=t.goal_id WHERE t.id=?",
+            crate::store::PUBLIC_GOAL_SQL,
+        );
+        let (owned, text): (bool, String) = sqlx::query_as(&sql)
+            .bind(task.to_string()).fetch_one(&self.pool).await?;
+        Ok(MemoryGoal { user_authored: !owned && !text.trim().is_empty(), text })
+    }
+
+    pub(crate) async fn record_initial_statement(&self, task: TaskId) -> Result<()> {
+        let goal = self.memory_goal(task).await?;
+        if goal.user_authored {
+            self.memory_evidence(task, "user_statement", &goal.text).await?;
+        }
+        Ok(())
+    }
+
     pub async fn memory_evidence(
         &self,
         task: TaskId,

@@ -136,7 +136,20 @@ fn project(
             .and_then(|line| line.split_whitespace().next())
             .and_then(|s| s.parse::<i32>().ok())
             .is_some_and(|code| code != 0);
-        (data["step"].clone(), Cow::Borrowed(text), failed)
+        // Replacement arguments are proposed text, never an observed
+        // result. Keep the path, intent and receipt here. The complete
+        // arguments stay in the original available through open_evidence.
+        let step = &data["step"];
+        let projected = match step.as_object() {
+            Some(fields) if step["step"] == "replace" => Value::Object(
+                fields.iter()
+                    .filter(|(name, _)| !matches!(name.as_str(), "old" | "new"))
+                    .map(|(key, value)| (key.clone(), value.clone()))
+                    .collect()
+            ),
+            _ => step.clone(),
+        };
+        (projected, Cow::Borrowed(text), failed)
     } else if item.kind == "acceptance_result" && data["exit_code"].is_number() {
         let step = json!({"command":data["command"], "exit_code":data["exit_code"]});
         let text = format!(
@@ -276,6 +289,30 @@ mod tests {
             truncated: false,
             created_at: String::new(),
         }
+    }
+
+    #[test]
+    fn long_replacements_keep_observed_results_and_openable_originals() {
+        let mut source = tool("change", "", "");
+        let body = "line outside the requested range\n".repeat(250);
+        let observation = "wrote 8100 bytes to src/文件; exact byte read-back verified";
+        source.content = json!({
+            "step": {"step": "replace", "intent":"update table", "file":"src/文件",
+                     "old": body, "new": format!("new\n{body}")},
+            "observation": observation,
+        }).to_string();
+        let first = view(&source, "table", &RuntimeTuning::default());
+        println!("replacement first look: {} bytes", first.to_string().len());
+        assert_eq!(first["excerpted"], true);
+        assert_eq!(first["id"], "change");
+        assert_eq!(first["content"], observation);
+        assert_eq!(first["step"], json!({
+            "step": "replace", "intent":"update table", "file":"src/文件",
+        }));
+        let original: Value = serde_json::from_str(&source.content).unwrap();
+        assert_eq!(original["step"]["old"], body);
+        assert_eq!(original["step"]["new"], format!("new\n{body}"));
+        assert_eq!(super::super::witnessed_text(&source).as_deref(), Some(observation));
     }
 
     fn selected(

@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::Row;
 
-use crate::store::{Result, StoreError};
+use crate::store::{Result, StoreError, PUBLIC_GOAL_SQL};
 use crate::Store;
 
 #[path = "activity.rs"]
@@ -275,13 +275,20 @@ impl ConversationAccess<'_> {
             }
             ConversationAction::GetTodo { id } => {
                 let (_, workspace) = self.store.get_task(self.current).await?;
-                let todo = self.store.project_todos(&workspace).await?.into_iter()
-                    .find(|todo|todo.id==*id).ok_or_else(||StoreError::Invalid("待办不属于当前项目".into()))?;
-                Ok(json!({"todo":todo}))
+                if let Some(todo) = self.store.scoped_project_todo(&workspace, *id).await? {
+                    return Ok(json!({"todo":todo}));
+                }
+                if self.store.is_autonomous_hub_workspace(&workspace) {
+                    if let Some(todo) = self.store.patrol_todo(self.current, self.agent, *id).await? {
+                        // This grant belongs to the calling role, not the public activity log.
+                        return Ok(json!({"todo":todo,"patrol_read_only":true}));
+                    }
+                }
+                Err(StoreError::Invalid("待办不属于当前项目或已不在本轮巡检范围".into()))
             }
             ConversationAction::UpdateTodo { id, title, description, closed } => {
                 let (_, workspace) = self.store.get_task(self.current).await?;
-                if !self.store.project_todos(&workspace).await?.iter().any(|todo|todo.id==*id) {
+                if self.store.scoped_project_todo(&workspace, *id).await?.is_none() {
                     return Err(StoreError::Invalid("待办不属于当前项目".into()));
                 }
                 let saved = self.store.update_project_todo(*id, self.store.redact(title).await,
@@ -357,6 +364,9 @@ impl ConversationAccess<'_> {
                     }));
                 }
 
+                if commit_sha.as_deref().is_some_and(|sha| !crate::worktree::is_commit_hash(sha)) {
+                    return Err(StoreError::Invalid("卡片只能关联明确的提交哈希，请勿填写分支名或 HEAD".into()));
+                }
                 let now = chrono::Utc::now();
                 let item = polaris_core::AutonomousItem {
                     id: uuid::Uuid::new_v4(),
@@ -581,6 +591,10 @@ impl ConversationAccess<'_> {
     }
 }
 
+const GOAL_SENDER_SQL: &str = "CASE WHEN t.owner_task_id IS NOT NULL
+    THEN json_object('type','role','role',t.owner_agent_id)
+    ELSE json_object('type','user') END";
+
 // Conversation tools may read public history across workspaces. Directed tool
 // output and replies to a private source belong to the original exchange.
 const PUBLIC_TRANSCRIPT: &str = "m.private=0
@@ -785,11 +799,14 @@ impl Store {
         room: usize,
     ) -> Result<Value> {
         let sql = format!(
-            "SELECT t.id, t.workspace, t.status, t.updated_at,
-                    CASE WHEN ?2='' THEN coalesce(nullif(t.title,''),g.text) ELSE g.text END AS title
+            "SELECT t.id, t.workspace, t.status, t.updated_at, t.autonomous_kind,
+                    CASE WHEN t.owner_task_id IS NOT NULL THEN 'delegated'
+                         WHEN t.autonomous=1 THEN 'autonomous' END AS origin,
+                    coalesce(nullif(t.title,''),{PUBLIC_GOAL_SQL}) AS title
              FROM tasks t JOIN goals g ON g.id=t.goal_id
              WHERE t.id!=?1 AND (
-                 ?2='' OR instr(lower(g.text), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
+                 ?2='' OR instr(lower(t.title), lower(?2))>0
+                 OR instr(lower({PUBLIC_GOAL_SQL}), lower(?2))>0 OR instr(lower(t.workspace), lower(?2))>0
                  OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.task_id=t.id
                             AND instr(lower(json_extract(m.body, '$.content')), lower(?2))>0
                             AND {PUBLIC_TRANSCRIPT})
@@ -806,17 +823,24 @@ impl Store {
         let mut pending = rows.try_next().await?;
         while let Some(row) = pending {
             let title = self.redact(row.get("title")).await;
-            let item = json!({
-                "task_id":row.get::<&str,_>("id"),"title":title.lines().next().unwrap_or_default(),
+            let origin: Option<&str> = row.get("origin");
+            let mut label = title.lines().next().unwrap_or_default();
+            if label.is_empty() && origin == Some("autonomous") {
+                label = match row.get::<Option<&str>, _>("autonomous_kind") {
+                    Some(crate::autonomous::AUTONOMOUS_KIND_ONBOARDING) => crate::autonomous::DEFAULT_ONBOARDING_TITLE,
+                    _ => crate::autonomous::DEFAULT_CYCLE_TITLE,
+                };
+            }
+            let mut item = json!({
+                "task_id":row.get::<&str,_>("id"),"title":label,
                 "workspace":row.get::<&str,_>("workspace"),"status":row.get::<&str,_>("status"),"updated_at":row.get::<&str,_>("updated_at")
             });
+            if let Some(origin) = origin { item["origin"] = origin.into(); }
             pending = rows.try_next().await?;
             if !page.push(item, None, pending.is_some())? { break; }
-            // Keep unfiltered discovery small. Always allow one complete row
-            // within the caller's room, even for an unusually long title.
-            if query.trim().is_empty() {
-                page.room = room.min(list_limit);
-            }
+            // Broad literal hits can span every project. Permit one complete
+            // long title within the caller's room, then use the list budget.
+            page.room = room.min(list_limit);
         }
         Ok(page.finish())
     }
@@ -827,9 +851,9 @@ impl Store {
         let mut page = OffsetPage::new("matches", offset, room)?;
         if query.trim().is_empty() { return Ok(page.finish()); }
         let sql = format!(
-            "SELECT '' AS id,0 AS seq,'original_request' AS kind,'{{\"type\":\"user\"}}' AS sender,
-                substr(g.text,max(1,instr(lower(g.text),lower(?2))-?5),?6) AS excerpt
-             FROM tasks t JOIN goals g ON g.id=t.goal_id WHERE t.id=?1 AND instr(lower(g.text),lower(?2))>0
+            "SELECT '' AS id,0 AS seq,'original_request' AS kind,{GOAL_SENDER_SQL} AS sender,
+                substr({PUBLIC_GOAL_SQL},max(1,instr(lower({PUBLIC_GOAL_SQL}),lower(?2))-?5),?6) AS excerpt
+             FROM tasks t JOIN goals g ON g.id=t.goal_id WHERE t.id=?1 AND instr(lower({PUBLIC_GOAL_SQL}),lower(?2))>0
              UNION ALL
              SELECT m.id,m.seq,m.kind AS kind,
              json_extract(m.body,'$.sender') AS sender,
@@ -872,8 +896,10 @@ impl Store {
             json!({"id": node.id, "title": node.title, "role": node.role, "status": node.status})
         }).collect();
         let sql = format!(
-            "SELECT 0 AS seq, json_object('seq', 0, 'kind', 'original_request', 'content', g.text) AS message
-             FROM goals g WHERE g.id=?1 AND ?2<=0
+            "SELECT 0 AS seq, json_object('seq', 0, 'kind', 'original_request',
+                'sender',json({GOAL_SENDER_SQL}),'content',{PUBLIC_GOAL_SQL}) AS message
+             FROM tasks t JOIN goals g ON g.id=t.goal_id
+             WHERE t.id=?3 AND g.id=?1 AND ?2<=0 AND {PUBLIC_GOAL_SQL}<>''
              UNION ALL
              SELECT m.seq, CASE
                  WHEN json_type(m.body, '$.images') = 'array' THEN json_set(
@@ -1030,22 +1056,87 @@ mod tests {
             let task = store.queue_task(title, "/one", true).await.unwrap();
             expected.insert(task.to_string());
         }
-        let mut offset = 0;
-        loop {
-            let page = store.search_conversations(current, "  ", offset, 8192).await.unwrap();
-            let rows = page["conversations"].as_array().unwrap();
-            assert!(page.to_string().len() <= 4096 || rows.len() == 1);
-            assert!(!rows.is_empty());
-            for row in rows {
-                assert!(expected.remove(row["task_id"].as_str().unwrap()));
+        for query in ["  ", "topic-"] {
+            let mut missing = expected.clone();
+            let mut offset = 0;
+            loop {
+                let page = store.search_conversations(current, query, offset, 8192).await.unwrap();
+                let rows = page["conversations"].as_array().unwrap();
+                assert!(page.to_string().len() <= 4096 || rows.len() == 1);
+                assert!(!rows.is_empty());
+                for row in rows {
+                    assert!(missing.remove(row["task_id"].as_str().unwrap()));
+                }
+                let Some(next) = page["next_offset"].as_u64() else { break };
+                assert_eq!(next as usize, offset as usize + rows.len());
+                offset = next as u32;
             }
-            let Some(next) = page["next_offset"].as_u64() else { break };
-            assert_eq!(next as usize, offset as usize + rows.len());
-            offset = next as u32;
+            assert!(missing.is_empty());
         }
-        assert!(expected.is_empty());
-        let matching = store.search_conversations(current, "topic-", 0, usize::MAX).await.unwrap();
-        assert_eq!(matching["conversations"].as_array().unwrap().len(), 33);
+    }
+
+    #[tokio::test]
+    async fn conversation_sources_exclude_host_instructions_and_credit_the_actual_sender() {
+        use crate::autonomous::AutonomousTaskOptions;
+        use crate::store::InitialImages;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("test.db")).await.unwrap();
+        let current = store.queue_task("current".into(), "/one", true).await.unwrap();
+        let mut tasks = Vec::new();
+        for (title, note) in [("Patrol", ""), ("Follow-up", "Actual user words")] {
+            let options = AutonomousTaskOptions {
+                initial_title: Some(title), display_goal: Some(note),
+                ..AutonomousTaskOptions::global_patrol(None)
+            };
+            tasks.push(store.create_submitted_autonomous_task_with_options(
+                TaskId::new(), title, "Host-only instructions".into(), "/work", true, false,
+                TaskStatus::Running, InitialImages::Pasted(&[]), None, options
+            ).await.unwrap());
+        }
+        let (patrol, follow) = (tasks[0], tasks[1]);
+        let results = store.search_conversations(current, "Host-only", 0, 4096).await.unwrap();
+        assert_eq!(results["conversations"], json!([]));
+        for (query, title) in [("Patrol", "Patrol"), ("user words", "Follow-up")] {
+            let page = store.search_conversations(current, query, 0, 4096).await.unwrap();
+            assert_eq!(page["conversations"][0]["title"], title);
+            assert_eq!(page["conversations"][0]["origin"], "autonomous");
+        }
+        let page = store.read_conversation(patrol, ConversationCursor::default(), true, 4096, None).await.unwrap();
+        assert_eq!(page["messages"], json!([]));
+        let hidden = store.locate_messages(follow, None, "Host-only", 0, 4096).await.unwrap();
+        assert_eq!(hidden["matches"], json!([]));
+        let recipient = store.agents(follow).await.unwrap().remove(0).id;
+        let quoted = |text: &str| crate::chat::UserMessage {
+            task: follow, id: uuid::Uuid::new_v4(), recipients: vec![recipient],
+            broadcast: false, confirmation: None, private: false, images: vec![],
+            content: "Follow up".into(),
+            quote: Some(polaris_core::ChatQuote {
+                source: polaris_core::ChatQuoteSource::Goal, text: text.to_owned(),
+            }),
+        };
+        assert!(store.submit_user_message(quoted("Host-only")).await.is_err());
+        store.submit_user_message(quoted("Actual user words")).await.unwrap();
+        let mut root = store.agents(patrol).await.unwrap().remove(0);
+        root.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&root).await.unwrap();
+        let child = store.queue_owned_task(
+            TaskId::new(), TaskOwner { task_id: patrol, agent_id: root.id },
+            "Exact delegated instruction".into(), "/work", true
+        ).await.unwrap();
+        let direct = store.queue_task("[AUTONOMOUS_CYCLE] direct words".into(), "/one", true).await.unwrap();
+        for (task, content, sender) in [
+            (follow, "Actual user words", json!({"type":"user"})),
+            (child, "Exact delegated instruction", json!({"type":"role","role":root.id})),
+            (direct, "[AUTONOMOUS_CYCLE] direct words", json!({"type":"user"})),
+        ] {
+            let located = store.locate_messages(task, None, content, 0, 4096).await.unwrap();
+            let hit = &located["matches"][0];
+            assert_eq!(hit["sender"], sender);
+            let cursor = serde_json::from_value(hit["cursor"].clone()).unwrap();
+            let page = store.read_conversation(task, cursor, true, 4096, None).await.unwrap();
+            assert_eq!(page["messages"][0]["sender"], sender);
+            assert_eq!(page["messages"][0]["content"], content);
+        }
     }
 
     #[tokio::test]
@@ -1273,6 +1364,7 @@ mod tests {
                     target: Some("对话 target".into()),
                     command: None,
                     exit_code: None,
+                    timeout: None,
                     lines_changed: None,
                     duration_ms: Some(12),
                     required: false,
@@ -1309,6 +1401,7 @@ mod tests {
                     target: None,
                     command: Some("echo test".into()),
                     exit_code: Some(0),
+                    timeout: None,
                     lines_changed: None,
                     duration_ms: Some(5),
                     required: false,
@@ -1565,6 +1658,71 @@ mod offset_wire_tests {
             .unwrap();
         assert_eq!(probed_again["workspace_policy"]["status"], "ignored");
         assert_eq!(probed_again["workspace_policy"]["note"], "一次性测试夹具");
+    }
+
+    #[tokio::test]
+    async fn patrol_todo_access_is_read_only_listed_live_and_root_scoped() {
+        use crate::autonomous::{AutonomousTaskOptions, AutonomousWorkspaceStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().to_str().unwrap();
+        let store = Store::open(dir.path().join("patrol.db")).await.unwrap();
+        let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+        let hub = hub.to_str().unwrap();
+        let mut ids = vec![];
+        for title in ["listed", "not listed"] {
+            let item = polaris_core::ProjectTodo {
+                id: uuid::Uuid::new_v4(), title: title.into(), description: "full details".into(),
+                workspace: project.into(), source: None, closed: false,
+            };
+            ids.push(store.create_project_todo(item).await.unwrap().id);
+        }
+        // Text can name a real item without granting access to it.
+        let goal = format!("key=open_todo:{}", ids[1]);
+        let task = store.create_submitted_autonomous_task_with_options(
+            TaskId::new(), "patrol", goal.clone(), hub, true, false, TaskStatus::Running,
+            crate::store::InitialImages::Pasted(&[]), None,
+            AutonomousTaskOptions {
+                patrol_todos: &ids[..1],
+                ..AutonomousTaskOptions::global_patrol(None)
+            },
+        ).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let patrol = ConversationAccess { store: &store, current: task, agent: root.id, dispatch: None };
+        let read = ConversationAction::GetTodo { id: ids[0] };
+        let first = patrol.execute(&read).await.unwrap();
+        assert_eq!(first["todo"]["description"], "full details");
+        assert!(patrol.execute(&ConversationAction::GetTodo { id: ids[1] }).await.is_err());
+        let write = ConversationAction::UpdateTodo {
+            id: ids[0], title: "modified".into(), description: "new".into(), closed: true,
+        };
+        assert!(patrol.execute(&write).await.is_err());
+        let member = AgentId::new();
+        store.put_agent(&polaris_core::AgentNode {
+            id: member, parent_id: Some(root.id), role: polaris_core::AgentRole::Executor, ..root
+        }).await.unwrap();
+        let worker = ConversationAccess { agent: member, ..patrol };
+        assert!(worker.execute(&read).await.is_err());
+
+        let other = store.queue_task(goal, hub, true).await.unwrap();
+        let ordinary = ConversationAccess {
+            store: &store, current: other, agent: store.agents(other).await.unwrap()[0].id, dispatch: None,
+        };
+        assert!(ordinary.execute(&read).await.is_err());
+        for (status, allowed) in [(AutonomousWorkspaceStatus::Ignored, false), (AutonomousWorkspaceStatus::Active, true)] {
+            store.set_autonomous_workspace_policy(project, status, "", "user").await.unwrap();
+            assert_eq!(patrol.execute(&read).await.is_ok(), allowed);
+        }
+        let own = store.queue_task("review".into(), project, true).await.unwrap();
+        let local = ConversationAccess {
+            store: &store, current: own, agent: store.agents(own).await.unwrap()[0].id, dispatch: None,
+        };
+        local.execute(&write).await.unwrap();
+        assert!(patrol.execute(&read).await.is_err());
+        assert_eq!(local.execute(&read).await.unwrap()["todo"]["closed"], true);
+        store.update_project_todo(ids[0], "reopened".into(), "changed".into(), false).await.unwrap();
+        assert_eq!(patrol.execute(&read).await.unwrap()["todo"]["description"], "changed");
+        store.promote_autonomous_task(task).await.unwrap();
+        assert!(patrol.execute(&read).await.is_err());
     }
 
     #[tokio::test]

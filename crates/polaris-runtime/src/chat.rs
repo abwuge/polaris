@@ -2618,12 +2618,11 @@ async fn validate_user_quote(
             }
         }
         ChatQuoteSource::Goal => {
-            let goal: String = sqlx::query_scalar(
-                "SELECT g.text FROM goals g JOIN tasks t ON g.id=t.goal_id WHERE t.id=?",
-            )
-            .bind(&task)
-            .fetch_one(conn)
-            .await?;
+            let sql = format!(
+                "SELECT {} FROM goals g JOIN tasks t ON g.id=t.goal_id WHERE t.id=?",
+                crate::store::PUBLIC_GOAL_SQL,
+            );
+            let goal: String = sqlx::query_scalar(&sql).bind(&task).fetch_one(conn).await?;
             if !goal.contains(&quote.text) {
                 return Err(invalid());
             }
@@ -2788,6 +2787,32 @@ mod tests {
         assert_eq!(store.descendant_review_output(task, root.id, 0, &store.review_roles(task, root.id).await.unwrap()).await.unwrap().len(), 2);
         assert_eq!(store.review_roles(task, owner.id).await.unwrap(),
             [owner.id, leaf.id].into_iter().collect());
+
+        let after = leaf_receipt.seq;
+        let mut private_request = store.role_draft(task,owner.id,vec![leaf.id],ChatKind::Reply,
+            "private task".into(),None).await;
+        private_request.private = true;
+        let parent = store.append_chat(private_request).await.unwrap();
+        for (agent, patch, hidden, reply_to) in [
+            (other.id, "sibling patch", false, None),
+            (leaf.id, "private patch", true, None),
+            (leaf.id, "private request", false, Some(parent.id)),
+            (leaf.id, "leaf patch", false, None),
+        ] {
+            let mut message = store.role_draft(task,agent,vec![owner.id],ChatKind::Tool,
+                "Applied edit".into(),reply_to).await;
+            message.private = hidden;
+            store.attach_tool_step(&mut message,serde_json::from_value(serde_json::json!({
+                "kind":"edit","target":"lib.rs","intent":"small edit","diff":patch
+            })).unwrap()).await;
+            store.append_chat(message).await.unwrap();
+        }
+        let branch = store.review_roles(task, owner.id).await.unwrap();
+        let visible = store.descendant_review_output(task,owner.id,after,&branch).await.unwrap();
+        assert_eq!(visible.len(),1);
+        let write: serde_json::Value = serde_json::from_str(&visible[0]).unwrap();
+        assert_eq!(write["agent_id"],leaf.id.to_string());
+        assert_eq!(write["change_preview"],"leaf patch");
     }
 
     #[tokio::test]

@@ -21,6 +21,13 @@ use uuid::Uuid;
 
 mod archives;
 
+/// Shared projection for memory, public conversations and verifiable quotes.
+/// Join tasks as t and goals as g. A delegated assignment has its own author.
+/// A host-created patrol can contain a separate user note in display_goal.
+pub(crate) const PUBLIC_GOAL_SQL: &str = "CASE
+    WHEN t.owner_task_id IS NULL AND t.autonomous=1 THEN COALESCE(t.display_goal,'')
+    ELSE g.text END";
+
 /// Images supplied by a new request are part of its identity. A restart instead
 /// inherits immutable images from the source task identified by the retry command.
 #[derive(Clone, Copy)]
@@ -392,6 +399,7 @@ impl Store {
             )",
             "CREATE INDEX IF NOT EXISTS idx_tasks_owner ON tasks(owner_task_id, owner_agent_id) WHERE owner_task_id IS NOT NULL",
             "CREATE INDEX IF NOT EXISTS idx_tasks_workspace ON tasks(workspace)",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_updated ON tasks(updated_at DESC, id DESC)",
             "CREATE TABLE IF NOT EXISTS task_archives (
                 task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
                 temporary INTEGER NOT NULL DEFAULT 0 CHECK(temporary IN (0,1)),
@@ -930,6 +938,17 @@ impl Store {
             .bind(task_id.to_string())
             .execute(&mut *tx)
             .await?;
+            if !opts.patrol_todos.is_empty() {
+                sqlx::query(
+                    "INSERT INTO autonomous_patrol_todos(task_id,todo_id)
+                     SELECT ?,id FROM project_todos
+                     WHERE id IN (SELECT value FROM json_each(?)) AND json_extract(body,'$.closed')=0",
+                )
+                .bind(task_id.to_string())
+                .bind(serde_json::to_string(opts.patrol_todos)?)
+                .execute(&mut *tx)
+                .await?;
+            }
             if let Some(response) = opts.response {
                 response.record(&mut tx, None).await?;
             }

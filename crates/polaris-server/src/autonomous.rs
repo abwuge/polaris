@@ -374,24 +374,27 @@ pub async fn start_autonomous_onboarding(
     .await
 }
 
-fn validate_commit_sha(sha: &str) -> Result<&str> {
-    let trimmed = sha.trim();
-    ensure!(
-        !trimmed.is_empty()
-            && trimmed.len() <= 64
-            && !trimmed.starts_with('-')
-            && trimmed
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-')),
-        "无效的提交哈希"
-    );
-    Ok(trimmed)
-}
-
 async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
-    let sha = validate_commit_sha(commit_sha)?;
+    let sha = commit_sha.trim();
+    ensure!(polaris_runtime::worktree::is_commit_hash(sha), "需要明确的提交哈希");
     let dir = Path::new(workspace);
     ensure!(dir.is_dir(), "项目目录不存在，无法撤销提交");
+    ensure!(!polaris_runtime::worktree::git_in_progress(dir).await?, "项目中已有 Git 操作，请完成后再撤销");
+    // Resolve once. A branch name, a tag or a different branch's commit
+    // must not retarget a previously displayed card.
+    let resolved = tokio::process::Command::new("git")
+        .arg("-C").arg(dir)
+        .args(["rev-parse", "--verify", "--end-of-options", &format!("{sha}^{{commit}}")])
+        .output().await.context("无法核对要撤销的提交")?;
+    let full = String::from_utf8_lossy(&resolved.stdout);
+    let full = full.trim();
+    ensure!(resolved.status.success() && full.starts_with(&sha.to_ascii_lowercase()),
+        "无法唯一定位卡片中的提交，请在项目中核对");
+    let ancestor = tokio::process::Command::new("git")
+        .arg("-C").arg(dir)
+        .args(["merge-base", "--is-ancestor", full, "HEAD"])
+        .output().await.context("无法核对当前分支的历史")?;
+    ensure!(ancestor.status.success(), "该提交不在当前分支历史中，请切回原分支再撤销");
 
     // Mechanical safety guardrail: never clobber uncommitted dirty work.
     let status = tokio::process::Command::new("git")
@@ -415,7 +418,7 @@ async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
     let revert = tokio::process::Command::new("git")
         .arg("-C")
         .arg(dir)
-        .args(["revert", "--no-edit", sha])
+        .args(["revert", "--no-edit", full])
         .output()
         .await
         .context("执行 git revert 失败")?;
@@ -574,7 +577,12 @@ fn format_relative_age(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
     }
 }
 
-fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
+struct PatrolDossier {
+    goal: String,
+    todo_ids: Vec<Uuid>,
+}
+
+fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier {
     let AutonomousDossierInput {
         now,
         known_workspaces,
@@ -697,6 +705,16 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         ignored_ws_lines.into_iter().take(12).collect::<Vec<_>>().join("\n")
     };
 
+    // A cycle's trigger is a scheduling hint. Its work may have addressed
+    // another project. Only flag positive changes to the triggering signal.
+    let mut last_trigger = HashMap::new();
+    for run in recent_runs {
+        if let Some(key) = run.opportunity_key.as_deref() {
+            let start = last_trigger.entry(key).or_insert(run.created_at);
+            *start = (*start).max(run.created_at);
+        }
+    }
+
     // Reuse the ranked pool so running, surfaced and cooling tasks do not slip
     // back into the dossier via a second query. Manual triggers can bypass pacing.
     let eligible = decision
@@ -732,24 +750,32 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
         long_term_lines.join("\n")
     };
 
+    let mut todo_ids = Vec::new();
     let candidate_lines: Vec<String> = eligible
         .filter(|c| !matches!(c.kind, OpportunityKind::LongTermTask { .. }))
         .take(12)
         .map(|c| {
+            if let OpportunityKind::OpenTodo { todo_id, .. } = &c.kind {
+                todo_ids.push(*todo_id);
+            }
             let details = match &c.kind {
                 OpportunityKind::OpenTodo { description, .. } if !description.trim().is_empty() => {
                     format!(" | {}", compact_snippet(description, 180))
                 }
                 _ => String::new(),
             };
+            let key = c.opportunity_key();
+            // Open todos and dormant scouts carry the scan time, not an edit time.
+            let changed = matches!(c.kind, OpportunityKind::FailedTask { .. } | OpportunityKind::UncertainMemory { .. })
+                && last_trigger.get(key.as_str()).is_some_and(|&at| c.observed_at > at);
             format!(
-                "- ({}) [{}] key={} — {}{}{}",
+                "- ({}) [{}] key={key} — {}{}{}{}",
                 c.category,
                 c.workspace,
-                c.opportunity_key(),
                 compact_snippet(&c.summary, 160),
                 details,
-                if c.is_dormant { " [dormant]" } else { "" }
+                if c.is_dormant { " [dormant]" } else { "" },
+                if changed { " [updated since trigger]" } else { "" }
             )
         })
         .collect();
@@ -766,19 +792,28 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
             .iter()
             .take(16)
             .map(|item| {
-                let opp = item.opportunity_key.as_deref().unwrap_or("-");
-                let task = item
-                    .task_id
-                    .map(|t| t.to_string())
+                let mut ids = Vec::new();
+                if let Some(t) = item.task_id {
+                    ids.push(format!("task={t}"));
+                }
+                if let Some(k) = item.opportunity_key.as_deref() {
+                    ids.push(format!("opportunity={k}"));
+                }
+                let ids = if ids.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", ids.join(", "))
+                };
+                let age = DateTime::from_timestamp(item.created_at, 0)
+                    .map(|at| format_relative_age(now, at))
                     .unwrap_or_else(|| "-".into());
-                let ws = item.workspace.as_deref().unwrap_or("global");
                 format!(
-                    "- [{:?}] [{}] {} (task={}, opportunity={}) — {}",
+                    "- [{:?}] [{}] {}{} {} — {}",
                     item.kind,
-                    ws,
+                    item.workspace.as_deref().unwrap_or("global"),
                     compact_snippet(&item.title, 80),
-                    task,
-                    opp,
+                    ids,
+                    age,
                     compact_snippet(&item.summary, 140)
                 )
             })
@@ -789,22 +824,51 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
     let recent_runs_block = if recent_runs.is_empty() {
         "None in the last 72h.".into()
     } else {
-        recent_runs
+        // Collapse repeated identical runs into one line with a count and latest age.
+        let mut groups: Vec<(&AutonomousRunRecord, usize, i64)> = Vec::new();
+        for run in recent_runs {
+            let at = run.updated_at.max(run.created_at);
+            if let Some(g) = groups.iter_mut().find(|(r, _, _)| {
+                !matches!(run.status, polaris_core::TaskStatus::Running | polaris_core::TaskStatus::Pending)
+                    && r.workspace == run.workspace
+                    && r.category == run.category
+                    && r.status == run.status
+                    && r.opportunity_key == run.opportunity_key
+                    && r.title == run.title
+            }) {
+                g.1 += 1;
+                g.2 = g.2.max(at);
+            } else {
+                groups.push((run, 1, at));
+            }
+        }
+        groups
             .iter()
             .take(12)
-            .map(|run| {
-                let at = DateTime::from_timestamp(run.updated_at.max(run.created_at), 0)
-                    .map(|dt| dt.to_rfc3339())
+            .map(|(run, count, at)| {
+                let age = DateTime::from_timestamp(*at, 0)
+                    .map(|dt| format_relative_age(now, dt))
                     .unwrap_or_else(|| "-".into());
-                format!(
-                    "- {} [{}] {:?} category={} trigger={} — {}",
-                    at,
-                    run.workspace,
-                    run.status,
-                    run.category.as_deref().unwrap_or("-"),
-                    run.opportunity_key.as_deref().unwrap_or("-"),
+                let mut line = if run.category.as_deref() == Some("global_patrol") {
+                    format!("- {age} [global] {:?}", run.status)
+                } else {
+                    let mut line = format!("- {age} [{}] {:?}", run.workspace, run.status);
+                    if let Some(c) = run.category.as_deref() {
+                        line.push_str(&format!(" category={c}"));
+                    }
+                    line
+                };
+                if let Some(k) = run.opportunity_key.as_deref() {
+                    line.push_str(&format!(" trigger={k}"));
+                }
+                if *count > 1 {
+                    line.push_str(&format!(" x{count}"));
+                }
+                line.push_str(&format!(
+                    " — {}",
                     compact_snippet(run.title.as_deref().unwrap_or("-"), 100)
-                )
+                ));
+                line
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -832,11 +896,11 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
     let provider_block = format_provider_facts(providers);
     let host_block = match host {
         Some(sample) => format!(
-            "Current host snapshot (user opted in): {}\n\nHistorical weekday×hour patterns:\n{}",
+            "Current host snapshot (user opted in): {}\n\nLocal history (previous hour through next 3h):\n{}",
             serde_json::to_string(sample).unwrap_or_default(),
             host_patterns
         ),
-        None => "Host telemetry is disabled by user setting (not collected).".into(),
+        None => "No host measurements available.".into(),
     };
     let feedback_block = if recent_feedback.is_empty() {
         "No recent user feedback recorded yet.".into()
@@ -846,11 +910,17 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
             .take(10)
             .map(|f| {
                 format!(
-                    "- {:?} category={} workspace={} opportunity={}",
+                    "- {:?} category={}{}{}",
                     f.kind,
                     f.category,
-                    f.workspace.as_deref().unwrap_or("-"),
-                    f.opportunity_key.as_deref().unwrap_or("-")
+                    f.workspace
+                        .as_deref()
+                        .map(|w| format!(" workspace={w}"))
+                        .unwrap_or_default(),
+                    f.opportunity_key
+                        .as_deref()
+                        .map(|k| format!(" opportunity={k}"))
+                        .unwrap_or_default()
                 )
             })
             .collect::<Vec<_>>()
@@ -858,7 +928,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
     };
 
     let guidance = include_str!("../../../prompts/autonomous.md");
-    format!(
+    let goal = format!(
         "[AUTONOMOUS_CYCLE]\n{guidance}\n\
          Known active workspaces (global overview):\n\
          {workspaces_block}\n\n\
@@ -880,7 +950,8 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> String {
          {host_block}\n\n\
          Recent user feedback:\n\
          {feedback_block}"
-    )
+    );
+    PatrolDossier { goal, todo_ids }
 }
 
 /// Cooperative background service for host telemetry sampling and adaptive autonomous cycles.
@@ -1080,8 +1151,8 @@ impl AutonomousService {
         if decision.should_act {
             let launch: Result<_> = async {
                 let hub_dir = self.state.store.ensure_autonomous_hub_dir().await?;
-                let host_patterns = if settings.host_telemetry_enabled {
-                    let patterns = self.state.store.host_telemetry_patterns().await?;
+                let host_patterns = if let Some(current) = host.as_ref() {
+                    let patterns = self.state.store.host_telemetry_patterns(current).await?;
                     format_host_telemetry_patterns(&patterns)
                 } else {
                     String::new()
@@ -1110,11 +1181,14 @@ impl AutonomousService {
                 let task_id = crate::ws::start_autonomous_task_with_options(
                     &self.state,
                     (TaskId(request_id), &signature),
-                    dossier,
+                    dossier.goal,
                     hub_dir.clone(),
                     true,
                     false,
-                    polaris_runtime::autonomous::AutonomousTaskOptions::global_patrol(trigger.as_deref()),
+                    polaris_runtime::autonomous::AutonomousTaskOptions {
+                        patrol_todos: &dossier.todo_ids,
+                        ..polaris_runtime::autonomous::AutonomousTaskOptions::global_patrol(trigger.as_deref())
+                    },
                 )
                 .await?;
                 Ok((task_id, hub_dir))
@@ -1388,15 +1462,30 @@ mod tests {
         run(&["commit", "-m", "second"]);
         let sha = run(&["rev-parse", "HEAD"]).trim().to_owned();
 
+        for invalid in ["HEAD", "main", "HEAD~1", "--abort", "abc", "abc1234..."] {
+            let err = run_safe_git_revert(ws, invalid).await.unwrap_err();
+            assert!(err.to_string().contains("提交哈希"));
+        }
+        let branch = run(&["rev-parse", "--abbrev-ref", "HEAD"]);
+        run(&["checkout", "-b", "unrelated-change", "HEAD~1"]);
+        std::fs::write(dir.path().join("another.txt"), "peer").unwrap();
+        run(&["add", "another.txt"]);
+        run(&["commit", "-m", "unrelated"]);
+        let peer = run(&["rev-parse", "HEAD"]);
+        run(&["checkout", branch.trim()]);
+        let err = run_safe_git_revert(ws, peer.trim()).await.unwrap_err();
+        assert!(err.to_string().contains("当前分支"));
+        assert_eq!(run(&["rev-parse", "HEAD"]).trim(), sha);
+
         // Dirty tree must be refused without clobbering uncommitted work!
         std::fs::write(dir.path().join("dirty.txt"), "uncommitted").unwrap();
         let err = run_safe_git_revert(ws, &sha).await.unwrap_err();
         assert!(err.to_string().contains("未提交改动"));
         assert_eq!(std::fs::read_to_string(dir.path().join("dirty.txt")).unwrap(), "uncommitted");
 
-        // Clean tree reverts cleanly.
+        // A unique abbreviated ID still names the same commit.
         std::fs::remove_file(dir.path().join("dirty.txt")).unwrap();
-        run_safe_git_revert(ws, &sha).await.unwrap();
+        run_safe_git_revert(ws, &sha[..12]).await.unwrap();
         assert_eq!(std::fs::read_to_string(dir.path().join("a.txt")).unwrap(), "v1\n");
     }
 
@@ -1553,6 +1642,8 @@ mod tests {
             active_items: &active_items,
             recent_runs: &recent_runs,
         });
+        assert_eq!(dossier.todo_ids, [todo_id]);
+        let dossier = dossier.goal;
         assert!(dossier.starts_with("[AUTONOMOUS_CYCLE]"));
         assert!(dossier.contains(include_str!("../../../prompts/autonomous.md")));
         assert!(dossier.contains("conflicting memories"));
@@ -1576,6 +1667,59 @@ mod tests {
         assert!(dossier.contains("autonomous_probe_workspace"));
         assert!(dossier.contains("autonomous_set_workspace_policy"));
         assert!(!dossier.contains("Adaptive intensity hint:"));
+        assert!(dossier.contains("trigger=open_todo:wait-status"));
+        assert!(dossier.contains("opportunity=open_todo:wait-status"));
+        assert!(!dossier.contains("task=-"));
+        assert!(!dossier.contains("opportunity=-"));
+        assert!(!dossier.contains("1699999500"));
+
+        // The trigger and the work actually performed can differ. The
+        // dossier must not assert that an older lead was already checked.
+        let mut decision2 = decision.clone();
+        let stale = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "t".into(),
+                description: String::new(),
+            },
+            category: "open_todo".into(),
+            workspace: ws_polaris_s.clone(),
+            observed_at: 1_700_000_500, // A later scan is not evidence of a change.
+            summary: "stale lead".into(),
+            is_dormant: false,
+        };
+        let mut checked_run = recent_runs[0].clone();
+        checked_run.opportunity_key = Some(stale.opportunity_key());
+        let mut fresh = stale.clone();
+        fresh.summary = "fresh lead".into();
+        fresh.kind = OpportunityKind::FailedTask { task_id: TaskId::new(), title: "failure".into() };
+        let mut fresh_run = recent_runs[0].clone();
+        fresh_run.opportunity_key = Some(fresh.opportunity_key());
+        decision2.ranked_candidates.push((stale, 0.3));
+        decision2.ranked_candidates.push((fresh, 0.3));
+        let runs2 = vec![checked_run.clone(), checked_run, fresh_run];
+        let dossier2 = build_autonomous_dossier(AutonomousDossierInput {
+            now: Utc::now(),
+            known_workspaces: &known_workspaces,
+            workspace_policies: &policies,
+            active_workspaces: &active_workspaces,
+            running_tasks: &[],
+            decision: &decision2,
+            providers: &[],
+            host: None,
+            host_patterns: "",
+            recent_feedback: &[],
+            active_items: &active_items,
+            recent_runs: &runs2,
+        });
+        let dossier2 = dossier2.goal;
+        let line_of = |needle: &str| {
+            dossier2.lines().find(|l| l.contains(needle)).unwrap().to_owned()
+        };
+        assert!(!line_of("stale lead").contains("since trigger"));
+        assert!(!dossier2.contains("since check"));
+        assert!(line_of("fresh lead").contains("[updated since trigger]"));
+        assert!(dossier2.contains(" x2 "), "duplicate runs collapse");
     }
 
     #[test]

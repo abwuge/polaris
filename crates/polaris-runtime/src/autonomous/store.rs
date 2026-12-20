@@ -4,7 +4,7 @@
 mod actions;
 pub use actions::CardResponse;
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
@@ -74,6 +74,8 @@ pub struct AutonomousTaskOptions<'a> {
     pub initial_title: Option<&'a str>,
     pub display_goal: Option<&'a str>,
     pub response: Option<CardResponse>,
+    /// Structured shortlist from the host. Never parsed from the model's prompt.
+    pub patrol_todos: &'a [Uuid],
 }
 
 impl<'a> AutonomousTaskOptions<'a> {
@@ -84,7 +86,7 @@ impl<'a> AutonomousTaskOptions<'a> {
             opportunity_key: trigger,
             display_goal: Some(""),
             initial_title: None,
-            response: None,
+            ..Self::default()
         }
     }
 }
@@ -346,14 +348,13 @@ fn weekday_short(weekday: u8) -> &'static str {
     }
 }
 
-/// Format compact weekday×hour patterns so the AI can learn host routines
-/// (e.g. unplugged Thursday evenings -> plugged in Friday mornings).
+/// Show the local time window around a patrol, retaining counts and unknown fields.
 pub fn format_host_telemetry_patterns(patterns: &[HostTelemetrySlotPattern]) -> String {
     if patterns.is_empty() {
         return "No historical host telemetry patterns collected yet.".to_owned();
     }
-    let mut lines = Vec::with_capacity(patterns.len().min(48));
-    for slot in patterns.iter().take(48) {
+    let mut lines = Vec::with_capacity(patterns.len());
+    for slot in patterns {
         let mut parts = vec![format!(
             "{} {:02}:00 (n={})",
             weekday_short(slot.weekday),
@@ -488,6 +489,11 @@ impl Store {
              ON host_telemetry_samples(sampled_at DESC)",
             "CREATE INDEX IF NOT EXISTS idx_host_telemetry_slot
              ON host_telemetry_samples(weekday, hour, sampled_at DESC)",
+            "CREATE TABLE IF NOT EXISTS autonomous_patrol_todos (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                todo_id TEXT NOT NULL REFERENCES project_todos(id) ON DELETE CASCADE,
+                PRIMARY KEY(task_id, todo_id)
+            ) WITHOUT ROWID",
             "CREATE TABLE IF NOT EXISTS autonomous_workspaces (
                 workspace TEXT PRIMARY KEY,
                 status TEXT NOT NULL DEFAULT 'active',
@@ -1137,81 +1143,47 @@ impl Store {
             .transpose()
     }
 
-    /// Compute compact weekday×hour historical patterns over stored samples (up to 60 days).
-    pub async fn host_telemetry_patterns(&self) -> Result<Vec<HostTelemetrySlotPattern>> {
-        let rows: Vec<String> = sqlx::query_scalar(
-            "SELECT body FROM host_telemetry_samples ORDER BY weekday ASC, hour ASC, sampled_at DESC",
+    /// Use the indexed local slots around this patrol: the previous hour,
+    /// the current one and the next three, including across a week boundary.
+    /// Aggregate in SQLite instead of loading 60 days of individual samples.
+    pub async fn host_telemetry_patterns(
+        &self,
+        current: &HostTelemetrySample,
+    ) -> Result<Vec<HostTelemetrySlotPattern>> {
+        let hour = i64::from(current.weekday) * 24 + i64::from(current.hour);
+        let rows = sqlx::query(
+            "WITH offsets(delta) AS (VALUES (-1), (0), (1), (2), (3))
+             SELECT s.weekday, s.hour, COUNT(*) AS n,
+                    AVG(json_extract(s.body, '$.on_ac_power')) AS ac,
+                    AVG(json_extract(s.body, '$.battery_pct')) AS battery,
+                    AVG(json_extract(s.body, '$.cpu_load_1m')) AS cpu,
+                    AVG(json_extract(s.body, '$.memory_used_pct')) AS memory,
+                    AVG(json_extract(s.body, '$.user_idle_secs')) AS idle,
+                    AVG(json_extract(s.body, '$.active_tasks')) AS tasks
+             FROM offsets JOIN host_telemetry_samples s
+               ON s.weekday = ((?1 + delta + 168) % 168) / 24
+              AND s.hour = (?1 + delta + 168) % 24
+             WHERE json_valid(s.body)
+             GROUP BY delta ORDER BY delta",
         )
+        .bind(hour)
         .fetch_all(&self.pool)
         .await?;
-
-        #[derive(Default)]
-        struct Acc {
-            count: u32,
-            ac_yes: u32,
-            ac_total: u32,
-            batt_sum: f64,
-            batt_count: u32,
-            load_sum: f64,
-            load_count: u32,
-            mem_sum: f64,
-            mem_count: u32,
-            idle_sum: u128,
-            idle_count: u32,
-            tasks_sum: u64,
-        }
-
-        let mut buckets: BTreeMap<(u8, u8), Acc> = BTreeMap::new();
-        for raw in rows {
-            let Ok(sample) = serde_json::from_str::<HostTelemetrySample>(&raw) else {
-                continue;
-            };
-            let entry = buckets.entry((sample.weekday, sample.hour)).or_default();
-            entry.count += 1;
-            if let Some(ac) = sample.on_ac_power {
-                entry.ac_total += 1;
-                if ac {
-                    entry.ac_yes += 1;
-                }
-            }
-            if let Some(batt) = sample.battery_pct {
-                entry.batt_sum += f64::from(batt);
-                entry.batt_count += 1;
-            }
-            if let Some(load) = sample.cpu_load_1m {
-                entry.load_sum += f64::from(load);
-                entry.load_count += 1;
-            }
-            if let Some(mem) = sample.memory_used_pct {
-                entry.mem_sum += f64::from(mem);
-                entry.mem_count += 1;
-            }
-            if let Some(idle) = sample.user_idle_secs {
-                entry.idle_sum += u128::from(idle);
-                entry.idle_count += 1;
-            }
-            entry.tasks_sum += u64::from(sample.active_tasks);
-        }
-
-        Ok(buckets
-            .into_iter()
-            .map(|((weekday, hour), acc)| HostTelemetrySlotPattern {
-                weekday,
-                hour,
-                sample_count: acc.count,
-                ac_power_ratio: (acc.ac_total > 0)
-                    .then(|| acc.ac_yes as f32 / acc.ac_total as f32),
-                avg_battery_pct: (acc.batt_count > 0)
-                    .then(|| (acc.batt_sum / f64::from(acc.batt_count)) as f32),
-                avg_cpu_load_1m: (acc.load_count > 0)
-                    .then(|| (acc.load_sum / f64::from(acc.load_count)) as f32),
-                avg_memory_used_pct: (acc.mem_count > 0)
-                    .then(|| (acc.mem_sum / f64::from(acc.mem_count)) as f32),
-                avg_user_idle_secs: (acc.idle_count > 0)
-                    .then(|| (acc.idle_sum / u128::from(acc.idle_count)) as u64),
-                avg_active_tasks: acc.tasks_sum as f32 / acc.count.max(1) as f32,
+        rows.into_iter()
+            .map(|row| {
+                Ok(HostTelemetrySlotPattern {
+                    weekday: row.try_get("weekday")?,
+                    hour: row.try_get("hour")?,
+                    sample_count: row.try_get("n")?,
+                    ac_power_ratio: row.try_get("ac")?,
+                    avg_battery_pct: row.try_get("battery")?,
+                    avg_cpu_load_1m: row.try_get("cpu")?,
+                    avg_memory_used_pct: row.try_get("memory")?,
+                    avg_user_idle_secs: row.try_get::<Option<f64>, _>("idle")?.map(|v| v as u64),
+                    avg_active_tasks: row.try_get("tasks")?,
+                })
             })
-            .collect())
+            .collect()
     }
 
     pub async fn count_active_tasks(&self) -> Result<u32> {
@@ -1375,6 +1347,45 @@ impl Store {
         }
         let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         Ok(resolved.to_string_lossy().into_owned())
+    }
+
+    /// Only the initial global patrol round can use its shortlist. A message
+    /// from another task starts a follow-up without necessarily promoting it.
+    pub(crate) async fn patrol_todo(
+        &self, task: TaskId, agent: polaris_core::AgentId, id: Uuid,
+    ) -> Result<Option<ProjectTodo>> {
+        let body: Option<String> = sqlx::query_scalar(
+            "SELECT p.body FROM autonomous_patrol_todos s
+             JOIN project_todos p ON p.id=s.todo_id
+             JOIN tasks t ON t.id=s.task_id
+             JOIN agent_nodes a ON a.task_id=t.id AND a.parent_id IS NULL AND a.role='assistant'
+             WHERE s.task_id=? AND a.id=? AND s.todo_id=?
+               AND t.autonomous=1 AND t.autonomous_promoted=0
+               AND t.autonomous_kind=? AND t.autonomous_category=?
+               AND t.status='running' AND json_extract(t.round_json,'$.previous_status') IS NULL
+               AND json_extract(p.body,'$.closed')=0
+               AND NOT EXISTS(SELECT 1 FROM autonomous_workspaces w
+                              WHERE w.workspace=p.workspace AND w.status='ignored')",
+        )
+        .bind(task.to_string())
+        .bind(agent.to_string())
+        .bind(id.to_string())
+        .bind(AUTONOMOUS_KIND_CYCLE)
+        .bind(GLOBAL_PATROL)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some(body) = body else { return Ok(None) };
+        let todo: ProjectTodo = serde_json::from_str(&body)?;
+        // Creation stores the canonical directory, including any original
+        // aliases. A missing path, file or later redirect is not that project.
+        // Only touch the filesystem for an authorized hit, outside SQLite.
+        let path = Path::new(&todo.workspace);
+        if !tokio::fs::canonicalize(path).await.is_ok_and(|current| current == path)
+            || !tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
+        {
+            return Ok(None);
+        }
+        Ok(Some(todo))
     }
 
     pub async fn set_autonomous_workspace_policy(
@@ -1782,6 +1793,68 @@ mod tests {
     use polaris_core::{Goal, GoalId, ProjectTodo, TaskState, TaskStatus};
 
     #[tokio::test]
+    async fn patrol_todo_grant_survives_restart_but_not_a_redirect_or_new_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let store = Store::open(&db).await.unwrap();
+        let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+        let project = dir.path().join("project");
+        std::fs::create_dir(&project).unwrap();
+        #[cfg(unix)]
+        let alias = {
+            let alias = dir.path().join("alias");
+            std::os::unix::fs::symlink(&project, &alias).unwrap();
+            alias
+        };
+        #[cfg(not(unix))]
+        let alias = project.join(".");
+        let id = Uuid::new_v4();
+        let todo = store.create_project_todo(ProjectTodo {
+            id, workspace: alias.to_string_lossy().into_owned(), title: "Check".into(),
+            description: "Project details".into(), source: None, closed: false,
+        }).await.unwrap();
+        assert_eq!(Path::new(&todo.workspace), project.canonicalize().unwrap());
+        let task = store.create_submitted_autonomous_task_with_options(
+            TaskId::new(), "patrol", "Inspect shortlist".into(), hub.to_str().unwrap(),
+            true, false, TaskStatus::Pending, crate::store::InitialImages::Pasted(&[]), None,
+            AutonomousTaskOptions {
+                patrol_todos: &[id],
+                ..AutonomousTaskOptions::global_patrol(None)
+            },
+        ).await.unwrap();
+        let root = store.agents(task).await.unwrap()[0].id;
+        assert!(store.patrol_todo(task, root, id).await.unwrap().is_none());
+        let round = store.begin_task_round(task, None).await.unwrap();
+        assert_eq!(store.patrol_todo(task, root, id).await.unwrap(), Some(todo.clone()));
+        drop(store);
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(store.task_round(task).await.unwrap().unwrap().id, round.id);
+        let read = || store.patrol_todo(task, root, id);
+        assert_eq!(read().await.unwrap(), Some(todo.clone()));
+
+        let moved = dir.path().join("moved");
+        std::fs::rename(&project, &moved).unwrap();
+        assert!(read().await.unwrap().is_none());
+        std::fs::write(&project, "no longer a directory").unwrap();
+        assert!(read().await.unwrap().is_none());
+        std::fs::remove_file(&project).unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&moved, &project).unwrap();
+            assert!(read().await.unwrap().is_none());
+            std::fs::remove_file(&project).unwrap();
+        }
+        std::fs::rename(&moved, &project).unwrap();
+        assert_eq!(read().await.unwrap(), Some(todo));
+
+        store.set_task_status(task, TaskStatus::Succeeded).await.unwrap();
+        assert!(read().await.unwrap().is_none());
+        store.begin_task_round(task, Some(TaskStatus::Succeeded)).await.unwrap();
+        assert!(store.is_task_autonomous_background(task).await.unwrap());
+        assert!(read().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
     async fn schema_migrates_existing_db_without_tasks_autonomous_column() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("legacy.db");
@@ -1834,6 +1907,37 @@ mod tests {
             .map(|r| r.get("name"))
             .collect();
         assert!(cols.iter().any(|c| c == "autonomous"));
+    }
+
+    #[tokio::test]
+    async fn patrol_history_wraps_the_week_and_preserves_unknown_measurements() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("store.db")).await.unwrap();
+        let now = HostTelemetrySample {
+            sampled_at: Utc::now(), weekday: 0, hour: 0, battery_pct: None,
+            on_ac_power: None, cpu_load_1m: None, memory_used_pct: None,
+            user_idle_secs: None, active_tasks: 0,
+        };
+        for (weekday, hour) in [(6, 22), (6, 23), (0, 0), (0, 1), (0, 2), (0, 3), (0, 4)] {
+            store.save_host_telemetry_sample(&HostTelemetrySample {
+                weekday, hour, ..now.clone()
+            }).await.unwrap();
+        }
+        for on_ac_power in [true, false] {
+            store.save_host_telemetry_sample(&HostTelemetrySample {
+                on_ac_power: Some(on_ac_power), battery_pct: Some(85),
+                user_idle_secs: Some(31), active_tasks: 3, ..now.clone()
+            }).await.unwrap();
+        }
+        let slots = store.host_telemetry_patterns(&now).await.unwrap();
+        assert_eq!(slots.iter().map(|s| (s.weekday, s.hour)).collect::<Vec<_>>(),
+            [(6, 23), (0, 0), (0, 1), (0, 2), (0, 3)]);
+        assert_eq!(slots[0].ac_power_ratio, None);
+        assert_eq!(slots[1].sample_count, 3);
+        assert_eq!(slots[1].ac_power_ratio, Some(0.5));
+        assert_eq!(slots[1].avg_battery_pct, Some(85.));
+        assert_eq!(slots[1].avg_active_tasks, 2.);
+        assert_eq!(slots[1].avg_user_idle_secs, Some(31));
     }
 
     #[tokio::test]
@@ -1983,13 +2087,14 @@ mod tests {
 
         let latest = store.latest_host_telemetry_sample().await.unwrap().unwrap();
         assert_eq!(latest.weekday, 4);
-        let patterns = store.host_telemetry_patterns().await.unwrap();
-        assert_eq!(patterns.len(), 2);
+        let patterns = store.host_telemetry_patterns(&thu_sample).await.unwrap();
+        assert_eq!(patterns.len(), 1);
         // Old 65-day sample must have been pruned, leaving only 1 sample for Thu 20:00.
         let thu = patterns.iter().find(|p| p.weekday == 3 && p.hour == 20).unwrap();
         assert_eq!(thu.sample_count, 1);
         assert_eq!(thu.ac_power_ratio, Some(0.0));
-        let fri = patterns.iter().find(|p| p.weekday == 4 && p.hour == 9).unwrap();
+        let friday = store.host_telemetry_patterns(&fri_sample).await.unwrap();
+        let fri = friday.iter().find(|p| p.weekday == 4 && p.hour == 9).unwrap();
         assert_eq!(fri.ac_power_ratio, Some(1.0));
         assert!(format_host_telemetry_patterns(&patterns).contains("Thu 20:00"));
 

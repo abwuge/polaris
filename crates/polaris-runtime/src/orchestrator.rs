@@ -514,13 +514,7 @@ impl Orchestrator {
                 last_verification: Mutex::new(None),
             });
             if record_goal && run.memory_enabled().await {
-                self.store
-                    .memory_evidence(
-                        id,
-                        "user_statement",
-                        &serde_json::to_string(&run.goal).unwrap_or_default(),
-                    )
-                    .await?;
+                self.store.record_initial_statement(id).await?;
             }
             let mut chat_ready = self.store.chat_ready.subscribe();
             let result = match execution_workspace {

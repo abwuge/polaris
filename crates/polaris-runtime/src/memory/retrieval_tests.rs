@@ -1,5 +1,24 @@
 use super::*;
 
+#[test]
+fn batch_reflection_keeps_each_sources_best_distinct_substring_score() {
+    let groups = ["", "缓存未命中 cache", "cache 缓存", "api_v2 cache cache",
+                  "🦀 user evidence 测试", "TaskNode node"];
+    let examples = ["cached 缓存未", "命中", "NodeNodeNode", "CACHE", "不相关",
+                    "prefixApi v2", "USER 显示测试", "", "任务 TaskNode"];
+    for width in 0..=groups.len() {
+        let queries: Vec<_> = groups[..width].iter().map(|query| query_words(query)).collect();
+        for len in [0, 1, examples.len()] {
+            let texts = examples[..len].iter().map(|s| s.to_string());
+            let expected: Vec<_> = texts.clone().map(|text| {
+                let text = text.to_lowercase();
+                queries.iter().map(|q| lexical_score(q, &text)).fold(0.0, f32::max)
+            }).collect();
+            assert_eq!(retrieval::reflection_scores(queries.clone(), texts), expected);
+        }
+    }
+}
+
 #[tokio::test]
 async fn complex_queries_deliver_many_decisions_but_unrelated_queries_deliver_none() {
     let (ws, service, task) = setup().await;

@@ -1,6 +1,8 @@
 mod evidence;
+#[cfg(test)]
+mod goal_tests;
 
-use super::{adaptation, RevisionIntent, lexical_score, new_memory_path, percent, query_words, scope, MemoryService};
+use super::{adaptation, RevisionIntent, new_memory_path, percent, query_words, scope, MemoryService};
 use crate::{
     llm::{agent_evidence, LlmClient, LlmError, LlmRequest, Message, ModelId, Role},
     store::{Result, StoreError},
@@ -280,8 +282,12 @@ impl ReflectionBatch {
 pub(super) fn reflection_candidates(
     goal: &Goal,
     evidence: &[MemoryEvidence],
-    records: Vec<MemoryRecord>,
+    mut records: Vec<MemoryRecord>,
 ) -> Vec<MemoryRecord> {
+    records.retain(|r| r.roles.is_empty() && r.status != "deleted");
+    if records.is_empty() {
+        return records;
+    }
     let mut terms = vec![query_words(&goal.text)];
     terms.extend(
         evidence
@@ -297,15 +303,13 @@ pub(super) fn reflection_candidates(
     let evidence_ids: std::collections::HashSet<_> =
         evidence.iter().map(|entry| &entry.id).collect();
     let user_statement = evidence.iter().any(|entry| entry.kind == "user_statement");
+    let scores = super::retrieval::reflection_scores(
+        terms, records.iter().map(|r| format!("{} {}", r.title, r.content)),
+    );
     let mut ranked: Vec<_> = records
         .into_iter()
-        .filter(|r| r.roles.is_empty() && r.status != "deleted")
-        .map(|record| {
-            let text = format!("{} {}", record.title, record.content).to_lowercase();
-            let relevance = terms
-                .iter()
-                .map(|words| lexical_score(words, &text))
-                .fold(0.0, f32::max);
+        .zip(scores)
+        .map(|(record, relevance)| {
             let shared_source = record.source_ids.iter().any(|id| evidence_ids.contains(id));
             (record, relevance, shared_source)
         })
@@ -602,7 +606,7 @@ impl MemoryService {
 
     async fn reflection_batch(&self, task_id: TaskId, capacity_key: String, agent: bool) -> Result<Option<ReflectionBatch>> {
         let (task, workspace) = self.store.get_task(task_id).await?;
-        let mut goal = self.store.get_goal(task.goal_id).await?;
+        let mut goal = Goal { id: task.goal_id, text: self.store.memory_goal(task_id).await?.text };
         let app = self.store.load_app_settings().await?;
         let learned = sqlx::query(
             "SELECT p.source_id,p.next_char,p.page_bytes,p.capacity_key,c.page_bytes AS context_bytes
@@ -628,10 +632,10 @@ impl MemoryService {
         // Goal and existing records are context, not fresh evidence. Omit the
         // goal on a tightly constrained retry; its canonical owner is untouched.
         if bound.is_some_and(|n| goal.text.len() >= n) { goal.text.clear(); }
-        let overhead = prefix + goal.text.len();
         // Reservations include fixed prompt bytes and optional output tokens.
         // They are accounting entries, not a measured evidence capacity.
-        let allowance = bound.map_or(usize::MAX, |b| b.saturating_sub(goal.text.len()));
+        let mut allowance = bound.map_or(usize::MAX, |b| b.saturating_sub(goal.text.len()));
+        let mut goal_in_evidence = false;
         let mut evidence: Vec<MemoryEvidence> = Vec::new();
         let mut views = Vec::new();
         let mut through = 0;
@@ -650,6 +654,15 @@ impl MemoryService {
             // A continuation always sends the byte-exact tail. Do not parse
             // and rank the whole original just to throw the preview away.
             let continuing = evidence.is_empty() && offset > 0;
+            // The first statement is sent verbatim with its source ID. Give
+            // the saved context space back to the same page. Never elide a
+            // different goal, a fragment, or a statement on a later page.
+            if evidence.is_empty() && !continuing && entry.kind == "user_statement"
+                && !entry.truncated && entry.content == goal.text
+            {
+                goal_in_evidence = true;
+                allowance = bound.unwrap_or(usize::MAX);
+            }
             let mut view = if continuing { serde_json::Value::Null } else {
                 evidence::view(&entry, &goal.text, &app.tuning)
             };
@@ -685,6 +698,8 @@ impl MemoryService {
         if views.len() > 1 && views.iter().any(|v| v["excerpted"] == true) {
             used = evidence::refine(&evidence, &mut views, &goal.text, allowance.saturating_sub(used), &app.tuning);
         }
+        if goal_in_evidence { goal.text.clear(); }
+        let overhead = prefix + goal.text.len();
         let page_bytes = bound.unwrap_or(used.max(overhead)).max(1);
         // Shrink what was actually packed, not a potentially much larger
         // configured ceiling. A lone original must split inside its content,
@@ -1328,8 +1343,7 @@ impl MemoryService {
         // unusable. Settle it once, without accepting or advancing the page.
         let usage = match &result {
             Ok((_, usage)) => Some(*usage),
-            Err(LlmError::Incomplete { usage }) => *usage,
-            Err(_) => None,
+            Err(error) => error.reported_usage(),
         };
         let answer = result.map(|(text, _)| text).map_err(|e| match e {
             LlmError::ContextLength => StoreError::Invalid(CONTEXT_REJECTED.into()),

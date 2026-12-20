@@ -51,6 +51,15 @@ impl Store {
             .collect()
     }
 
+    pub(crate) async fn scoped_project_todo(&self, workspace: &str, id: Uuid) -> Result<Option<ProjectTodo>> {
+        let body: Option<String> = sqlx::query_scalar("SELECT body FROM project_todos WHERE id=? AND workspace=?")
+            .bind(id.to_string())
+            .bind(workspace_key(workspace)?)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(body.as_deref().map(serde_json::from_str).transpose()?)
+    }
+
     pub async fn project_todo(&self, id: Uuid) -> Result<ProjectTodo> {
         let body: Option<String> = sqlx::query_scalar("SELECT body FROM project_todos WHERE id=?")
             .bind(id.to_string())

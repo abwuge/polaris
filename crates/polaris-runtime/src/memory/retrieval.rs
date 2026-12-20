@@ -109,6 +109,40 @@ impl<'a> Query<'a> {
     }
 }
 
+// A record's relevance is its strongest overlap with any one source.
+// Build one index for the whole batch. A match such as "cache" can count
+// once for several sources, each with its own denominator.
+pub(super) fn reflection_scores(
+    queries: Vec<Vec<String>>,
+    texts: impl ExactSizeIterator<Item = String>,
+) -> Vec<f32> {
+    if texts.len() <= 1 {
+        return texts.map(|text| {
+            let lower = text.to_lowercase();
+            queries.iter().map(|words| super::lexical_score(words, &lower)).fold(0.0, f32::max)
+        }).collect();
+    }
+    let widths: Vec<_> = queries.iter().map(|words| words.len().max(1) as f32).collect();
+    let mut sources = HashMap::<String, Vec<usize>>::new();
+    for (index, words) in queries.into_iter().enumerate() {
+        for word in words {
+            sources.entry(word).or_default().push(index);
+        }
+    }
+    let (words, owners): (Vec<_>, Vec<_>) = sources.into_iter().unzip();
+    let mut matcher = Matcher::new(&words, true, true);
+    let mut hits = vec![0usize; widths.len()];
+    texts.map(|text| {
+        hits.fill(0);
+        for &word in matcher.matches(&text) {
+            for &source in &owners[word] {
+                hits[source] += 1;
+            }
+        }
+        hits.iter().zip(&widths).map(|(&n, &width)| n as f32 / width).fold(0.0, f32::max)
+    }).collect()
+}
+
 // Reflection scores each distinct substring once, including embedded names
 // and overlapping CJK n-grams. It does not use discovery's word boundaries.
 pub(super) fn line_scorer(words: &[String], reuse_bytes: usize) -> impl FnMut(&str) -> usize + '_ {
