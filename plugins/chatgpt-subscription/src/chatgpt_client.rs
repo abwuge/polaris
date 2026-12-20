@@ -3,6 +3,8 @@ use async_trait::async_trait;
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock};
 
+const API_ENDPOINT: &str = "https://api.openai.com/v1";
+
 static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
 pub struct ChatGptClient {
@@ -38,7 +40,7 @@ impl LlmClient for ChatGptClient {
         -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
         let token = self.auth.access_token(&self.provider_id).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        polaris_responses::image_generation::generate(self.http.regular(), "https://api.openai.com/v1",
+        polaris_responses::image_generation::generate(self.http.regular(API_ENDPOINT), API_ENDPOINT,
             Some(&token), request, Some(subscription_error)).await
     }
     fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { true }
@@ -63,8 +65,8 @@ impl LlmClient for ChatGptClient {
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
         polaris_responses::remote_compaction::compact(
-            self.http.regular(),
-            "https://api.openai.com/v1",
+            self.http.regular(API_ENDPOINT),
+            API_ENDPOINT,
             &token,
             &self.provider_id,
             request,
@@ -74,7 +76,7 @@ impl LlmClient for ChatGptClient {
     }
     async fn input_token_bound(&self, request: &LlmRequest) -> Option<u64> {
         let token = self.auth.access_token(&self.provider_id).await.ok()?;
-        polaris_responses::responses::input_token_bound(self.http.regular(), "https://api.openai.com/v1", Some(&token), &self.provider_id, request).await
+        polaris_responses::responses::input_token_bound(self.http.regular(API_ENDPOINT), API_ENDPOINT, Some(&token), &self.provider_id, request).await
     }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -83,7 +85,7 @@ impl LlmClient for ChatGptClient {
             .access_token(&self.provider_id)
             .await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        let endpoint = "https://api.openai.com/v1";
+        let endpoint = API_ENDPOINT;
         if let Some(session) = &self.responses_session {
             return session
                 .lock()

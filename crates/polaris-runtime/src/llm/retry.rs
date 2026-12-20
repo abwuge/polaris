@@ -338,6 +338,8 @@ mod tests {
             LlmError::Provider("invalid credentials".into()),
             LlmError::Parse("invalid JSON".into()),
             LlmError::Incomplete { usage: None },
+            LlmError::Refused { usage: None },
+            LlmError::ToolStreamInterrupted { usage: None },
             LlmError::Repetition,
         ] {
             let original = serde_json::to_value(&error).unwrap();

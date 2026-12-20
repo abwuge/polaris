@@ -17,7 +17,10 @@ static EXECUTION_IDENTITIES: LazyLock<RandomState> = LazyLock::new(RandomState::
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use genai::adapter::AdapterKind;
-use genai::chat::{ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent, ReasoningEffort};
+use genai::chat::{
+    ChatMessage, ChatOptions, ChatRequest, ChatStreamEvent, ContentPart, MessageContent,
+    ReasoningEffort, StopReason, StreamEnd,
+};
 use genai::resolver::{AuthData, Endpoint, ServiceTargetResolver};
 use genai::Client;
 use genai::{ModelIden, ServiceTarget};
@@ -98,11 +101,12 @@ impl GenaiClient {
             },
         );
 
+        let endpoint = endpoint_owned.as_deref().unwrap_or_default();
         let bounded = Client::builder().with_service_target_resolver(resolver.clone())
-            .with_reqwest(http.single_attempt().clone()).build();
+            .with_reqwest(http.single_attempt(endpoint).clone()).build();
         let client = Client::builder()
             .with_service_target_resolver(resolver)
-            .with_reqwest(http.regular().clone())
+            .with_reqwest(http.regular(endpoint).clone())
             .build();
 
         Ok(Self {
@@ -144,7 +148,7 @@ impl LlmClient for GenaiClient {
             AdapterKind::OpenAIResp, request.model.id.clone(),
         )).await.map_err(provider_error)?;
         let token = target.auth.single_key_value().ok();
-        polaris_responses::image_generation::generate(self.http.regular(), target.endpoint.base_url(),
+        polaris_responses::image_generation::generate(self.http.regular(target.endpoint.base_url()), target.endpoint.base_url(),
             token.as_deref(), request, None).await
     }
 
@@ -187,7 +191,7 @@ impl LlmClient for GenaiClient {
             .map_err(provider_error)?;
         let token = target.auth.single_key_value().unwrap_or_default();
         polaris_responses::remote_compaction::compact(
-            self.http.regular(),
+            self.http.regular(target.endpoint.base_url()),
             target.endpoint.base_url(),
             &token,
             &self.replay_scope,
@@ -200,7 +204,7 @@ impl LlmClient for GenaiClient {
         if self.protocol != "openai" { return None; }
         let target = self.inner.resolve_service_target(ModelIden::new(AdapterKind::OpenAIResp, request.model.id.clone())).await.ok()?;
         let token = target.auth.single_key_value().ok();
-        polaris_responses::responses::input_token_bound(self.http.regular(), target.endpoint.base_url(), token.as_deref(), &self.replay_scope, request).await
+        polaris_responses::responses::input_token_bound(self.http.regular(target.endpoint.base_url()), target.endpoint.base_url(), token.as_deref(), &self.replay_scope, request).await
     }
 
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -241,7 +245,7 @@ impl LlmClient for GenaiClient {
         if self.protocol == "ollama" {
             let target = client.resolve_service_target(ModelIden::new(AdapterKind::Ollama, request.model.id.clone()))
                 .await.map_err(provider_error)?;
-            let http = if bounded { self.http.single_attempt() } else { self.http.regular() };
+            let http = if bounded { self.http.single_attempt(target.endpoint.base_url()) } else { self.http.regular(target.endpoint.base_url()) };
             return ollama::complete(http, target, request).await;
         }
 
@@ -282,46 +286,84 @@ impl LlmClient for GenaiClient {
             .map_err(|error| visual_provider_error(error, has_images))?;
         let mut stream = response.stream;
         let mut text = String::new();
-        let mut usage = TokenUsage::default();
-        let mut ended = false;
         while let Some(event) = stream.next().await {
             match event.map_err(|error| visual_provider_error(error, has_images))? {
                 ChatStreamEvent::Chunk(chunk) => text.push_str(&chunk.content),
-                ChatStreamEvent::End(end) => {
-                    if !matches!(
-                        end.captured_stop_reason,
-                        Some(
-                            genai::chat::StopReason::Completed(_)
-                                | genai::chat::StopReason::StopSequence(_)
-                        )
-                    ) {
-                        return Err(LlmError::Parse("模型生成未完成，请重试".into()));
-                    }
-                    ended = true;
-                    if let Some(captured) = end.captured_usage {
-                        usage = TokenUsage {
-                            input_tokens: captured.prompt_tokens.unwrap_or(0).max(0) as u32,
-                            output_tokens: captured.completion_tokens.unwrap_or(0).max(0) as u32,
-                            cached_input_tokens: captured
-                                .prompt_tokens_details
-                                .and_then(|details| details.cached_tokens)
-                                .and_then(|tokens| u32::try_from(tokens).ok()),
-                            ..TokenUsage::default()
-                        };
-                    }
-                }
+                ChatStreamEvent::ToolCallChunk(_) => return Err(unexpected_tool()),
+                ChatStreamEvent::End(end) => return finish_genai(&self.protocol, text, end),
                 _ => {}
             }
         }
-        if !ended {
-            return Err(LlmError::transient(TransientKind::InterruptedStream));
-        }
-        if text.trim().is_empty() {
-            return Err(LlmError::Parse("模型未返回文本，请重试".into()));
-        }
-
-        Ok(LlmResponse { tool_calls: vec![], replay: None, text, usage })
+        Err(LlmError::transient(TransientKind::InterruptedStream))
     }
+}
+
+fn unexpected_tool() -> LlmError {
+    LlmError::Provider("本次请求未启用原生工具，模型返回的工具调用未执行。".into())
+}
+
+enum TextEnd {
+    Complete,
+    Truncated,
+    Refused,
+}
+
+fn finish_genai(protocol: &str, text: String, end: StreamEnd) -> Result<LlmResponse, LlmError> {
+    let status = match end.captured_stop_reason {
+        Some(StopReason::Completed(_) | StopReason::StopSequence(_)) => {
+            // genai discards delta.refusal on Chat Completions. Without a
+            // visible chunk we cannot distinguish a refusal from empty text.
+            if text.is_empty() && matches!(protocol, "openai_cc" | "xai" | "deepseek") {
+                return Err(LlmError::Parse("模型未返回可见文本。".into()));
+            }
+            TextEnd::Complete
+        }
+        Some(StopReason::MaxTokens(_)) => TextEnd::Truncated,
+        Some(StopReason::ToolCall(_)) => return Err(unexpected_tool()),
+        Some(StopReason::ContentFilter(_)) => TextEnd::Refused,
+        Some(StopReason::Other(reason)) if reason == "refusal" => TextEnd::Refused,
+        _ => return Err(LlmError::Parse("模型未返回有效的结束原因。".into())),
+    };
+    let captured = end.captured_usage.unwrap_or_default();
+    let count = |n: i32| u32::try_from(n).ok();
+    finish_text(
+        text,
+        status,
+        captured.prompt_tokens.and_then(count),
+        captured.completion_tokens.and_then(count),
+        captured
+            .prompt_tokens_details
+            .and_then(|d| d.cached_tokens)
+            .and_then(count),
+    )
+}
+
+fn finish_text(
+    text: String,
+    status: TextEnd,
+    input: Option<u32>,
+    output: Option<u32>,
+    cached_input_tokens: Option<u32>,
+) -> Result<LlmResponse, LlmError> {
+    let usage = TokenUsage {
+        input_tokens: input.unwrap_or_default(),
+        output_tokens: output.unwrap_or_default(),
+        cached_input_tokens,
+        ..Default::default()
+    };
+    // Only a full pair of counts can settle a reserved request.
+    let measured = input.zip(output).map(|_| usage);
+    match status {
+        TextEnd::Refused => return Err(LlmError::Refused { usage: measured }),
+        TextEnd::Complete if !text.trim().is_empty() => {}
+        _ => return Err(LlmError::Incomplete { usage: measured }),
+    }
+    Ok(LlmResponse {
+        tool_calls: vec![],
+        replay: None,
+        text,
+        usage,
+    })
 }
 
 fn message_to_genai(m: Message) -> ChatMessage {
@@ -436,6 +478,7 @@ struct ClientPools {
     timeouts: (u32, u32, u32),
     inference: polaris_responses::Transport,
     catalog: reqwest::Client,
+    local_catalog: reqwest::Client,
 }
 
 pub(crate) struct ApiProvider {
@@ -460,16 +503,17 @@ impl ApiProvider {
             return Ok(pools);
         }
         let secs = |n: u32| Duration::from_secs(n.into());
+        let catalog = || reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(secs(tuning.catalog_connect_secs));
         let pools = ClientPools {
             timeouts,
             inference: polaris_responses::Transport::new(
                 secs(tuning.model_connect_secs), secs(tuning.model_idle_secs), (*tuning).into(),
             ),
             // Never forward provider-specific authentication headers to another origin.
-            catalog: reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .connect_timeout(secs(tuning.catalog_connect_secs))
-                .build()?,
+            catalog: catalog().build()?,
+            local_catalog: catalog().no_proxy().build()?,
         };
         *current = Some(pools.clone());
         Ok(pools)
@@ -544,9 +588,15 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
             .resolve_service_target(ModelIden::new(adapter, ""))
             .await
             .map_err(|_| anyhow::anyhow!("无法读取模型服务的连接配置"))?;
+        let endpoint = target.endpoint.base_url();
+        let http = if polaris_responses::is_loopback_endpoint(endpoint) {
+            &pools.local_catalog
+        } else {
+            &pools.catalog
+        };
         crate::catalog::fetch(
-            profile, target.endpoint.base_url(), target.auth.single_key_value().ok().as_deref(),
-            &pools.catalog, &tuning,
+            profile, endpoint, target.auth.single_key_value().ok().as_deref(),
+            http, &tuning,
         ).await
     }
 }

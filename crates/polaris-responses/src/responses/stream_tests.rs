@@ -118,6 +118,121 @@ fn malformed_unregistered_and_truncated_calls_do_not_dispatch() {
 }
 
 #[test]
+fn incomplete_only_repairs_known_empty_text_or_unstarted_calls() {
+    let params = params();
+    let mut second = call();
+    second["call_id"] = "call_two".into();
+    second["id"] = "fc_two".into();
+    let usage =
+        json!({"input_tokens":12,"output_tokens":5,"input_tokens_details":{"cached_tokens":7}});
+    for mut event in [
+        completed(vec![]),
+        completed(vec![json!({"type":"reasoning"})]),
+        completed(vec![
+            json!({"type":"message","content":[{"type":"output_text","text":" "} ]}),
+        ]),
+        completed(vec![call(), second]),
+        json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}),
+    ] {
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
+        event["response"]["usage"] = usage.clone();
+        let error = stream.event(&event).unwrap_err();
+        assert!(matches!(error, LlmError::Incomplete { .. }), "{error:?}");
+        let count = error.reported_usage().unwrap();
+        assert_eq!(
+            (
+                count.input_tokens,
+                count.output_tokens,
+                count.cached_input_tokens
+            ),
+            (12, 5, Some(7))
+        );
+        assert!(stream
+            .take_output()
+            .iter()
+            .all(|item| item["type"] != "function_call"));
+    }
+    let mut partial = completed(vec![]);
+    partial["response"]["usage"] = json!({"input_tokens":3});
+    assert!(matches!(
+        ResponseStream::default().event(&partial),
+        Err(LlmError::Incomplete { usage: None })
+    ));
+    for event in [
+        completed(vec![call(), call()]),
+        completed(vec![
+            json!({"type":"message","content":[{"type":"output_text","text":42}]}),
+        ]),
+        completed(vec![json!({"type":"other_action"})]),
+        json!({"type":"response.completed","response":{"output":"bad"}}),
+    ] {
+        let mut stream = ResponseStream::new(None, &params, &[], Default::default());
+        let result = stream.event(&event).and_then(|_| stream.finish());
+        assert!(
+            matches!(result, Err(LlmError::Parse(_) | LlmError::Provider(_))),
+            "{result:?}"
+        );
+    }
+}
+
+#[test]
+fn refusal_or_filter_is_terminal_even_with_an_empty_final_snapshot() {
+    let refusal =
+        json!({"type":"message","content":[{"type":"refusal","refusal":"cannot answer"}]});
+    for (prior, mut event) in [
+        (None, completed(vec![refusal.clone()])),
+        (Some(done(refusal)), completed(vec![])),
+        (
+            Some(json!({"type":"response.refusal.delta","delta":"blocked"})),
+            completed(vec![]),
+        ),
+        (
+            None,
+            json!({"type":"response.incomplete","response":{"incomplete_details":{"reason":"content_filter"}}}),
+        ),
+    ] {
+        let mut stream = ResponseStream::default();
+        if let Some(prior) = prior {
+            stream.event(&prior).unwrap();
+        }
+        event["response"]["usage"] = json!({"input_tokens":14,"output_tokens":3});
+        let error = stream.event(&event).unwrap_err();
+        assert!(matches!(error, LlmError::Refused { .. }), "{error:?}");
+        assert_eq!(error.reported_usage().unwrap().total(), 17);
+    }
+}
+
+#[test]
+fn refused_stream_never_retries_or_salvages_later_errors() {
+    let params = params();
+    for event in [
+        json!({"type":"response.failed","response":{"error":{"code":"server_error"}}}),
+        json!({"type":"error","error":{"code":"rate_limit_exceeded"}}),
+        done(call()),
+        text(&"a".repeat(3000)),
+    ] {
+        let mut stream = ResponseStream::new(None,&params,&[],Default::default());
+        stream.event(&json!({"type":"response.refusal.delta","delta":"blocked"})).unwrap();
+        assert!(matches!(stream.event(&event),Err(LlmError::Refused { .. })));
+        assert!(stream.take_output().is_empty());
+    }
+}
+
+#[test]
+fn a_late_incomplete_frame_preserves_usage_but_cannot_authorize_a_repair() {
+    let params = params();
+    let mut stream = ResponseStream::new(None, &params, &[], Default::default());
+    stream.event(&done(call())).unwrap();
+    let event = json!({"type":"response.incomplete","response":{
+        "usage":{"input_tokens":10,"output_tokens":6},
+        "incomplete_details":{"reason":"max_output_tokens"}
+    }});
+    let error = stream.event(&event).unwrap_err();
+    assert!(matches!(error, LlmError::ToolStreamInterrupted { .. }));
+    assert_eq!(error.reported_usage().unwrap().total(), 16);
+}
+
+#[test]
 fn explicit_error_changed_call_and_multiple_calls_after_dispatch_never_retry() {
     let params = params();
     let mut second = call();
@@ -135,7 +250,7 @@ fn explicit_error_changed_call_and_multiple_calls_after_dispatch_never_retry() {
     ] {
         let mut stream = ResponseStream::new(None, &params, &[], Default::default());
         stream.event(&done(call())).unwrap();
-        assert!(matches!(stream.event(&event), Err(LlmError::Provider(_))));
+        assert!(matches!(stream.event(&event), Err(LlmError::ToolStreamInterrupted { .. })));
     }
     let mut stream = ResponseStream::new(None, &params, &[], Default::default());
     stream.event(&done(call())).unwrap();

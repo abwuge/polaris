@@ -63,8 +63,8 @@ pub(crate) async fn send_http(
     // generation. Only the runtime can reserve a second bounded attempt.
     let (idle, repetition) = (http.idle, http.repetition);
     let http = if polaris_plugin_sdk::llm::SINGLE_ACCOUNTED_SEND.try_with(|_| ()).is_ok() {
-        http.single_attempt()
-    } else { http.regular() };
+        http.single_attempt(endpoint)
+    } else { http.regular(endpoint) };
     let mut body = history.parameters.clone();
     body["input"] = Value::Array(history.input);
     let mut outbound = http

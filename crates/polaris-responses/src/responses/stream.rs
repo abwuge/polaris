@@ -18,6 +18,7 @@ pub(crate) struct ResponseStream<'a> {
     text: String,
     usage: TokenUsage,
     completed: bool,
+    refused: bool,
     salvaged: bool,
     output: Vec<Value>,
     reasoning: bool,
@@ -57,7 +58,8 @@ impl<'a> ResponseStream<'a> {
                 self.data.clear();
                 return Ok(false);
             }
-            let event = serde_json::from_str(&self.data).map_err(|e| LlmError::Parse(e.to_string()))?;
+            let event =
+                serde_json::from_str(&self.data).map_err(|e| LlmError::Parse(e.to_string()))?;
             self.data.clear();
             self.event(&event)?;
             return Ok(true);
@@ -73,9 +75,9 @@ impl<'a> ResponseStream<'a> {
     pub(crate) fn event(&mut self, event: &Value) -> Result<(), LlmError> {
         match self.apply(event) {
             Err(LlmError::Repetition) => self.salvage(),
-            Err(_) if self.confirmed => Err(LlmError::Provider(
-                "已收到工具调用，后续响应异常，已停止重试。".into(),
-            )),
+            Err(_) if self.confirmed => Err(LlmError::ToolStreamInterrupted {
+                usage: terminal_usage(&event["response"]),
+            }),
             result => result,
         }
     }
@@ -84,6 +86,25 @@ impl<'a> ResponseStream<'a> {
         let kind = event["type"].as_str().unwrap_or_default();
         let item = &event["item"];
         let response = &event["response"];
+        self.refused |= kind.starts_with("response.refusal.")
+            || event["part"]["type"] == "refusal"
+            || refusal_item(item);
+        if matches!(kind, "response.completed" | "response.incomplete" | "response.failed") {
+            self.refused |= response["incomplete_details"]["reason"] == "content_filter"
+                || response["output"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(refusal_item));
+        }
+        if self.refused {
+            // Drain refusal framing for terminal usage. A later disconnect,
+            // error or stray tool must never turn a refusal into a repair.
+            if kind.starts_with("response.refusal.") || kind.starts_with("response.content_part.")
+                || (kind.starts_with("response.output_item.") && item["type"] == "message")
+            {
+                return Ok(());
+            }
+            return Err(LlmError::Refused { usage: terminal_usage(response) });
+        }
         if item["type"] == "function_call" || kind.starts_with("response.function_call_arguments.")
         {
             if let Some(index) = event["output_index"].as_u64() {
@@ -107,10 +128,11 @@ impl<'a> ResponseStream<'a> {
         }
         match kind {
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                if self
-                    .reasoning_watch
-                    .repeated(event["delta"].as_str().unwrap_or_default(), false, &self.repetition)
-                {
+                if self.reasoning_watch.repeated(
+                    event["delta"].as_str().unwrap_or_default(),
+                    false,
+                    &self.repetition,
+                ) {
                     return Err(LlmError::Repetition);
                 }
             }
@@ -157,7 +179,20 @@ impl<'a> ResponseStream<'a> {
                         .iter()
                         .filter(|i| i["type"] == "function_call")
                         .count();
-                    if count > 1 || (count == 0 && self.call.is_some()) {
+                    if count > 1 {
+                        // A final snapshot alone has not triggered ToolDone.
+                        // Never repair a changed, duplicated or dispatched ID.
+                        if self.call.is_none()
+                            && self.arguments.is_empty()
+                            && self.independent_calls(items)
+                        {
+                            return Err(LlmError::Incomplete {
+                                usage: terminal_usage(response),
+                            });
+                        }
+                        return Err(invalid_call());
+                    }
+                    if count == 0 && self.call.is_some() {
                         return Err(invalid_call());
                     }
                     self.output.clear();
@@ -187,6 +222,16 @@ impl<'a> ResponseStream<'a> {
                         self.text = final_text;
                     }
                 }
+                if !self.confirmed
+                    && self.text.trim().is_empty()
+                    && response["output"]
+                        .as_array()
+                        .is_some_and(|items| items.iter().all(empty_text_item))
+                {
+                    return Err(LlmError::Incomplete {
+                        usage: terminal_usage(response),
+                    });
+                }
                 self.completed = true;
             }
             "response.failed" => return Err(response_error(&response["error"], self.error_mapper)),
@@ -197,15 +242,13 @@ impl<'a> ResponseStream<'a> {
                 ))
             }
             "response.incomplete" => {
+                let reason = &response["incomplete_details"]["reason"];
+                if !reason.is_null() && reason != "max_output_tokens" {
+                    return Err(LlmError::Provider("模型服务提前结束了回复。".into()));
+                }
                 return Err(LlmError::Incomplete {
-                    usage: response["usage"]
-                        .as_object()
-                        .filter(|u| {
-                            u.get("input_tokens").is_some_and(Value::is_u64)
-                                && u.get("output_tokens").is_some_and(Value::is_u64)
-                        })
-                        .map(|_| responses_usage(&response["usage"])),
-                })
+                    usage: terminal_usage(response),
+                });
             }
             _ => {}
         }
@@ -230,6 +273,35 @@ impl<'a> ResponseStream<'a> {
         Ok(())
     }
 
+    fn independent_calls(&self, items: &[Value]) -> bool {
+        let mut ids = std::collections::HashSet::new();
+        items
+            .iter()
+            .filter(|item| item["type"] == "function_call")
+            .all(|item| {
+                let Some(id) = item["call_id"].as_str() else {
+                    return false;
+                };
+                ids.insert(id)
+                    && self.valid_call(id, item["name"].as_str().unwrap_or_default())
+                    && item.get("status").is_none_or(|s| s == "completed")
+                    && item["arguments"].as_str().is_some_and(|args| {
+                        matches!(serde_json::from_str::<Value>(args), Ok(Value::Object(_)))
+                    })
+            })
+    }
+
+    fn valid_call(&self, id: &str, name: &str) -> bool {
+        !id.is_empty()
+            && !id.chars().any(|c| c.is_whitespace() || c.is_control())
+            && !name.trim().is_empty()
+            && self
+                .tools
+                .iter()
+                .any(|tool| tool["type"] == "function" && tool["name"] == name)
+            && !self.input.iter().any(|prior| prior["call_id"] == id)
+    }
+
     fn identify(&mut self, item: &Value) -> Result<(), LlmError> {
         self.check_item_id(&item["id"])?;
         let name = item["name"].as_str().ok_or_else(invalid_call)?;
@@ -239,15 +311,7 @@ impl<'a> ResponseStream<'a> {
                 return Err(invalid_call());
             }
         } else {
-            if id.is_empty()
-                || id.chars().any(|c| c.is_whitespace() || c.is_control())
-                || name.trim().is_empty()
-                || !self
-                    .tools
-                    .iter()
-                    .any(|tool| tool["type"] == "function" && tool["name"] == name)
-                || self.input.iter().any(|prior| prior["call_id"] == id)
-            {
+            if !self.valid_call(id, name) {
                 return Err(invalid_call());
             }
             self.call = Some(FunctionCall {
@@ -324,6 +388,9 @@ impl<'a> ResponseStream<'a> {
     // Never retry a request whose action could already have started. A complete
     // JSON prefix without item.done is usable only for a detected runaway tail.
     pub(crate) fn disconnected(&mut self, error: LlmError) -> Result<(), LlmError> {
+        if self.refused {
+            return Err(LlmError::Refused { usage: None });
+        }
         if !self.confirmed {
             return Err(error);
         }
@@ -387,6 +454,33 @@ impl<'a> ResponseStream<'a> {
             usage: self.usage,
         })
     }
+}
+
+fn terminal_usage(response: &Value) -> Option<TokenUsage> {
+    let usage = &response["usage"];
+    for field in ["input_tokens", "output_tokens"] {
+        u32::try_from(usage[field].as_u64()?).ok()?;
+    }
+    Some(responses_usage(usage))
+}
+
+fn refusal_item(item: &Value) -> bool {
+    item["type"] == "refusal"
+        || (item["type"] == "message"
+            && item["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal")))
+}
+
+fn empty_text_item(item: &Value) -> bool {
+    item["type"] == "reasoning"
+        || (item["type"] == "message"
+            && item["content"].as_array().is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    part["type"] == "output_text"
+                        && part["text"].as_str().is_some_and(|s| s.trim().is_empty())
+                })
+            }))
 }
 
 fn invalid_call() -> LlmError {

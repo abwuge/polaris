@@ -4,6 +4,9 @@ use polaris_runtime::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Ro
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "transport/completion.rs"]
+mod completion;
+
 async fn fixture(
     terminal: Option<&str>,
 ) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
@@ -22,8 +25,6 @@ async fn fixture_for_protocol(
     status: &str,
     protocol: &str,
 ) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
     let mut body = String::new();
     for text in ["{\"ok\":", "true}"] {
         body.push_str(&format!(
@@ -64,6 +65,16 @@ async fn fixture_for_protocol(
     if status != "200 OK" {
         body = r#"{"error":{"message":"test-secret-in-response"}}"#.into();
     }
+    mock_stream(protocol, status, &body).await
+}
+
+async fn mock_stream(
+    protocol: &str,
+    status: &str,
+    body: &str,
+) -> (GenaiClient, tokio::task::JoinHandle<serde_json::Value>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
     let response = format!("HTTP/1.1 {status}\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
     let path = match protocol {
         "openai_cc" | "xai" | "deepseek" => "/v1/chat/completions",
@@ -371,7 +382,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     input.system = Some("trusted instructions".into());
     input.prompt_cache_key = Some("same-cache-key".into());
     // Missing original replay is an error, never a reason to synthesize one.
-    assert!(polaris_responses::remote_compaction::compact(http.regular(), &endpoint, "fixture-key", "fixture", input.clone(), None).await.is_err());
+    assert!(polaris_responses::remote_compaction::compact(http.regular(&endpoint), &endpoint, "fixture-key", "fixture", input.clone(), None).await.is_err());
     let initial = polaris_responses::responses::complete(&http, &endpoint, Some("fixture-key"), "fixture", input.clone(), None).await.unwrap();
     let replay = initial.replay.unwrap();
     let original = replay.input.clone();
@@ -380,7 +391,7 @@ async fn remote_compaction_and_continuation_use_same_endpoint_and_preserve_canon
     compact_request.system = None;
     compact_request.messages.clear();
     let compacted =
-        polaris_responses::remote_compaction::compact(http.regular(), &endpoint, "fixture-key", "fixture", compact_request, None)
+        polaris_responses::remote_compaction::compact(http.regular(&endpoint), &endpoint, "fixture-key", "fixture", compact_request, None)
             .await
             .unwrap();
     assert_eq!(compacted.output, expected.as_array().unwrap().clone());
@@ -1013,6 +1024,34 @@ async fn runaway_tool_suffix_drops_the_socket_and_replays_only_valid_arguments()
 }
 
 #[tokio::test]
+async fn websocket_refusal_is_terminal_across_disconnect_and_parent_eviction() {
+    for evicted in [false,true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let client = executor_client(listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(socket).await.unwrap();
+            ws_request(&mut ws).await;
+            ws_complete(&mut ws, "prefix").await;
+            assert_eq!(ws_request(&mut ws).await["previous_response_id"], "prefix");
+            if evicted {
+                ws_event(&mut ws, json!({"type":"response.content_part.added","part":{"type":"refusal"}})).await;
+                ws_event(&mut ws, json!({"type":"error","error":{"code":"previous_response_not_found"}})).await;
+            } else {
+                ws_event(&mut ws, json!({"type":"response.refusal.delta","delta":"blocked"})).await;
+            }
+            listener
+        });
+        let mut request = native_request();
+        request.replay = client.complete(request.clone()).await.unwrap().replay;
+        let response = tokio::time::timeout(std::time::Duration::from_secs(3), client.complete(request)).await.unwrap();
+        assert!(matches!(response, Err(LlmError::Refused { .. })), "{response:?}");
+        let listener = worker.await.unwrap();
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
+    }
+}
+
+#[tokio::test]
 async fn websocket_late_previous_response_error_never_reissues_a_completed_tool() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let client = executor_client(listener.local_addr().unwrap());
@@ -1029,7 +1068,7 @@ async fn websocket_late_previous_response_error_never_reissues_a_completed_tool(
     let mut request = native_request();
     request.replay = client.complete(request.clone()).await.unwrap().replay;
     let next = tokio::time::timeout(std::time::Duration::from_secs(3), client.complete(request)).await.unwrap();
-    assert!(matches!(next, Err(LlmError::Provider(_))));
+    assert!(matches!(next, Err(LlmError::ToolStreamInterrupted { .. })));
     let listener = worker.await.unwrap();
     assert!(tokio::time::timeout(std::time::Duration::from_millis(50), listener.accept()).await.is_err());
 }
@@ -1061,7 +1100,7 @@ async fn scoped_http_fallback_is_sticky_and_sse_eof_keeps_a_completed_tool() {
     });
     let mut request = native_request();
     let mut session = Session::default();
-    assert!(input_token_bound(http.regular(), &endpoint, None, "scope", &request).await.unwrap() > 99);
+    assert!(input_token_bound(http.regular(&endpoint), &endpoint, None, "scope", &request).await.unwrap() > 99);
     let result = HTTP_FALLBACK.scope((), session.complete(&http, &endpoint, None, "scope", request.clone(), None))
         .await.unwrap();
     assert_eq!(result.tool_calls.len(), 1);

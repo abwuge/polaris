@@ -16,13 +16,28 @@ fn responses_usage(value: &serde_json::Value) -> TokenUsage {
     }
 }
 
-/// Reuse one pair of connection pools per timeout policy. Authentication
+/// Keep local API requests and credentials on the same machine even when
+/// the platform proxy ignores its loopback exclusion. Never infer a local
+/// endpoint from a substring, an arbitrary DNS lookup or a private LAN IP.
+pub fn is_loopback_endpoint(endpoint: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(endpoint) else { return false };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else { return false };
+    matches!(host, "localhost" | "localhost.")
+        || host.trim_matches(['[', ']']).parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.to_canonical().is_loopback())
+}
+
+/// Reuse connection pools per timeout policy. Authentication
 /// stays on each request. A bounded generation cannot follow a redirect or
 /// retry a POST without a new reservation from the runtime.
 #[derive(Clone)]
 pub struct Transport {
     regular: reqwest::Client,
     bounded: reqwest::Client,
+    local: std::sync::Arc<std::sync::OnceLock<reqwest::Client>>,
     pub(crate) connect: std::time::Duration,
     pub(crate) idle: std::time::Duration,
     pub repetition: RepetitionPolicy,
@@ -33,6 +48,7 @@ impl Transport {
         let builder = || reqwest::Client::builder().connect_timeout(connect).read_timeout(idle);
         Self {
             regular: builder().build().expect("HTTP client"),
+            local: Default::default(),
             bounded: builder()
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
@@ -44,12 +60,51 @@ impl Transport {
         }
     }
 
-    pub fn regular(&self) -> &reqwest::Client {
-        &self.regular
+    pub fn regular(&self, endpoint: &str) -> &reqwest::Client {
+        if is_loopback_endpoint(endpoint) {
+            self.local_client()
+        } else {
+            &self.regular
+        }
     }
 
-    pub fn single_attempt(&self) -> &reqwest::Client {
-        &self.bounded
+    pub fn single_attempt(&self, endpoint: &str) -> &reqwest::Client {
+        if is_loopback_endpoint(endpoint) {
+            self.local_client()
+        } else {
+            &self.bounded
+        }
+    }
+
+    fn local_client(&self) -> &reqwest::Client {
+        self.local.get_or_init(|| {
+            // A local redirect must never turn the direct client into an
+            // outbound request that bypasses the user's remote proxy.
+            reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(self.connect)
+                .read_timeout(self.idle)
+                .build()
+                .expect("loopback HTTP client")
+        })
+    }
+}
+
+#[test]
+fn only_loopback_http_origins_share_the_direct_pool() {
+    let http = Transport::default();
+    let local = http.regular("http://127.0.0.1:11434");
+    for origin in ["http://localhost", "https://LOCALHOST.:1234/v1", "http://127.2.3.4",
+                   "http://[::1]:443", "http://[::ffff:127.0.0.1]/models"] {
+        assert!(std::ptr::eq(local, http.clone().single_attempt(origin)), "{origin}");
+    }
+    for origin in ["https://localhost.example", "http://127.0.0.1@service.invalid",
+                   "https://example.invalid/localhost", "https://192.168.1.2",
+                   "https://[::]", "http://localhost.invalid", "file://localhost", ""] {
+        assert!(std::ptr::eq(http.regular(origin), &http.regular), "{origin}");
+        assert!(std::ptr::eq(http.single_attempt(origin), &http.bounded), "{origin}");
     }
 }
 

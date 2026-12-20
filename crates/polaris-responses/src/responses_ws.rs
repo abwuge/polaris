@@ -321,6 +321,8 @@ impl Connection {
                 return Err(ExchangeError::PreviousResponseNotFound);
             }
             output_started |= kind.starts_with("response.output_")
+                || kind.starts_with("response.refusal.")
+                || kind.starts_with("response.content_part.")
                 || kind.starts_with("response.function_call_")
                 || kind.starts_with("response.reasoning");
             stream.event(&event).map_err(ExchangeError::Inference)?;
@@ -333,10 +335,12 @@ impl Connection {
             }
         };
         if !stream.completed() {
-            if !output_started {
-                return Err(ExchangeError::Inference(LlmError::transient(TransientKind::Connection)));
-            }
-            stream.disconnected(LlmError::transient(TransientKind::InterruptedStream))
+            let kind = if output_started {
+                TransientKind::InterruptedStream
+            } else {
+                TransientKind::Connection
+            };
+            stream.disconnected(LlmError::transient(kind))
                 .map_err(ExchangeError::Inference)?;
         }
         let output = stream.take_output();

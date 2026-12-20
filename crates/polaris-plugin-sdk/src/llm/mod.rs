@@ -71,6 +71,13 @@ pub enum LlmError {
     Parse(String),
     #[error("模型回复未完整生成，当前操作未执行。")]
     Incomplete { usage: Option<TokenUsage> },
+    /// An explicit refusal is terminal, even when the response contains no text.
+    #[error("模型服务拒绝了本次请求。")]
+    Refused { usage: Option<TokenUsage> },
+    /// A streamed function item can already be running. Keep any terminal
+    /// metering without authorizing a repair or an automatic retry.
+    #[error("收到工具请求后响应异常。请核对执行结果，避免重复操作。")]
+    ToolStreamInterrupted { usage: Option<TokenUsage> },
     #[error("模型持续重复输出，已中止本次生成。")]
     Repetition,
 }
@@ -104,6 +111,15 @@ fn transient_message(kind: TransientKind, detail: Option<&str>) -> String {
 }
 
 impl LlmError {
+    /// Tokens reported by a terminal provider event, including unusable answers.
+    pub fn reported_usage(&self) -> Option<TokenUsage> {
+        match self {
+            Self::Incomplete { usage } | Self::Refused { usage }
+            | Self::ToolStreamInterrupted { usage } => *usage,
+            _ => None,
+        }
+    }
+
     pub fn transient(kind: TransientKind) -> Self {
         Self::Transient {
             kind,
@@ -275,13 +291,19 @@ impl TokenUsage {
     }
 
     pub fn add(&mut self, usage: Self) {
+        // One event carries just one cache count. A partial sum would
+        // misclassify input without a cache breakdown as uncached.
+        let current = self.cached_input_tokens.map(|n| n.min(self.input_tokens));
+        let incoming = usage.cached_input_tokens.map(|n| n.min(usage.input_tokens));
+        self.cached_input_tokens = match (self.input_tokens, usage.input_tokens) {
+            (0, 0) => current.or(incoming),
+            (0, _) => incoming,
+            (_, 0) => current,
+            _ => current.zip(incoming).map(|(a, b)| a.saturating_add(b)),
+        };
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
         self.embedding_tokens = self.embedding_tokens.saturating_add(usage.embedding_tokens);
-        if let Some(cached) = usage.cached_input_tokens {
-            self.cached_input_tokens =
-                Some(self.cached_input_tokens.unwrap_or(0).saturating_add(cached));
-        }
     }
 }
 
@@ -351,6 +373,63 @@ pub trait LlmClient: Send + Sync {
     /// model/connection/cache identity. Return the complete canonical window.
     async fn compact(&self, _request: LlmRequest) -> Result<CompactResponse, LlmError> {
         Err(LlmError::Provider("当前模型连接不支持远程上下文压缩".into()))
+    }
+}
+
+#[cfg(test)]
+mod usage_tests {
+    use super::TokenUsage;
+
+    fn input(input_tokens: u32, cached_input_tokens: Option<u32>) -> TokenUsage {
+        TokenUsage {
+            input_tokens,
+            cached_input_tokens,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn missing_cache_details_for_any_input_keep_the_aggregate_unknown() {
+        let known = input(80, Some(50));
+        let unknown = input(100, None);
+        for (mut total, next) in [(known, unknown), (unknown, known)] {
+            total.add(next);
+            assert_eq!(total.input_tokens, 180);
+            assert_eq!(total.cached_input_tokens, None);
+            total.add(input(10, Some(0)));
+            assert_eq!(total.cached_input_tokens, None);
+        }
+    }
+
+    #[test]
+    fn output_and_embedding_usage_do_not_change_cache_coverage() {
+        let mut total = TokenUsage::default();
+        total.add(TokenUsage {
+            output_tokens: 5,
+            ..Default::default()
+        });
+        total.add(input(80, Some(50)));
+        total.add(TokenUsage {
+            embedding_tokens: 7,
+            ..Default::default()
+        });
+        total.add(input(0, Some(100)));
+        assert_eq!(total.cached_input_tokens, Some(50));
+        assert_eq!(total.total(), 92);
+        let mut unknown = input(80, None);
+        unknown.add(input(0, Some(0)));
+        assert_eq!(unknown.cached_input_tokens, None);
+    }
+
+    #[test]
+    fn cache_is_clamped_to_each_input_before_summing() {
+        let mut total = input(10, Some(100));
+        total.add(input(20, Some(0)));
+        total.add(input(5, Some(50)));
+        assert_eq!(total.cached_input_tokens, Some(15));
+        total.add(input(u32::MAX, Some(u32::MAX)));
+        assert_eq!(total.input_tokens, u32::MAX);
+        assert_eq!(total.cached_input_tokens, Some(u32::MAX));
     }
 }
 

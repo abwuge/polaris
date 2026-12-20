@@ -1,6 +1,9 @@
 //! genai's native Ollama adapter ignores both reasoning_effort and extra_body.
 //! Send the model's think setting through /api/chat and read its NDJSON stream.
-use super::{LlmError, LlmRequest, LlmResponse, Role, ServiceTarget, TokenUsage, TransientKind};
+use super::{
+    finish_text, unexpected_tool, LlmError, LlmRequest, LlmResponse, Role, ServiceTarget, TextEnd,
+    TransientKind,
+};
 use polaris_responses::transport_error;
 use serde_json::{json, Value};
 
@@ -66,34 +69,43 @@ pub(super) async fn complete(
                     LlmError::Provider("Ollama 生成失败，请检查模型设置".into())
                 }));
             }
-            if let Some(content) = event["message"]["content"].as_str() {
-                text.push_str(content);
+            let finish = |text, status| {
+                let count = |key: &str| event[key].as_u64().and_then(|n| u32::try_from(n).ok());
+                finish_text(
+                    text,
+                    status,
+                    count("prompt_eval_count"),
+                    count("eval_count"),
+                    None,
+                )
+            };
+            if let Some(message) = event.get("message") {
+                if !message.is_object() {
+                    return Err(LlmError::Parse("Ollama 响应格式错误".into()));
+                }
+                if !message["refusal"].is_null() && message["refusal"] != "" {
+                    return finish(text, TextEnd::Refused);
+                }
+                if !message["tool_calls"].is_null()
+                    && !message["tool_calls"].as_array().is_some_and(Vec::is_empty)
+                {
+                    return Err(unexpected_tool());
+                }
+                match &message["content"] {
+                    Value::String(content) => text.push_str(content),
+                    Value::Null => {}
+                    _ => return Err(LlmError::Parse("Ollama 响应格式错误".into())),
+                }
             }
             if event["done"] == true {
-                if event["done_reason"]
-                    .as_str()
-                    .is_some_and(|reason| reason != "stop")
-                    || text.trim().is_empty()
-                {
-                    return Err(LlmError::Parse("Ollama 未返回完整文本，请重试".into()));
-                }
-                let count = |key: &str| {
-                    event[key]
-                        .as_u64()
-                        .and_then(|n| u32::try_from(n).ok())
-                        .unwrap_or(0)
+                let status = match &event["done_reason"] {
+                    Value::Null => TextEnd::Complete,
+                    Value::String(reason) if reason == "stop" => TextEnd::Complete,
+                    Value::String(reason) if reason == "length" => TextEnd::Truncated,
+                    Value::String(reason) if reason == "content_filter" => TextEnd::Refused,
+                    _ => return Err(LlmError::Parse("Ollama 未返回有效的结束原因。".into())),
                 };
-                let usage = TokenUsage {
-                    input_tokens: count("prompt_eval_count"),
-                    output_tokens: count("eval_count"),
-                    ..Default::default()
-                };
-                return Ok(LlmResponse {
-                    text,
-                    usage,
-                    tool_calls: vec![],
-                    replay: None,
-                });
+                return finish(text, status);
             }
         }
         pending.drain(..stream.byte_offset());
