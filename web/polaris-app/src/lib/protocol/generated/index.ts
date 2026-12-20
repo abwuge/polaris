@@ -115,6 +115,7 @@ export * from "./TaskState";
 export * from "./TaskStatus";
 export * from "./TodoSource";
 export * from "./ToolCall";
+export * from "./ToolPluginMeta";
 export * from "./ToolStep";
 export * from "./ToolStepKind";
 export * from "./UnreadOutcome";

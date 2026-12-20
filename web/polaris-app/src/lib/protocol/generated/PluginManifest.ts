@@ -5,9 +5,10 @@ import type { LocalePluginMeta } from "./LocalePluginMeta";
 import type { PluginKind } from "./PluginKind";
 import type { PluginSetting } from "./PluginSetting";
 import type { PreviewPluginMeta } from "./PreviewPluginMeta";
+import type { ToolPluginMeta } from "./ToolPluginMeta";
 
 export type PluginManifest = { version: number, id: string, name: string, description: string, kind: PluginKind, agent: AgentPluginMeta | null, account: AccountPluginUi | null, embedding_space: string | null,
 /**
  * Omit to sign all settings. An empty list declares a fixed embedding space.
  */
-space_settings?: Array<string>, preview: PreviewPluginMeta | null, locale: LocalePluginMeta | null, settings: Array<PluginSetting>, browser_extension: boolean, };
+space_settings?: Array<string>, preview: PreviewPluginMeta | null, locale: LocalePluginMeta | null, tool: ToolPluginMeta | null, settings: Array<PluginSetting>, browser_extension: boolean, };

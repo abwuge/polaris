@@ -206,7 +206,21 @@ pub struct LlmRequest {
 
 impl LlmRequest {
     pub fn has_images(&self) -> bool {
+        fn has_media_value(value: &serde_json::Value) -> bool {
+            match value {
+                serde_json::Value::Array(items) => items.iter().any(has_media_value),
+                serde_json::Value::Object(map) => {
+                    matches!(
+                        map.get("type").and_then(|v| v.as_str()),
+                        Some("input_image" | "image_url" | "computer_screenshot")
+                    ) || map.get("content").is_some_and(has_media_value)
+                        || map.get("output").is_some_and(has_media_value)
+                }
+                _ => false,
+            }
+        }
         self.messages.iter().any(|message| !message.images.is_empty())
+            || self.context_items.iter().any(has_media_value)
     }
 
     pub fn response_input(&self) -> Vec<serde_json::Value> {

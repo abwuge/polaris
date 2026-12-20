@@ -252,6 +252,7 @@ impl Session {
                             .input(AgentInput::ToolResult {
                                 call_id: call.call_id,
                                 content: content.to_string(),
+                                images: Vec::new(),
                                 is_error,
                             })
                             .await

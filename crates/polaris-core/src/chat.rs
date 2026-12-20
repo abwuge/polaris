@@ -167,6 +167,7 @@ pub enum ToolStepKind {
     Conversation,
     ListModels,
     GenerateImage,
+    PluginTool,
 }
 
 /// The host reached its deadline. The shell may already have exited while

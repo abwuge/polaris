@@ -9,9 +9,23 @@ fn call(name: &str, args: Value) -> FunctionCall {
     }
 }
 
+fn builtin_tools(
+    role: AgentRole,
+    conversations: bool,
+    images: bool,
+    memory: bool,
+    waiting: bool,
+) -> Vec<Value> {
+    tools(role, conversations, images, memory, waiting, &[])
+}
+
+fn builtin_decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, String> {
+    decision(call, tools, &[])
+}
+
 #[test]
 fn advertised_calls_match_executor_operations() {
-    let all = tools(AgentRole::Assistant, true, true, true, true);
+    let all = builtin_tools(AgentRole::Assistant, true, true, true, true);
     let id = uuid::Uuid::new_v4();
     let samples = [
         ("inspect", json!({"path":"."})),
@@ -132,7 +146,7 @@ fn advertised_calls_match_executor_operations() {
         if !matches!(name, "report" | "done" | "blocked" | "deliver" | "handoff") {
             args["intent"] = "verify".into();
         }
-        let value = decision(&call(name, args), &all).unwrap();
+        let value = builtin_decision(&call(name, args), &all).unwrap();
         if name == "handoff" {
             assert!(value.get("step").is_none());
             serde_json::from_value::<ChatReply>(value).unwrap();
@@ -150,7 +164,7 @@ fn advertised_calls_match_executor_operations() {
         serde_json::from_value::<ExecutorStep>(value).unwrap();
     }
     // Clearing daily_token_budget with explicit null must also validate.
-    let clear = decision(
+    let clear = builtin_decision(
         &call(
             "autonomous_update_settings",
             json!({"daily_token_budget": null, "intent": "clear budget"}),
@@ -163,13 +177,13 @@ fn advertised_calls_match_executor_operations() {
 
 #[test]
 fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
-    let tools = tools(AgentRole::Assistant, false, false, false, false);
+    let tools = builtin_tools(AgentRole::Assistant, false, false, false, false);
     let mut request = json!({
         "file":"a", "offset":3, "max_bytes":10, "intent":"compare sections", "task_title":"Compare",
         "phase":"Read", "review_criteria":["different regions"],
         "also":[{"file":"b","max_bytes":19000},{"file":"c","offset":40},{"file":"d"}]
     });
-    let args = decision(&call("read", request.clone()), &tools).unwrap();
+    let args = builtin_decision(&call("read", request.clone()), &tools).unwrap();
     let reads = args["steps"].as_array().unwrap();
     assert_eq!(reads.len(), 4);
     assert_eq!(reads[0]["max_bytes"], 10);
@@ -188,7 +202,7 @@ fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
     assert!(args.get("step").is_none());
     assert!(args.get("file").is_none());
     request["also"].as_array_mut().unwrap().push(json!({"file":"e"}));
-    assert!(decision(&call("read", request.clone()), &tools).is_err());
+    assert!(builtin_decision(&call("read", request.clone()), &tools).is_err());
     for extra in [
         json!({"file":"a","step":"run","command":"test"}),
         json!({"file":"a","task_title":"spoof"}),
@@ -196,35 +210,35 @@ fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
         json!({"file":""}),
     ] {
         request["also"] = json!([extra]);
-        assert!(decision(&call("read", request.clone()), &tools).is_err());
+        assert!(builtin_decision(&call("read", request.clone()), &tools).is_err());
     }
     let shared = discovery_tools();
     assert_eq!(shared.len(), 2);
     let read = call("read", json!({"file":"a","intent":"compare","also":[{"file":"b"}]}));
-    assert!(decision(&read, &shared).is_err());
+    assert!(builtin_decision(&read, &shared).is_err());
 }
 
 #[test]
 fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
-    let all = tools(AgentRole::Assistant, true, false, false, false);
+    let all = builtin_tools(AgentRole::Assistant, true, false, false, false);
     let inspect = call("inspect", json!({
         "path":".","pattern":"first","intent":"compare","phase":"Search",
         "also":[{"path":"src","pattern":"next","offset":12,"max_bytes":7}]
     }));
-    let plan = decision(&inspect, &all).unwrap();
+    let plan = builtin_decision(&inspect, &all).unwrap();
     assert_eq!(plan["phase"], "Search");
     assert_eq!(plan["steps"][0]["step"], "inspect");
     assert_eq!(plan["steps"][0]["pattern"], "first");
     assert_eq!(plan["steps"][0]["max_bytes"], 4096);
     assert_eq!(plan["steps"][1]["offset"], 12);
     assert_eq!(plan["steps"][1]["max_bytes"], 7);
-    assert!(decision(&inspect, &discovery_tools()).is_err());
+    assert!(builtin_decision(&inspect, &discovery_tools()).is_err());
     let probe = "autonomous_probe_workspace";
     let mut args = json!({
         "workspace":"/project","mode":"list","path":".","intent":"compare",
         "also":[{"mode":"search","pattern":"next"},{"mode":"read","path":"src/lib.rs"}]
     });
-    let plan = decision(&call(probe, args.clone()), &all).unwrap();
+    let plan = builtin_decision(&call(probe, args.clone()), &all).unwrap();
     assert!(!plan.as_object().unwrap().contains_key("workspace"));
     assert_eq!(plan["steps"][0]["mode"], "list");
     assert!(plan["steps"][1].get("path").is_none());
@@ -237,8 +251,8 @@ fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
         assert_eq!(step["workspace"], "/project");
         serde_json::from_value::<ExecutorStep>(step.clone()).unwrap();
     }
-    let worker = tools(AgentRole::Executor, true, false, false, false);
-    assert!(decision(&call(probe, args.clone()), &worker).is_err());
+    let worker = builtin_tools(AgentRole::Executor, true, false, false, false);
+    assert!(builtin_decision(&call(probe, args.clone()), &worker).is_err());
     for extra in [
         json!({"mode":"list","workspace":"/other"}),
         json!({"mode":"list","action":"autonomous_publish_item"}),
@@ -247,16 +261,16 @@ fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
         json!({"mode":"list","also":[{"mode":"list"}]}),
     ] {
         args["also"] = json!([extra]);
-        assert!(decision(&call(probe, args.clone()), &all).is_err());
+        assert!(builtin_decision(&call(probe, args.clone()), &all).is_err());
     }
     args["also"] = json!([{"mode":"list"}]);
     args["mode"] = "overview".into();
-    assert!(decision(&call(probe, args), &all).is_err());
+    assert!(builtin_decision(&call(probe, args), &all).is_err());
 }
 
 #[test]
 fn native_tools_are_scoped_to_available_capabilities() {
-    let limited = tools(AgentRole::Executor, false, false, false, false);
+    let limited = builtin_tools(AgentRole::Executor, false, false, false, false);
     let names: Vec<_> = limited
         .iter()
         .map(|t| t["name"].as_str().unwrap())
@@ -272,15 +286,15 @@ fn native_tools_are_scoped_to_available_capabilities() {
         }
     }
 
-    let child = tools(AgentRole::Executor, true, false, true, false);
+    let child = builtin_tools(AgentRole::Executor, true, false, true, false);
     assert!(child.iter().any(|t| t["name"] == "conversation_read"));
     assert!(child.iter().any(|t| t["name"] == "recall"));
     assert!(!child.iter().any(|t| t["name"] == "conversation_start_task"));
-    let active = tools(AgentRole::Assistant, true, true, true, false);
+    let active = builtin_tools(AgentRole::Assistant, true, true, true, false);
     let handoff = call("handoff", json!({"reply":"ready","handoffs":[]}));
-    assert!(decision(&handoff, &active).is_err());
+    assert!(builtin_decision(&handoff, &active).is_err());
 
-    let technical = tools(AgentRole::TechDirector, true, true, true, true);
+    let technical = builtin_tools(AgentRole::TechDirector, true, true, true, true);
     for name in [
         "delegate",
         "list_models",
@@ -301,15 +315,15 @@ fn native_tools_are_scoped_to_available_capabilities() {
         assert!(fields.get("task_title").is_none());
         assert!(fields.get("project_rules").is_none());
     }
-    assert!(decision(&handoff, &technical).is_ok());
+    assert!(builtin_decision(&handoff, &technical).is_ok());
     let delivery = call("deliver", json!({"summary":"Ready","files":["out.txt"]}));
-    assert!(decision(&delivery, &technical).is_err());
-    assert!(decision(&delivery, &active).is_ok());
+    assert!(builtin_decision(&delivery, &technical).is_err());
+    assert!(builtin_decision(&delivery, &active).is_ok());
 }
 
 #[test]
 fn metadata_accompanies_the_operation_without_changing_its_arguments() {
-    let available = tools(AgentRole::Assistant, true, true, true, false);
+    let available = builtin_tools(AgentRole::Assistant, true, true, true, false);
     let mut expected = json!({
         "need":{"lookup":"read","memory_id":"hit","version":2},
         "intent":"verify","phase":"Read","review_criteria":["Verified"],"review_reasoning_effort":"vendor-deep",
@@ -317,7 +331,7 @@ fn metadata_accompanies_the_operation_without_changing_its_arguments() {
         "project_rules":[{"message_id":"msg","quote":"Always","rule":"Always"}],
         "memory_reflection":{"checkpoint":"token","changes":[]}
     });
-    let value = decision(&call("recall", expected.clone()), &available).unwrap();
+    let value = builtin_decision(&call("recall", expected.clone()), &available).unwrap();
     expected["step"] = "recall".into();
     assert_eq!(value, expected);
     serde_json::from_value::<ExecutorStep>(value).unwrap();
@@ -325,7 +339,7 @@ fn metadata_accompanies_the_operation_without_changing_its_arguments() {
 
 #[test]
 fn reject_spoofed_or_invalid_calls_before_dispatch() {
-    let available = tools(AgentRole::Assistant, true, true, true, true);
+    let available = builtin_tools(AgentRole::Assistant, true, true, true, true);
     for (name, args) in [
         ("unknown", json!({})),
         ("read", json!({"file":"a","intent":"read","step":"run"})),
@@ -350,12 +364,92 @@ fn reject_spoofed_or_invalid_calls_before_dispatch() {
         ),
         ("conversation_owned_tasks", json!([])),
     ] {
-        assert!(decision(&call(name, args), &available).is_err(), "{name}");
+        assert!(builtin_decision(&call(name, args), &available).is_err(), "{name}");
     }
     let mut malformed = call("done", json!({"summary":"done"}));
     malformed.call_id.clear();
-    assert!(decision(&malformed, &available).is_err());
+    assert!(builtin_decision(&malformed, &available).is_err());
     malformed.call_id = "call_2".into();
     malformed.arguments.push('}');
-    assert!(decision(&malformed, &available).is_err());
+    assert!(builtin_decision(&malformed, &available).is_err());
+}
+
+#[test]
+fn plugin_tools_strip_confirmed_and_map_to_executor_step() {
+    let plugin_tools = vec![crate::tools::RegisteredTool {
+        plugin_id: "computer-use".into(),
+        namespace: "computer_use".into(),
+        raw_name: "scroll".into(),
+        exposed_name: "computer_use_scroll".into(),
+        spec: crate::tools::ToolSpec {
+            name: "scroll".into(),
+            description: "Scroll at coordinates".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "x": {"type": "number"},
+                    "delta_y": {"type": "integer"},
+                    "confirmed": {"type": "boolean"}
+                },
+                "required": ["x", "delta_y", "confirmed"]
+            }),
+            risk: crate::tools::ToolRiskLevel::Standard,
+            supports_multimodal: false,
+            allowed_roles: vec![],
+        },
+    }];
+
+    let defs = tools(AgentRole::Assistant, false, false, false, false, &plugin_tools);
+    let def = defs
+        .iter()
+        .find(|t| t["name"] == "computer_use_scroll")
+        .expect("plugin tool definition exposed");
+    let props = def["parameters"]["properties"].as_object().unwrap();
+    assert!(props.contains_key("x"));
+    assert!(props.contains_key("delta_y"));
+    assert!(props.contains_key("intent"));
+    assert!(props.contains_key("phase"));
+    assert!(props.contains_key("task_title"));
+    assert!(!props.contains_key("confirmed"), "confirmed must never be exposed to model");
+
+    // Model attempting to supply `confirmed: true` must be rejected by schema.
+    assert!(decision(
+        &call(
+            "computer_use_scroll",
+            json!({"x": 120.5, "delta_y": -300, "confirmed": true, "intent": "scroll down"})
+        ),
+        &defs,
+        &plugin_tools
+    )
+    .is_err());
+
+    // Valid call maps cleanly to ExecutorStep::PluginTool with envelope stripped from arguments.
+    let mapped = decision(
+        &call(
+            "computer_use_scroll",
+            json!({"x": 120.5, "delta_y": -300, "intent": "scroll down", "phase": "Operate", "task_title": "Scroll page"})
+        ),
+        &defs,
+        &plugin_tools,
+    )
+    .unwrap();
+    assert_eq!(mapped["phase"], "Operate");
+    assert_eq!(mapped["task_title"], "Scroll page");
+    let step: ExecutorStep = serde_json::from_value(mapped).unwrap();
+    match step {
+        ExecutorStep::PluginTool {
+            plugin,
+            tool,
+            exposed_name,
+            arguments,
+            intent,
+        } => {
+            assert_eq!(plugin, "computer-use");
+            assert_eq!(tool, "scroll");
+            assert_eq!(exposed_name, "computer_use_scroll");
+            assert_eq!(arguments, json!({"x": 120.5, "delta_y": -300}));
+            assert_eq!(intent, "scroll down");
+        }
+        other => panic!("expected PluginTool, got {other:?}"),
+    }
 }

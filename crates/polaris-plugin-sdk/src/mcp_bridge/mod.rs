@@ -290,7 +290,13 @@ impl Server {
         !self.endpoint.pending.lock().unwrap().is_empty()
     }
 
-    pub fn reply(&self, id: &str, content: String, is_error: bool) -> Result<()> {
+    pub fn reply(
+        &self,
+        id: &str,
+        content: String,
+        images: Vec<polaris_core::ImageAttachment>,
+        is_error: bool,
+    ) -> Result<()> {
         let answer = match self.endpoint.pending.lock().unwrap().remove(id) {
             Some(answer) => answer,
             None => {
@@ -302,7 +308,7 @@ impl Server {
         };
         let content = self.endpoint.results.first(id, content)?;
         answer
-            .send(results::response(content, is_error))
+            .send(results::response(content, images, is_error))
             .map_err(|_| {
                 self.endpoint.results.forget(id);
                 if !self.endpoint.closing.load(Ordering::Acquire) {
@@ -656,9 +662,46 @@ mod tests {
             panic!("expected tool event");
         };
         assert_eq!(call.name, "read");
-        server.reply(&call.call_id, "ok".into(), false).unwrap();
+        server
+            .reply(&call.call_id, "ok".into(), Vec::new(), false)
+            .unwrap();
         let result = handler.await.unwrap().unwrap();
         assert_eq!(result["content"][0]["text"], "ok");
+        assert_eq!(result["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn multimodal_tool_reply_emits_mcp_image_content() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let server = Server::open(
+            vec![json!({"name":"computer_use_screenshot","parameters":{"type":"object"}})],
+            tx,
+            McpBridgeConfig::default(),
+        )
+        .await
+        .unwrap();
+        let endpoint = server.endpoint.clone();
+        let handler = tokio::spawn(async move {
+            endpoint
+                .call(&json!({"name":"computer_use_screenshot","arguments":{}}))
+                .await
+        });
+        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
+            panic!("expected tool event");
+        };
+        let image = polaris_core::ImageAttachment {
+            mime: polaris_core::ImageMime::Jpeg,
+            data: "AQID".into(),
+        };
+        server
+            .reply(&call.call_id, "captured".into(), vec![image], false)
+            .unwrap();
+        let result = handler.await.unwrap().unwrap();
+        assert_eq!(result["content"][0]["type"], "text");
+        assert_eq!(result["content"][0]["text"], "captured");
+        assert_eq!(result["content"][1]["type"], "image");
+        assert_eq!(result["content"][1]["mimeType"], "image/jpeg");
+        assert_eq!(result["content"][1]["data"], "AQID");
         assert_eq!(result["isError"], false);
     }
 
@@ -694,14 +737,16 @@ mod tests {
             .expect("callback_expired should wake immediately");
         assert!(expired.lock().unwrap().contains(&call.call_id));
         let err = server
-            .reply(&call.call_id, String::new(), false)
+            .reply(&call.call_id, String::new(), Vec::new(), false)
             .unwrap_err();
         assert_eq!(err.to_string(), TOOL_CALLBACK_EXPIRED);
         let second = server
-            .reply(&call.call_id, String::new(), false)
+            .reply(&call.call_id, String::new(), Vec::new(), false)
             .unwrap_err();
         assert_eq!(second.to_string(), "工具请求不存在或已结束");
-        let unknown = server.reply("unknown", String::new(), false).unwrap_err();
+        let unknown = server
+            .reply("unknown", String::new(), Vec::new(), false)
+            .unwrap_err();
         assert_eq!(unknown.to_string(), "工具请求不存在或已结束");
     }
 
@@ -734,7 +779,7 @@ mod tests {
         assert!(!expired.lock().unwrap().contains(&call.call_id));
         assert!(!server.endpoint.expired_flag.load(Ordering::Acquire));
         let err = server
-            .reply(&call.call_id, String::new(), false)
+            .reply(&call.call_id, String::new(), Vec::new(), false)
             .unwrap_err();
         assert_eq!(err.to_string(), "工具请求不存在或已结束");
     }

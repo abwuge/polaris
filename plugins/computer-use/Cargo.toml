@@ -1,0 +1,36 @@
+[package]
+name = "polaris-computer-use"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+license = "AGPL-3.0-only"
+
+[[bin]]
+name = "polaris-computer-use"
+path = "src/main.rs"
+
+[dependencies]
+polaris-plugin-sdk = { path = "../../crates/polaris-plugin-sdk" }
+polaris-core = { path = "../../crates/polaris-core" }
+anyhow = "1.0"
+async-trait = "0.1"
+base64 = "0.22"
+image = { version = "=0.25.8", default-features = false, features = ["png", "jpeg", "webp"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.40", features = ["full"] }
+tempfile = "3.10"
+
+[workspace]
+resolver = "2"
+
+[profile.dev]
+debug = 1
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "debuginfo"

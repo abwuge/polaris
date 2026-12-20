@@ -502,6 +502,7 @@ export const enMessages = {
   "tool.kind.conversation": "Chat",
   "tool.kind.models": "Models",
   "tool.kind.image": "Image",
+  "tool.kind.plugin_tool": "Plugin tool",
   "tool.kind.tool": "Tool",
   "tool.chapter.verify": "Verification & Build",
   "tool.chapter.run": "Run Commands",

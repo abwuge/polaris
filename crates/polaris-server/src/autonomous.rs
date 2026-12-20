@@ -1398,6 +1398,7 @@ mod tests {
         let state = AppState {
             models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            tools: polaris_runtime::ToolRegistry::new(),
             store,
             plugins: None,
             login: Default::default(),

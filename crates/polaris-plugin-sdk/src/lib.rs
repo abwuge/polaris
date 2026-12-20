@@ -5,3 +5,4 @@ pub mod embedding;
 pub mod llm;
 pub mod mcp_bridge;
 pub mod plugin_io;
+pub mod tool;

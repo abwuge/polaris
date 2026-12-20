@@ -334,8 +334,9 @@ impl AgentSession for ScopedSession {
             AgentInput::ToolResult {
                 call_id,
                 content,
+                images,
                 is_error,
-            } => (content, vec![], Some((call_id, is_error))),
+            } => (content, images, Some((call_id, is_error))),
         };
         request.messages.push(Message {
             role: Role::User,
@@ -352,16 +353,8 @@ impl AgentSession for ScopedSession {
                             .input(AgentInput::ToolResult {
                                 call_id,
                                 content: text,
-                                is_error,
-                            })
-                            .await?;
-                        if images.is_empty() {
-                            return Ok(());
-                        }
-                        self.session
-                            .input(AgentInput::Message {
-                                text: "Images accompanying the latest guidance.".into(),
                                 images,
+                                is_error,
                             })
                             .await
                     } else {

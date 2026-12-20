@@ -8,6 +8,7 @@ use std::{
 };
 
 use anyhow::{ensure, Result};
+use polaris_core::ImageAttachment;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -49,8 +50,17 @@ pub(crate) fn tool() -> Value {
     })
 }
 
-pub(crate) fn response(content: String, is_error: bool) -> Value {
-    json!({"content":[{"type":"text","text":content}], "isError":is_error})
+pub(crate) fn response(content: String, images: Vec<ImageAttachment>, is_error: bool) -> Value {
+    let mut parts = Vec::with_capacity(1 + images.len());
+    parts.push(json!({"type":"text","text":content}));
+    for image in images {
+        parts.push(json!({
+            "type": "image",
+            "data": image.data,
+            "mimeType": image.mime.as_str(),
+        }));
+    }
+    json!({"content": parts, "isError": is_error})
 }
 
 #[derive(Deserialize)]
@@ -100,21 +110,23 @@ impl Pages {
         else {
             return response(
                 "Expected result_id, optional offset and literal pattern.".into(),
+                Vec::new(),
                 true,
             );
         };
         let Some(text) = self.data.lock().unwrap().get(&result_id).cloned() else {
-            return response("Result unavailable in this session.".into(), true);
+            return response("Result unavailable in this session.".into(), Vec::new(), true);
         };
         if !text.is_char_boundary(offset) || pattern.as_deref() == Some("") {
             return response(
                 "Use a valid UTF-8 byte offset and a nonempty pattern.".into(),
+                Vec::new(),
                 true,
             );
         }
         match self.page(&result_id, &text, offset, pattern.as_deref()) {
-            Ok(body) => response(body, false),
-            Err(error) => response(error.to_string(), true),
+            Ok(body) => response(body, Vec::new(), false),
+            Err(error) => response(error.to_string(), Vec::new(), true),
         }
     }
 

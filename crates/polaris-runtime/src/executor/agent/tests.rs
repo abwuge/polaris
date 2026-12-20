@@ -107,7 +107,7 @@ async fn one_agent_read_returns_independent_utf8_windows_in_a_single_callback() 
     assert!(matches!(last.kind, EventKind::ExecutorExited { .. }));
     let replies = script.replies.lock().unwrap();
     assert!(matches!(replies.as_slice(),
-        [AgentInput::ToolResult { call_id, content, is_error: false }]
+        [AgentInput::ToolResult { call_id, content, is_error: false, .. }]
         if call_id == "windows" && content.matches("甲!").count() == 1
             && content.matches("乙!").count() == 1 && content.contains("next_offset=7")
             && content.contains("next_offset=8") && !content.contains("末") && !content.contains("尾")
@@ -347,7 +347,7 @@ async fn empty_turn_continues_in_the_same_session_without_replaying_a_callback()
             if !text.trim().is_empty() && !text.contains("original instruction")
                 && !text.contains("original result") && images.is_empty()));
     }
-    assert!(matches!(&replies[1], AgentInput::ToolResult { call_id, content, is_error: false }
+    assert!(matches!(&replies[1], AgentInput::ToolResult { call_id, content, is_error: false, .. }
         if call_id == "read-once" && content.contains("original result")));
 }
 
@@ -446,7 +446,7 @@ async fn oversized_replace_returns_tool_error_instead_of_aborting_task() {
     assert_eq!(executor.terminal_summary().as_deref(), Some("done"));
     assert!(std::fs::read_to_string(&file).unwrap().ends_with("world\n"));
     let replies = script.replies.lock().unwrap();
-    assert!(matches!(&replies[1], AgentInput::ToolResult { call_id, is_error: true, content } if call_id == "r2" && content.contains("4096")));
+    assert!(matches!(&replies[1], AgentInput::ToolResult { call_id, is_error: true, content, .. } if call_id == "r2" && content.contains("4096")));
 }
 
 #[tokio::test]

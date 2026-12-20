@@ -115,6 +115,8 @@ pub enum AgentInput {
     ToolResult {
         call_id: String,
         content: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageAttachment>,
         is_error: bool,
     },
     Message {

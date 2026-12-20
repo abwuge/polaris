@@ -64,6 +64,7 @@ impl Fixture {
         let state = AppState {
             models: Arc::new(Models::new(store.clone(), vec![])),
             memory: MemoryService::new(store.clone(), dir.path().into()),
+            tools: polaris_runtime::ToolRegistry::new(),
             store,
             plugins: None,
             login: Default::default(),

@@ -52,6 +52,7 @@ async fn agent_recall_is_scoped_and_revocation_stops_the_existing_session() {
     let receipt = AgentInput::ToolResult {
         call_id: "r".into(),
         content: "lookup".into(),
+        images: Vec::new(),
         is_error: false,
     };
     REQUESTED_MEMORY
@@ -129,7 +130,7 @@ async fn tool_feedback_does_not_block_on_catalog_refresh() {
     let session = REQUESTED_MEMORY.scope(None, client.agent().unwrap().start(assignment())).await.unwrap();
     for n in 0..6 {
         let receipt = AgentInput::ToolResult {
-            call_id: format!("r{n}"), content: "next result".into(), is_error: false,
+            call_id: format!("r{n}"), content: "next result".into(), images: Vec::new(), is_error: false,
         };
         REQUESTED_MEMORY.scope(None, session.input(receipt)).await.unwrap();
     }
@@ -206,7 +207,7 @@ async fn native_resume_keeps_the_same_guidance_and_recall_cursors() {
         .await
         .unwrap();
     let lookup = MemoryLookup::Read { memory_id: rule.id, version: rule.version, offset: 0 };
-    let receipt = AgentInput::ToolResult { call_id: "read".into(), content: "lookup".into(), is_error: false };
+    let receipt = AgentInput::ToolResult { call_id: "read".into(), content: "lookup".into(), images: Vec::new(), is_error: false };
     REQUESTED_MEMORY.scope(Some(lookup), session.input(receipt)).await.unwrap();
     assert!(matches!(&script.replies.lock().unwrap()[0], AgentInput::ToolResult { content, .. }
         if content.contains("sapphire isotope")));

@@ -406,6 +406,7 @@ pub enum PluginKind {
     Transport,
     Preview,
     Locale,
+    Tool,
 }
 
 impl PluginKind {
@@ -448,6 +449,14 @@ pub struct LocalePluginMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
+pub struct ToolPluginMeta {
+    pub namespace: String,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct PluginManifest {
     pub version: u32,
     pub id: String,
@@ -468,6 +477,8 @@ pub struct PluginManifest {
     pub preview: Option<PreviewPluginMeta>,
     #[serde(default)]
     pub locale: Option<LocalePluginMeta>,
+    #[serde(default)]
+    pub tool: Option<ToolPluginMeta>,
     pub settings: Vec<PluginSetting>,
     pub browser_extension: bool,
 }

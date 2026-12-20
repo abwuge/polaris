@@ -148,6 +148,7 @@ pub struct Orchestrator {
     updating: watch::Receiver<bool>,
     active_roles: Arc<ActiveRoles>,
     memory: Option<Arc<crate::memory::MemoryService>>,
+    tools: crate::tools::ToolRegistry,
     chat_dispatch: Option<Arc<crate::conversations::ChatDispatch>>,
 }
 type DelegationModels = Vec<(ProviderProfile, Vec<ModelOption>)>;
@@ -275,6 +276,7 @@ impl Orchestrator {
             updating,
             active_roles: Arc::default(),
             memory: None,
+            tools: crate::tools::ToolRegistry::new(),
             chat_dispatch: None,
         }
     }
@@ -285,6 +287,11 @@ impl Orchestrator {
 
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryService>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_tools(mut self, tools: crate::tools::ToolRegistry) -> Self {
+        self.tools = tools;
         self
     }
     pub fn with_chat_dispatch(mut self, dispatch: impl Fn(TaskId, crate::TaskDispatch) + Send + Sync + 'static) -> Self {

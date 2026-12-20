@@ -22,6 +22,7 @@ pub struct AppState {
     pub plugins: Option<Arc<crate::plugins::Plugins>>,
     pub models: Arc<polaris_runtime::llm::models::Models>,
     pub memory: Arc<polaris_runtime::memory::MemoryService>,
+    pub tools: polaris_runtime::ToolRegistry,
     pub pool: Arc<RuntimePool>,
     pub git_commits: Arc<GitCommitCache>,
     pub login: Arc<tokio::sync::Mutex<Option<PendingLogin>>>,

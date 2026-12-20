@@ -13,6 +13,7 @@ use polaris_core::{AgentRole, EventKind, ToolCall};
 
 use crate::command::{self, ExecOutput};
 use crate::conversations::{ConversationAccess, ConversationAction};
+use crate::llm::durable::extract_function_call_output_text;
 use crate::llm::{LlmClient, LlmError, LlmRequest, Message, ModelId, Role, TokenUsage};
 
 
@@ -150,6 +151,13 @@ pub enum ExecutorStep {
         prompt: String,
         filename: String,
         size: String,
+        intent: String,
+    },
+    PluginTool {
+        plugin: String,
+        tool: String,
+        exposed_name: String,
+        arguments: serde_json::Value,
         intent: String,
     },
     /// Self-report — advisory only.
@@ -378,9 +386,24 @@ pub struct Executor {
     last_run_streams: Option<(String, String)>,
     last_edit_diff: Option<String>,
     last_tool: Option<polaris_core::ToolStep>,
+    last_tool_images: Option<(Vec<polaris_core::ImageAttachment>, Vec<String>)>,
+    tools: crate::tools::ToolRegistry,
     last_published_autonomous_title: Option<String>,
     pub(crate) model_limits: Option<polaris_core::ModelLimits>,
     durable: Option<(Arc<crate::Store>, polaris_core::TaskId, polaris_core::AgentId)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingToolConfirmation {
+    pub plugin_id: String,
+    pub tool_name: String,
+    pub exposed_name: String,
+    pub fingerprint: String,
+    pub action_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_app: Option<String>,
+    pub risk: polaris_plugin_sdk::tool::ToolRiskLevel,
+    pub reason: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -434,6 +457,15 @@ struct ExecutorState {
     /// Last active `(profile_id, model_id, is_agent)` bound to this window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     bound_model: Option<BoundModel>,
+    /// Host-owned pending confirmation challenge awaiting real user confirmation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending_tool_confirmation: Option<PendingToolConfirmation>,
+    /// Single-use action fingerprints explicitly approved by a real user message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    approved_tool_fingerprints: Vec<String>,
+    /// Highest user chat seq already processed by the host safety confirmation gate.
+    #[serde(default)]
+    last_safety_user_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -481,6 +513,8 @@ struct InputBatch {
     messages: Vec<Message>,
     #[serde(skip_serializing_if="Option::is_none")]
     output: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    output_images: Vec<polaris_core::ImageAttachment>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -513,6 +547,10 @@ struct HistoryEntry {
     evidence_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     activity_id: Option<uuid::Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    images: Vec<polaris_core::ImageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    image_summaries: Vec<String>,
 }
 
 impl HistoryEntry {
@@ -542,6 +580,9 @@ impl HistoryEntry {
             }
             ExecutorStep::GenerateImage { filename, size, intent, .. } => {
                 serde_json::json!({"step":"generate_image", "filename":filename, "size":size, "intent":intent})
+            }
+            ExecutorStep::PluginTool { plugin, tool, exposed_name, intent, .. } => {
+                serde_json::json!({"step":"plugin_tool", "plugin":plugin, "tool":tool, "exposed_name":exposed_name, "intent":intent})
             }
             ExecutorStep::Conversation {
                 action: ConversationAction::AutonomousPublishItem { preview_html: Some(_), .. }, intent,
@@ -601,6 +642,9 @@ impl Executor {
                 observations_delivered_through: 0, pending_intervention: None,
                 current_phase: None, frontier: Default::default(), agent_session: None,
                 window_generation: 0, bound_model: None,
+                pending_tool_confirmation: None,
+                approved_tool_fingerprints: Vec::new(),
+                last_safety_user_seq: 0,
             },
             baseline: None,
             history: Vec::new(),
@@ -628,8 +672,84 @@ impl Executor {
             last_run_streams: None,
             last_edit_diff: None,
             last_tool: None,
+            last_tool_images: None,
+            tools: crate::tools::ToolRegistry::new(),
             last_published_autonomous_title: None,
             model_limits: None,
+        }
+    }
+
+    pub fn with_tools(mut self, tools: crate::tools::ToolRegistry) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    pub fn pending_tool_confirmation(&self) -> Option<&PendingToolConfirmation> {
+        self.state.pending_tool_confirmation.as_ref()
+    }
+
+    pub fn approved_tool_fingerprints(&self) -> &[String] {
+        &self.state.approved_tool_fingerprints
+    }
+
+    /// Processes a real `ChatSender::User` message against host-owned tool safety gates
+    /// (pre-execution confirmation approval/denial and emergency stop reset).
+    pub async fn handle_user_message(&mut self, text: &str) {
+        if crate::tools::is_emergency_stop_reset_intent(text) {
+            let _ = self.tools.reset_all_emergency_stops().await;
+        }
+        if self.state.pending_tool_confirmation.is_some() {
+            match crate::tools::classify_user_confirmation(text) {
+                crate::tools::UserConfirmationDecision::Approve => {
+                    if let Some(pending) = self.state.pending_tool_confirmation.take() {
+                        self.state.approved_tool_fingerprints.push(pending.fingerprint);
+                    }
+                }
+                crate::tools::UserConfirmationDecision::Deny => {
+                    self.state.pending_tool_confirmation = None;
+                }
+                crate::tools::UserConfirmationDecision::None => {}
+            }
+        }
+    }
+
+    /// Reads newly addressed real `ChatSender::User` messages up to `revision` and
+    /// feeds them to `handle_user_message` exactly once per chat sequence number.
+    pub(crate) async fn process_user_safety_messages(&mut self, revision: u64) {
+        if revision <= self.state.last_safety_user_seq {
+            return;
+        }
+        let Some((store, task, actor)) = self.durable.clone() else {
+            self.state.last_safety_user_seq = revision;
+            return;
+        };
+        let after = self.state.last_safety_user_seq;
+        let rows = sqlx::query_as::<_, (i64, Option<String>)>(
+            "SELECT m.seq, json_extract(m.body,'$.content')
+             FROM chat_messages m JOIN chat_recipients r ON r.message_id=m.id
+             WHERE m.task_id=? AND r.role=? AND m.seq>? AND m.seq<=?
+               AND m.sender_type='user' AND m.kind='message' ORDER BY m.seq",
+        )
+        .bind(task.to_string())
+        .bind(actor.to_string())
+        .bind(after as i64)
+        .bind(revision as i64)
+        .fetch_all(&store.pool)
+        .await;
+        match rows {
+            Ok(messages) => {
+                for (seq, content) in messages {
+                    self.state.last_safety_user_seq =
+                        self.state.last_safety_user_seq.max(seq.max(0) as u64);
+                    if let Some(content) = content {
+                        self.handle_user_message(&content).await;
+                    }
+                }
+                self.state.last_safety_user_seq = self.state.last_safety_user_seq.max(revision);
+            }
+            Err(error) => {
+                tracing::warn!(%error, "could not read user messages for tool safety gate");
+            }
         }
     }
 
@@ -924,11 +1044,11 @@ impl Executor {
         if let Some(inflight) = self.state.inflight.take() {
             let mut carried = Vec::new();
             if let Some(output) = inflight.output {
-                let text = output["output"].as_str().unwrap_or_default();
-                if !text.is_empty() {
+                let text = extract_function_call_output_text(&output);
+                if !text.is_empty() || !inflight.output_images.is_empty() {
                     carried.push(PendingInput::Message(Message {
                         role: Role::User,
-                        images: Vec::new(),
+                        images: inflight.output_images,
                         content: format!("Prior tool observation:\n{text}"),
                     }));
                 }
@@ -1626,7 +1746,8 @@ impl Executor {
                         self.state.pending_call = Some(PendingCall {
                             id:call.call_id.clone(), observation:self.history.len(), feedback:None,
                         });
-                        native::decision(call,&tools).and_then(|value| {
+                        let plugin_tools = self.tools.specs_for_role(self.role);
+                        native::decision(call, &tools, &plugin_tools).and_then(|value| {
                             metadata = value.to_string();
                             self.decode(&metadata,waiting)
                         }).map(|(mut decision, title)| {
@@ -1801,6 +1922,7 @@ impl Executor {
             self.state.current_phase.clone(),
         );
         let (read_total, content_digest) = self.last_read.take().unzip();
+        let (images, image_summaries) = self.last_tool_images.take().unwrap_or_default();
         self.push_history(HistoryEntry {
             decision_profile: None,
             read_plan: None,
@@ -1812,6 +1934,8 @@ impl Executor {
             truncated,
             evidence_id: None,
             activity_id: None,
+            images,
+            image_summaries,
         });
         if self.verified_native_mutation() {
             if let Some(ExecutorStep::Conversation {
@@ -1910,7 +2034,15 @@ impl Executor {
 
     fn functions(&self, waiting: bool) -> Vec<serde_json::Value> {
         if has_functions(self.client.as_ref()) {
-            native::tools(self.role, self.conversations, self.visual_tool.is_some(), self.memory_enabled, waiting)
+            let plugin_tools = self.tools.specs_for_role(self.role);
+            native::tools(
+                self.role,
+                self.conversations,
+                self.visual_tool.is_some(),
+                self.memory_enabled,
+                waiting,
+                &plugin_tools,
+            )
         } else { vec![] }
     }
 
@@ -1981,6 +2113,7 @@ impl Executor {
             }
             ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
             ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
+            ExecutorStep::PluginTool { exposed_name, intent, .. } => format!("{exposed_name}\n{intent}\n\n{}", h.observation),
             ExecutorStep::Conversation { action, .. } => match action {
                 ConversationAction::AncestorSources { .. } => "查看委派链上已有的调查来源".into(),
                 ConversationAction::TracePublication { .. } => "查看该次公开交付的调查记录".into(),
@@ -2024,7 +2157,7 @@ impl Executor {
         let kind = if matches!(
             h.step,
             ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }
-                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::ListModels { .. }
+                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::PluginTool { .. } | ExecutorStep::ListModels { .. }
         ) {
             polaris_core::ChatKind::Tool
         } else {
@@ -2109,7 +2242,7 @@ impl Executor {
         let h = self.history.last()?;
         if !matches!(
             h.step,
-            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. }
+            ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::PluginTool { .. }
         ) {
             return None;
         }
@@ -2120,6 +2253,20 @@ impl Executor {
             }).to_string(),
             h.truncated,
         ))
+    }
+
+    fn keeps_raw_images(&self, index: usize) -> bool {
+        let Some(entry) = self.history.get(index) else {
+            return false;
+        };
+        if entry.images.is_empty() {
+            return false;
+        }
+        let newer_with_images = self.history[index + 1..]
+            .iter()
+            .filter(|h| !h.images.is_empty())
+            .count();
+        newer_with_images < crate::tools::MAX_RECENT_SCREENSHOT_FRAMES
     }
 
     fn history_message(&self, index: usize, entry: &HistoryEntry) -> Message {
@@ -2153,14 +2300,28 @@ impl Executor {
             }
             _=>String::new(),
         };
+        let mut content = format!(
+            "step {step}: {}\n{}observation{}{read_range}{hint}: {observation}",
+            action, entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
+            if entry.truncated { " (truncated)" } else { "" },
+        );
+        let images = if entry.images.is_empty() {
+            Vec::new()
+        } else if self.keeps_raw_images(index) {
+            entry.images.clone()
+        } else {
+            let summary = if entry.image_summaries.is_empty() {
+                format!("{} 张截图", entry.images.len())
+            } else {
+                entry.image_summaries.join("; ")
+            };
+            content.push_str(&format!("\n[历史截图已折叠: {summary}]"));
+            Vec::new()
+        };
         Message {
             role: Role::User,
-            images: Vec::new(),
-            content: format!(
-                "step {step}: {}\n{}observation{}{read_range}{hint}: {observation}",
-                action, entry.activity_id.map(|id| format!("activity_id={id}\n")).unwrap_or_default(),
-                if entry.truncated { " (truncated)" } else { "" },
-            ),
+            images,
+            content,
         }
     }
 
@@ -2247,10 +2408,11 @@ impl Executor {
         }
         let mut batch = match self.state.inflight.take() {
             Some(unsent) => InputBatch { waiting_request, ..unsent },
-            None => InputBatch { id: uuid::Uuid::new_v4(), messages: vec![], output: None, waiting_request },
+            None => InputBatch { id: uuid::Uuid::new_v4(), messages: vec![], output: None, output_images: vec![], waiting_request },
         };
         let mut live_receipt = None;
         if let Some(call) = self.state.pending_call.take() {
+            let mut output_images = Vec::new();
             let output = if let Some(text) = call.feedback { text }
             else if let Some(entry) = self.history.get(call.observation) {
                 // A single function call can represent several lookups.
@@ -2275,12 +2437,29 @@ impl Executor {
                         live_receipt = entry.receipt_action().map(|action|
                             self.observation_message(start, entry, Some(action)).content);
                     }
-                    self.history_message(start,entry).content
+                    let msg = self.history_message(start, entry);
+                    output_images = msg.images;
+                    msg.content
                 }
             } else {
                 "The operation was interrupted before a result was recorded. Inspect current state before considering any retry.".into()
             };
-            batch.output=Some(serde_json::json!({"type":"function_call_output","call_id":call.id,"output":output}));
+            let output_value = if output_images.is_empty() {
+                serde_json::Value::String(output)
+            } else {
+                let mut parts = Vec::with_capacity(1 + output_images.len());
+                parts.push(serde_json::json!({"type": "input_text", "text": output}));
+                for image in &output_images {
+                    parts.push(serde_json::json!({
+                        "type": "input_image",
+                        "image_url": image.data_url(),
+                        "detail": "auto",
+                    }));
+                }
+                serde_json::Value::Array(parts)
+            };
+            batch.output = Some(serde_json::json!({"type":"function_call_output","call_id":call.id,"output":output_value}));
+            batch.output_images = output_images;
         }
         let pending=self.pending_messages();
         // An interrupted, uncommitted request can accept new guidance. Its
@@ -2293,7 +2472,15 @@ impl Executor {
         // A lost callback can reopen an agent in an isolated session. Keep
         // the complete observation frozen and shorten only the live reply.
         if let (Some(receipt), Some(output)) = (live_receipt, &mut batch.output) {
-            output["output"] = receipt.into();
+            if let Some(parts) = output["output"].as_array_mut() {
+                if let Some(first_text) = parts.iter_mut().find(|p| p["type"] == "input_text") {
+                    first_text["text"] = receipt.into();
+                } else {
+                    parts.insert(0, serde_json::json!({"type": "input_text", "text": receipt}));
+                }
+            } else {
+                output["output"] = receipt.into();
+            }
         }
         Ok(batch)
     }
@@ -2356,6 +2543,20 @@ impl Executor {
                 || !matches!(size.as_str(), "auto" | "1024x1024" | "1536x1024" | "1024x1536")
             {
                 return Err("generate_image requires an available native tool, a nonempty prompt, a simple PNG filename and a supported size".into());
+            }
+        }
+        if let ExecutorStep::PluginTool { plugin, tool, exposed_name, arguments, intent } = step {
+            if intent.trim().is_empty() || !arguments.is_object() {
+                return Err("plugin tool requires a nonempty intent and object arguments".into());
+            }
+            let Some((_, registered)) = self.tools.resolve(exposed_name) else {
+                return Err(format!("plugin tool `{exposed_name}` is not available"));
+            };
+            if registered.plugin_id != *plugin || registered.raw_name != *tool {
+                return Err(format!("plugin tool `{exposed_name}` does not match registered target"));
+            }
+            if !self.tools.specs_for_role(self.role).iter().any(|t| t.exposed_name == *exposed_name) {
+                return Err(format!("plugin tool `{exposed_name}` is not permitted for this role"));
             }
         }
 
@@ -2616,6 +2817,137 @@ impl Executor {
                 };
                 let line = StepEvent::tool("generate_image", intent, Some(filename), None, None, None, result.as_ref().err().cloned());
                 Ok((result.unwrap_or_else(|error| format!("Image generation failed: {error}. No new file was delivered.")), line, false))
+            }
+            ExecutorStep::PluginTool { plugin, tool, exposed_name, arguments, intent } => {
+                let mut clean_args = arguments.clone();
+                if let Some(obj) = clean_args.as_object_mut() {
+                    // Host owns confirmation exclusively; models can never forge `confirmed`.
+                    obj.remove("confirmed");
+                }
+                let fingerprint = crate::tools::action_fingerprint(plugin, tool, &clean_args);
+                let confirmed = if let Some(pos) = self
+                    .state
+                    .approved_tool_fingerprints
+                    .iter()
+                    .position(|approved| approved == &fingerprint)
+                {
+                    self.state.approved_tool_fingerprints.remove(pos);
+                    true
+                } else {
+                    false
+                };
+                let request = polaris_plugin_sdk::tool::ToolInvokeRequest {
+                    tool: tool.clone(),
+                    arguments: clean_args,
+                    intent: intent.clone(),
+                    task_id: self.durable.as_ref().map(|(_, task, _)| task.to_string()),
+                    workspace: Some(self.state.workspace.display().to_string()),
+                    confirmed,
+                };
+                match self.tools.invoke(exposed_name, request).await {
+                    Err(error) => {
+                        let line = StepEvent::tool(exposed_name, intent, Some(exposed_name), None, None, None, Some(error.clone()));
+                        Ok((format!("Plugin tool `{exposed_name}` failed: {error}"), line, false))
+                    }
+                    Ok(response) if response.emergency_stopped => {
+                        let detail = if response.output.trim().is_empty() {
+                            "Emergency stop is active for this tool plugin.".to_owned()
+                        } else {
+                            response.output.clone()
+                        };
+                        let observation = format!(
+                            "[EMERGENCY_STOP] {detail}\nStop retrying this tool immediately and call `blocked` to inform the user and wait until they explicitly release the emergency stop."
+                        );
+                        let line = StepEvent::tool(
+                            exposed_name,
+                            intent,
+                            Some(exposed_name),
+                            None,
+                            None,
+                            None,
+                            Some(format!("[EMERGENCY_STOP] {detail}")),
+                        );
+                        Ok((observation, line, false))
+                    }
+                    Ok(response) if response.requires_confirmation.is_some() => {
+                        let confirm = response.requires_confirmation.unwrap();
+                        let risk_label = match confirm.risk {
+                            polaris_plugin_sdk::tool::ToolRiskLevel::ReadOnly => "read_only",
+                            polaris_plugin_sdk::tool::ToolRiskLevel::Standard => "standard",
+                            polaris_plugin_sdk::tool::ToolRiskLevel::Sensitive => "sensitive",
+                            polaris_plugin_sdk::tool::ToolRiskLevel::Destructive => "destructive",
+                        };
+                        self.state.pending_tool_confirmation = Some(PendingToolConfirmation {
+                            plugin_id: plugin.clone(),
+                            tool_name: tool.clone(),
+                            exposed_name: exposed_name.clone(),
+                            fingerprint,
+                            action_summary: confirm.action_summary.clone(),
+                            target_app: confirm.target_app.clone(),
+                            risk: confirm.risk,
+                            reason: confirm.reason.clone(),
+                        });
+                        let target_line = confirm
+                            .target_app
+                            .as_deref()
+                            .map(|app| format!("\nTarget app: {app}"))
+                            .unwrap_or_default();
+                        let extra = if response.output.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\nDetails: {}", response.output.trim())
+                        };
+                        let observation = format!(
+                            "[DESKTOP_SAFETY_GATE: CONFIRMATION_REQUIRED]\nAction: {}{target_line}\nRisk: {risk_label}\nReason: {}{extra}\nYou MUST immediately call `blocked` to ask the user for explicit confirmation before attempting this action again.",
+                            confirm.action_summary, confirm.reason
+                        );
+                        let line = StepEvent::tool(
+                            exposed_name,
+                            intent,
+                            Some(exposed_name),
+                            None,
+                            None,
+                            None,
+                            Some(format!(
+                                "[DESKTOP_SAFETY_GATE: CONFIRMATION_REQUIRED] {}",
+                                confirm.action_summary
+                            )),
+                        );
+                        Ok((observation, line, false))
+                    }
+                    Ok(response) => {
+                        let mut output = response.output;
+                        if !response.images.is_empty() {
+                            let images: Vec<polaris_core::ImageAttachment> =
+                                response.images.iter().map(|img| img.image.clone()).collect();
+                            let summaries: Vec<String> =
+                                response.images.into_iter().map(|img| img.summary).collect();
+                            match polaris_core::validate_images(&images) {
+                                Ok(()) => {
+                                    self.last_tool_images = Some((images, summaries));
+                                }
+                                Err(err) => {
+                                    tracing::warn!(tool = %exposed_name, %err, "rejected invalid tool plugin image attachment");
+                                    if !output.is_empty() {
+                                        output.push('\n');
+                                    }
+                                    output.push_str(&format!("[invalid tool image rejected: {err}]"));
+                                }
+                            }
+                        }
+                        let error = response.is_error.then(|| output.clone());
+                        let line = StepEvent::tool(
+                            exposed_name,
+                            intent,
+                            Some(exposed_name),
+                            None,
+                            None,
+                            None,
+                            error,
+                        );
+                        Ok((output, line, false))
+                    }
+                }
             }
             ExecutorStep::Run { command, intent, required } => {
                 let progress = _live_guard.as_ref().map(|guard| guard.run_progress(command.clone()));
@@ -3253,6 +3585,23 @@ fn build_tool_step(
             diff: None,
             error,
         }),
+        ExecutorStep::PluginTool { exposed_name, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::PluginTool,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(exposed_name.clone()),
+            command: None,
+            exit_code: None,
+            timeout: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            diff: None,
+            error,
+        }),
         ExecutorStep::ListModels { intent } => Some(ToolStep {
             kind: ToolStepKind::ListModels,
             intent: intent.trim().to_owned(),
@@ -3344,6 +3693,7 @@ mod tests {
     use std::{collections::VecDeque, sync::Mutex};
 
     mod inspect;
+    mod plugin_tools;
     mod receipts;
     mod repair;
 
@@ -3663,6 +4013,8 @@ mod tests {
                 step,
                 observation: text.into(),
                 truncated: false,
+                images: Vec::new(),
+                image_summaries: Vec::new(),
                 });
         }
         executor.append_context("QA requires exact results before release".into());
@@ -3914,6 +4266,8 @@ mod tests {
                 evidence_id: None,
                 activity_id: None,
                 content_digest: None,
+                images: Vec::new(),
+                image_summaries: Vec::new(),
             });
         }
         executor.inject_intervention("保留用户补充".into());

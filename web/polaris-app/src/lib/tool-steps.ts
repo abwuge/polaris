@@ -108,6 +108,8 @@ export function toolKindLabel(kind: ToolStepKind | "unknown"): string {
       return t("tool.kind.models");
     case "generate_image":
       return t("tool.kind.image");
+    case "plugin_tool":
+      return t("tool.kind.plugin_tool");
     default:
       return t("tool.kind.tool");
   }
@@ -675,6 +677,8 @@ function inferAutoPhase(step: ToolStepView): string {
       return t("tool.chapter.delegate");
     case "run":
       return classifyRunCommand(step.tool?.command ?? "", step.tool?.required, step.intent);
+    case "plugin_tool":
+      return t("tool.chapter.steps");
     default:
       return t("tool.chapter.steps");
   }

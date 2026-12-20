@@ -17,10 +17,12 @@ pub mod roles;
 pub mod settings;
 pub mod store;
 pub mod telemetry;
+pub mod tools;
 mod workspace;
 mod text_page;
 
 pub use executor::{Executor, ExecutorStep};
+pub use tools::ToolRegistry;
 pub use orchestrator::{
     CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RoleClient, RoleClients,
     RunReport,

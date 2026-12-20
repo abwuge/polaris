@@ -153,6 +153,7 @@ impl Assignment {
             AgentInput::ToolResult {
                 call_id: call.call_id.clone(),
                 content: content.into(),
+                images: Vec::new(),
                 is_error: false,
             },
             terminal,
@@ -171,6 +172,7 @@ impl Assignment {
                         content:
                             "This turn is closed. No action ran. Stop and await the next message."
                                 .into(),
+                        images: Vec::new(),
                         is_error: true,
                     })
                     .await?;
@@ -262,7 +264,7 @@ impl Executor {
         if let Some(active) = &mut self.assignment {
             if let Some(output) = batch.output {
                 let call_id = output["call_id"].as_str().unwrap_or_default().to_owned();
-                let mut content = output["output"].as_str().unwrap_or_default().to_owned();
+                let mut content = extract_function_call_output_text(&output);
                 if !text.is_empty() {
                     content.push_str("\n\nCurrent Polaris context:\n");
                     content.push_str(&text);
@@ -272,6 +274,7 @@ impl Executor {
                     .input(AgentInput::ToolResult {
                         call_id,
                         content,
+                        images: batch.output_images,
                         is_error,
                     })
                     .await?;
@@ -305,14 +308,15 @@ impl Executor {
             None => (uuid::Uuid::new_v4().to_string(), false),
         };
         if let Some(output) = batch.output {
-            let observation = output["output"].as_str().unwrap_or_default();
+            let observation = extract_function_call_output_text(&output);
             if !observation.is_empty() && !observation.starts_with("Rejected before execution:") {
                 if !text.is_empty() {
                     text.push_str("\n\n");
                 }
                 text.push_str("Last tool observation from the previous session:\n");
-                text.push_str(observation);
+                text.push_str(&observation);
             }
+            images.extend(batch.output_images);
         }
         if resume && text.trim().is_empty() && images.is_empty() {
             text.push_str("Continue from the current state.");

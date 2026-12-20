@@ -1785,6 +1785,7 @@ async fn task_runner(
     let chat_state = state.clone();
     let orchestrator = Orchestrator::new(state.store.clone(), cfg)
         .with_memory(state.memory.clone())
+        .with_tools(state.tools.clone())
         .with_update_signal(state.pool.maintenance.update_signal())
         .with_chat_dispatch(move |task_id, action| match action {
             polaris_runtime::TaskDispatch::Wake => dispatch_chat(chat_state.clone(), task_id),
@@ -2379,7 +2380,7 @@ mod memory_protocol_tests {
             let state = AppState {
                 models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(ConversationModel::default())])),
                 memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
-                store: store.clone(), plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(),
+                store: store.clone(), plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
                 global_tx: broadcast::channel(16).0, token: "token".into(),
                 server_id: Uuid::new_v4(), server_version: "test".into(),
             };
@@ -2461,7 +2462,7 @@ mod memory_protocol_tests {
             plugins: None,
             login: Default::default(),
             pool: Default::default(),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx: broadcast::channel(16).0,
             token: "token".into(),
             server_id: Uuid::new_v4(),
@@ -2605,7 +2606,7 @@ mod memory_protocol_tests {
         let make_state = |store: Arc<Store>| AppState {
             models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), workspace.clone()),
-            store, plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(),
+            store, plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx: broadcast::channel(16).0, token: "token".into(),
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
@@ -2742,7 +2743,7 @@ mod memory_protocol_tests {
         let make_state = |store: Arc<Store>| AppState {
             models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![Arc::new(model.clone())])),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), workspace.clone()),
-            store, plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(),
+            store, plugins: None, login: Default::default(), pool: Default::default(), git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx: broadcast::channel(16).0, token: "token".into(),
             server_id: Uuid::new_v4(), server_version: "test".into(),
         };
@@ -2859,7 +2860,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -3041,7 +3042,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -3228,7 +3229,7 @@ mod memory_protocol_tests {
                 store,
                 login: Arc::new(tokio::sync::Mutex::new(None)),
                 pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
                 global_tx,
                 token: "test-token".into(),
                 server_id: Uuid::new_v4(),
@@ -3667,7 +3668,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -3855,7 +3856,7 @@ mod memory_protocol_tests {
             store: store.clone(),
             login: Arc::new(tokio::sync::Mutex::new(None)),
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -4474,7 +4475,7 @@ mod memory_protocol_tests {
             plugins:None,
             models:Arc::new(polaris_runtime::llm::models::Models::new(store.clone(),vec![Arc::new(model.clone())])),
             memory:polaris_runtime::memory::MemoryService::new(store.clone(),dir.path().into()),
-            store:store.clone(),login:Default::default(),pool:Default::default(),git_commits:Default::default(),global_tx,
+            store:store.clone(),login:Default::default(),pool:Default::default(),git_commits:Default::default(),tools:polaris_runtime::ToolRegistry::new(),global_tx,
             token:"test".into(),server_id:Uuid::new_v4(),server_version:"test".into(),
         };
         let parent=start_task(&state,(TaskId::new(),"owned-test"),"OWNED_PARENT_MARKER".into(),workspace.clone(),false,false,InitialImages::Pasted(&[]),None).await.unwrap();
@@ -4558,7 +4559,7 @@ mod memory_protocol_tests {
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
             store: store.clone(),
             login: Default::default(),
-            pool: Default::default(), git_commits: Default::default(),
+            pool: Default::default(), git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -4674,7 +4675,7 @@ mod memory_protocol_tests {
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), path.into()),
             store,
             login: Default::default(),
-            pool: Default::default(), git_commits: Default::default(),
+            pool: Default::default(), git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx: broadcast::channel(16).0,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -4881,7 +4882,7 @@ mod memory_protocol_tests {
             ]));
             while memory.index_one(&settings.memory.embedding).await.unwrap() {}
             let state=AppState {
-                plugins:None, models,memory,store:store.clone(),login:Default::default(),pool:Default::default(),git_commits:Default::default(),
+                plugins:None, models,memory,store:store.clone(),login:Default::default(),pool:Default::default(),git_commits:Default::default(),tools:polaris_runtime::ToolRegistry::new(),
                 global_tx:broadcast::channel(16).0,token:"local-wholly-synthetic".into(),
                 server_id:Uuid::new_v4(),server_version:"test".into(),
             };
@@ -5241,7 +5242,7 @@ mod memory_protocol_tests {
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -5366,7 +5367,7 @@ mod memory_protocol_tests {
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),
@@ -6067,7 +6068,7 @@ mod memory_protocol_tests {
             login: Arc::new(tokio::sync::Mutex::new(None)),
             memory,
             pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
-            git_commits: Default::default(),
+            git_commits: Default::default(), tools: polaris_runtime::ToolRegistry::new(),
             global_tx,
             token: "test-token".into(),
             server_id: Uuid::new_v4(),

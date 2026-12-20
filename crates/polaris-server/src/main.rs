@@ -268,6 +268,7 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     ));
     let memory = polaris_runtime::memory::MemoryService::new(store.clone(), home.clone())
         .with_models(models.clone());
+    let tools = polaris_runtime::ToolRegistry::new();
     let plugins = Arc::new(
         Plugins::open(
             home.clone(),
@@ -276,6 +277,7 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
             providers,
             models.clone(),
             memory.embeddings.clone(),
+            tools.clone(),
         )
         .await?,
     );
@@ -287,6 +289,7 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
         models,
         login: Arc::new(tokio::sync::Mutex::new(None)),
         memory: memory.clone(),
+        tools,
         store: store.clone(),
         pool: Arc::new(RuntimePool::new()),
         git_commits: Arc::new(polaris_server::git_commits::GitCommitCache::new()),

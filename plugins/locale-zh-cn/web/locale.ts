@@ -502,6 +502,7 @@ const messages: Record<string, string> = {
   "tool.kind.conversation": "对话",
   "tool.kind.models": "模型",
   "tool.kind.image": "生图",
+  "tool.kind.plugin_tool": "插件工具",
   "tool.kind.tool": "工具",
   "tool.chapter.verify": "验证与构建",
   "tool.chapter.run": "执行命令",

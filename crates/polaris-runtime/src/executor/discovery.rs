@@ -98,7 +98,7 @@ impl Executor {
         call: FunctionCall,
         tools: &[serde_json::Value],
     ) -> std::result::Result<(StepEvent, AgentInput), String> {
-        let args = native::decision(&call, tools)?;
+        let args = native::decision(&call, tools, &[])?;
         let step: ExecutorStep = serde_json::from_value(args).map_err(|e| e.to_string())?;
         if !matches!(step, ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. }) {
             return Err("公共调查只允许读取工作区".into());
@@ -107,7 +107,7 @@ impl Executor {
         let is_error = matches!(&event.kind, EventKind::ToolCall(c) if c.error.is_some());
         let index = self.history.len() - 1;
         let content = self.history_message(index, &self.history[index]).content;
-        Ok((event, AgentInput::ToolResult { call_id: call.call_id, content, is_error }))
+        Ok((event, AgentInput::ToolResult { call_id: call.call_id, content, images: Vec::new(), is_error }))
     }
 
     pub(crate) fn shared_reads(&self) -> io::Result<SharedReads> {

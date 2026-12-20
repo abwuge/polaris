@@ -78,8 +78,14 @@ impl Server {
         self.inner.awaiting_host()
     }
 
-    pub fn reply(&self, id: &str, content: String, is_error: bool) -> Result<()> {
-        self.inner.reply(id, content, is_error)
+    pub fn reply(
+        &self,
+        id: &str,
+        content: String,
+        images: Vec<polaris_core::ImageAttachment>,
+        is_error: bool,
+    ) -> Result<()> {
+        self.inner.reply(id, content, images, is_error)
     }
 
     pub async fn serve(&self) -> Result<()> {

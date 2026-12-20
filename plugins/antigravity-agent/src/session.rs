@@ -112,6 +112,7 @@ impl Session {
             AgentInput::ToolResult {
                 call_id,
                 content,
+                images,
                 is_error,
             } => {
                 if self.expired.lock().unwrap().remove(&call_id) {
@@ -120,7 +121,7 @@ impl Session {
                 self.server
                     .upgrade()
                     .context(CLOSED)?
-                    .reply(&call_id, content, is_error)
+                    .reply(&call_id, content, images, is_error)
             }
             AgentInput::Message { text, images } => {
                 self.messages.try_send((text, images)).map_err(|e| match e {

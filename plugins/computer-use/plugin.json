@@ -1,0 +1,78 @@
+{
+  "version": 3,
+  "id": "computer-use",
+  "name": "Computer Use",
+  "description": "macOS native desktop perception and automation tools (screenshots, accessibility tree, mouse, keyboard, app control) with tiered safety gates and emergency stop.",
+  "kind": "tool",
+  "tool": {
+    "namespace": "computer_use",
+    "capabilities": [
+      "screen_capture",
+      "accessibility_tree",
+      "mouse_keyboard",
+      "app_control",
+      "safety_gate"
+    ]
+  },
+  "settings": [
+    {
+      "id": "safety-mode",
+      "label": "Safety Mode",
+      "placeholder": "tiered, readonly, or auto",
+      "default": "tiered"
+    },
+    {
+      "id": "allowed-apps",
+      "label": "Allowed Applications",
+      "placeholder": "Comma-separated app names or bundle IDs (empty allows any non-denied app)",
+      "default": ""
+    },
+    {
+      "id": "denied-apps",
+      "label": "Denied Applications",
+      "placeholder": "Comma-separated app names or bundle IDs always blocked from mutation",
+      "default": "Keychain Access,1Password,Bitwarden,System Settings,Passwords"
+    },
+    {
+      "id": "max-screenshot-width",
+      "label": "Max Screenshot Width (px)",
+      "placeholder": "640–2560",
+      "default": "1280",
+      "range": [640, 2560]
+    },
+    {
+      "id": "screenshot-quality",
+      "label": "Screenshot JPEG Quality",
+      "placeholder": "30–95",
+      "default": "75",
+      "range": [30, 95]
+    },
+    {
+      "id": "coordinate-space",
+      "label": "Default Coordinate Space",
+      "placeholder": "normalized or logical",
+      "default": "normalized"
+    },
+    {
+      "id": "emergency-stop-hotkey",
+      "label": "Emergency Stop Hotkey",
+      "placeholder": "cmd+shift+esc or disabled",
+      "default": "cmd+shift+esc"
+    },
+    {
+      "id": "ax-max-depth",
+      "label": "Accessibility Tree Max Depth",
+      "placeholder": "2–12",
+      "default": "6",
+      "range": [2, 12]
+    },
+    {
+      "id": "ax-max-nodes",
+      "label": "Accessibility Tree Max Nodes",
+      "placeholder": "20–400",
+      "default": "150",
+      "range": [20, 400]
+    }
+  ],
+  "browser_extension": false
+}

@@ -1,0 +1,1283 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, Result};
+use polaris_plugin_sdk::tool::{
+    ToolImageOutput, ToolInvokeRequest, ToolInvokeResponse, ToolRiskLevel, ToolSpec,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio::sync::RwLock;
+
+use crate::config::{ComputerUseConfig, CoordinateSpace};
+use crate::coords::{resolve_point, resolve_rect, select_display};
+use crate::platform::{
+    DesktopBackend, FocusAppRequest, KeyboardRequest, MouseActionKind, MouseRequest,
+    ScreenshotRequest,
+};
+use crate::safety::{
+    ActionContext, ActionKind, AppIdentity, EmergencyStopFlag, SafetyDecision, SafetyPolicy,
+};
+
+const MAX_WAIT_MS: u64 = 10_000;
+const WAIT_POLL_MS: u64 = 50;
+
+pub struct ToolService<B: DesktopBackend + ?Sized = dyn DesktopBackend> {
+    backend: Arc<B>,
+    config: RwLock<ComputerUseConfig>,
+    emergency_stop: EmergencyStopFlag,
+    monitor_active: AtomicBool,
+}
+
+impl<B: DesktopBackend + ?Sized> ToolService<B> {
+    pub fn new(backend: Arc<B>, config: ComputerUseConfig) -> Self {
+        let emergency_stop = EmergencyStopFlag::new();
+        let active = backend
+            .start_emergency_stop_monitor(emergency_stop.clone(), config.emergency_stop_hotkey)
+            .unwrap_or(false);
+        Self {
+            backend,
+            config: RwLock::new(config),
+            emergency_stop,
+            monitor_active: AtomicBool::new(active),
+        }
+    }
+
+    pub async fn update_config(&self, next: ComputerUseConfig) {
+        let hotkey = next.emergency_stop_hotkey;
+        *self.config.write().await = next;
+        let active = self
+            .backend
+            .start_emergency_stop_monitor(self.emergency_stop.clone(), hotkey)
+            .unwrap_or(false);
+        self.monitor_active.store(active, Ordering::Release);
+    }
+
+    pub fn emergency_stop_flag(&self) -> &EmergencyStopFlag {
+        &self.emergency_stop
+    }
+
+    pub fn reset_emergency_stop(&self) {
+        self.emergency_stop.reset();
+    }
+
+    pub fn list_tools(&self) -> Vec<ToolSpec> {
+        tool_specs()
+    }
+
+    pub async fn invoke_tool(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        match request.tool.as_str() {
+            "status" => self.handle_status().await,
+            "screenshot" => self.handle_screenshot(request).await,
+            "ui_tree" => self.handle_ui_tree(request).await,
+            "list_apps" => self.handle_list_apps().await,
+            "mouse" => self.handle_mouse(request).await,
+            "keyboard" => self.handle_keyboard(request).await,
+            "focus_app" => self.handle_focus_app(request).await,
+            "wait" => self.handle_wait(request).await,
+            unknown => ToolInvokeResponse::err(format!(
+                "Unknown computer_use tool '{unknown}'. Available tools: status, screenshot, ui_tree, list_apps, mouse, keyboard, focus_app, wait."
+            )),
+        }
+    }
+
+    async fn frontmost_app(&self) -> Option<AppIdentity> {
+        self.backend
+            .list_apps_and_windows()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|app| app.frontmost)
+            .map(|app| app.identity())
+    }
+
+    async fn capture_post_action_image(
+        &self,
+        cfg: &ComputerUseConfig,
+        display_id: Option<u32>,
+    ) -> Result<ToolImageOutput, String> {
+        let shot = self
+            .backend
+            .capture_screenshot(ScreenshotRequest {
+                display_id,
+                region: None,
+                max_width: cfg.max_screenshot_width,
+                quality: cfg.screenshot_quality,
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(ToolImageOutput {
+            image: shot.image,
+            summary: shot.summary,
+        })
+    }
+
+    async fn evaluate_read_only(&self, tool: &str) -> Option<ToolInvokeResponse> {
+        let cfg = self.config.read().await.clone();
+        let decision = SafetyPolicy::evaluate(
+            &cfg,
+            &self.emergency_stop,
+            &ActionContext {
+                kind: ActionKind::ReadOnly {
+                    tool: tool.to_owned(),
+                },
+                frontmost_app: None,
+                confirmed: false,
+            },
+        );
+        decision_to_response(decision)
+    }
+
+    async fn handle_status(&self) -> ToolInvokeResponse {
+        if let Some(blocked) = self.evaluate_read_only("status").await {
+            return blocked;
+        }
+        let cfg = self.config.read().await.clone();
+        let perms = match self.backend.permission_status().await {
+            Ok(p) => p,
+            Err(err) => return ToolInvokeResponse::err(format!("Failed to check status: {err}")),
+        };
+        let displays = self.backend.list_displays().await.unwrap_or_default();
+        let frontmost = self.frontmost_app().await;
+
+        let payload = json!({
+            "platform": perms.platform,
+            "supported": perms.supported,
+            "permissions": {
+                "screen_recording": perms.screen_recording,
+                "accessibility": perms.accessibility,
+                "screen_recording_settings_url": perms.screen_recording_settings_url,
+                "accessibility_settings_url": perms.accessibility_settings_url,
+                "guidance": perms.guidance,
+            },
+            "emergency_stopped": self.emergency_stop.is_triggered(),
+            "emergency_stop_hotkey": cfg.emergency_stop_hotkey.as_str(),
+            "emergency_stop_monitor_active": self.monitor_active.load(Ordering::Acquire),
+            "safety_mode": cfg.safety_mode.as_str(),
+            "coordinate_space": cfg.coordinate_space.as_str(),
+            "allowed_apps": cfg.allowed_apps,
+            "denied_apps": cfg.denied_apps,
+            "displays": displays,
+            "frontmost_app": frontmost.map(|a| json!({
+                "name": a.name,
+                "bundle_id": a.bundle_id,
+            })),
+        });
+
+        ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+    }
+
+    async fn handle_screenshot(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        let args: ScreenshotArgs = match serde_json::from_value(request.arguments) {
+            Ok(a) => a,
+            Err(err) => return ToolInvokeResponse::err(format!("Invalid screenshot arguments: {err}")),
+        };
+        let cfg = self.config.read().await.clone();
+        let space = match args.coordinate_space.as_deref() {
+            Some(raw) => match CoordinateSpace::parse(raw) {
+                Ok(s) => s,
+                Err(err) => return ToolInvokeResponse::err(err.to_string()),
+            },
+            None => cfg.coordinate_space,
+        };
+
+        let displays = match self.backend.list_displays().await {
+            Ok(d) => d,
+            Err(err) => {
+                return ToolInvokeResponse::err(format!("Failed to list displays: {err}"));
+            }
+        };
+
+        let region = if let Some(r) = args.region {
+            if r.width <= 0.0 || r.height <= 0.0 {
+                return ToolInvokeResponse::err("region width and height must be > 0");
+            }
+            let Some(disp) = select_display(&displays, args.display_id) else {
+                return ToolInvokeResponse::err("No active displays available for region capture");
+            };
+            Some(resolve_rect(disp, r.x, r.y, r.width, r.height, space))
+        } else {
+            None
+        };
+
+        let shot = match self
+            .backend
+            .capture_screenshot(ScreenshotRequest {
+                display_id: args.display_id,
+                region,
+                max_width: cfg.max_screenshot_width,
+                quality: cfg.screenshot_quality,
+            })
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => return ToolInvokeResponse::err(format!("Screenshot failed: {err}")),
+        };
+
+        let meta = json!({
+            "summary": shot.summary,
+            "image_width": shot.image_width,
+            "image_height": shot.image_height,
+            "coordinate_space": space.as_str(),
+            "display": shot.display,
+            "region": shot.region,
+            "frontmost_app": shot.frontmost_app,
+        });
+
+        ToolInvokeResponse::ok(serde_json::to_string_pretty(&meta).unwrap_or_default()).with_images(
+            vec![ToolImageOutput {
+                image: shot.image,
+                summary: shot.summary,
+            }],
+        )
+    }
+
+    async fn handle_ui_tree(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        let args: UiTreeArgs = match serde_json::from_value(request.arguments) {
+            Ok(a) => a,
+            Err(err) => return ToolInvokeResponse::err(format!("Invalid ui_tree arguments: {err}")),
+        };
+        let cfg = self.config.read().await.clone();
+        let max_depth = args.max_depth.unwrap_or(cfg.ax_max_depth).clamp(1, 12);
+        let max_nodes = args.max_nodes.unwrap_or(cfg.ax_max_nodes).clamp(1, 400);
+
+        match self
+            .backend
+            .inspect_ui_tree(args.app_name, args.pid, max_depth, max_nodes)
+            .await
+        {
+            Ok(tree) => {
+                ToolInvokeResponse::ok(serde_json::to_string_pretty(&tree).unwrap_or_default())
+            }
+            Err(err) => ToolInvokeResponse::err(format!("ui_tree failed: {err}")),
+        }
+    }
+
+    async fn handle_list_apps(&self) -> ToolInvokeResponse {
+        match self.backend.list_apps_and_windows().await {
+            Ok(apps) => {
+                let payload = json!({
+                    "count": apps.len(),
+                    "apps": apps,
+                });
+                ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+            }
+            Err(err) => ToolInvokeResponse::err(format!("list_apps failed: {err}")),
+        }
+    }
+
+    async fn handle_mouse(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        let args: MouseArgs = match serde_json::from_value(request.arguments) {
+            Ok(a) => a,
+            Err(err) => return ToolInvokeResponse::err(format!("Invalid mouse arguments: {err}")),
+        };
+        let cfg = self.config.read().await.clone();
+        let space = match args.coordinate_space.as_deref() {
+            Some(raw) => match CoordinateSpace::parse(raw) {
+                Ok(s) => s,
+                Err(err) => return ToolInvokeResponse::err(err.to_string()),
+            },
+            None => cfg.coordinate_space,
+        };
+
+        let frontmost = self.frontmost_app().await;
+        let decision = SafetyPolicy::evaluate(
+            &cfg,
+            &self.emergency_stop,
+            &ActionContext {
+                kind: ActionKind::Mouse {
+                    action: args.action.as_str().to_owned(),
+                    summary: format!("mouse {}", args.action.as_str()),
+                },
+                frontmost_app: frontmost,
+                confirmed: request.confirmed,
+            },
+        );
+        if let Some(blocked) = decision_to_response(decision) {
+            return blocked;
+        }
+
+        let displays = match self.backend.list_displays().await {
+            Ok(d) => d,
+            Err(err) => return ToolInvokeResponse::err(format!("Failed to list displays: {err}")),
+        };
+        let display = select_display(&displays, args.display_id);
+
+        let point = match (args.x, args.y) {
+            (Some(x), Some(y)) => match display {
+                Some(d) => Some(resolve_point(d, x, y, space)),
+                None => return ToolInvokeResponse::err("No active display available to resolve coordinates"),
+            },
+            (None, None) => None,
+            _ => return ToolInvokeResponse::err("Both x and y must be provided together"),
+        };
+
+        let to_point = match (args.to_x, args.to_y) {
+            (Some(x), Some(y)) => match display {
+                Some(d) => Some(resolve_point(d, x, y, space)),
+                None => return ToolInvokeResponse::err("No active display available to resolve drag target"),
+            },
+            (None, None) => None,
+            _ => return ToolInvokeResponse::err("Both to_x and to_y must be provided together"),
+        };
+
+        if args.action == MouseActionKind::Drag && (point.is_none() || to_point.is_none()) {
+            return ToolInvokeResponse::err("drag requires x, y, to_x, and to_y");
+        }
+        if args.action == MouseActionKind::Move && point.is_none() {
+            return ToolInvokeResponse::err("move requires x and y");
+        }
+
+        let action_msg = match self
+            .backend
+            .mouse_action(MouseRequest {
+                action: args.action,
+                point,
+                to_point,
+                delta_x: args.delta_x.unwrap_or(0),
+                delta_y: args.delta_y.unwrap_or(0),
+            })
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) => return ToolInvokeResponse::err(format!("mouse action failed: {err}")),
+        };
+
+        let capture_after = args.capture_after.unwrap_or(true);
+        let mut images = Vec::new();
+        let mut capture_warning: Option<String> = None;
+        if capture_after {
+            match self.capture_post_action_image(&cfg, args.display_id).await {
+                Ok(img) => images.push(img),
+                Err(err) => capture_warning = Some(err),
+            }
+        }
+
+        let payload = json!({
+            "ok": true,
+            "action": args.action.as_str(),
+            "message": action_msg,
+            "logical_point": point,
+            "logical_to_point": to_point,
+            "capture_after": capture_after,
+            "capture_warning": capture_warning,
+        });
+        ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+            .with_images(images)
+    }
+
+    async fn handle_keyboard(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        let args: KeyboardArgs = match serde_json::from_value(request.arguments) {
+            Ok(a) => a,
+            Err(err) => {
+                return ToolInvokeResponse::err(format!("Invalid keyboard arguments: {err}"));
+            }
+        };
+        let cfg = self.config.read().await.clone();
+
+        let (action_kind, backend_req) = match args.action {
+            KeyboardActionArg::TypeText => {
+                let Some(text) = args.text else {
+                    return ToolInvokeResponse::err("type_text requires the 'text' field");
+                };
+                if text.is_empty() {
+                    return ToolInvokeResponse::err("type_text 'text' must not be empty");
+                }
+                let char_count = text.chars().count();
+                let preview: String = if char_count <= 40 {
+                    text.clone()
+                } else {
+                    let mut p: String = text.chars().take(40).collect();
+                    p.push('…');
+                    p
+                };
+                (
+                    ActionKind::KeyboardTypeText {
+                        char_count,
+                        preview,
+                    },
+                    KeyboardRequest::TypeText { text },
+                )
+            }
+            KeyboardActionArg::KeyPress => {
+                let Some(key) = args.key.filter(|k| !k.trim().is_empty()) else {
+                    return ToolInvokeResponse::err("key_press requires a non-empty 'key' field");
+                };
+                let modifiers = args.modifiers.unwrap_or_default();
+                (
+                    ActionKind::KeyboardKeyPress {
+                        key: key.clone(),
+                        modifiers: modifiers.clone(),
+                    },
+                    KeyboardRequest::KeyPress { key, modifiers },
+                )
+            }
+            KeyboardActionArg::Hotkey => {
+                let keys = args.keys.unwrap_or_default();
+                if keys.is_empty() {
+                    return ToolInvokeResponse::err("hotkey requires a non-empty 'keys' array");
+                }
+                (
+                    ActionKind::KeyboardHotkey { keys: keys.clone() },
+                    KeyboardRequest::Hotkey { keys },
+                )
+            }
+        };
+
+        let frontmost = self.frontmost_app().await;
+        let decision = SafetyPolicy::evaluate(
+            &cfg,
+            &self.emergency_stop,
+            &ActionContext {
+                kind: action_kind,
+                frontmost_app: frontmost,
+                confirmed: request.confirmed,
+            },
+        );
+        if let Some(blocked) = decision_to_response(decision) {
+            return blocked;
+        }
+
+        let action_msg = match self.backend.keyboard_action(backend_req).await {
+            Ok(msg) => msg,
+            Err(err) => return ToolInvokeResponse::err(format!("keyboard action failed: {err}")),
+        };
+
+        let capture_after = args.capture_after.unwrap_or(true);
+        let mut images = Vec::new();
+        let mut capture_warning: Option<String> = None;
+        if capture_after {
+            match self.capture_post_action_image(&cfg, None).await {
+                Ok(img) => images.push(img),
+                Err(err) => capture_warning = Some(err),
+            }
+        }
+
+        let payload = json!({
+            "ok": true,
+            "message": action_msg,
+            "capture_after": capture_after,
+            "capture_warning": capture_warning,
+        });
+        ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+            .with_images(images)
+    }
+
+    async fn handle_focus_app(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        let args: FocusAppArgs = match serde_json::from_value(request.arguments) {
+            Ok(a) => a,
+            Err(err) => {
+                return ToolInvokeResponse::err(format!("Invalid focus_app arguments: {err}"));
+            }
+        };
+        let app_name = args
+            .app_name
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let bundle_id = args
+            .bundle_id
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if app_name.is_none() && bundle_id.is_none() {
+            return ToolInvokeResponse::err("focus_app requires either 'app_name' or 'bundle_id'");
+        }
+
+        let cfg = self.config.read().await.clone();
+        let frontmost = self.frontmost_app().await;
+        let decision = SafetyPolicy::evaluate(
+            &cfg,
+            &self.emergency_stop,
+            &ActionContext {
+                kind: ActionKind::FocusApp {
+                    target_app: app_name.clone(),
+                    target_bundle_id: bundle_id.clone(),
+                },
+                frontmost_app: frontmost,
+                confirmed: request.confirmed,
+            },
+        );
+        if let Some(blocked) = decision_to_response(decision) {
+            return blocked;
+        }
+
+        let action_msg = match self
+            .backend
+            .focus_app(FocusAppRequest {
+                app_name: app_name.clone(),
+                bundle_id: bundle_id.clone(),
+            })
+            .await
+        {
+            Ok(msg) => msg,
+            Err(err) => return ToolInvokeResponse::err(format!("focus_app failed: {err}")),
+        };
+
+        let capture_after = args.capture_after.unwrap_or(true);
+        let mut images = Vec::new();
+        let mut capture_warning: Option<String> = None;
+        if capture_after {
+            match self.capture_post_action_image(&cfg, None).await {
+                Ok(img) => images.push(img),
+                Err(err) => capture_warning = Some(err),
+            }
+        }
+
+        let payload = json!({
+            "ok": true,
+            "message": action_msg,
+            "app_name": app_name,
+            "bundle_id": bundle_id,
+            "capture_after": capture_after,
+            "capture_warning": capture_warning,
+        });
+        ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+            .with_images(images)
+    }
+
+    async fn handle_wait(&self, request: ToolInvokeRequest) -> ToolInvokeResponse {
+        let args: WaitArgs = match serde_json::from_value(request.arguments) {
+            Ok(a) => a,
+            Err(err) => return ToolInvokeResponse::err(format!("Invalid wait arguments: {err}")),
+        };
+
+        let clamped_ms = args.ms.min(MAX_WAIT_MS);
+        let mut elapsed = 0u64;
+        while elapsed < clamped_ms {
+            if self.emergency_stop.is_triggered() {
+                return ToolInvokeResponse::emergency_stop(format!(
+                    "Wait interrupted after {elapsed}ms because emergency stop was triggered."
+                ));
+            }
+            let step = (clamped_ms - elapsed).min(WAIT_POLL_MS);
+            tokio::time::sleep(Duration::from_millis(step)).await;
+            elapsed += step;
+        }
+        if self.emergency_stop.is_triggered() {
+            return ToolInvokeResponse::emergency_stop(format!(
+                "Wait interrupted after {elapsed}ms because emergency stop was triggered."
+            ));
+        }
+
+        let cfg = self.config.read().await.clone();
+        let capture_after = args.capture_after.unwrap_or(false);
+        let mut images = Vec::new();
+        let mut capture_warning: Option<String> = None;
+        if capture_after {
+            match self.capture_post_action_image(&cfg, None).await {
+                Ok(img) => images.push(img),
+                Err(err) => capture_warning = Some(err),
+            }
+        }
+
+        let payload = json!({
+            "ok": true,
+            "requested_ms": args.ms,
+            "waited_ms": elapsed,
+            "clamped": args.ms > MAX_WAIT_MS,
+            "capture_after": capture_after,
+            "capture_warning": capture_warning,
+        });
+        ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+            .with_images(images)
+    }
+}
+
+fn decision_to_response(decision: SafetyDecision) -> Option<ToolInvokeResponse> {
+    match decision {
+        SafetyDecision::Allow => None,
+        SafetyDecision::Deny(reason) => Some(ToolInvokeResponse::err(reason)),
+        SafetyDecision::EmergencyStopped => Some(ToolInvokeResponse::emergency_stop(
+            "Emergency stop is active. All desktop mutations are blocked until emergency stop is reset.",
+        )),
+        SafetyDecision::RequireConfirmation(req) => {
+            let msg = format!(
+                "Confirmation required before executing '{}': {}",
+                req.action_summary, req.reason
+            );
+            Some(ToolInvokeResponse::confirmation_required(msg, req))
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct RegionArg {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ScreenshotArgs {
+    #[serde(default)]
+    display_id: Option<u32>,
+    #[serde(default)]
+    region: Option<RegionArg>,
+    #[serde(default)]
+    coordinate_space: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UiTreeArgs {
+    #[serde(default)]
+    app_name: Option<String>,
+    #[serde(default)]
+    pid: Option<i32>,
+    #[serde(default)]
+    max_depth: Option<u32>,
+    #[serde(default)]
+    max_nodes: Option<u32>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MouseArgs {
+    action: MouseActionKind,
+    #[serde(default)]
+    x: Option<f64>,
+    #[serde(default)]
+    y: Option<f64>,
+    #[serde(default)]
+    to_x: Option<f64>,
+    #[serde(default)]
+    to_y: Option<f64>,
+    #[serde(default)]
+    delta_x: Option<i32>,
+    #[serde(default)]
+    delta_y: Option<i32>,
+    #[serde(default)]
+    display_id: Option<u32>,
+    #[serde(default)]
+    coordinate_space: Option<String>,
+    #[serde(default)]
+    capture_after: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum KeyboardActionArg {
+    TypeText,
+    KeyPress,
+    Hotkey,
+}
+
+#[derive(Debug, Deserialize)]
+struct KeyboardArgs {
+    action: KeyboardActionArg,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    key: Option<String>,
+    #[serde(default)]
+    modifiers: Option<Vec<String>>,
+    #[serde(default)]
+    keys: Option<Vec<String>>,
+    #[serde(default)]
+    capture_after: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct FocusAppArgs {
+    #[serde(default)]
+    app_name: Option<String>,
+    #[serde(default)]
+    bundle_id: Option<String>,
+    #[serde(default)]
+    capture_after: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WaitArgs {
+    ms: u64,
+    #[serde(default)]
+    capture_after: Option<bool>,
+}
+
+pub fn parse_tool_invoke_request(data: Value) -> Result<ToolInvokeRequest> {
+    serde_json::from_value(data).map_err(|e| anyhow!("Invalid invoke_tool payload: {e}"))
+}
+
+pub fn tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "status".into(),
+            description: "Inspect macOS Computer Use readiness: Screen Recording & Accessibility permissions, System Settings deep links, emergency stop state, safety mode, allow/deny lists, active displays, and frontmost application.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::ReadOnly,
+            supports_multimodal: false,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "screenshot".into(),
+            description: "Capture a desktop screenshot (full display or region) resized to the configured max width and returned as a multimodal JPEG attachment alongside display metadata.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "display_id": {
+                        "type": "integer",
+                        "description": "Optional display ID from status; defaults to main display."
+                    },
+                    "region": {
+                        "type": "object",
+                        "description": "Optional sub-rectangle to capture in coordinate_space.",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "width": { "type": "number" },
+                            "height": { "type": "number" }
+                        },
+                        "required": ["x", "y", "width", "height"]
+                    },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["normalized", "logical"],
+                        "description": "Coordinate space for region (normalized 0..1000 or logical points)."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::ReadOnly,
+            supports_multimodal: true,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "ui_tree".into(),
+            description: "Inspect the macOS Accessibility (AX) element hierarchy of the frontmost or specified application, returning roles, labels, values, bounds, and both logical and normalized (0..1000) click centers.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "app_name": {
+                        "type": "string",
+                        "description": "Optional application name or bundle ID; defaults to frontmost app."
+                    },
+                    "pid": {
+                        "type": "integer",
+                        "description": "Optional target process ID."
+                    },
+                    "max_depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 12,
+                        "description": "Maximum tree depth to traverse."
+                    },
+                    "max_nodes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 400,
+                        "description": "Maximum total AX nodes to return."
+                    }
+                },
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::ReadOnly,
+            supports_multimodal: false,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "list_apps".into(),
+            description: "List visible running desktop applications and their on-screen windows (name, pid, bundle_id, frontmost status, and logical bounds).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::ReadOnly,
+            supports_multimodal: false,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "mouse".into(),
+            description: "Perform a native mouse action (move, left_click, right_click, double_click, triple_click, middle_click, mouse_down, mouse_up, drag, scroll). Coordinates default to normalized 0..1000 on the target display unless coordinate_space='logical'. Captures an updated screenshot afterward by default.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": [
+                            "move",
+                            "left_click",
+                            "right_click",
+                            "double_click",
+                            "triple_click",
+                            "middle_click",
+                            "mouse_down",
+                            "mouse_up",
+                            "drag",
+                            "scroll"
+                        ]
+                    },
+                    "x": { "type": "number" },
+                    "y": { "type": "number" },
+                    "to_x": { "type": "number", "description": "Drag destination X." },
+                    "to_y": { "type": "number", "description": "Drag destination Y." },
+                    "delta_x": { "type": "integer", "description": "Horizontal scroll lines." },
+                    "delta_y": { "type": "integer", "description": "Vertical scroll lines (positive=up, negative=down)." },
+                    "display_id": { "type": "integer" },
+                    "coordinate_space": {
+                        "type": "string",
+                        "enum": ["normalized", "logical"]
+                    },
+                    "capture_after": {
+                        "type": "boolean",
+                        "default": true
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::Standard,
+            supports_multimodal: true,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "keyboard".into(),
+            description: "Perform native keyboard input (type_text with full Unicode support, key_press with optional modifiers, or hotkey). Sensitive inputs (typing text, Return/Enter, dangerous hotkeys) require confirmation in tiered safety mode. Captures a screenshot afterward by default.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["type_text", "key_press", "hotkey"]
+                    },
+                    "text": { "type": "string", "description": "Text to type for action='type_text'." },
+                    "key": { "type": "string", "description": "Key name for action='key_press'." },
+                    "modifiers": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Modifier keys for action='key_press' (cmd, shift, opt, ctrl)."
+                    },
+                    "keys": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Key combination for action='hotkey' (e.g. ['cmd', 'c'])."
+                    },
+                    "capture_after": {
+                        "type": "boolean",
+                        "default": true
+                    }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::Sensitive,
+            supports_multimodal: true,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "focus_app".into(),
+            description: "Bring a macOS application to the foreground by app_name or bundle_id. Denied applications are always blocked; cross-app switches outside allowed_apps require confirmation in tiered mode. Captures a screenshot afterward by default.".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "app_name": { "type": "string" },
+                    "bundle_id": { "type": "string" },
+                    "capture_after": {
+                        "type": "boolean",
+                        "default": true
+                    }
+                },
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::Standard,
+            supports_multimodal: true,
+            allowed_roles: Vec::new(),
+        },
+        ToolSpec {
+            name: "wait".into(),
+            description: "Pause for up to 10000 ms while polling the emergency stop flag every 50 ms so an emergency stop interrupts immediately. Optionally captures a screenshot afterward (default false).".into(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "ms": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 10000
+                    },
+                    "capture_after": {
+                        "type": "boolean",
+                        "default": false
+                    }
+                },
+                "required": ["ms"],
+                "additionalProperties": false
+            }),
+            risk: ToolRiskLevel::ReadOnly,
+            supports_multimodal: true,
+            allowed_roles: Vec::new(),
+        },
+    ]
+}
+
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use polaris_core::{ImageAttachment, ImageMime};
+    use polaris_plugin_sdk::tool::is_valid_tool_ident;
+
+    use crate::config::{EmergencyStopHotkey, SafetyMode};
+    use crate::coords::{DisplayInfo, LogicalPoint, LogicalRect, NormalizedPoint};
+    use crate::platform::{
+        AppInfo, PermissionStatus, ScreenshotResult, UiNode, UiTreeResult, WindowInfo,
+        ACCESSIBILITY_SETTINGS_URL, SCREEN_RECORDING_SETTINGS_URL,
+    };
+
+    #[derive(Default)]
+    pub struct MockBackend {
+        pub apps: Mutex<Vec<AppInfo>>,
+        pub mouse_calls: Mutex<Vec<MouseRequest>>,
+        pub keyboard_calls: Mutex<Vec<KeyboardRequest>>,
+        pub focus_calls: Mutex<Vec<FocusAppRequest>>,
+        pub screenshot_calls: Mutex<Vec<ScreenshotRequest>>,
+    }
+
+    impl MockBackend {
+        pub fn with_frontmost(name: &str, bundle_id: &str) -> Arc<Self> {
+            Arc::new(Self {
+                apps: Mutex::new(vec![AppInfo {
+                    name: name.into(),
+                    pid: 4242,
+                    bundle_id: Some(bundle_id.into()),
+                    frontmost: true,
+                    windows: vec![WindowInfo {
+                        window_id: 100,
+                        title: format!("{name} Main"),
+                        bounds: LogicalRect {
+                            x: 100.0,
+                            y: 50.0,
+                            width: 1200.0,
+                            height: 800.0,
+                        },
+                        layer: 0,
+                        on_screen: true,
+                    }],
+                }]),
+                ..Self::default()
+            })
+        }
+
+        fn mock_display() -> DisplayInfo {
+            DisplayInfo {
+                id: 1,
+                name: "Display 1 (Main)".into(),
+                is_main: true,
+                origin_x: 0.0,
+                origin_y: 0.0,
+                logical_width: 1600.0,
+                logical_height: 1000.0,
+                pixel_width: 3200,
+                pixel_height: 2000,
+                backing_scale_factor: 2.0,
+            }
+        }
+    }
+
+    #[async_trait]
+    impl DesktopBackend for MockBackend {
+        async fn permission_status(&self) -> Result<PermissionStatus> {
+            Ok(PermissionStatus {
+                platform: "macos".into(),
+                supported: true,
+                screen_recording: true,
+                accessibility: true,
+                screen_recording_settings_url: SCREEN_RECORDING_SETTINGS_URL.into(),
+                accessibility_settings_url: ACCESSIBILITY_SETTINGS_URL.into(),
+                guidance: vec!["Screen Recording and Accessibility permissions are granted.".into()],
+            })
+        }
+
+        async fn list_displays(&self) -> Result<Vec<DisplayInfo>> {
+            Ok(vec![Self::mock_display()])
+        }
+
+        async fn list_apps_and_windows(&self) -> Result<Vec<AppInfo>> {
+            Ok(self.apps.lock().unwrap().clone())
+        }
+
+        async fn capture_screenshot(&self, request: ScreenshotRequest) -> Result<ScreenshotResult> {
+            self.screenshot_calls.lock().unwrap().push(request.clone());
+            let disp = Self::mock_display();
+            Ok(ScreenshotResult {
+                image: ImageAttachment {
+                    mime: ImageMime::Jpeg,
+                    data: "ZmFrZWpwZWc=".into(),
+                },
+                summary: "Desktop screenshot 1280x800 JPEG (display 'Display 1 (Main)' logical 1600x1000 @ 2.00x)".into(),
+                image_width: 1280,
+                image_height: 800,
+                display: disp,
+                region: request.region,
+                frontmost_app: self
+                    .apps
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|a| a.frontmost)
+                    .map(|a| a.name.clone()),
+            })
+        }
+
+        async fn inspect_ui_tree(
+            &self,
+            app_name: Option<String>,
+            pid: Option<i32>,
+            _max_depth: u32,
+            _max_nodes: u32,
+        ) -> Result<UiTreeResult> {
+            Ok(UiTreeResult {
+                app_name: app_name.unwrap_or_else(|| "Safari".into()),
+                pid: pid.unwrap_or(4242),
+                bundle_id: Some("com.apple.Safari".into()),
+                total_nodes: 2,
+                truncated: false,
+                nodes: vec![UiNode {
+                    role: "AXWindow".into(),
+                    title: Some("Safari Main".into()),
+                    description: None,
+                    value: None,
+                    enabled: Some(true),
+                    focused: Some(true),
+                    bounds: Some(LogicalRect {
+                        x: 100.0,
+                        y: 50.0,
+                        width: 1200.0,
+                        height: 800.0,
+                    }),
+                    center_logical: Some(LogicalPoint { x: 700.0, y: 450.0 }),
+                    center_normalized: Some(NormalizedPoint { x: 437.5, y: 450.0 }),
+                    children: vec![UiNode {
+                        role: "AXButton".into(),
+                        title: Some("Reload".into()),
+                        description: Some("Reload page".into()),
+                        value: None,
+                        enabled: Some(true),
+                        focused: Some(false),
+                        bounds: Some(LogicalRect {
+                            x: 120.0,
+                            y: 70.0,
+                            width: 40.0,
+                            height: 24.0,
+                        }),
+                        center_logical: Some(LogicalPoint { x: 140.0, y: 82.0 }),
+                        center_normalized: Some(NormalizedPoint { x: 87.5, y: 82.0 }),
+                        children: Vec::new(),
+                    }],
+                }],
+            })
+        }
+
+        async fn mouse_action(&self, request: MouseRequest) -> Result<String> {
+            self.mouse_calls.lock().unwrap().push(request.clone());
+            Ok(format!("mock mouse {}", request.action.as_str()))
+        }
+
+        async fn keyboard_action(&self, request: KeyboardRequest) -> Result<String> {
+            self.keyboard_calls.lock().unwrap().push(request);
+            Ok("mock keyboard ok".into())
+        }
+
+        async fn focus_app(&self, request: FocusAppRequest) -> Result<String> {
+            self.focus_calls.lock().unwrap().push(request);
+            Ok("mock focus ok".into())
+        }
+
+        fn start_emergency_stop_monitor(
+            &self,
+            _flag: EmergencyStopFlag,
+            hotkey: EmergencyStopHotkey,
+        ) -> Result<bool> {
+            Ok(hotkey != EmergencyStopHotkey::Disabled)
+        }
+    }
+
+    fn req(tool: &str, arguments: Value, confirmed: bool) -> ToolInvokeRequest {
+        ToolInvokeRequest {
+            tool: tool.into(),
+            arguments,
+            intent: "test".into(),
+            task_id: None,
+            workspace: None,
+            confirmed,
+        }
+    }
+
+    #[test]
+    fn all_eight_tool_specs_are_valid() {
+        let specs = tool_specs();
+        assert_eq!(specs.len(), 8);
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "status",
+                "screenshot",
+                "ui_tree",
+                "list_apps",
+                "mouse",
+                "keyboard",
+                "focus_app",
+                "wait",
+            ]
+        );
+        for spec in &specs {
+            assert!(is_valid_tool_ident(&spec.name, 38));
+            assert_eq!(spec.parameters["type"], "object");
+        }
+    }
+
+    #[tokio::test]
+    async fn invokes_all_eight_tools_with_mock_backend_and_capture_after() {
+        let backend = MockBackend::with_frontmost("Safari", "com.apple.Safari");
+        let service = ToolService::new(backend.clone(), ComputerUseConfig::default());
+
+        // 1. status
+        let status = service.invoke_tool(req("status", json!({}), false)).await;
+        assert!(!status.is_error);
+        let status_json: Value = serde_json::from_str(&status.output).unwrap();
+        assert_eq!(status_json["safety_mode"], "tiered");
+        assert_eq!(status_json["frontmost_app"]["name"], "Safari");
+        assert_eq!(status_json["emergency_stopped"], false);
+
+        // 2. screenshot (with normalized region)
+        let shot = service
+            .invoke_tool(req(
+                "screenshot",
+                json!({"region": {"x": 250, "y": 250, "width": 500, "height": 500}}),
+                false,
+            ))
+            .await;
+        assert!(!shot.is_error);
+        assert_eq!(shot.images.len(), 1);
+        assert_eq!(shot.images[0].image.mime, ImageMime::Jpeg);
+        let recorded_shot = backend.screenshot_calls.lock().unwrap().last().unwrap().clone();
+        let region = recorded_shot.region.unwrap();
+        assert!((region.x - 400.0).abs() < 1e-6);
+        assert!((region.y - 250.0).abs() < 1e-6);
+        assert!((region.width - 800.0).abs() < 1e-6);
+        assert!((region.height - 500.0).abs() < 1e-6);
+
+        // 3. ui_tree
+        let tree = service
+            .invoke_tool(req("ui_tree", json!({"max_depth": 4, "max_nodes": 50}), false))
+            .await;
+        assert!(!tree.is_error);
+        let tree_json: Value = serde_json::from_str(&tree.output).unwrap();
+        assert_eq!(tree_json["app_name"], "Safari");
+        assert_eq!(tree_json["nodes"][0]["children"][0]["title"], "Reload");
+
+        // 4. list_apps
+        let apps = service.invoke_tool(req("list_apps", json!({}), false)).await;
+        assert!(!apps.is_error);
+        let apps_json: Value = serde_json::from_str(&apps.output).unwrap();
+        assert_eq!(apps_json["count"], 1);
+
+        // 5. mouse (normalized 500,500 -> logical 800,500 + capture_after default true)
+        let mouse = service
+            .invoke_tool(req(
+                "mouse",
+                json!({"action": "left_click", "x": 500, "y": 500}),
+                false,
+            ))
+            .await;
+        assert!(!mouse.is_error);
+        assert_eq!(mouse.images.len(), 1);
+        let recorded_mouse = backend.mouse_calls.lock().unwrap().last().unwrap().clone();
+        assert_eq!(recorded_mouse.point, Some(LogicalPoint { x: 800.0, y: 500.0 }));
+
+        // 6. keyboard: unconfirmed type_text requires confirmation; confirmed executes & captures
+        let kb_gate = service
+            .invoke_tool(req(
+                "keyboard",
+                json!({"action": "type_text", "text": "hello world"}),
+                false,
+            ))
+            .await;
+        assert!(kb_gate.is_error);
+        assert!(kb_gate.requires_confirmation.is_some());
+        assert!(backend.keyboard_calls.lock().unwrap().is_empty());
+
+        let kb_ok = service
+            .invoke_tool(req(
+                "keyboard",
+                json!({"action": "type_text", "text": "hello world"}),
+                true,
+            ))
+            .await;
+        assert!(!kb_ok.is_error);
+        assert_eq!(kb_ok.images.len(), 1);
+        assert_eq!(backend.keyboard_calls.lock().unwrap().len(), 1);
+
+        // 7. focus_app: cross-app unconfirmed requires confirmation; confirmed succeeds with capture_after=false
+        let focus_gate = service
+            .invoke_tool(req("focus_app", json!({"app_name": "Notes"}), false))
+            .await;
+        assert!(focus_gate.requires_confirmation.is_some());
+        let focus_ok = service
+            .invoke_tool(req(
+                "focus_app",
+                json!({"app_name": "Notes", "capture_after": false}),
+                true,
+            ))
+            .await;
+        assert!(!focus_ok.is_error);
+        assert!(focus_ok.images.is_empty());
+        assert_eq!(backend.focus_calls.lock().unwrap().len(), 1);
+
+        // 8. wait (with capture_after=true)
+        let waited = service
+            .invoke_tool(req("wait", json!({"ms": 20, "capture_after": true}), false))
+            .await;
+        assert!(!waited.is_error);
+        assert_eq!(waited.images.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn wait_interrupts_immediately_on_emergency_stop_and_denied_app_blocks() {
+        let backend = MockBackend::with_frontmost("1Password", "com.1password.1password");
+        let service = ToolService::new(backend.clone(), ComputerUseConfig::default());
+
+        // Denied frontmost blocks mouse even if confirmed
+        let denied = service
+            .invoke_tool(req(
+                "mouse",
+                json!({"action": "left_click", "x": 100, "y": 100}),
+                true,
+            ))
+            .await;
+        assert!(denied.is_error);
+        assert!(denied.requires_confirmation.is_none());
+        assert!(denied.output.contains("denied-apps"));
+
+        // Emergency stop interrupts wait promptly
+        let flag = service.emergency_stop_flag().clone();
+        let trigger_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            flag.trigger();
+        });
+        let started = std::time::Instant::now();
+        let wait_res = service
+            .invoke_tool(req("wait", json!({"ms": 5000}), false))
+            .await;
+        trigger_task.await.unwrap();
+        assert!(wait_res.emergency_stopped);
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        // Reset emergency stop restores normal operation
+        service.reset_emergency_stop();
+        let cfg = ComputerUseConfig {
+            safety_mode: SafetyMode::Auto,
+            ..ComputerUseConfig::default()
+        };
+        service.update_config(cfg).await;
+        let status = service.invoke_tool(req("status", json!({}), false)).await;
+        let status_json: Value = serde_json::from_str(&status.output).unwrap();
+        assert_eq!(status_json["emergency_stopped"], false);
+        assert_eq!(status_json["safety_mode"], "auto");
+    }
+}

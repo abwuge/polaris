@@ -47,6 +47,7 @@ async fn setup(dir: &Path) -> AppState {
     AppState {
         models: models.clone(),
         memory: MemoryService::new(store.clone(), dir.into()).with_models(models),
+        tools: polaris_runtime::ToolRegistry::new(),
         store,
         plugins: None,
         login: Default::default(),

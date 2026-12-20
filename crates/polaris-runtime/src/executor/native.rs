@@ -26,19 +26,30 @@ fn additional(fields: &Value, required: &[&str]) -> Value {
     json!({"type":"array", "maxItems":super::LOOKUP_COUNT - 1, "items":object(fields.clone(), required)})
 }
 
+const HOST_ENVELOPE_FIELDS: &[&str] = &[
+    "intent",
+    "phase",
+    "review_criteria",
+    "review_reasoning_effort",
+    "task_title",
+    "project_rules",
+    "memory_reflection",
+];
+
 pub(super) fn tools(
     role: AgentRole,
     conversations: bool,
     images: bool,
     memory: bool,
     waiting: bool,
+    plugin_tools: &[crate::tools::RegisteredTool],
 ) -> Vec<Value> {
-    catalog(Some(role), conversations, images, memory, waiting)
+    catalog(Some(role), conversations, images, memory, waiting, plugin_tools)
 }
 
 pub(super) fn discovery_tools() -> Vec<Value> {
     // Shared discovery admits and bills one observation at a time.
-    catalog(None, false, false, false, false)
+    catalog(None, false, false, false, false, &[])
 }
 
 fn catalog(
@@ -47,6 +58,7 @@ fn catalog(
     images: bool,
     memory: bool,
     waiting: bool,
+    plugin_tools: &[crate::tools::RegisteredTool],
 ) -> Vec<Value> {
     let controller = role.is_some_and(super::can_delegate);
     let root = role == Some(AgentRole::Assistant);
@@ -363,6 +375,45 @@ fn catalog(
             );
         }
     }
+    for plugin_tool in plugin_tools {
+        let mut fields = plugin_tool
+            .spec
+            .parameters
+            .get("properties")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        // Never expose host-controlled confirmation bit or duplicate host envelope fields.
+        fields.remove("confirmed");
+        for envelope in HOST_ENVELOPE_FIELDS {
+            fields.remove(*envelope);
+        }
+        let required_owned: Vec<String> = plugin_tool
+            .spec
+            .parameters
+            .get("required")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .filter(|key| {
+                        *key != "confirmed"
+                            && !HOST_ENVELOPE_FIELDS.contains(key)
+                            && fields.contains_key(*key)
+                    })
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let required_refs: Vec<&str> = required_owned.iter().map(String::as_str).collect();
+        add(
+            &plugin_tool.exposed_name,
+            &plugin_tool.spec.description,
+            Value::Object(fields),
+            &required_refs,
+        );
+    }
     definitions
 }
 
@@ -375,46 +426,75 @@ fn accepts(schema: &Value, value: &Value) -> bool {
     if let Some(names) = schema["enum"].as_array() {
         return names.contains(value);
     }
+    let accepts_int = |v: &Value| {
+        if schema
+            .get("minimum")
+            .and_then(Value::as_i64)
+            .is_some_and(|min| min >= 0)
+        {
+            v.is_u64()
+        } else {
+            v.is_i64() || v.is_u64()
+        }
+    };
     match schema["type"].as_str() {
         Some("object") => {
             let Some(args) = value.as_object() else {
                 return false;
             };
             let Some(properties) = schema["properties"].as_object() else {
-                // Live memory proposals have their own domain-specific decoder.
+                // Live memory proposals and open plugin objects have domain-specific decoders.
                 return true;
             };
-            schema["required"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|key| args.contains_key(key.as_str().unwrap()))
-                && args.iter().all(|(key, value)| {
-                    properties
-                        .get(key)
-                        .is_some_and(|field| accepts(field, value))
+            let required_ok = schema
+                .get("required")
+                .and_then(Value::as_array)
+                .is_none_or(|required| {
+                    required
+                        .iter()
+                        .all(|key| key.as_str().is_some_and(|k| args.contains_key(k)))
+                });
+            let allow_extra = schema.get("additionalProperties") != Some(&Value::Bool(false));
+            required_ok
+                && args.iter().all(|(key, value)| match properties.get(key) {
+                    Some(field) => accepts(field, value),
+                    None => allow_extra,
                 })
         }
-        Some("array") => value
-            .as_array()
-            .is_some_and(|values| values.iter().all(|entry| accepts(&schema["items"], entry))),
-        Some("integer") => value.is_u64(),
+        Some("array") => value.as_array().is_some_and(|values| {
+            let items = &schema["items"];
+            items.is_null() || values.iter().all(|entry| accepts(items, entry))
+        }),
+        Some("integer") => accepts_int(value),
+        Some("number") => value.is_number(),
         Some("boolean") => value.is_boolean(),
         Some("string") => value.is_string(),
-        None => schema["type"].as_array().is_some_and(|types| {
-            types.iter().any(|kind| match kind.as_str() {
-                Some("string") => value.is_string(),
-                Some("integer") => value.is_u64(),
-                Some("boolean") => value.is_boolean(),
-                Some("null") => value.is_null(),
-                _ => false,
-            })
-        }),
+        Some("null") => value.is_null(),
+        None => {
+            if let Some(types) = schema["type"].as_array() {
+                types.iter().any(|kind| match kind.as_str() {
+                    Some("string") => value.is_string(),
+                    Some("integer") => accepts_int(value),
+                    Some("number") => value.is_number(),
+                    Some("boolean") => value.is_boolean(),
+                    Some("null") => value.is_null(),
+                    Some("array") => value.is_array(),
+                    Some("object") => value.is_object(),
+                    _ => false,
+                })
+            } else {
+                schema.as_object().is_some_and(|m| m.is_empty())
+            }
+        }
         _ => false,
     }
 }
 
-pub(super) fn decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, String> {
+pub(super) fn decision(
+    call: &FunctionCall,
+    tools: &[Value],
+    plugin_tools: &[crate::tools::RegisteredTool],
+) -> Result<Value, String> {
     if call.call_id.trim().is_empty() {
         return Err("Missing function call ID".into());
     }
@@ -429,6 +509,27 @@ pub(super) fn decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, St
             "Arguments do not match the {} function schema",
             call.name
         ));
+    }
+
+    if let Some(plugin_tool) = plugin_tools
+        .iter()
+        .find(|tool| tool.exposed_name == call.name)
+    {
+        let mut raw_fields = args.as_object().cloned().unwrap_or_default();
+        let mut out = serde_json::Map::new();
+        for envelope in HOST_ENVELOPE_FIELDS {
+            if let Some(value) = raw_fields.remove(*envelope) {
+                out.insert((*envelope).to_owned(), value);
+            }
+        }
+        // Host owns confirmation exclusively.
+        raw_fields.remove("confirmed");
+        out.insert("step".into(), "plugin_tool".into());
+        out.insert("plugin".into(), plugin_tool.plugin_id.clone().into());
+        out.insert("tool".into(), plugin_tool.raw_name.clone().into());
+        out.insert("exposed_name".into(), plugin_tool.exposed_name.clone().into());
+        out.insert("arguments".into(), Value::Object(raw_fields));
+        return Ok(Value::Object(out));
     }
 
     if matches!(call.name.as_str(), "read" | "inspect" | "autonomous_probe_workspace") {

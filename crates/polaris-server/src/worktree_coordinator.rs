@@ -605,6 +605,7 @@ mod tests {
             plugins: None,
             models: Arc::new(Models::new(store.clone(), providers)),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.to_path_buf()),
+            tools: polaris_runtime::ToolRegistry::new(),
             store: store.clone(),
             login: Default::default(),
             pool: Default::default(),

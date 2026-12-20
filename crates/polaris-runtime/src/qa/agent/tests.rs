@@ -118,8 +118,8 @@ async fn agent_opens_only_this_delivery_and_receives_a_fresh_snapshot_on_revisio
     }
     let replies = client.replies.lock().unwrap();
     let [
-        AgentInput::ToolResult { call_id, content, is_error: false },
-        AgentInput::ToolResult { call_id: rejected, content: denial, is_error: true },
+        AgentInput::ToolResult { call_id, content, is_error: false, .. },
+        AgentInput::ToolResult { call_id: rejected, content: denial, is_error: true, .. },
         AgentInput::Message { text: first_retry, .. },
         AgentInput::Message { text: second_retry, .. },
     ] = replies.as_slice()
@@ -403,6 +403,7 @@ async fn agent_continues_after_each_check_and_opens_each_original_once() {
         call_id,
         content,
         is_error: true,
+        ..
     } = &replies[4] else {
         panic!("expected a recoverable duplicate receipt");
     };
@@ -602,6 +603,7 @@ async fn mixed_native_evidence_denial_recovers_in_one_session_without_consuming_
             call_id,
             content,
             is_error,
+            ..
         } = item
         else {
             panic!("expected a scoped tool result");
@@ -679,7 +681,7 @@ async fn native_empty_evidence_denial_does_not_carry_forward_a_pre_tool_verdict(
     );
     let replies = client.replies.lock().unwrap();
     assert!(matches!(&replies[..],
-        [AgentInput::ToolResult {call_id, content,is_error:true}]
+        [AgentInput::ToolResult {call_id, content,is_error:true, ..}]
         if call_id=="invalid" && !content.contains("wrong-type:attachment-sha")
             && content.contains("evidence_not_in_scope") && !content.contains("opened_evidence")));
 }
@@ -723,13 +725,13 @@ async fn native_repeated_out_of_scope_lookups_can_be_corrected() {
     assert_eq!(replies.len(), 3);
     for (reply, id) in replies.iter().zip(["wrong-first", "wrong-again"]) {
         assert!(matches!(reply,
-            AgentInput::ToolResult { call_id, content, is_error: true }
+            AgentInput::ToolResult { call_id, content, is_error: true, .. }
             if call_id==id && content.contains("evidence_not_in_scope")
                 && !content.contains("not-listed") && !content.contains("AUTHORIZED_ORIGINAL")
                 && !content.contains("already_opened")));
     }
     assert!(matches!(&replies[2],
-        AgentInput::ToolResult { call_id, content, is_error: false }
+        AgentInput::ToolResult { call_id, content, is_error: false, .. }
         if call_id=="corrected" && content.contains("AUTHORIZED_ORIGINAL")));
 }
 

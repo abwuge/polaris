@@ -2,6 +2,7 @@
 use polaris_plugin_sdk::{
     embedding::{EmbeddingProvider, WorkerEmbedding},
     plugin_io::{PluginConfiguration, TransportHost, Worker, VERSION},
+    tool::{ToolProvider, ToolSpec, WorkerToolProvider},
 };
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -20,6 +21,7 @@ use polaris_protocol::{AgentUsageGroup, PluginInfo, PluginKind, PluginManifest};
 use polaris_runtime::{
     llm::models::{ModelProvider, Models},
     memory::embedding::Embeddings,
+    tools::ToolRegistry,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex, Notify};
@@ -97,6 +99,7 @@ struct Entry {
     web_sha256: Option<String>,
     settings: Settings,
     worker: Option<Arc<Worker>>,
+    tools: Vec<ToolSpec>,
     error: Option<String>,
 }
 
@@ -150,6 +153,7 @@ pub struct Plugins {
     base: Vec<Arc<dyn ModelProvider>>,
     models: Arc<Models>,
     embeddings: Embeddings,
+    tools: ToolRegistry,
     changed: Arc<Notify>,
 }
 
@@ -161,6 +165,7 @@ impl Plugins {
         base: Vec<Arc<dyn ModelProvider>>,
         models: Arc<Models>,
         embeddings: Embeddings,
+        tools: ToolRegistry,
     ) -> Result<Self> {
         let root = home.join("plugins");
         fs::create_dir_all(&root)?;
@@ -180,6 +185,7 @@ impl Plugins {
             base,
             models,
             embeddings,
+            tools,
             changed: Arc::new(Notify::new()),
         };
         {
@@ -231,10 +237,13 @@ impl Plugins {
         } else {
             None
         };
-        let mut entry = Entry { manifest, web_sha256, settings, worker: None, error: None };
+        let mut entry = Entry { manifest, web_sha256, settings, worker: None, tools: Vec::new(), error: None };
         if entry.settings.enabled && entry.manifest.kind.has_worker() {
             match self.start(path, &entry.manifest, &entry.settings.config).await {
-                Ok(worker) => entry.worker = Some(worker),
+                Ok((worker, tools)) => {
+                    entry.worker = Some(worker);
+                    entry.tools = tools;
+                }
                 Err(error) => entry.error = Some(error.to_string()),
             }
         }
@@ -323,25 +332,27 @@ impl Plugins {
             fs::rename(staged.path(), &installed)?;
             entries.insert(id.clone(), Entry {
                 manifest: manifest.clone(), web_sha256: web_sha256.clone(), settings: settings.clone(), worker: None,
+                tools: Vec::new(),
                 error: Some("安装中".into()),
             });
         }
         let result = async {
-            let worker = if manifest.kind.has_worker() {
-                Some(self.start(&installed, &manifest, &settings.config).await?)
+            let (worker, tools) = if manifest.kind.has_worker() {
+                let (worker, tools) = self.start(&installed, &manifest, &settings.config).await?;
+                (Some(worker), tools)
             } else {
-                None
+                (None, Vec::new())
             };
             if let Err(error) = write_settings(&data, &settings) {
                 if let Some(worker) = worker { worker.stop(); }
                 return Err(error);
             }
-            Ok::<_, anyhow::Error>(worker)
+            Ok::<_, anyhow::Error>((worker, tools))
         }.await;
         let result = match result {
-            Ok(worker) => {
+            Ok((worker, tools)) => {
                 let mut entries = self.entries.lock().await;
-                entries.insert(id.clone(), Entry { manifest: manifest.clone(), web_sha256, settings, worker, error: None });
+                entries.insert(id.clone(), Entry { manifest: manifest.clone(), web_sha256, settings, worker, tools, error: None });
                 self.publish(&entries);
                 Ok((manifest, source))
             }
@@ -368,9 +379,10 @@ impl Plugins {
         } else if entry.settings.enabled == enabled {
             return Ok(());
         }
-        let worker = if enabled && entry.manifest.kind.has_worker() {
-            Some(self.start(&self.root.join(id), &entry.manifest, &entry.settings.config).await?)
-        } else { None };
+        let (worker, tools) = if enabled && entry.manifest.kind.has_worker() {
+            let (worker, tools) = self.start(&self.root.join(id), &entry.manifest, &entry.settings.config).await?;
+            (Some(worker), tools)
+        } else { (None, Vec::new()) };
         let settings = Settings { enabled, config: entry.settings.config };
         if let Err(error) = write_settings(&self.data_path(id), &settings) {
             if let Some(worker) = worker { worker.stop(); }
@@ -378,7 +390,7 @@ impl Plugins {
         }
         {
             let mut entries = self.entries.lock().await;
-            entries.insert(id.to_owned(), Entry { manifest: entry.manifest, web_sha256: entry.web_sha256, settings, worker, error: None });
+            entries.insert(id.to_owned(), Entry { manifest: entry.manifest, web_sha256: entry.web_sha256, settings, worker, tools, error: None });
             self.publish(&entries);
         }
         self.clear_agent_usage_cache().await;
@@ -393,8 +405,12 @@ impl Plugins {
         if entry.settings.config == config { return Ok(()); }
         let settings = Settings { enabled: entry.settings.enabled, config };
         let active = entry.worker.as_ref().filter(|worker| worker.is_alive());
+        let mut refreshed_tools = None;
         if let Some(worker) = active {
             self.configure(worker, &entry.manifest, &settings.config).await?;
+            if entry.manifest.kind == PluginKind::Tool {
+                refreshed_tools = Some(self.fetch_tool_specs(worker, &entry.manifest).await?);
+            }
         }
         if let Err(error) = write_settings(&self.data_path(id), &settings) {
             if let Some(worker) = active {
@@ -404,7 +420,11 @@ impl Plugins {
         }
         {
             let mut entries = self.entries.lock().await;
-            entries.get_mut(id).context("找不到此插件")?.settings = settings;
+            let slot = entries.get_mut(id).context("找不到此插件")?;
+            slot.settings = settings;
+            if let Some(tools) = refreshed_tools {
+                slot.tools = tools;
+            }
             self.publish(&entries);
         }
         self.clear_agent_usage_cache().await;
@@ -639,9 +659,29 @@ impl Plugins {
         }
     }
 
+    async fn fetch_tool_specs(
+        &self,
+        worker: &Worker,
+        manifest: &PluginManifest,
+    ) -> Result<Vec<ToolSpec>> {
+        let specs: Vec<ToolSpec> = worker
+            .call_with_timeout("list_tools", serde_json::json!({}), worker.policy().setup)
+            .await
+            .context("获取工具插件清单失败")?;
+        let namespace = manifest
+            .tool
+            .as_ref()
+            .map(|meta| meta.namespace.as_str())
+            .context("工具插件缺少 tool 元数据")?;
+        self.tools
+            .check_conflicts(&manifest.id, namespace, &specs)
+            .map_err(|error| anyhow::anyhow!("工具插件清单无效：{error}"))?;
+        Ok(specs)
+    }
+
     async fn start(
         &self, path: &Path, manifest: &PluginManifest, config: &BTreeMap<String, String>,
-    ) -> Result<Arc<Worker>> {
+    ) -> Result<(Arc<Worker>, Vec<ToolSpec>)> {
         let worker = Worker::start(
             &path.join(worker_name()),
             &self.data_path(&manifest.id),
@@ -651,8 +691,22 @@ impl Plugins {
         let (version, id): (u32, String) = worker.call_with_timeout("describe", (), worker.policy().setup).await.context("插件握手失败")?;
         anyhow::ensure!(version == VERSION && id == manifest.id, "插件程序与清单不匹配");
         if manifest.browser_extension || !manifest.settings.is_empty() {
-            self.configure(&worker, manifest, config).await?;
+            if let Err(error) = self.configure(&worker, manifest, config).await {
+                worker.stop();
+                return Err(error);
+            }
         }
+        let tool_specs = if manifest.kind == PluginKind::Tool {
+            match self.fetch_tool_specs(&worker, manifest).await {
+                Ok(specs) => specs,
+                Err(error) => {
+                    worker.stop();
+                    return Err(error);
+                }
+            }
+        } else {
+            Vec::new()
+        };
         let mut closed = worker.closed();
         let changed = self.changed.clone();
         tokio::spawn(async move {
@@ -660,7 +714,7 @@ impl Plugins {
                 changed.notify_one();
             }
         });
-        Ok(worker)
+        Ok((worker, tool_specs))
     }
 
     async fn configure(&self, worker: &Worker, manifest: &PluginManifest, config: &BTreeMap<String, String>) -> Result<()> {
@@ -673,6 +727,7 @@ impl Plugins {
     fn publish(&self, entries: &BTreeMap<String, Entry>) {
         let mut providers = self.base.clone();
         let mut embeddings = BTreeMap::new();
+        let mut tools = BTreeMap::new();
         for entry in entries.values() {
             let Some(worker) = &entry.worker else { continue; };
             if let Some(agent_meta) = &entry.manifest.agent {
@@ -709,9 +764,25 @@ impl Plugins {
                     Arc::new(WorkerEmbedding { worker: worker.clone(), space }) as Arc<dyn EmbeddingProvider>,
                 );
             }
+            if let Some(tool_meta) = &entry.manifest.tool {
+                if entry.settings.enabled && worker.is_alive() {
+                    tools.insert(
+                        entry.manifest.id.clone(),
+                        (
+                            Arc::new(WorkerToolProvider {
+                                plugin_id: entry.manifest.id.clone(),
+                                namespace: tool_meta.namespace.clone(),
+                                worker: worker.clone(),
+                            }) as Arc<dyn ToolProvider>,
+                            entry.tools.clone(),
+                        ),
+                    );
+                }
+            }
         }
         self.models.set_providers(providers);
         self.embeddings.set_providers(embeddings);
+        self.tools.set_providers(tools);
     }
 }
 
@@ -830,9 +901,24 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
             && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding)
             && manifest.preview.is_some() == (manifest.kind == PluginKind::Preview)
             && manifest.locale.is_some() == (manifest.kind == PluginKind::Locale)
+            && manifest.tool.is_some() == (manifest.kind == PluginKind::Tool)
             && manifest.browser_extension == manifest.kind.is_browser_extension(),
         "Plugin manifest does not match its declared kind"
     );
+    if let Some(tool) = &manifest.tool {
+        anyhow::ensure!(
+            polaris_runtime::tools::is_valid_tool_namespace(&tool.namespace)
+                && tool.capabilities.len() <= 32
+                && tool.capabilities.iter().all(|c| {
+                    let trimmed = c.trim();
+                    !trimmed.is_empty()
+                        && trimmed.len() <= 64
+                        && trimmed.is_ascii()
+                        && !trimmed.chars().any(char::is_control)
+                }),
+            "Invalid tool plugin metadata"
+        );
+    }
     if let Some(locale) = &manifest.locale {
         anyhow::ensure!(
             valid_locale_tag(&locale.locale)
@@ -997,12 +1083,18 @@ mod tests {
         assert!(read(&metadata).is_err());
     }
 
-    async fn setup(home: &Path) -> (Plugins, Embeddings, Arc<Models>) {
+    async fn setup_with_tools(home: &Path) -> (Plugins, Embeddings, Arc<Models>, ToolRegistry) {
         let store = Arc::new(polaris_runtime::Store::open(home.join("test.db")).await.unwrap());
         let models = Arc::new(Models::new(store, vec![]));
         let embeddings = Embeddings::new(home.into());
+        let tools = ToolRegistry::new();
         let plugins = Plugins::open(home.into(), "127.0.0.1:9988".parse().unwrap(),
-            "test-token".into(), vec![], models.clone(), embeddings.clone()).await.unwrap();
+            "test-token".into(), vec![], models.clone(), embeddings.clone(), tools.clone()).await.unwrap();
+        (plugins, embeddings, models, tools)
+    }
+
+    async fn setup(home: &Path) -> (Plugins, Embeddings, Arc<Models>) {
+        let (plugins, embeddings, models, _) = setup_with_tools(home).await;
         (plugins, embeddings, models)
     }
 
@@ -1471,5 +1563,146 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert!(shared.is_none());
+    }
+
+    #[test]
+    fn tool_plugin_manifest_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let read = |metadata: &serde_json::Value| {
+            fs::write(
+                dir.path().join(MANIFEST),
+                serde_json::to_vec(metadata).unwrap(),
+            )
+            .unwrap();
+            read_manifest(dir.path())
+        };
+
+        let valid = json!({
+            "version": VERSION,
+            "id": "desktop-tool",
+            "name": "Desktop Tool",
+            "description": "Generic tool plugin",
+            "kind": "tool",
+            "tool": {
+                "namespace": "desktop_ctl",
+                "capabilities": ["screenshot", "input"]
+            },
+            "settings": [],
+            "browser_extension": false
+        });
+        assert_eq!(read(&valid).unwrap().kind, PluginKind::Tool);
+
+        // Missing `tool` metadata for kind=tool.
+        let mut missing = valid.clone();
+        missing["tool"] = json!(null);
+        assert!(read(&missing).is_err());
+
+        // Unexpected `tool` metadata on non-tool kind.
+        let mut wrong_kind = valid.clone();
+        wrong_kind["kind"] = json!("locale");
+        wrong_kind["locale"] = json!({"locale": "fr", "native_name": "Français"});
+        wrong_kind["browser_extension"] = json!(true);
+        assert!(read(&wrong_kind).is_err());
+
+        // Reserved or invalid namespaces.
+        for bad_ns in ["conversation", "autonomous", "BadCase", "bad-dash", "1bad", ""] {
+            let mut m = valid.clone();
+            m["tool"]["namespace"] = json!(bad_ns);
+            assert!(read(&m).is_err(), "expected invalid namespace `{bad_ns}`");
+        }
+
+        // Capabilities count > 32 or empty/control entry.
+        let mut too_many = valid.clone();
+        too_many["tool"]["capabilities"] = json!((0..33).map(|i| format!("cap{i}")).collect::<Vec<_>>());
+        assert!(read(&too_many).is_err());
+
+        let mut empty_cap = valid.clone();
+        empty_cap["tool"]["capabilities"] = json!([""]);
+        assert!(read(&empty_cap).is_err());
+    }
+
+    #[tokio::test]
+    async fn tool_plugin_install_lifecycle_and_registry_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plugins, _, _, tools) = setup_with_tools(dir.path()).await;
+
+        let build_tool_pkg = |id: &str, namespace: &str, tool_name: &str| {
+            let script = format!(
+                "#!/usr/bin/env python3\nimport json, sys\nresets = 0\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if 'Cancel' in msg:\n        continue\n    req = msg['Request']\n    m = req['method']\n    if m == 'describe': res = {{'Ok': [{VERSION}, '{id}']}}\n    elif m == 'configure': res = {{'Ok': None}}\n    elif m == 'list_tools': res = {{'Ok': [{{'name': '{tool_name}', 'description': 'Ping desktop', 'parameters': {{'type': 'object', 'properties': {{'msg': {{'type': 'string'}}}}, 'required': ['msg']}}, 'risk': 'read_only', 'supports_multimodal': False, 'allowed_roles': []}}]}}\n    elif m == 'invoke_tool':\n        data = req['data']\n        res = {{'Ok': {{'output': 'echo:' + data['arguments'].get('msg', '') + ':confirmed=' + str(data.get('confirmed', False)), 'is_error': False}}}}\n    elif m == 'reset_emergency_stop':\n        resets += 1\n        res = {{'Ok': None}}\n    else: res = {{'Err': 'unexpected ' + m}}\n    print(json.dumps({{'id': req['id'], 'result': res}}), flush=True)\n"
+            );
+            let file = tempfile::tempfile().unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let manifest = json!({
+                "version": VERSION,
+                "id": id,
+                "name": id,
+                "description": "test tool plugin",
+                "kind": "tool",
+                "tool": {
+                    "namespace": namespace,
+                    "capabilities": ["ping"]
+                },
+                "settings": [{"id": "mode", "label": "Mode", "placeholder": "", "default": "safe"}],
+                "browser_extension": false
+            });
+            let options = zip::write::SimpleFileOptions::default();
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            #[cfg(unix)]
+            let exec_opts = options.unix_permissions(0o755);
+            #[cfg(not(unix))]
+            let exec_opts = options;
+            zip.start_file(worker_name(), exec_opts).unwrap();
+            zip.write_all(script.as_bytes()).unwrap();
+            zip.finish().unwrap()
+        };
+
+        let (installed, _) = plugins
+            .install(build_tool_pkg("demo-tool", "demo_desk", "ping"))
+            .await
+            .unwrap();
+        assert_eq!(installed.kind, PluginKind::Tool);
+
+        // Exposed in ToolRegistry for execution roles, hidden from QualityGate.
+        let specs = tools.specs_for_role(polaris_core::AgentRole::Assistant);
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].exposed_name, "demo_desk_ping");
+        assert!(tools
+            .specs_for_role(polaris_core::AgentRole::QualityGate)
+            .is_empty());
+
+        // Invoking via ToolRegistry reaches the worker process.
+        let resp = tools
+            .invoke(
+                "demo_desk_ping",
+                polaris_plugin_sdk::tool::ToolInvokeRequest {
+                    tool: "demo_desk_ping".into(),
+                    arguments: json!({"msg": "hello"}),
+                    intent: "ping".into(),
+                    task_id: None,
+                    workspace: None,
+                    confirmed: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.output, "echo:hello:confirmed=False");
+
+        // Cross-plugin exposed tool collision is rejected at install time.
+        assert!(plugins
+            .install(build_tool_pkg("demo-tool-dup", "demo_desk", "ping"))
+            .await
+            .is_err());
+
+        // Disabling removes from ToolRegistry; re-enabling restores it.
+        plugins.set_enabled("demo-tool", false).await.unwrap();
+        assert!(tools.resolve("demo_desk_ping").is_none());
+
+        plugins.set_enabled("demo-tool", true).await.unwrap();
+        assert!(tools.resolve("demo_desk_ping").is_some());
+
+        // Removing unpublishes from ToolRegistry.
+        plugins.remove("demo-tool").await.unwrap();
+        assert!(tools.resolve("demo_desk_ping").is_none());
     }
 }

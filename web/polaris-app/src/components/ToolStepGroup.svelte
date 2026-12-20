@@ -13,6 +13,7 @@
     Image,
     Layers,
     MessageSquare,
+    Plug,
     Search,
     Terminal,
   } from "@lucide/svelte";
@@ -435,6 +436,8 @@
     <GitBranch {size} />
   {:else if kind === "generate_image"}
     <Image {size} />
+  {:else if kind === "plugin_tool"}
+    <Plug {size} />
   {:else if kind === "list_models"}
     <Layers {size} />
   {:else if kind === "recall"}

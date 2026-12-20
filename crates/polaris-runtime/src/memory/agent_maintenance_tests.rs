@@ -71,6 +71,7 @@ async fn reflection_agent_opens_and_grounds_an_original_in_one_assignment() {
         call_id,
         content,
         is_error: false,
+        ..
     }] = replies.as_slice()
     else {
         panic!("expected a single authorized response");

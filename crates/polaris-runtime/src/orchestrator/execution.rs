@@ -36,6 +36,7 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
     use crate::executor::ExecutorStep;
     match step {
         ExecutorStep::GenerateImage { filename, intent, .. } => Some(format!("generate image {filename:?}; intent: {intent}")),
+        ExecutorStep::PluginTool { exposed_name, intent, .. } => Some(format!("plugin tool {exposed_name:?}; intent: {intent}")),
         ExecutorStep::Run { command, intent, .. } => Some(format!("shell command {command:?}; intent: {intent}")),
         ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => Some(format!("edit {file:?}; intent: {intent}")),
         ExecutorStep::Delegate { tasks, intent, .. } => Some(format!("delegate {} tasks; intent: {intent}", tasks.len())),
@@ -69,6 +70,7 @@ fn running_step_summary(step: &crate::executor::ExecutorStep) -> Option<String> 
         }
         ExecutorStep::Run { intent, .. } => Some(pick(intent, "运行命令".into())),
         ExecutorStep::GenerateImage { filename, intent, .. } => Some(pick(intent, format!("生成图像 {filename}"))),
+        ExecutorStep::PluginTool { exposed_name, intent, .. } => Some(pick(intent, format!("调用插件工具 {exposed_name}"))),
         ExecutorStep::ListModels { intent } => Some(pick(intent, "查询可委派模型".into())),
         ExecutorStep::Conversation { intent, .. } => Some(pick(intent, "查询对话与待办".into())),
         _ => None,
@@ -523,6 +525,7 @@ impl RunContext {
             ).collect(),
         )
         .with_context(self.runner.config.context.clone())
+        .with_tools(self.runner.tools.clone())
         .with_agent(node.id)
         .with_durable_context(self.runner.store.clone(), self.task, node.id);
         executor.model_limits = limits;
@@ -778,6 +781,7 @@ impl RunContext {
                     }
                     let user_seq = self.request_revision(node).await?;
                     executor.observe_request(user_seq).await;
+                    executor.process_user_safety_messages(user_seq).await;
                     self.role_event(
                         node,
                         &binding.model,
@@ -1923,6 +1927,7 @@ impl RunContext {
         if let WaitingTrigger::Addressed(message) = trigger {
             if matches!(message.sender, polaris_core::ChatSender::User) {
                 executor.observe_request(message.seq).await;
+                executor.process_user_safety_messages(message.seq).await;
             }
             if message.private || !matches!(message.sender, polaris_core::ChatSender::User) {
                 executor.restrict_addressed_review();
@@ -2306,7 +2311,7 @@ impl RunContext {
             control.pending_effects.push(PendingEffect { description });
             executor.checkpoint(Some(control), None).await?;
         }
-        let interruptible = executor.streaming() || matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. });
+        let interruptible = executor.streaming() || matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::PluginTool { .. });
         if let Some(summary) = running_step_summary(&step) {
             let summary = self.runner.store.redact(&summary).await;
             self.role_event(node, &model, RoleStatus::Running, summary, TokenUsage::default()).await?;

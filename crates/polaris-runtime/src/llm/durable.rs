@@ -265,6 +265,94 @@ fn wire_bytes(value: &impl Serialize) -> u64 {
     }
 }
 
+pub(crate) fn extract_function_call_output_text(item: &Value) -> String {
+    if let Some(text) = item["output"].as_str() {
+        return text.to_owned();
+    }
+    if let Some(parts) = item["output"].as_array() {
+        return parts
+            .iter()
+            .filter(|part| part["type"] == "input_text")
+            .filter_map(|part| part["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    String::new()
+}
+
+fn is_screenshot_output_item(item: &Value) -> bool {
+    item["type"] == "function_call_output"
+        && item["output"]
+            .as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "input_image"))
+}
+
+fn count_context_screenshot_frames(items: &[Value]) -> usize {
+    items.iter().filter(|item| is_screenshot_output_item(item)).count()
+}
+
+/// Folds older `input_image` parts inside `ReplayHistory` `function_call_output` items,
+/// retaining only the most recent `max_recent_frames` frames verbatim.
+/// Resets `replay.sent_len = 0` whenever folding occurs so incremental transports
+/// (such as `responses_ws`) never reuse an unfolded prefix.
+pub fn fold_old_replay_screenshots(replay: &mut ReplayHistory, max_recent_frames: usize) -> bool {
+    let mut seen_frames = 0usize;
+    let mut folded = false;
+    for item in replay.input.iter_mut().rev() {
+        if item["type"] != "function_call_output" {
+            continue;
+        }
+        let Some(parts) = item.get_mut("output").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        if !parts.iter().any(|part| part["type"] == "input_image") {
+            continue;
+        }
+        seen_frames += 1;
+        if seen_frames > max_recent_frames {
+            for part in parts.iter_mut() {
+                if part["type"] == "input_image" {
+                    *part = json!({
+                        "type": "input_text",
+                        "text": "[历史截图已折叠，仅保留最近 2 帧原图]"
+                    });
+                    folded = true;
+                }
+            }
+        }
+    }
+    if folded {
+        replay.sent_len = 0;
+    }
+    folded
+}
+
+fn fold_old_message_screenshots(
+    history: &mut [Message],
+    incoming: &[Message],
+    max_recent_frames: usize,
+) -> bool {
+    let is_tool_screenshot = |m: &Message| {
+        m.role == Role::User && m.content.starts_with("step ") && !m.images.is_empty()
+    };
+    let mut seen_frames = incoming.iter().filter(|m| is_tool_screenshot(m)).count();
+    let mut folded = false;
+    for message in history.iter_mut().rev() {
+        if !is_tool_screenshot(message) {
+            continue;
+        }
+        seen_frames += 1;
+        if seen_frames > max_recent_frames {
+            message.images.clear();
+            message
+                .content
+                .push_str("\n[历史截图已折叠，仅保留最近 2 帧原图]");
+            folded = true;
+        }
+    }
+    folded
+}
+
 impl Timeline {
     fn has_history(&self) -> bool { self.replay.is_some() || self.count > 0 }
 
@@ -293,7 +381,8 @@ impl Timeline {
                     call["type"] == "function_call" && call["call_id"] == item["call_id"])
             });
             if !paired {
-                *item = json!({"role":"user","content":format!("Prior tool observation: {}",item["output"].as_str().unwrap_or_default())});
+                let text = extract_function_call_output_text(item);
+                *item = json!({"role":"user","content":format!("Prior tool observation: {text}")});
             }
         }
         if self.has_history() {
@@ -508,13 +597,19 @@ impl DurableTransport {
 
     pub(crate) async fn execute(
         &self,
-        addition: LlmRequest,
+        mut addition: LlmRequest,
         extra_updates: &BTreeMap<String, Value>,
         explicit_revocation: Option<&'static str>,
         task_tokens_left: Option<u64>,
     ) -> Result<(LlmResponse, bool), LlmError> {
         let turn = TURN.with(Clone::clone);
         let Some(key) = addition.prompt_cache_key.as_ref() else {
+            if let Some(replay) = &mut addition.replay {
+                let incoming_frames = count_context_screenshot_frames(&addition.context_items);
+                let keep =
+                    crate::tools::MAX_RECENT_SCREENSHOT_FRAMES.saturating_sub(incoming_frames);
+                fold_old_replay_screenshots(replay, keep);
+            }
             let items = addition.response_input();
             let response = self.dispatch(addition, &Timeline::default(), &items, task_tokens_left).await?;
             return Ok((response, false));
@@ -600,6 +695,23 @@ impl DurableTransport {
             )?;
             Some((index, std::mem::replace(&mut message.content, delta.update.clone())))
         });
+        let mut folded_history = false;
+        if let Some(replay) = &mut state.replay {
+            let incoming_frames = count_context_screenshot_frames(&normalized.context_items);
+            let keep =
+                crate::tools::MAX_RECENT_SCREENSHOT_FRAMES.saturating_sub(incoming_frames);
+            if fold_old_replay_screenshots(replay, keep) {
+                folded_history = true;
+            }
+        } else if !state.messages.is_empty()
+            && fold_old_message_screenshots(
+                &mut state.messages,
+                &normalized.messages,
+                crate::tools::MAX_RECENT_SCREENSHOT_FRAMES,
+            )
+        {
+            folded_history = true;
+        }
         let mut added = normalized.response_input();
         let mut response = loop {
             let sent = state.request(normalized.clone());
@@ -636,7 +748,7 @@ impl DurableTransport {
         if response.tool_calls.len() > 1 && !turn.allow_parallel_calls {
             return Err(LlmError::Incomplete { usage: Some(response.usage) });
         }
-        let offset = revoked.is_none().then(|| state.offset(response.replay.as_ref()));
+        let offset = (revoked.is_none() && !folded_history).then(|| state.offset(response.replay.as_ref()));
         let actual = if let Some(replay) = &response.replay {
             if replay.sent_len > replay.input.len() { return Err(LlmError::Parse("invalid native replay length".into())); }
             let prefix = state.replay.as_ref().map_or(&[][..], |r| r.input.as_slice());

@@ -282,6 +282,10 @@ fn format_live_step(step: &ExecutorStep, tuning: &RuntimeTuning) -> Option<(Stri
             status_with_intent("正在生成图像", Some(filename), intent),
             Some(format!("{filename}\n\n{}", single_line_excerpt(prompt, 240))),
         )),
+        ExecutorStep::PluginTool { exposed_name, intent, .. } => Some((
+            status_with_intent("正在调用插件工具", Some(exposed_name), intent),
+            Some(exposed_name.clone()),
+        )),
         ExecutorStep::ListModels { intent } => {
             Some((status_with_intent("正在查询模型", None, intent), None))
         }
@@ -724,7 +728,8 @@ impl Executor {
                     || (waiting && matches!(call.name.as_str(), "done" | "deliver" | "blocked"));
                 // ToolDone and the provider's final result may arrive in the
                 // same poll. In that case drain the local commit first.
-                let dispatch = !linked && !turn.settling() && native::decision(&call, tools)
+                let plugin_tools = self.tools.specs_for_role(self.role);
+                let dispatch = !linked && !turn.settling() && native::decision(&call, tools, &plugin_tools)
                         .and_then(|value| self.decode(&value.to_string(), waiting)).is_ok();
                 if dispatch {
                     let retain = retains_preview(std::slice::from_ref(&call));

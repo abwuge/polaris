@@ -107,6 +107,7 @@ export function createMockState(previewPluginSource?: string): MockState {
               extensions: ["html", "svg", "md", "json", "csv", "pdf"],
             },
             locale: null,
+            tool: null,
             settings: [
               { id: "default-mode", label: "Default preview mode", placeholder: "panel / modal / inline", default: "panel" },
               { id: "inline-max-kib", label: "Auto-inline max size (KiB)", placeholder: "512", default: "512" },

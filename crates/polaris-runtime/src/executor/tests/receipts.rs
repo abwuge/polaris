@@ -155,6 +155,7 @@ async fn live_agent_receipt_keeps_the_result_and_recovery_retains_the_command() 
         call_id,
         content,
         is_error,
+        ..
     } = &replies[0]
     else {
         panic!("expected tool receipt")
