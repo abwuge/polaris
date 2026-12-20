@@ -2675,6 +2675,7 @@ async fn continuation_without_state_uses_only_visible_role_history_and_shell_eve
         task, id: uuid::Uuid::new_v4(), content: "Unrelated private request".into(),
         recipients: vec![other], broadcast: false, confirmation: None, private: true,
         quote: None, images: vec![],
+        files: Vec::new(),
     }).await.unwrap();
     let shell = |command: &str, exit_code| EventKind::ToolCall(ToolCall {
         tool: "run".into(), command: Some(command.into()), file: None, lines_changed: None,

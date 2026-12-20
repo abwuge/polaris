@@ -2388,6 +2388,7 @@ mod tests {
                 private: false,
                 quote: None,
                 images: Vec::new(),
+                files: Vec::new(),
             })
             .await
             .unwrap();
@@ -2404,6 +2405,7 @@ mod tests {
                 private: false,
                 quote: None,
                 images: Vec::new(),
+                files: Vec::new(),
             })
             .await
             .unwrap();
@@ -2578,6 +2580,7 @@ mod tests {
                 private: false,
                 quote: None,
                 images: Vec::new(),
+                files: Vec::new(),
             })
             .await
             .unwrap();

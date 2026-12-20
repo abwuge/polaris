@@ -328,7 +328,11 @@
     (session.taskTitle?.trim() ? tDynamic(session.taskTitle.trim()) : "") ||
       sanitizeTaskGoal(session.goal) ||
       (ownTask ? taskDisplayTitle(ownTask) : "") ||
-      (session.initialImages.length ? t("app.imageConversation") : t("ws.loadingTask")),
+      (session.initialArtifacts.length
+        ? session.initialArtifacts[0].name || t("app.attachmentConversation")
+        : session.initialImages.length
+          ? t("app.imageConversation")
+          : t("ws.loadingTask")),
   );
 
   const fallbackResult = $derived(
@@ -583,6 +587,7 @@
             title={activeTitle}
             initialMessage={visibleInitialGoal}
             initialImages={showInitialGoal ? session.initialImages : []}
+            initialArtifacts={showInitialGoal ? session.initialArtifacts : []}
             result={fallbackResult}
             failedTask={session.status === "failed"}
             failure={assistant?.result || ""}

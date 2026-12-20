@@ -202,6 +202,7 @@ async fn an_unflagged_assistant_reply_to_a_private_dm_is_not_public_evidence() {
         s.m.store.submit_user_message(crate::chat::UserMessage{
             task:s.task,id:origin,content:"Check this.".into(),recipients:vec![s.root],
             broadcast:false,confirmation:None,private,quote:None,images:vec![],
+            files: Vec::new(),
         }).await.unwrap();
         let reply=s.m.store.role_message(s.task,s.root,vec![],ChatKind::Reply,
             if private {"DM detail".into()} else {"Public explanation".into()},Some(origin)).await.unwrap();

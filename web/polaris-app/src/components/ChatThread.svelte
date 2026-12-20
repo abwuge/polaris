@@ -19,6 +19,7 @@
   import type {
     AgentId,
     AgentNode,
+    ArtifactRef,
     ChatMessage,
     ChatQuoteSource,
     Command,
@@ -38,7 +39,9 @@
     t,
     tDynamic,
   } from "../lib/i18n";
+  import ArtifactAttachment from "./ArtifactAttachment.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
+  import PendingFiles from "./PendingFiles.svelte";
   import Markdown from "./Markdown.svelte";
   import ToolStepGroup from "./ToolStepGroup.svelte";
   import ChatMessageRow from "./ChatMessageRow.svelte";
@@ -55,6 +58,7 @@
     role = null,
     initialMessage = "",
     initialImages = [],
+    initialArtifacts = [],
     result = "",
     failedTask = false,
     failure = "",
@@ -79,6 +83,7 @@
     role?: AgentId | null;
     initialMessage?: string;
     initialImages?: ImageAttachment[];
+    initialArtifacts?: ArtifactRef[];
     result?: string;
     failedTask?: boolean;
     failure?: string;
@@ -364,17 +369,18 @@
     const target = draft;
     if (
       session.updating ||
-      (!target.text.trim() && !target.clipboard.images.length) ||
+      (!target.text.trim() && !target.clipboard.hasAny) ||
       target.clipboard.reading ||
       target.busy ||
       resending
     ) {
       return;
     }
-    // Images, quotes and recipient lists are replaced on edit. Keep those
+    // Images, files, quotes and recipient lists are replaced on edit. Keep those
     // references for the acknowledgement, including across channel switches.
     const { text, quote, recipients, broadcast, failed } = target;
     const images = target.clipboard.images;
+    const files = target.clipboard.files;
     const content = text.trim();
     const isBroadcast = mode === "group" && broadcast;
     const samePayload = (
@@ -390,6 +396,11 @@
           images.every(({ mime, data }, i) => {
             const sent = candidate.images?.[i];
             return sent?.mime === mime && sent.data === data;
+          }) &&
+          (candidate.files?.length ?? 0) === files.length &&
+          files.every(({ name, data }, i) => {
+            const sent = candidate.files?.[i];
+            return sent?.name === name && sent.data === data;
           }) &&
           ((candidate.quote ?? null) === quote ||
             JSON.stringify(candidate.quote) === JSON.stringify(quote)),
@@ -410,13 +421,15 @@
       ...(mode === "dm" ? { private: true } : {}),
       ...(quote ? { quote } : {}),
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
     };
     const matchesSubmittedDraft = () =>
       target.text === text &&
       target.broadcast === broadcast &&
       target.recipients === recipients &&
       target.quote === quote &&
-      target.clipboard.images === images;
+      target.clipboard.images === images &&
+      target.clipboard.files === files;
     target.busy = true;
     target.error = "";
     try {
@@ -505,8 +518,8 @@
     if (failed.quote && !target.quote) {
       target.quote = failed.quote;
     }
-    if (failed.images?.length && !target.clipboard.images.length) {
-      target.clipboard.replace(failed.images);
+    if ((failed.images?.length || failed.files?.length) && !target.clipboard.hasAny) {
+      target.clipboard.replace(failed.images ?? [], failed.files ?? []);
     }
     if (mode === "group") {
       target.broadcast = failed.broadcast;
@@ -989,7 +1002,7 @@
         <QualityHistory {session} reviewer={agentNode} />
       {/if}
 
-      {#if initialMessage || initialImages.length}
+      {#if initialMessage || initialImages.length || initialArtifacts.length}
         <article
           class="msg static-msg from-user"
           id="chat-message-goal"
@@ -1013,6 +1026,9 @@
                 <Markdown text={initialMessage} mode="user" />
               {/if}
               <ImagePreviews images={initialImages} />
+              {#each initialArtifacts as artifact (artifact.id)}
+                <ArtifactAttachment {session} {taskId} {artifact} />
+              {/each}
             </div>
           </div>
         </article>
@@ -1183,6 +1199,7 @@
               {/if}
               {#if draft.failed.content}<p class="msg-text">{draft.failed.content}</p>{/if}
               <ImagePreviews images={draft.failed.images ?? []} />
+              <PendingFiles files={draft.failed.files ?? []} />
             </div>
             <div class="failed-footer">
               <div class="failed-hint" role="alert">

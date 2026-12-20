@@ -10,6 +10,7 @@
     copyConversationLink,
     copyPlainText,
   } from "./lib/conversation-link";
+  import { hasDraggedFiles } from "./lib/clipboard-images.svelte";
   import { gitCommitContext, type GitCommitResolverContext } from "./lib/git-commits";
   import polarisIcon from "../../../assets/branding/polaris-icon.svg";
   import {
@@ -521,7 +522,22 @@
     session.openSettings(tab);
     mobileNavOpen = false;
   }
+
+  function handleWindowDragOver(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = "none";
+    }
+  }
+
+  function handleWindowDrop(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+  }
 </script>
+
+<svelte:window ondragover={handleWindowDragOver} ondrop={handleWindowDrop} />
 
 <svelte:head>
   <title>{session.autonomousUnreadCount > 0 ? `(${session.autonomousUnreadCount}) Polaris` : "Polaris"}</title>

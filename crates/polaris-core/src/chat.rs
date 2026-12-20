@@ -40,8 +40,8 @@ pub struct ChatQuote {
     pub text: String,
 }
 
-pub const MAX_IMAGE_COUNT: usize = 12;
 pub const MAX_IMAGE_ENCODED_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ATTACHMENT_ENCODED_BYTES: usize = MAX_IMAGE_ENCODED_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -82,15 +82,19 @@ impl ImageAttachment {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
+pub struct UserFileAttachment {
+    pub name: String,
+    pub data: String,
+}
+
 pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
-    if images.len() > MAX_IMAGE_COUNT {
-        return Err("每条消息最多可附加 12 张图片");
-    }
-    if images.iter().map(|image| image.data.len()).sum::<usize>() > MAX_IMAGE_ENCODED_BYTES {
-        return Err("图片编码后合计不能超过 64 MiB；请缩小图片或移除部分图片");
+    if images.iter().map(|image| image.data.len()).sum::<usize>() > MAX_ATTACHMENT_ENCODED_BYTES {
+        return Err("附件编码后合计不能超过 64 MiB；请缩小或移除部分文件");
     }
     for image in images {
-        let invalid = "图片无效或尺寸过大；请重新粘贴不超过 16384 × 16384 的 PNG、JPEG 或 WebP 图片";
+        let invalid = "图片无效或尺寸过大；请使用不超过 16384 × 16384 的 PNG、JPEG 或 WebP 图片";
         let bytes = STANDARD.decode(&image.data).map_err(|_| invalid)?;
         let format = image.mime.format();
         if image::guess_format(&bytes).ok() != Some(format) {
@@ -105,6 +109,37 @@ pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
         reader.decode().map_err(|_| invalid)?;
     }
     Ok(())
+}
+
+pub fn validate_user_attachments(
+    images: &[ImageAttachment],
+    files: &[UserFileAttachment],
+) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
+    let image_bytes = images.iter().map(|image| image.data.len()).sum::<usize>();
+    let file_bytes = files.iter().map(|file| file.data.len()).sum::<usize>();
+    if image_bytes.saturating_add(file_bytes) > MAX_ATTACHMENT_ENCODED_BYTES {
+        return Err("附件编码后合计不能超过 64 MiB；请缩小或移除部分文件");
+    }
+    validate_images(images)?;
+    let mut decoded = Vec::with_capacity(files.len());
+    for file in files {
+        let name = file.name.trim();
+        if name.is_empty()
+            || name.len() > 255
+            || name == "."
+            || name == ".."
+            || name.contains('/')
+            || name.contains('\\')
+            || name.chars().any(char::is_control)
+        {
+            return Err("附件文件名无效");
+        }
+        let bytes = STANDARD
+            .decode(&file.data)
+            .map_err(|_| "无法读取附件内容，请重新选择或拖入文件")?;
+        decoded.push((name.to_owned(), bytes));
+    }
+    Ok(decoded)
 }
 
 /// A server-owned immutable deliverable. The conversation carries metadata,
@@ -286,7 +321,8 @@ mod image_tests {
             data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
         };
         assert!(validate_images(std::slice::from_ref(&valid)).is_ok());
-        assert!(validate_images(&vec![valid.clone(); MAX_IMAGE_COUNT + 1]).is_err());
+        // No arbitrary image count cap: more than 12 images are allowed within the byte budget.
+        assert!(validate_images(&vec![valid.clone(); 20]).is_ok());
         let large = ImageAttachment {
             data: "a".repeat(MAX_IMAGE_ENCODED_BYTES / 2 + 4),
             ..valid.clone()
@@ -304,6 +340,48 @@ mod image_tests {
             ..valid
         }])
         .is_err());
+    }
+
+    #[test]
+    fn validates_general_user_file_attachments_with_shared_budget() {
+        let valid_img = ImageAttachment {
+            mime: ImageMime::Png,
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+        };
+        let pdf = UserFileAttachment {
+            name: "report.pdf".into(),
+            data: STANDARD.encode(b"%PDF-1.7 sample"),
+        };
+        let empty = UserFileAttachment {
+            name: ".gitkeep".into(),
+            data: String::new(),
+        };
+        let decoded = validate_user_attachments(&vec![valid_img.clone(); 15], &[pdf.clone(), empty])
+            .unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].0, "report.pdf");
+        assert_eq!(decoded[0].1, b"%PDF-1.7 sample");
+        assert_eq!(decoded[1].0, ".gitkeep");
+        assert!(decoded[1].1.is_empty());
+
+        for bad_name in ["", "   ", ".", "..", "../secret.txt", "a/b.txt", "a\\b.txt", "bad\0name"] {
+            assert!(validate_user_attachments(&[], &[UserFileAttachment {
+                name: bad_name.into(),
+                data: pdf.data.clone(),
+            }]).is_err());
+        }
+        assert!(validate_user_attachments(&[], &[UserFileAttachment {
+            name: "broken.txt".into(),
+            data: "%%%not-base64%%%".into(),
+        }]).is_err());
+
+        let half = "A".repeat(MAX_ATTACHMENT_ENCODED_BYTES / 2 + 4);
+        assert!(validate_user_attachments(
+            &[ImageAttachment { mime: ImageMime::Png, data: half.clone() }],
+            &[UserFileAttachment { name: "big.bin".into(), data: half }],
+        )
+        .unwrap_err()
+        .contains("64 MiB"));
     }
 
     #[test]

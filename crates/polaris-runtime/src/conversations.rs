@@ -1113,6 +1113,7 @@ mod tests {
             quote: Some(polaris_core::ChatQuote {
                 source: polaris_core::ChatQuoteSource::Goal, text: text.to_owned(),
             }),
+            files: Vec::new(),
         };
         assert!(store.submit_user_message(quoted("Host-only")).await.is_err());
         store.submit_user_message(quoted("Actual user words")).await.unwrap();

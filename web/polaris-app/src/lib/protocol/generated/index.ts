@@ -102,6 +102,7 @@ export * from "./ToolCall";
 export * from "./ToolStep";
 export * from "./ToolStepKind";
 export * from "./UnreadOutcome";
+export * from "./UserFileAttachment";
 export * from "./Verification";
 export * from "./constants";
 export * from "./serde_json/JsonValue";

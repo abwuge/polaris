@@ -200,6 +200,13 @@
     max-width: min(100%, 224px);
     max-height: 156px;
   }
+  .preview.compact .thumb {
+    min-width: 64px;
+    min-height: 64px;
+    display: grid;
+    place-items: center;
+    background: var(--bg-surface-2);
+  }
   .preview.compact .thumb img {
     max-width: 112px;
     max-height: 88px;
@@ -224,8 +231,11 @@
   @media (hover: none) { .expand { opacity: 1; } }
   .remove {
     position: absolute;
-    top: 4px;
-    right: 4px;
+    top: 3px;
+    right: 3px;
+    width: 20px;
+    height: 20px;
+    padding: 0;
     z-index: 1;
     background: var(--bg-glass);
     backdrop-filter: blur(8px);

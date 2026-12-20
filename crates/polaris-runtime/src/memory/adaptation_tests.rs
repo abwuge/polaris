@@ -20,6 +20,7 @@ async fn correction(m: &MemoryService, task: TaskId, text: &str, private: bool) 
             private,
             quote: None,
             images: vec![],
+            files: Vec::new(),
         })
         .await
         .unwrap();

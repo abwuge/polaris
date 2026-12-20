@@ -2339,8 +2339,25 @@ impl Executor {
                 let requested = file.clone();
                 let offset = *offset;
                 let limit = self.tool_room().min(max_bytes.unwrap_or(usize::MAX));
+                let attachments_root = self
+                    .durable
+                    .as_ref()
+                    .map(|(store, task, _)| store.user_attachments_dir(*task));
                 let read = structured_file_io(workspace.clone(), false, move || {
-                    resolve_workspace_path(&workspace, &requested).map(|(path, target)| {
+                    let resolved = if Path::new(&requested).is_absolute() {
+                        attachments_root
+                            .as_deref()
+                            .ok_or_else(|| {
+                                io::Error::new(
+                                    io::ErrorKind::PermissionDenied,
+                                    format!("path must be relative to workspace: {requested}"),
+                                )
+                            })
+                            .and_then(|root| resolve_user_attachment_path(root, &requested))
+                    } else {
+                        resolve_workspace_path(&workspace, &requested)
+                    };
+                    resolved.map(|(path, target)| {
                         let result = read_page(&path, offset, limit);
                         (path, target, result)
                     })
@@ -2782,6 +2799,33 @@ pub(crate) fn resolve_workspace_path(workspace: &Path, file: &str) -> io::Result
     }
     // The canonicalized workspace root should have been an existing ancestor.
     Err(io::Error::new(io::ErrorKind::NotFound, "workspace disappeared"))
+}
+
+pub(crate) fn resolve_user_attachment_path(
+    attachments_root: &Path,
+    file: &str,
+) -> io::Result<(PathBuf, PathBuf)> {
+    let candidate = Path::new(file);
+    if file.trim().is_empty() || !candidate.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path must be relative to workspace: {file}"),
+        ));
+    }
+    let root = std::fs::canonicalize(attachments_root).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path must be relative to workspace: {file}"),
+        )
+    })?;
+    let resolved = std::fs::canonicalize(candidate)?;
+    if !resolved.starts_with(&root) || !resolved.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("path escapes user attachments directory: {file}"),
+        ));
+    }
+    Ok((resolved.clone(), resolved))
 }
 
 fn parse_decision(

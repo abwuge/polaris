@@ -19,7 +19,7 @@ import {
 } from "./draft-storage";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
-import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
+import { DEFAULT_SETTINGS, type ArtifactRef, type ImageAttachment } from "./protocol/generated";
 import { backgroundReconnectDelayMs, reconnectDelayMs } from "./runtime-settings";
 import { appendTaskEvent, recentEvents } from "./task-events";
 import { RecentRunTracker } from "./recent-runs.svelte";
@@ -659,6 +659,7 @@ export class Session {
   goal = $state("");
   taskTitle = $state<string | null>(null);
   initialImages = $state<ImageAttachment[]>([]);
+  initialArtifacts = $state<ArtifactRef[]>([]);
   events = $state.raw<Event[]>([]);
   #eventLimit = DEFAULT_SETTINGS.tuning.recent_events_limit;
   agents = $state<AgentNode[]>([]);
@@ -1261,6 +1262,7 @@ export class Session {
     this.goal = "";
     this.taskTitle = null;
     this.initialImages = [];
+    this.initialArtifacts = [];
     this.events = [];
     this.agents = [];
     this.generations.clear();
@@ -2393,6 +2395,7 @@ export class Session {
           this.goal = event.goal_text;
           this.taskTitle = event.title;
           this.initialImages = event.initial_images ?? [];
+          this.initialArtifacts = event.initial_artifacts ?? [];
           this.progress = event.progress;
           this.taskMemory = event.use_memory;
         }

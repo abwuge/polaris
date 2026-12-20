@@ -9,9 +9,9 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    AgentId, AgentNode, AgentRole, AgentStatus, Decision, DecisionId,
-    DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, InterventionLevel, TaskId, TaskState,
-    TaskStatus, TaskOwner, ImageAttachment, validate_images,
+    AgentId, AgentNode, AgentRole, AgentStatus, ArtifactRef, Decision, DecisionId,
+    DeviationLevel, Event, EventKind, EventSeq, Goal, GoalId, ImageAttachment, InterventionLevel,
+    TaskId, TaskOwner, TaskState, TaskStatus, UserFileAttachment,
 };
 use sha2::{Digest, Sha256};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -38,11 +38,16 @@ pub enum InitialImages<'a> {
 
 impl<'a> InitialImages<'a> {
     pub fn digest(self, signature: &str) -> String {
-        match self {
-            Self::Pasted(images) if !images.is_empty() => {
-                let mut hash = Sha256::new();
-                hash.update((signature.len() as u64).to_be_bytes());
-                hash.update(signature.as_bytes());
+        self.digest_with_files(signature, &[])
+    }
+
+    pub fn digest_with_files(self, signature: &str, files: &[UserFileAttachment]) -> String {
+        let has_pasted_images = matches!(self, Self::Pasted(images) if !images.is_empty());
+        if has_pasted_images || !files.is_empty() {
+            let mut hash = Sha256::new();
+            hash.update((signature.len() as u64).to_be_bytes());
+            hash.update(signature.as_bytes());
+            if let Self::Pasted(images) = self {
                 for image in images {
                     let mime = image.mime.as_str();
                     hash.update((mime.len() as u64).to_be_bytes());
@@ -50,9 +55,19 @@ impl<'a> InitialImages<'a> {
                     hash.update((image.data.len() as u64).to_be_bytes());
                     hash.update(image.data.as_bytes());
                 }
-                format!("{:x}", hash.finalize())
             }
-            _ => format!("{:x}", Sha256::digest(signature.as_bytes())),
+            if !files.is_empty() {
+                hash.update(b":files:");
+                for file in files {
+                    hash.update((file.name.len() as u64).to_be_bytes());
+                    hash.update(file.name.as_bytes());
+                    hash.update((file.data.len() as u64).to_be_bytes());
+                    hash.update(file.data.as_bytes());
+                }
+            }
+            format!("{:x}", hash.finalize())
+        } else {
+            format!("{:x}", Sha256::digest(signature.as_bytes()))
         }
     }
 
@@ -795,7 +810,27 @@ impl Store {
         model_plan: Option<&crate::llm::models::ModelPlan>,
     ) -> Result<TaskId> {
         self.create_submitted_task_inner(
-            id, digest, text, workspace, use_memory, temporary, status, images, model_plan, None,
+            id, digest, text, workspace, use_memory, temporary, status, images, &[], model_plan, None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_submitted_task_with_attachments(
+        &self,
+        id: TaskId,
+        digest: &str,
+        text: String,
+        workspace: &str,
+        use_memory: bool,
+        temporary: bool,
+        status: TaskStatus,
+        images: InitialImages<'_>,
+        files: &[UserFileAttachment],
+        model_plan: Option<&crate::llm::models::ModelPlan>,
+    ) -> Result<TaskId> {
+        self.create_submitted_task_inner(
+            id, digest, text, workspace, use_memory, temporary, status, images, files, model_plan, None,
         )
         .await
     }
@@ -851,6 +886,7 @@ impl Store {
             temporary,
             status,
             images,
+            &[],
             model_plan,
             Some(options),
         )
@@ -868,11 +904,12 @@ impl Store {
         temporary: bool,
         status: TaskStatus,
         images: InitialImages<'_>,
+        files: &[UserFileAttachment],
         model_plan: Option<&crate::llm::models::ModelPlan>,
         autonomous: Option<crate::autonomous::AutonomousTaskOptions<'_>>,
     ) -> Result<TaskId> {
-        validate_images(images.attachments()).map_err(|error| StoreError::Invalid(error.into()))?;
         let images = images.attachments();
+        let prepared_files = crate::artifacts::prepare_user_files(id.0, images, files)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(task_id) = Self::lookup_submission(&mut *tx, id, digest).await? {
             tx.commit().await?;
@@ -909,6 +946,23 @@ impl Store {
                 .bind(task_id.to_string())
                 .execute(&mut *tx)
                 .await?;
+        }
+        for (ord, artifact) in prepared_files.iter().enumerate() {
+            sqlx::query("INSERT OR IGNORE INTO artifact_blobs(sha256,content) VALUES(?,?)")
+                .bind(&artifact.reference.sha256)
+                .bind(&artifact.bytes)
+                .execute(&mut *tx)
+                .await?;
+            sqlx::query(
+                "INSERT INTO task_initial_artifacts(id,task_id,sha256,metadata,ord) VALUES(?,?,?,?,?)",
+            )
+            .bind(artifact.reference.id.to_string())
+            .bind(task_id.to_string())
+            .bind(&artifact.reference.sha256)
+            .bind(serde_json::to_string(&artifact.reference)?)
+            .bind(ord as i64)
+            .execute(&mut *tx)
+            .await?;
         }
         let mut notify_autonomous = false;
         let mut notify_title = false;
@@ -977,6 +1031,18 @@ impl Store {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default())
+    }
+
+    pub async fn initial_artifacts(&self, task: TaskId) -> Result<Vec<ArtifactRef>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT metadata FROM task_initial_artifacts WHERE task_id=? ORDER BY ord, id",
+        )
+        .bind(task.to_string())
+        .fetch_all(&self.pool)
+        .await?;
+        rows.into_iter()
+            .map(|raw| serde_json::from_str(&raw).map_err(Into::into))
+            .collect()
     }
 
     /// Record a resume request and reopen its existing task in one transaction.
@@ -1606,7 +1672,8 @@ impl Store {
         }
         sqlx::query(
             "DELETE FROM artifact_blobs
-             WHERE NOT EXISTS(SELECT 1 FROM chat_artifacts WHERE chat_artifacts.sha256 = artifact_blobs.sha256)",
+             WHERE NOT EXISTS(SELECT 1 FROM chat_artifacts WHERE chat_artifacts.sha256 = artifact_blobs.sha256)
+               AND NOT EXISTS(SELECT 1 FROM task_initial_artifacts WHERE task_initial_artifacts.sha256 = artifact_blobs.sha256)",
         )
         .execute(&mut *tx)
         .await?;
@@ -1623,11 +1690,17 @@ impl Store {
         if dismissed_autonomous {
             self.notify_autonomous_changed();
         }
-        let staging = self.credentials_dir.parent().unwrap_or_else(|| Path::new("."))
-            .join("artifact-staging").join(&id);
+        let base_dir = self.credentials_dir.parent().unwrap_or_else(|| Path::new("."));
+        let staging = base_dir.join("artifact-staging").join(&id);
         if let Err(error) = tokio::fs::remove_dir_all(staging).await {
             if error.kind() != std::io::ErrorKind::NotFound {
                 tracing::warn!(%error, task_id=%id, "could not remove artifact staging");
+            }
+        }
+        let user_attachments = base_dir.join("user-attachments").join(&id);
+        if let Err(error) = tokio::fs::remove_dir_all(user_attachments).await {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(%error, task_id=%id, "could not remove user attachments");
             }
         }
         if let Some(wt) = active_worktree {

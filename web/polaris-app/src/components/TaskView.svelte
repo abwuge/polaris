@@ -10,17 +10,20 @@
     WifiOff,
     LoaderCircle,
     Link2,
+    Paperclip,
   } from "@lucide/svelte";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
   import {
     followConversationLink,
     pastedConversationLink,
   } from "../lib/conversation-link";
+  import { hasDraggedFiles } from "../lib/clipboard-images.svelte";
   import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
   import { extractUserConversationLinks } from "../lib/user-markdown";
   import AutonomousLaunchpad from "./AutonomousLaunchpad.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
+  import PendingFiles from "./PendingFiles.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
   import TaskModelMenu from "./TaskModelMenu.svelte";
   import WorkspacePicker from "./WorkspacePicker.svelte";
@@ -32,6 +35,8 @@
   const draft = $derived(session.taskDraft);
   const clipboard = $derived(draft.clipboard);
   let goalInput = $state<HTMLTextAreaElement>();
+  let fileInput = $state<HTMLInputElement>();
+  let dragDepth = $state(0);
   let changingModel = $state(false);
 
   $effect(() => {
@@ -99,6 +104,7 @@
     }
   }
   const busy = $derived(draft.busy);
+  const draggingFiles = $derived(dragDepth > 0 && !busy);
 
   const resolvedWorkspace = $derived(session.projectWorkspace);
   const waitingForEffort = $derived(primary && session.modelCatalogs[primary.id]?.status === "loading");
@@ -109,7 +115,7 @@
 
   const canStart = $derived(
     session.ready && !session.updating && !waitingForEffort && !budgetConflict && !unavailable &&
-    Boolean(draft.goal.trim() || clipboard.images.length) && !clipboard.reading &&
+    Boolean(draft.goal.trim() || clipboard.hasAny) && !clipboard.reading &&
     Boolean(resolvedWorkspace) && !busy && !changingModel,
   );
 
@@ -133,6 +139,43 @@
     });
   }
 
+  function handleFileInputChange(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.files?.length) {
+      void clipboard.addFiles(input.files, busy);
+    }
+    input.value = "";
+  }
+
+  function handleDragEnter(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+  }
+
+  function handleDragOver(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = busy ? "none" : "copy";
+    }
+  }
+
+  function handleDragLeave(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+  }
+
+  function handleDrop(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepth = 0;
+    void clipboard.drop(event, busy);
+  }
+
   async function start(): Promise<void> {
     if (!canStart) return;
     const submitted = draft;
@@ -149,6 +192,7 @@
         temporary: submitted.temporary,
         reasoning,
         ...(clipboard.images.length ? { images: [...clipboard.images] } : {}),
+        ...(clipboard.files.length ? { files: [...clipboard.files] } : {}),
       });
       if (result.type === "task_started") {
         startedTaskId = result.task_id;
@@ -274,11 +318,32 @@
       <form
         class="composer-card"
         class:is-loading={loadingBoot}
+        class:is-drag-over={draggingFiles}
+        ondragenter={handleDragEnter}
+        ondragover={handleDragOver}
+        ondragleave={handleDragLeave}
+        ondrop={handleDrop}
         onsubmit={(e) => {
           e.preventDefault();
           void start();
         }}
       >
+        {#if draggingFiles}
+          <div class="drop-overlay" aria-hidden="true">
+            <Paperclip size={18} />
+            <span>{t("composer.dropFilesHint")}</span>
+          </div>
+        {/if}
+        <input
+          bind:this={fileInput}
+          class="file-input-hidden"
+          type="file"
+          multiple
+          hidden
+          aria-hidden="true"
+          tabindex="-1"
+          onchange={handleFileInputChange}
+        />
         <div class="composer-editor">
           <textarea
             use:protectComposition
@@ -313,11 +378,22 @@
             </div>
           {/if}
           <ImagePreviews images={clipboard.images} remove={(index) => clipboard.remove(index)} disabled={busy} />
+          <PendingFiles files={clipboard.files} remove={(index) => clipboard.removeFile(index)} disabled={busy} />
           {#if clipboard.error}<div role="alert">{clipboard.error}</div>{/if}
         </div>
 
         <div class="composer-footer">
           <div class="composer-meta">
+            <button
+              type="button"
+              class="attach-btn"
+              aria-label={t("composer.attachFiles")}
+              title={t("composer.attachFilesTitle")}
+              disabled={busy || clipboard.reading}
+              onclick={() => fileInput?.click()}
+            >
+              <Paperclip size={15} />
+            </button>
             {#if reasoning?.model}
               <TaskModelMenu {session} {reasoning} {primaryModel} bind:allRoles={draft.allRoles} bind:busy={changingModel} disabled={busy}
                 getEffort={(id, model) => getEffort(id, model.id, model)} onEffortChange={chooseReasoning} />
@@ -418,6 +494,7 @@
 
   /* Composer Card */
   .composer-card {
+    position: relative;
     background: var(--bg-surface);
     border: 1px solid var(--border);
     border-radius: var(--radius-xl);
@@ -429,6 +506,35 @@
 
   .composer-card.is-loading {
     opacity: 0.72;
+  }
+
+  .composer-card.is-drag-over {
+    border-color: var(--accent);
+    box-shadow:
+      var(--shadow-md),
+      0 0 0 3px var(--accent-soft);
+  }
+
+  .file-input-hidden {
+    display: none;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 6px;
+    z-index: 5;
+    border-radius: calc(var(--radius-xl) - 4px);
+    border: 1.5px dashed var(--accent);
+    background: color-mix(in srgb, var(--bg-surface) 84%, var(--accent) 16%);
+    backdrop-filter: blur(3px);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    font-size: 13.5px;
+    font-weight: 550;
+    pointer-events: none;
   }
 
   .composer-card:focus-within {
@@ -506,14 +612,27 @@
     min-width: 0;
   }
 
+  .attach-btn,
   .temporary-toggle {
     min-width: 30px;
     height: 30px;
     border-radius: var(--radius-pill);
+    border: 1px solid transparent;
     background: transparent;
     color: var(--text-muted);
     padding: 0 7px;
     font-size: 12px;
+  }
+
+  .attach-btn {
+    width: 30px;
+    padding: 0;
+  }
+
+  .attach-btn:hover:not(:disabled),
+  .temporary-toggle:hover:not(:disabled) {
+    background: var(--bg-hover);
+    color: var(--text-primary);
   }
 
   .temporary-toggle[aria-pressed="true"] {

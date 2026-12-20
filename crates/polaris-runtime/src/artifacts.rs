@@ -1,7 +1,10 @@
 //! User-visible immutable files. Only explicitly selected task/workspace files
 //! become attachments; clients can never request arbitrary host paths.
 use base64::{engine::general_purpose::STANDARD, Engine as _};
-use polaris_core::{ArtifactRef, FileSettings, TaskId};
+use polaris_core::{
+    validate_user_attachments, ArtifactRef, FileSettings, ImageAttachment, TaskId,
+    UserFileAttachment,
+};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
@@ -27,6 +30,39 @@ fn invalid(message: impl Into<String>) -> StoreError {
     StoreError::Invalid(message.into())
 }
 
+fn deterministic_attachment_id(owner_id: Uuid, index: usize, sha256: &str) -> Uuid {
+    let mut hash = Sha256::new();
+    hash.update(b"polaris-user-attachment-v1:");
+    hash.update(owner_id.as_bytes());
+    hash.update((index as u64).to_be_bytes());
+    hash.update(sha256.as_bytes());
+    let digest = hash.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn sanitize_disk_filename(name: &str) -> String {
+    let cleaned: String = name
+        .trim()
+        .chars()
+        .map(|c| {
+            if c == '/' || c == '\\' || c.is_control() {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "attachment".to_owned()
+    } else {
+        cleaned
+    }
+}
+
 impl Store {
     pub(crate) fn artifact_staging(&self, task: TaskId, round: Uuid) -> PathBuf {
         self.credentials_dir
@@ -37,27 +73,46 @@ impl Store {
             .join(round.to_string())
     }
 
+    pub(crate) fn user_attachments_dir(&self, task: TaskId) -> PathBuf {
+        self.credentials_dir
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("user-attachments")
+            .join(task.to_string())
+    }
+
     /// Return one bounded chunk for an authenticated client. The lookup is
-    /// task-scoped and can access only files already committed to a message.
+    /// task-scoped and can access only files already committed to a message or task.
     pub async fn artifact_chunk(
         &self,
         task: TaskId,
         id: Uuid,
         offset: u32,
     ) -> Result<(String, bool)> {
+        let task_str = task.to_string();
+        let id_str = id.to_string();
         let row: Option<(i64, Vec<u8>)> = sqlx::query_as(
             "SELECT length(b.content), substr(b.content, ?, ?)
-             FROM chat_artifacts a
+             FROM (
+                 SELECT sha256 FROM chat_artifacts WHERE task_id=? AND id=?
+                 UNION ALL
+                 SELECT sha256 FROM task_initial_artifacts WHERE task_id=? AND id=?
+             ) a
              JOIN artifact_blobs b ON b.sha256 = a.sha256
-             WHERE a.task_id=? AND a.id=?",
+             LIMIT 1",
         )
         .bind(i64::from(offset) + 1)
         .bind(i64::from(CHUNK_BYTES))
-        .bind(task.to_string())
-        .bind(id.to_string())
+        .bind(&task_str)
+        .bind(&id_str)
+        .bind(&task_str)
+        .bind(&id_str)
         .fetch_optional(&self.pool)
         .await?;
         let (length, chunk) = row.ok_or_else(|| StoreError::NotFound("artifact".into()))?;
+        if length == 0 && offset == 0 {
+            return Ok((String::new(), true));
+        }
         if i64::from(offset) >= length {
             return Err(invalid("Invalid artifact chunk offset"));
         }
@@ -66,6 +121,129 @@ impl Store {
             i64::from(offset) + chunk.len() as i64 == length,
         ))
     }
+
+    /// Materialize user-attached files into a task-scoped read-only directory on disk
+    /// so both native and external agents can inspect them without touching the Git workspace.
+    pub(crate) async fn materialize_user_artifacts(
+        &self,
+        task: TaskId,
+        artifacts: &[ArtifactRef],
+    ) -> Result<Vec<(ArtifactRef, PathBuf)>> {
+        if artifacts.is_empty() {
+            return Ok(Vec::new());
+        }
+        let base_dir = self.user_attachments_dir(task);
+        let mut materialized = Vec::with_capacity(artifacts.len());
+        for artifact in artifacts {
+            let safe_name = sanitize_disk_filename(&artifact.name);
+            let dir = base_dir.join(artifact.id.to_string());
+            let path = dir.join(&safe_name);
+            if !tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                let bytes: Option<Vec<u8>> =
+                    sqlx::query_scalar("SELECT content FROM artifact_blobs WHERE sha256=?")
+                        .bind(&artifact.sha256)
+                        .fetch_optional(&self.pool)
+                        .await?;
+                if let Some(bytes) = bytes {
+                    let write_dir = dir.clone();
+                    let write_path = path.clone();
+                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                        use std::io::Write;
+                        std::fs::create_dir_all(&write_dir)?;
+                        if write_path.exists() {
+                            return Ok(());
+                        }
+                        let tmp = write_dir.join(format!(".{}.tmp", Uuid::new_v4()));
+                        let res = (|| -> std::io::Result<()> {
+                            let mut file = std::fs::OpenOptions::new()
+                                .write(true)
+                                .create_new(true)
+                                .open(&tmp)?;
+                            file.write_all(&bytes)?;
+                            file.sync_all()?;
+                            match std::fs::hard_link(&tmp, &write_path) {
+                                Ok(()) => Ok(()),
+                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                                Err(_) => std::fs::rename(&tmp, &write_path),
+                            }
+                        })();
+                        let _ = std::fs::remove_file(&tmp);
+                        res
+                    })
+                    .await
+                    .map_err(|e| invalid(e.to_string()))?
+                    .map_err(|e| invalid(format!("Could not materialize attachment: {e}")))?;
+                }
+            }
+            materialized.push((artifact.clone(), path));
+        }
+        Ok(materialized)
+    }
+}
+
+fn extension_mime(ext: &str) -> &'static str {
+    match ext {
+        "html" | "htm" => "text/html",
+        "svg" => "image/svg+xml",
+        "md" | "markdown" => "text/markdown",
+        "pdf" => "application/pdf",
+        "css" => "text/css",
+        "js" | "mjs" | "cjs" => "text/javascript",
+        "json" => "application/json",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        "yaml" | "yml" => "text/yaml",
+        "txt" | "log" | "ts" | "tsx" | "jsx" | "rs" | "py" | "sh" | "bash" | "zsh" | "toml"
+        | "sql" | "svelte" | "go" | "java" | "c" | "cpp" | "h" | "hpp" | "diff" | "patch" => {
+            "text/plain"
+        }
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
+    }
+}
+
+fn infer_user_file_mime(name: &str, bytes: &[u8]) -> String {
+    let ext = Path::new(name)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let expected = match ext.as_str() {
+        "png" => Some(image::ImageFormat::Png),
+        "jpg" | "jpeg" => Some(image::ImageFormat::Jpeg),
+        "webp" => Some(image::ImageFormat::WebP),
+        _ => None,
+    };
+    if let Some(format) = expected {
+        if image::guess_format(bytes).ok() == Some(format) {
+            return format.to_mime_type().to_owned();
+        }
+        return "application/octet-stream".to_owned();
+    }
+    extension_mime(&ext).to_owned()
+}
+
+pub(crate) fn prepare_user_files(
+    owner_id: Uuid,
+    images: &[ImageAttachment],
+    files: &[UserFileAttachment],
+) -> Result<Vec<PreparedArtifact>> {
+    let decoded = validate_user_attachments(images, files).map_err(invalid)?;
+    let mut prepared = Vec::with_capacity(decoded.len());
+    for (idx, (name, bytes)) in decoded.into_iter().enumerate() {
+        let size_bytes = u32::try_from(bytes.len())
+            .map_err(|_| invalid("Attachment size exceeds maximum supported limit"))?;
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let reference = ArtifactRef {
+            id: deterministic_attachment_id(owner_id, idx, &sha256),
+            mime: infer_user_file_mime(&name, &bytes),
+            name,
+            size_bytes,
+            sha256,
+        };
+        prepared.push(PreparedArtifact { reference, bytes });
+    }
+    Ok(prepared)
 }
 
 fn mime(name: &str, bytes: &[u8]) -> Result<String> {
@@ -101,25 +279,7 @@ fn mime(name: &str, bytes: &[u8]) -> Result<String> {
     }
     // Only decoded raster formats render inline in the core app. Active
     // formats (HTML/SVG) are isolated by preview plugins and downloaded as bytes.
-    Ok(match ext.as_str() {
-        "html" | "htm" => "text/html",
-        "svg" => "image/svg+xml",
-        "md" | "markdown" => "text/markdown",
-        "pdf" => "application/pdf",
-        "css" => "text/css",
-        "js" | "mjs" | "cjs" => "text/javascript",
-        "json" => "application/json",
-        "csv" => "text/csv",
-        "xml" => "application/xml",
-        "yaml" | "yml" => "text/yaml",
-        "txt" | "log" | "ts" | "tsx" | "jsx" | "rs" | "py" | "sh" | "bash" | "zsh" | "toml"
-        | "sql" | "svelte" | "go" | "java" | "c" | "cpp" | "h" | "hpp" | "diff" | "patch" => {
-            "text/plain"
-        }
-        "zip" => "application/zip",
-        _ => "application/octet-stream",
-    }
-    .to_owned())
+    Ok(extension_mime(&ext).to_owned())
 }
 
 fn prepare(
@@ -352,5 +512,161 @@ mod tests {
             ..FileSettings::default()
         };
         assert!(prepare(work.path(), stage.path(), &paths[..3], tighter).is_err());
+    }
+
+    #[tokio::test]
+    async fn user_file_attachments_persist_materialize_surface_in_guidance_and_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("state.db")).await.unwrap();
+        let request_id = TaskId::new();
+        let pdf = UserFileAttachment {
+            name: "spec.pdf".into(),
+            data: STANDARD.encode(b"%PDF-1.7 hello"),
+        };
+        let empty = UserFileAttachment {
+            name: ".gitkeep".into(),
+            data: String::new(),
+        };
+        let digest = crate::store::InitialImages::Pasted(&[])
+            .digest_with_files("start-with-files", &[pdf.clone(), empty.clone()]);
+        let task_id = store
+            .create_submitted_task_with_attachments(
+                request_id,
+                &digest,
+                String::new(),
+                &workspace.path().display().to_string(),
+                false,
+                false,
+                polaris_core::TaskStatus::Pending,
+                crate::store::InitialImages::Pasted(&[]),
+                &[pdf.clone(), empty.clone()],
+                None,
+            )
+            .await
+            .unwrap();
+
+        let initial = store.initial_artifacts(task_id).await.unwrap();
+        assert_eq!(initial.len(), 2);
+        assert_eq!(initial[0].name, "spec.pdf");
+        assert_eq!(initial[0].mime, "application/pdf");
+        assert_eq!(initial[1].name, ".gitkeep");
+        assert_eq!(initial[1].size_bytes, 0);
+
+        let (chunk, eof) = store.artifact_chunk(task_id, initial[0].id, 0).await.unwrap();
+        assert!(eof);
+        assert_eq!(STANDARD.decode(chunk).unwrap(), b"%PDF-1.7 hello");
+
+        let (empty_chunk, empty_eof) = store.artifact_chunk(task_id, initial[1].id, 0).await.unwrap();
+        assert!(empty_eof);
+        assert!(empty_chunk.is_empty());
+
+        // Materialization + read-only path boundary check
+        let materialized = store.materialize_user_artifacts(task_id, &initial).await.unwrap();
+        assert_eq!(materialized.len(), 2);
+        let pdf_path = &materialized[0].1;
+        assert_eq!(std::fs::read(pdf_path).unwrap(), b"%PDF-1.7 hello");
+        let root = store.user_attachments_dir(task_id);
+        assert!(crate::executor::resolve_user_attachment_path(&root, &pdf_path.display().to_string()).is_ok());
+        assert!(crate::executor::resolve_user_attachment_path(&root, "/etc/hosts").is_err());
+
+        // Follow-up file-only message + idempotency + conflict detection + prepare_guidance
+        let root_agent = store.agents(task_id).await.unwrap()[0].id;
+        let msg_id = Uuid::new_v4();
+        let csv = UserFileAttachment {
+            name: "metrics.csv".into(),
+            data: STANDARD.encode(b"a,b\n1,2\n"),
+        };
+        let sent = store
+            .submit_user_message(crate::chat::UserMessage {
+                task: task_id,
+                id: msg_id,
+                content: String::new(),
+                recipients: vec![],
+                broadcast: false,
+                confirmation: None,
+                private: false,
+                quote: None,
+                images: vec![],
+                files: vec![csv.clone()],
+            })
+            .await
+            .unwrap();
+        assert_eq!(sent.artifacts.len(), 1);
+        assert_eq!(sent.artifacts[0].name, "metrics.csv");
+        assert_eq!(sent.artifacts[0].mime, "text/csv");
+
+        // Idempotent replay succeeds
+        let replayed = store
+            .submit_user_message(crate::chat::UserMessage {
+                task: task_id,
+                id: msg_id,
+                content: String::new(),
+                recipients: vec![],
+                broadcast: false,
+                confirmation: None,
+                private: false,
+                quote: None,
+                images: vec![],
+                files: vec![csv],
+            })
+            .await
+            .unwrap();
+        assert_eq!(replayed.artifacts, sent.artifacts);
+
+        // Conflicting files for the same message_id fail
+        let other = UserFileAttachment {
+            name: "other.txt".into(),
+            data: STANDARD.encode(b"different"),
+        };
+        assert!(store
+            .submit_user_message(crate::chat::UserMessage {
+                task: task_id,
+                id: msg_id,
+                content: String::new(),
+                recipients: vec![],
+                broadcast: false,
+                confirmation: None,
+                private: false,
+                quote: None,
+                images: vec![],
+                files: vec![other],
+            })
+            .await
+            .is_err());
+
+        // prepare_guidance surfaces both initial and follow-up attached files with disk paths
+        let mut req = crate::llm::LlmRequest {
+            model: crate::llm::ModelId::from("test"),
+            system: None,
+            messages: vec![crate::llm::Message {
+                role: crate::llm::Role::User,
+                content: "Check these files".into(),
+                images: vec![],
+            }],
+            max_tokens: None,
+            temperature: None,
+            prompt_cache_key: None,
+            tools: Vec::new(),
+            replay: None,
+            context_items: Vec::new(),
+        };
+        let mut staged = std::collections::BTreeMap::new();
+        crate::chat::prepare_guidance(&store, task_id, root_agent, &mut req, None, &mut staged)
+            .await
+            .unwrap();
+        assert!(req.messages[0].content.contains("spec.pdf"));
+        assert!(req.messages[0].content.contains(&pdf_path.display().to_string()));
+        assert!(req.messages.iter().skip(1).any(|m| {
+            m.content.contains("attached_files") && m.content.contains("metrics.csv")
+        }));
+
+        // Deleting task removes user-attachments directory and unreferenced blobs
+        store
+            .set_task_status(task_id, polaris_core::TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        store.delete_task(task_id).await.unwrap();
+        assert!(!root.exists());
     }
 }

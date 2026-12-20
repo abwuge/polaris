@@ -181,7 +181,8 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
     }
     let message=service.store.submit_user_message(UserMessage{task,id:Uuid::new_v4(),content:"popover layout".into(),
         recipients:vec![worker],broadcast:false,confirmation:None,private:true,images:vec![],
-        quote:Some(ChatQuote{source:ChatQuoteSource::Message{message_id:quoted.id},text:"END_OF_CAPTURE".into()})}).await.unwrap();
+        quote:Some(ChatQuote{source:ChatQuoteSource::Message{message_id:quoted.id},text:"END_OF_CAPTURE".into()}),
+        files: Vec::new(),}).await.unwrap();
     let limited=Arc::new(Limited::default());
     let model=crate::chat::persistent_reply_client(&service.store,task,worker,limited.clone());
     let context=||ReplyContext{memory:Some(&service),models:None,task_tokens_left:None};
@@ -211,7 +212,8 @@ async fn historical_role_chat_uses_the_addressed_question_and_replans_under_real
 
     let image=ImageAttachment{mime:ImageMime::Png,data:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into()};
     service.store.submit_user_message(UserMessage{task,id:Uuid::new_v4(),content:String::new(),recipients:vec![worker],
-        broadcast:false,confirmation:None,private:true,images:vec![image],quote:None}).await.unwrap();
+        broadcast:false,confirmation:None,private:true,images:vec![image],quote:None,
+files: Vec::new(),}).await.unwrap();
     assert!(respond_pending_with_context(&service.store,task,worker,&model,&ModelId::new("limited"),context()).await.unwrap().0);
     let calls=limited.0.lock().unwrap();
     let (need,_,last)=calls.last().unwrap();
@@ -282,6 +284,7 @@ async fn review_agent_keeps_guidance_and_memory_out_of_original_receipts() {
                 confirmation: None,
                 images: vec![],
                 quote: None,
+                files: Vec::new(),
             })
             .await
             .unwrap();
@@ -527,6 +530,7 @@ async fn closed_agent_chat_rebuilds_the_roles_visible_history_and_honors_memory_
         confirmation: None,
         quote: None,
         images: vec![],
+        files: Vec::new(),
     };
     store
         .submit_user_message(send(sibling, "popover sibling-only message"))

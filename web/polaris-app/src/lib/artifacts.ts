@@ -8,12 +8,14 @@ export function inlineArtifact(artifact: ArtifactRef): boolean {
   return raster.has(artifact.mime);
 }
 
+const MAX_USER_ATTACHMENT_BYTES = 64 * 1024 * 1024;
+
 function maxArtifactBytes(session: Session): number {
   const files = session.settings?.files ?? DEFAULT_SETTINGS.files;
   const mib = inRange(files.max_file_mib, fileRange(files, "max_file_mib"))
     ? files.max_file_mib
     : DEFAULT_SETTINGS.files.max_file_mib;
-  return mib * 1024 * 1024;
+  return Math.max(mib * 1024 * 1024, MAX_USER_ATTACHMENT_BYTES);
 }
 
 /** The only content address is a task-scoped opaque ID, not a local path. */
@@ -25,7 +27,7 @@ export async function readArtifactBytes(
 ): Promise<Uint8Array> {
   signal.throwIfAborted();
   const limit = maxArtifactBytes(session);
-  if (!Number.isInteger(artifact.size_bytes) || artifact.size_bytes <= 0 || artifact.size_bytes > limit) {
+  if (!Number.isInteger(artifact.size_bytes) || artifact.size_bytes < 0 || artifact.size_bytes > limit) {
     throw new Error("Invalid artifact size");
   }
   const bytes = new Uint8Array(artifact.size_bytes);

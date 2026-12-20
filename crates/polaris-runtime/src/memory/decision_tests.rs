@@ -49,6 +49,7 @@ async fn decision_page_uses_one_role_input_and_retires_even_without_optional_roo
             confirmation: None,
             quote: None,
             images: vec![],
+            files: Vec::new(),
         })
         .await
         .unwrap();

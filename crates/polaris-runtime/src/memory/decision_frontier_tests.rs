@@ -73,6 +73,7 @@ async fn frontier_case(
         task: origin, id: source, content: format!("Project correction: {rule}"),
         recipients: vec![root.id], broadcast: false, confirmation: None,
         private: false, quote: None, images: vec![],
+        files: Vec::new(),
     }).await.unwrap();
     let rule_id = format!("chat-correction:{source}");
     let e = memory.store.memory_evidence(origin, "tool_observation", LESSON).await.unwrap();

@@ -94,6 +94,7 @@ pub(super) async fn build_snapshot(
             status: task.status,
             goal_text: visible_goal,
             initial_images: store.initial_images(task_id).await?,
+            initial_artifacts: store.initial_artifacts(task_id).await?,
             progress,
         },
         projection,

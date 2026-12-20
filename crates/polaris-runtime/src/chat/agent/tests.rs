@@ -220,6 +220,7 @@ async fn qa_chat_reads_only_its_latest_recorded_verdict_in_a_new_session() {
                 private: true,
                 quote: None,
                 images: vec![],
+                files: Vec::new(),
             })
             .await
             .unwrap();

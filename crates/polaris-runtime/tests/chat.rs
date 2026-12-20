@@ -555,6 +555,7 @@ async fn image_only_direct_message_reaches_only_the_addressed_worker() {
                 private: true,
                 quote: None,
                 images: vec![image.clone()],
+                files: Vec::new(),
             },
         )
         .await

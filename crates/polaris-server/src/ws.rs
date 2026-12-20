@@ -750,14 +750,25 @@ pub async fn handle_text_connection(
                 reply.ok();
             }
             mut command @ (Command::StartTask { .. } | Command::RetryTask { .. } | Command::ResumeTask { .. }) => {
-                let images = match &mut command {
-                    Command::StartTask { images, .. } => images.take(),
-                    _ => None,
+                let (images, files) = match &mut command {
+                    Command::StartTask { images, files, .. } => (images.take(), files.take()),
+                    _ => (None, None),
                 };
                 let signature = serde_json::to_string(&command).expect("serializable task request");
                 let result = match command {
                     Command::StartTask { request_id, goal, workspace, use_memory, temporary, reasoning, .. } => {
-                        start_task(&state, (TaskId(request_id), &signature), goal, workspace, use_memory, temporary, InitialImages::Pasted(images.as_deref().unwrap_or_default()), reasoning).await
+                        start_task_with_autonomous(
+                            &state,
+                            (TaskId(request_id), &signature),
+                            goal,
+                            workspace,
+                            use_memory,
+                            temporary,
+                            InitialImages::Pasted(images.as_deref().unwrap_or_default()),
+                            files.as_deref().unwrap_or_default(),
+                            reasoning,
+                            None,
+                        ).await
                     }
                     Command::RetryTask { request_id, task_id } => {
                         retry_task(&state, (TaskId(request_id), &signature), task_id).await
@@ -865,6 +876,7 @@ pub async fn handle_text_connection(
                 private,
                 quote,
                 images,
+                files,
             } => {
                 let admission = state.pool.maintenance.admission().await;
                 if *admission != Phase::Open {
@@ -900,6 +912,7 @@ pub async fn handle_text_connection(
                     private: private.unwrap_or(false),
                     quote,
                     images: images.unwrap_or_default(),
+                    files: files.unwrap_or_default(),
                 }).await;
                 match result {
                     Ok(_) => {
@@ -1301,6 +1314,7 @@ async fn start_task(
         use_memory,
         temporary,
         images,
+        &[],
         reasoning,
         None,
     )
@@ -1324,6 +1338,7 @@ pub(crate) async fn start_autonomous_task_with_options(
         use_memory,
         temporary,
         InitialImages::Pasted(&[]),
+        &[],
         None,
         Some(options),
     )
@@ -1339,10 +1354,11 @@ async fn start_task_with_autonomous(
     use_memory: bool,
     temporary: bool,
     images: InitialImages<'_>,
+    files: &[polaris_core::UserFileAttachment],
     reasoning: Option<TaskReasoning>,
     autonomous: Option<polaris_runtime::autonomous::AutonomousTaskOptions<'_>>,
 ) -> anyhow::Result<TaskId> {
-    let digest = images.digest(signature);
+    let digest = images.digest_with_files(signature, files);
     let mut admission = state.pool.maintenance.admission().await;
     if let Some(task) = check_task_admission(state, &admission, request_id, &digest).await? {
         return Ok(task);
@@ -1380,8 +1396,8 @@ async fn start_task_with_autonomous(
             request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial), options,
         ).await?
     } else {
-        state.store.create_submitted_task_with_digest(
-            request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, Some(&initial),
+        state.store.create_submitted_task_with_attachments(
+            request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, files, Some(&initial),
         ).await?
     };
     state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
@@ -2512,12 +2528,12 @@ mod memory_protocol_tests {
         }).await, ServerEvent::HelloAccepted { .. }));
         let message_id = Uuid::new_v4();
         assert!(matches!(roundtrip(&tx, &mut rx, 2, Command::SendMessage {
-            images: None,
+            images: None, files: None,
             task_id: original, message_id, content: "deferred question".into(),
             recipients: vec![], broadcast: false, confirmation: None, private: None, quote: None,
         }).await, ServerEvent::Err { message, .. } if message.contains("正在更新")));
         let new_task = Command::StartTask {
-            images: None,
+            images: None, files: None,
             request_id: Uuid::new_v4(),
             goal: "new task during update".into(), workspace: workspace.clone(), use_memory: false, temporary: false,
             reasoning: None,
@@ -3769,6 +3785,7 @@ mod memory_protocol_tests {
         let request_id = Uuid::new_v4();
         let start = |images| Command::StartTask {
             images,
+            files: None,
             request_id,
             goal: "Write out.txt".into(),
             workspace: workspace.clone(),
@@ -3811,6 +3828,7 @@ mod memory_protocol_tests {
                         index as u64 + 3,
                         Command::SendMessage {
                             images: None,
+                            files: None,
                             task_id,
                             message_id: Uuid::new_v4(),
                             content: format!("Write {contents}"),
@@ -3915,6 +3933,7 @@ mod memory_protocol_tests {
         };
         let question = |quote, images| Command::SendMessage {
             images,
+            files: None,
             task_id,
             message_id: question_id,
             content: "What was written?".into(),
@@ -4042,7 +4061,7 @@ mod memory_protocol_tests {
         assert!(matches!(roundtrip(&tx, &mut rx, 33, Command::SendMessage {
             task_id, message_id: root_dm, content: "Read-only routing control".into(),
             recipients: vec![], broadcast: false, confirmation: None,
-            private: None, quote: None, images: None,
+            private: None, quote: None, images: None, files: None,
         }).await, ServerEvent::Ok { .. }));
         timeout(Duration::from_secs(5), async {
             loop {
@@ -4065,7 +4084,7 @@ mod memory_protocol_tests {
         assert!(matches!(roundtrip(&tx, &mut rx, 34, Command::SendMessage {
             task_id, message_id: qa_dm, content: "Why did the check pass?".into(),
             recipients: vec![reviewer.id], broadcast: false, confirmation: None,
-            private: Some(true), quote: None, images: None,
+            private: Some(true), quote: None, images: None, files: None,
         }).await, ServerEvent::Ok { .. }));
         timeout(Duration::from_secs(5), async {
             loop {
@@ -4765,7 +4784,7 @@ mod memory_protocol_tests {
             let (send, mut receive, connection) = connect_test_client(state).await;
             let request_id=Uuid::new_v4();
             let response=roundtrip(&send,&mut receive,2,Command::StartTask{
-                request_id,goal:GOAL.into(),workspace:ws.clone(),use_memory:enable,temporary:false,reasoning:None,images:None,
+                request_id,goal:GOAL.into(),workspace:ws.clone(),use_memory:enable,temporary:false,reasoning:None,images:None,files:None,
             }).await;
             let ServerEvent::TaskStarted { task_id }=response else { panic!("task not accepted: {response:?}") };
             timeout(Duration::from_secs(10),async {
@@ -5613,6 +5632,7 @@ mod memory_protocol_tests {
                     private: Some(false),
                     quote: None,
                     images: None,
+                    files: None,
                 },
             )
             .await,
@@ -6404,6 +6424,7 @@ mod memory_protocol_tests {
                     private: None,
                     quote: None,
                     images: None,
+                    files: None,
                 }
             )
             .await,

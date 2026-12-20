@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.66";
+pub const PROTOCOL_VERSION: &str = "0.67";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -58,6 +58,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         images: Option<Vec<polaris_core::ImageAttachment>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        files: Option<Vec<polaris_core::UserFileAttachment>>,
     },
     RetryTask {
         request_id: Uuid,
@@ -118,6 +121,9 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         images: Option<Vec<polaris_core::ImageAttachment>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        files: Option<Vec<polaris_core::UserFileAttachment>>,
     },
 
     ListProjectTodos { workspace: String },
@@ -553,6 +559,9 @@ pub enum ServerEvent {
         status: TaskStatus,
         goal_text: String,
         initial_images: Vec<polaris_core::ImageAttachment>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(optional, as = "Option<_>")]
+        initial_artifacts: Vec<polaris_core::ArtifactRef>,
         progress: ProgressView,
     },
     TaskStarted {

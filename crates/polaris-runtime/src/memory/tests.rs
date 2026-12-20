@@ -570,6 +570,7 @@ async fn standing_project_correction_reaches_only_authorized_later_requests() {
         service.store.submit_user_message(crate::chat::UserMessage {
             task: origin, id, content: text.into(), recipients: vec![recipient],
             broadcast: false, confirmation: None, private, quote: None, images: vec![],
+            files: Vec::new(),
         }).await.unwrap();
     }
     let (state, _) = service.store.get_task(origin).await.unwrap();
@@ -613,6 +614,7 @@ async fn natural_project_correction_wins_tight_prompt_budget_with_original_sourc
         service.store.submit_user_message(crate::chat::UserMessage {
             task: origin, id, content: content.into(), recipients: vec![root.id],
             broadcast: false, confirmation: None, private, quote: None, images: vec![],
+            files: Vec::new(),
         }).await.unwrap();
     }
     let direct = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
@@ -656,6 +658,7 @@ async fn repeated_user_correction_reaches_next_project_request() {
     service.store.submit_user_message(crate::chat::UserMessage {
         task: origin, id: source, content: correction.into(), recipients: vec![root.id],
         broadcast: false, confirmation: None, private: false, quote: None, images: vec![],
+        files: Vec::new(),
     }).await.unwrap();
     let record = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
     assert_eq!(record.content, correction);
@@ -1790,6 +1793,7 @@ async fn ordinary_execution_captures_natural_correction_without_extra_model_call
         service.store.submit_user_message(crate::chat::UserMessage {
             task: origin, id, content: content.into(), recipients: vec![root.id],
             broadcast: false, confirmation: None, private: is_private, quote: None, images: vec![],
+            files: Vec::new(),
         }).await.unwrap();
     }
     assert!(service.store.memory_record(&format!("chat-correction:{source}")).await.is_err());

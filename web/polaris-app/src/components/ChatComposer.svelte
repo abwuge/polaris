@@ -10,6 +10,7 @@
     Compass,
     Layers,
     Link2,
+    Paperclip,
     ShieldCheck,
     Terminal,
   } from "@lucide/svelte";
@@ -27,9 +28,10 @@
     pastedConversationLink,
   } from "../lib/conversation-link";
   import { agentStatusLabel, t } from "../lib/i18n";
-  import { ClipboardImages } from "../lib/clipboard-images.svelte";
+  import { ClipboardImages, hasDraggedFiles } from "../lib/clipboard-images.svelte";
   import { extractUserConversationLinks } from "../lib/user-markdown";
   import ImagePreviews from "./ImagePreviews.svelte";
+  import PendingFiles from "./PendingFiles.svelte";
   import RuntimeModelMenu from "./RuntimeModelMenu.svelte";
 
   type MentionOption = {
@@ -79,9 +81,12 @@
   } = $props();
 
   let composer = $state<HTMLTextAreaElement>();
+  let fileInput = $state<HTMLInputElement>();
+  let dragDepth = $state(0);
   let dialog: HTMLDialogElement;
   let confirmInput = $state<HTMLInputElement>();
   let confirmation = $state("");
+  const draggingFiles = $derived(dragDepth > 0 && !busy);
 
   let mentionOpen = $state(false);
   let mentionQuery = $state("");
@@ -286,7 +291,7 @@
   });
 
   const hasDraftContent = $derived(
-    Boolean(draft.trim() || clipboard.images.length),
+    Boolean(draft.trim() || clipboard.hasAny),
   );
 
   const canSend = $derived(
@@ -328,10 +333,51 @@
       composer?.setSelectionRange(nextCaret, nextCaret);
     });
   }
+
+  function handleFileInputChange(event: Event): void {
+    const input = event.currentTarget as HTMLInputElement;
+    if (input.files?.length) {
+      void clipboard.addFiles(input.files, busy);
+    }
+    input.value = "";
+  }
+
+  function handleDragEnter(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth += 1;
+  }
+
+  function handleDragOver(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.dataTransfer) {
+      event.dataTransfer.dropEffect = busy ? "none" : "copy";
+    }
+  }
+
+  function handleDragLeave(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    dragDepth = Math.max(0, dragDepth - 1);
+  }
+
+  function handleDrop(event: DragEvent): void {
+    if (!hasDraggedFiles(event)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    dragDepth = 0;
+    void clipboard.drop(event, busy);
+  }
 </script>
 
 <form
   class="chat-composer"
+  ondragenter={handleDragEnter}
+  ondragover={handleDragOver}
+  ondragleave={handleDragLeave}
+  ondrop={handleDrop}
   onsubmit={(e) => {
     e.preventDefault();
     void requestSubmit();
@@ -364,8 +410,24 @@
     remove={(index) => clipboard.remove(index)}
     disabled={busy}
   />
+  <PendingFiles
+    files={clipboard.files}
+    remove={(index) => clipboard.removeFile(index)}
+    disabled={busy}
+  />
   {#if clipboard.error}<div class="composer-alert" role="alert">{clipboard.error}</div>{/if}
   {#if session.updating}<div class="composer-status" role="status">{t("composer.updating")}</div>{/if}
+
+  <input
+    bind:this={fileInput}
+    class="file-input-hidden"
+    type="file"
+    multiple
+    hidden
+    aria-hidden="true"
+    tabindex="-1"
+    onchange={handleFileInputChange}
+  />
 
   <div class="composer-anchor">
     {#if mentionOpen && mode === "group" && mentionOptions.length > 0}
@@ -407,7 +469,13 @@
       </div>
     {/if}
 
-    <div class="composer-box">
+    <div class="composer-box" class:is-drag-over={draggingFiles}>
+      {#if draggingFiles}
+        <div class="drop-overlay" aria-hidden="true">
+          <Paperclip size={15} />
+          <span>{t("composer.dropFilesHint")}</span>
+        </div>
+      {/if}
       {#if mode === "group" && (broadcast || recipients.length > 0)}
         <div class="selected-mentions" aria-label={t("composer.selectedRecipients")}>
           {#if broadcast}
@@ -469,6 +537,16 @@
 
       <div class="composer-bar">
         <div class="composer-bar-left">
+          <button
+            type="button"
+            class="icon-btn attach-btn"
+            aria-label={t("composer.attachFiles")}
+            title={t("composer.attachFilesTitle")}
+            disabled={busy || clipboard.reading}
+            onclick={() => fileInput?.click()}
+          >
+            <Paperclip size={14} />
+          </button>
           {#if mode === "assistant" && taskId}
             <RuntimeModelMenu {session} {taskId} disabled={busy} />
           {/if}
@@ -735,6 +813,7 @@
 
   /* Composer Input Box */
   .composer-box {
+    position: relative;
     border: 1px solid var(--border);
     border-radius: var(--radius-md);
     background: var(--bg-input);
@@ -745,6 +824,33 @@
   .composer-box:focus-within {
     border-color: var(--border-strong);
     box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .composer-box.is-drag-over {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--accent-soft);
+  }
+
+  .file-input-hidden {
+    display: none;
+  }
+
+  .drop-overlay {
+    position: absolute;
+    inset: 4px;
+    z-index: 5;
+    border-radius: calc(var(--radius-md) - 3px);
+    border: 1.5px dashed var(--accent);
+    background: color-mix(in srgb, var(--bg-input) 84%, var(--accent) 16%);
+    backdrop-filter: blur(3px);
+    color: var(--accent);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    font-size: 12.5px;
+    font-weight: 550;
+    pointer-events: none;
   }
 
   .selected-mentions {
@@ -847,6 +953,7 @@
     min-width: 0;
   }
 
+  .attach-btn,
   .at-btn {
     width: 28px;
     height: 28px;

@@ -376,6 +376,7 @@ async fn card_redelivery_requires_the_failed_original_and_leaves_other_cards_ope
         private,
         quote,
         images: vec![],
+        files: Vec::new(),
     };
     let exact = || retry(f.task, "yes", false, message.quote.clone());
     assert!(store.submit_user_message(exact()).await.is_err());
@@ -438,6 +439,7 @@ async fn private_chat_and_ambiguous_public_replies_leave_questions_open() {
             private: true,
             quote: None,
             images: vec![],
+            files: Vec::new(),
         })
         .await
         .unwrap();

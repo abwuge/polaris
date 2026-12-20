@@ -719,6 +719,7 @@ async fn oversized_standing_rule_is_discoverable_and_pages_exactly_from_zero() {
     service.store.submit_user_message(crate::chat::UserMessage {
         task: origin, id, content: format!("项目纠正：{rule}"), recipients: vec![root.id],
         broadcast:false, confirmation:None, private:false, quote:None, images:vec![],
+        files: Vec::new(),
     }).await.unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
     settings.memory.recall_max_chars = Some(950);

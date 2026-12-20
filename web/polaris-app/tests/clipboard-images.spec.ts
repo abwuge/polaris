@@ -161,3 +161,149 @@ test('accepts images larger than 2 MiB and opens full-size lightbox on click', a
   await page.keyboard.press('Escape');
   await expect(attachedDialog).not.toBeVisible();
 });
+
+test('attaches arbitrary files via quiet icon button and drag-and-drop in both composers, guards window drop, and allows >12 images', async ({ page }) => {
+  const taskId = 'layout-task-0';
+  const messages: ChatMessage[] = [];
+  let initial: Extract<Command, { type: 'start_task' }> | undefined;
+  const sentMessages: Extract<Command, { type: 'send_message' }>[] = [];
+  await openFixtureApp(page, { command(command) {
+    if (command.type === 'start_task') {
+      initial = command;
+      return { type: 'task_started', task_id: taskId };
+    }
+    if (command.type === 'subscribe_task') {
+      return {
+        type: 'task_snapshot', title: null, task_id: command.task_id, recent_events: [], models: [], agents: [],
+        messages, use_memory: true, decisions: [], can_resume: false, status: 'running', goal_text: initial?.goal ?? '',
+        initial_images: initial?.images ?? [],
+        initial_artifacts: (initial?.files ?? []).map((f, idx) => ({
+          id: `00000000-0000-4000-8000-00000000000${idx + 1}`,
+          name: f.name,
+          mime: f.name.endsWith('.pdf') ? 'application/pdf' : 'text/plain',
+          size_bytes: Buffer.from(f.data, 'base64').byteLength,
+          sha256: '0'.repeat(64),
+        })),
+        progress: { steps: 0, tokens_used: 0, wall_clock_secs: 0, pct_used: 0, recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 }, subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 } },
+      };
+    }
+    if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages };
+    if (command.type === 'send_message') {
+      sentMessages.push(command);
+      if (sentMessages.length === 1) return { type: 'err', correlation: 0, message: 'Temporary error' };
+      messages.push({
+        id: command.message_id, seq: 1, task_id: taskId, timestamp: new Date().toISOString(),
+        sender: { type: 'user' }, recipients: [], kind: 'message', content: command.content, reply_to: null,
+        quote: null, private: false, images: command.images ?? [],
+        artifacts: (command.files ?? []).map((f, idx) => ({
+          id: `00000000-0000-4000-8000-00000000010${idx + 1}`,
+          name: f.name,
+          mime: f.name.endsWith('.md') ? 'text/markdown' : 'text/plain',
+          size_bytes: Buffer.from(f.data, 'base64').byteLength,
+          sha256: '0'.repeat(64),
+        })),
+        deliveries: [],
+      });
+      return { type: 'ok', correlation: 0 };
+    }
+  } });
+
+  // 1. Quiet icon-only attach button in TaskView with unrestricted multi-file input.
+  const attachBtn = page.getByRole('button', { name: 'Attach files' });
+  await expect(attachBtn).toBeVisible();
+  expect((await attachBtn.innerText()).trim()).toBe('');
+  const taskFileInput = page.locator('form.composer-card input[type="file"]');
+  await expect(taskFileInput).not.toHaveAttribute('accept', /.+/);
+
+  // 2. Window-level drag guard prevents browser navigation on outside drop and keeps draft intact.
+  const goal = page.getByRole('textbox', { name: 'Task goal' });
+  await goal.fill('keep my draft');
+  const windowGuarded = await page.evaluate(() => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['hello'], 'stray.txt', { type: 'text/plain' }));
+    const over = new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true });
+    window.dispatchEvent(over);
+    const drop = new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true });
+    window.dispatchEvent(drop);
+    return { overPrevented: over.defaultPrevented, dropPrevented: drop.defaultPrevented };
+  });
+  expect(windowGuarded).toEqual({ overPrevented: true, dropPrevented: true });
+  await expect(goal).toHaveValue('keep my draft');
+  await goal.fill('');
+
+  // 3. Drag-and-drop mixed non-image PDF + PNG with empty MIME type (extension fallback) into TaskView.
+  const taskForm = page.locator('form.composer-card');
+  await taskForm.evaluate((el, pngBase64) => {
+    const dt = new DataTransfer();
+    const bytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
+    dt.items.add(new File([bytes], 'screen.png', { type: '' }));
+    dt.items.add(new File(['%PDF-1.7 sample'], 'report.pdf', { type: 'application/pdf' }));
+    el.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, image.data);
+  await expect(taskForm.getByText('Drop files to attach')).toBeVisible();
+
+  await taskForm.evaluate((el, pngBase64) => {
+    const dt = new DataTransfer();
+    const bytes = Uint8Array.from(atob(pngBase64), c => c.charCodeAt(0));
+    dt.items.add(new File([bytes], 'screen.png', { type: '' }));
+    dt.items.add(new File(['%PDF-1.7 sample'], 'report.pdf', { type: 'application/pdf' }));
+    el.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  }, image.data);
+  await expect(taskForm.getByText('Drop files to attach')).toHaveCount(0);
+  await expect(page.getByLabel('Images to send').getByRole('img')).toHaveCount(1);
+  await expect(page.getByLabel('Files to send')).toContainText('report.pdf');
+
+  // 4. No arbitrary 12-image count limit: attaching 14 more PNGs (15 total) succeeds with 0 errors.
+  const pngBuffer = Buffer.from(image.data, 'base64');
+  await taskFileInput.setInputFiles(
+    Array.from({ length: 14 }, (_, i) => ({
+      name: `shot-${i + 1}.png`,
+      mimeType: 'image/png',
+      buffer: pngBuffer,
+    })),
+  );
+  await expect(page.getByLabel('Images to send').getByRole('img')).toHaveCount(15);
+  await expect(page.getByRole('alert')).toHaveCount(0);
+
+  // Remove images down to none and start task with ONLY the attached PDF (no text, no images).
+  for (let remaining = 15; remaining > 0; remaining--) {
+    await page.getByRole('button', { name: 'Remove image 1', exact: true }).click();
+  }
+  await expect(page.getByLabel('Images to send')).toHaveCount(0);
+  await expect(page.getByLabel('Files to send')).toContainText('report.pdf');
+  const startBtn = page.getByRole('button', { name: 'Start Task' });
+  await expect(startBtn).toBeEnabled();
+  await startBtn.click();
+  await expect.poll(() => initial?.files?.map((f) => f.name)).toEqual(['report.pdf']);
+  await expect(page.locator('#chat-message-goal')).toContainText('report.pdf');
+
+  // 5. ChatComposer also offers quiet icon-only attach button + drag-and-drop for non-image files + failed retry.
+  const chatAttachBtn = page.locator('form.chat-composer').getByRole('button', { name: 'Attach files' });
+  await expect(chatAttachBtn).toBeVisible();
+  expect((await chatAttachBtn.innerText()).trim()).toBe('');
+
+  const chatForm = page.locator('form.chat-composer');
+  await chatForm.evaluate((el) => {
+    const dt = new DataTransfer();
+    dt.items.add(new File(['# Notes\nhello'], 'notes.md', { type: 'text/markdown' }));
+    el.dispatchEvent(new DragEvent('dragenter', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new DragEvent('dragover', { dataTransfer: dt, bubbles: true, cancelable: true }));
+    el.dispatchEvent(new DragEvent('drop', { dataTransfer: dt, bubbles: true, cancelable: true }));
+  });
+  await expect(page.getByLabel('Files to send')).toContainText('notes.md');
+  const sendBtn = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(sendBtn).toBeEnabled();
+  await sendBtn.click();
+
+  // First attempt fails -> failed row preserves file preview -> retry sends identical payload.
+  const failedRow = page.locator('.failed-row');
+  await expect(failedRow).toContainText('notes.md');
+  await failedRow.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect.poll(() => sentMessages.length).toBe(2);
+  expect(sentMessages[1]).toEqual(sentMessages[0]);
+  expect(sentMessages[1].files?.map((f) => f.name)).toEqual(['notes.md']);
+  await expect(failedRow).toHaveCount(0);
+  await expect(page.locator('.chat-stream')).toContainText('notes.md');
+});
+

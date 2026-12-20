@@ -434,6 +434,7 @@ async fn durable_guidance_is_actor_scoped_and_private_input_stays_on_the_origina
             private: true,
             quote: None,
             images: vec![],
+            files: Vec::new(),
         })
         .await
         .unwrap();
