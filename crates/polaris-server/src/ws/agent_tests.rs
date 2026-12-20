@@ -17,9 +17,16 @@ async fn setup(dir: &Path) -> AppState {
     fs::set_permissions(&worker, fs::Permissions::from_mode(0o700)).unwrap();
     let plugin = Arc::new(AccountPlugin {
         worker: Worker::start(&worker, dir, dir, Default::default()).unwrap(),
-        agent: Some(crate::model_plugin::AgentPrivacy::new(
-            dir,
-            "device-sentinel",
+        has_account: true,
+        agent: Some((
+            crate::model_plugin::AgentPrivacy::new(dir, "device-sentinel"),
+            polaris_plugin_sdk::agent::AgentCapabilities {
+                native_resume: true,
+                native_fork: true,
+                account_management: true,
+                local_memory_isolated: true,
+                mcp_tool_mode: polaris_plugin_sdk::agent::McpToolMode::Flat,
+            },
         )),
         protocols: ["local".into()],
         cost_description: String::new(),

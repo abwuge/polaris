@@ -139,6 +139,27 @@ pub(super) struct FileVersions {
     sequence: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ObservedFileLock {
+    pub path: String,
+    pub kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub offset: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bytes: Option<usize>,
+}
+
+fn hex_digest(digest: &[u8; 32]) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalFileChange {
     Created,
@@ -216,6 +237,70 @@ impl FileVersions {
         items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         items.truncate(limit);
         items.into_iter().map(|(rel, _)| rel).collect()
+    }
+
+    /// Return up to `limit` structured file version locks ordered by most recent
+    /// observation first, for cross-agent `EvidenceManifest` handoffs.
+    pub(crate) fn observed_file_locks(
+        &self,
+        workspace: &Path,
+        limit: usize,
+    ) -> Vec<ObservedFileLock> {
+        if limit == 0 || self.latest.is_empty() {
+            return Vec::new();
+        }
+        let canonical = workspace.canonicalize().ok();
+        let mut by_rel: HashMap<String, (usize, &FileVersion)> = HashMap::new();
+        for (path, (seq, version)) in &self.latest {
+            let Some(rel) = display_relative_path(path, workspace, canonical.as_deref()) else {
+                continue;
+            };
+            by_rel
+                .entry(rel)
+                .and_modify(|best| {
+                    if *seq > best.0 {
+                        *best = (*seq, version);
+                    }
+                })
+                .or_insert((*seq, version));
+        }
+        let mut items: Vec<(String, usize, &FileVersion)> = by_rel
+            .into_iter()
+            .map(|(rel, (seq, version))| (rel, seq, version))
+            .collect();
+        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        items.truncate(limit);
+        items
+            .into_iter()
+            .map(|(path, _, version)| match version {
+                FileVersion::Missing => ObservedFileLock {
+                    path,
+                    kind: "missing".into(),
+                    sha256: None,
+                    offset: None,
+                    bytes: None,
+                },
+                FileVersion::Present(digest) => ObservedFileLock {
+                    path,
+                    kind: "full".into(),
+                    sha256: Some(hex_digest(digest)),
+                    offset: None,
+                    bytes: None,
+                },
+                FileVersion::Page {
+                    offset,
+                    bytes,
+                    digest,
+                    ..
+                } => ObservedFileLock {
+                    path,
+                    kind: "page".into(),
+                    sha256: Some(hex_digest(digest)),
+                    offset: Some(*offset),
+                    bytes: Some(*bytes),
+                },
+            })
+            .collect()
     }
 
     /// Check previously read/edited files inside `workspace` for external

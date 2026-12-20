@@ -97,6 +97,7 @@ export function createMockState(previewPluginSource?: string): MockState {
             name: "Artifact Preview",
             description: "Interactive sandboxed preview for HTML, SVG, Markdown, JSON, CSV, text/code, and PDF attachments.",
             kind: "preview",
+            agent: null,
             account: null,
             embedding_space: null,
             preview: {

@@ -842,7 +842,12 @@ export class Session {
   }
   isAgent(protocol: string): boolean {
     return this.plugins.some(({ enabled, manifest }) =>
-      enabled && manifest.kind === "agent" && manifest.account?.protocol === protocol);
+      enabled && manifest.kind === "agent" && (manifest.agent?.protocol ?? manifest.account?.protocol) === protocol);
+  }
+  supportsAgentUsage(protocol: string): boolean {
+    return this.plugins.some(({ enabled, manifest }) =>
+      enabled && manifest.kind === "agent" && manifest.account !== null
+      && (manifest.agent?.protocol ?? manifest.account.protocol) === protocol);
   }
   get primaryIsAgent(): boolean {
     const primary = this.primaryProvider;
@@ -2038,7 +2043,7 @@ export class Session {
   }
   #readyAgentProviders(): ProviderListItem[] {
     return this.providers.filter(
-      (provider) => provider.ready && this.isAgent(provider.profile.protocol),
+      (provider) => provider.ready && this.supportsAgentUsage(provider.profile.protocol),
     );
   }
   #syncAgentUsage(): void {
@@ -2067,7 +2072,7 @@ export class Session {
       (item) =>
         item.profile.id === providerId &&
         item.ready &&
-        this.isAgent(item.profile.protocol),
+        this.supportsAgentUsage(item.profile.protocol),
     );
     if (!provider) return Promise.resolve();
     if (!isAgentUsageStale(this.agentUsage[providerId], Date.now(), ttlMs)) {
@@ -2088,6 +2093,10 @@ export class Session {
     }
   }
   refreshAgentUsage(providerId: string): Promise<void> {
+    const provider = this.providers.find((item) => item.profile.id === providerId);
+    if (provider && !this.supportsAgentUsage(provider.profile.protocol)) {
+      return Promise.resolve();
+    }
     const existing = this.#usageInflight.get(providerId);
     if (existing) return existing;
     const generation = this.#generation;
@@ -2569,7 +2578,7 @@ export class Session {
           const existing = this.providers.find((p) => p.profile.id === event.provider_id && p.ready);
           if (existing) {
             void this.refreshModelCatalog(existing);
-            if (this.isAgent(existing.profile.protocol)) {
+            if (this.supportsAgentUsage(existing.profile.protocol)) {
               void this.refreshAgentUsage(event.provider_id);
             }
           }

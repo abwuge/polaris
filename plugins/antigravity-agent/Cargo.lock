@@ -589,9 +589,6 @@ dependencies = [
  "anyhow",
  "dirs",
  "futures-util",
- "http-body-util",
- "hyper",
- "hyper-util",
  "polaris-core",
  "polaris-plugin-sdk",
  "serde",
@@ -625,12 +622,16 @@ dependencies = [
  "async-trait",
  "dirs",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "polaris-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

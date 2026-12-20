@@ -2,7 +2,7 @@
 //! performs it; siblings join the same native checkpoint, never a transcript
 //! synthesized from the operation log.
 use super::*;
-use crate::executor::SharedReads;
+use crate::executor::{EvidenceManifest, SharedReads};
 use crate::llm::{durable::SharedWindow, FunctionCall, LlmError};
 use polaris_plugin_sdk::agent::{AgentClient, AgentEvent, AgentInput, SharedSession};
 use serde_json::Value;
@@ -14,16 +14,19 @@ pub(super) struct Discovery {
     phase: Mutex<Phase>,
     leader: watch::Sender<Option<String>>,
 }
+struct ReadyDiscovery {
+    seed: Option<Seed>,
+    model: ModelId,
+    binding: Option<RoleSettings>,
+    identity: Option<u64>,
+    reads: SharedReads,
+    manifest: EvidenceManifest,
+}
+
 enum Phase {
     Pending(String),
     Independent,
-    Ready {
-        seed: Seed,
-        model: ModelId,
-        binding: Option<RoleSettings>,
-        identity: Option<u64>,
-        reads: SharedReads,
-    },
+    Ready(Box<ReadyDiscovery>),
 }
 
 enum Seed {
@@ -53,13 +56,10 @@ impl Discovery {
         let first = batch.tasks.first()?;
         if question.is_empty()
             || batch.tasks.len() < 2
-            || batch.tasks.iter().any(|t| {
-                t.resume_agent.is_some()
-                    || t.role != first.role
-                    || t.model != first.model
-                    || t.economy != first.economy
-                    || t.reasoning_effort != first.reasoning_effort
-            })
+            || batch
+                .tasks
+                .iter()
+                .any(|t| t.resume_agent.is_some() || t.role != first.role)
         {
             return None;
         }
@@ -144,13 +144,19 @@ impl Discovery {
             };
             match result {
                 Ok(Some(seed)) => {
-                    *phase = Phase::Ready {
-                        seed,
+                    let manifest = scout.evidence_manifest(
+                        &format!("shared discovery by {}", binding.model.id),
+                        usize::MAX,
+                        24 * 1024,
+                    );
+                    *phase = Phase::Ready(Box::new(ReadyDiscovery {
+                        seed: Some(seed),
                         model: binding.model.clone(),
                         binding: node.model_binding.clone(),
                         identity: binding.client.execution_identity(),
                         reads: scout.shared_reads()?,
-                    };
+                        manifest,
+                    }));
                 }
                 Ok(None) => {}
                 Err(OrchestratorError::Role(error)) if !error.budget_blocked => {
@@ -166,14 +172,26 @@ impl Discovery {
                 Err(error) => return Err(error),
             }
         }
-        if let Phase::Ready { seed, model, binding: assigned, identity, reads } = &*phase {
-            if model == &binding.model && assigned == &node.model_binding
-                && *identity == binding.client.execution_identity()
-            {
+        if let Phase::Ready(ready) = &*phase {
+            let ReadyDiscovery {
+                seed,
+                model,
+                binding: assigned,
+                identity,
+                reads,
+                manifest,
+            } = ready.as_ref();
+            let homogeneous = model == &binding.model
+                && assigned == &node.model_binding
+                && *identity == binding.client.execution_identity();
+            if homogeneous {
                 match seed {
-                    Seed::Provider(session) => executor.inherit_discovery(session, reads)?,
-                    Seed::Native(window) => executor.fork_discovery(window, reads).await?,
+                    Some(Seed::Provider(session)) => executor.inherit_discovery(session, reads)?,
+                    Some(Seed::Native(window)) => executor.fork_discovery(window, reads).await?,
+                    None => executor.inherit_evidence_manifest(manifest, reads)?,
                 }
+            } else {
+                executor.inherit_evidence_manifest(manifest, reads)?;
             }
         }
         Ok(())
@@ -376,12 +394,22 @@ mod tests {
         for (key, value) in [
             ("role", json!("technical")),
             ("resume_agent", json!(AgentId::new())),
-            ("model", json!("other")),
-            ("reasoning_effort", json!("high")),
         ] {
             let mut other = entry.clone();
             other[key] = value;
             assert!(plan(&other, "same files").is_none());
+        }
+        for (key, value) in [
+            ("model", json!("other")),
+            ("reasoning_effort", json!("high")),
+            ("economy", json!(true)),
+        ] {
+            let mut other = entry.clone();
+            other[key] = value;
+            assert!(
+                plan(&other, "same files").is_some(),
+                "heterogeneous peers of the same role should share discovery via EvidenceManifest"
+            );
         }
     }
 }

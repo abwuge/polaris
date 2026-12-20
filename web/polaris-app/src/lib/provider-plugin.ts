@@ -1,7 +1,13 @@
 import type { Component } from "svelte";
-import type { AccountPluginUi, PluginInfo, ProviderListItem } from "./protocol/generated";
+import type {
+  AccountPluginUi,
+  AgentPluginMeta,
+  PluginInfo,
+  ProviderListItem,
+} from "./protocol/generated";
 import type { Session } from "./session.svelte";
 import AccountPlugin from "../components/AccountPlugin.svelte";
+import AgentPlugin from "../components/AgentPlugin.svelte";
 import api from "../components/api/provider";
 
 export type ProviderSetupProps = {
@@ -9,6 +15,7 @@ export type ProviderSetupProps = {
   create: () => void;
   mode: "connect";
   ui?: AccountPluginUi;
+  agent?: AgentPluginMeta;
 };
 
 export type ProviderEditorProps = {
@@ -17,6 +24,7 @@ export type ProviderEditorProps = {
   onSaved: (id: string) => void;
   mode: "edit";
   ui?: AccountPluginUi;
+  agent?: AgentPluginMeta;
 };
 
 export interface ProviderPlugin {
@@ -26,21 +34,33 @@ export interface ProviderPlugin {
   Editor: Component<ProviderEditorProps>;
   Pending?: Component<{ session: Session; mode: "pending"; ui?: AccountPluginUi }>;
   ui?: AccountPluginUi;
+  agent?: AgentPluginMeta;
 }
 
 export function providerPlugins(installed: PluginInfo[]): ProviderPlugin[] {
   const providers: ProviderPlugin[] = [api];
   for (const { enabled, manifest } of installed) {
+    if (!enabled) continue;
     const ui = manifest.account;
-    if (!enabled || !ui) continue;
-    providers.push({
-      id: manifest.id,
-      protocols: { [ui.protocol]: ui.name },
-      Setup: AccountPlugin,
-      Editor: AccountPlugin,
-      Pending: AccountPlugin,
-      ui,
-    });
+    if (ui) {
+      providers.push({
+        id: manifest.id,
+        protocols: { [ui.protocol]: ui.name },
+        Setup: AccountPlugin,
+        Editor: AccountPlugin,
+        Pending: AccountPlugin,
+        ui,
+        agent: manifest.agent ?? undefined,
+      });
+    } else if (manifest.kind === "agent" && manifest.agent) {
+      providers.push({
+        id: manifest.id,
+        protocols: { [manifest.agent.protocol]: manifest.agent.name },
+        Setup: AgentPlugin,
+        Editor: AgentPlugin,
+        agent: manifest.agent,
+      });
+    }
   }
   return providers;
 }

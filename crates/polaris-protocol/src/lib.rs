@@ -387,6 +387,20 @@ impl PluginKind {
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
+pub struct AgentPluginMeta {
+    pub protocol: String,
+    pub name: String,
+    pub cost_description: String,
+    #[serde(default)]
+    pub native_resume: bool,
+    #[serde(default)]
+    pub native_fork: bool,
+    #[serde(default)]
+    pub local_memory_isolated: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(deny_unknown_fields)]
 pub struct PreviewPluginMeta {
     pub mimes: Vec<String>,
     pub extensions: Vec<String>,
@@ -407,7 +421,11 @@ pub struct PluginManifest {
     pub name: String,
     pub description: String,
     pub kind: PluginKind,
+    #[serde(default)]
+    pub agent: Option<AgentPluginMeta>,
+    #[serde(default)]
     pub account: Option<AccountPluginUi>,
+    #[serde(default)]
     pub embedding_space: Option<String>,
     /// Omit to sign all settings. An empty list declares a fixed embedding space.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -419,6 +437,15 @@ pub struct PluginManifest {
     pub locale: Option<LocalePluginMeta>,
     pub settings: Vec<PluginSetting>,
     pub browser_extension: bool,
+}
+
+impl PluginManifest {
+    pub fn provider_protocol(&self) -> Option<&str> {
+        self.agent
+            .as_ref()
+            .map(|agent| agent.protocol.as_str())
+            .or_else(|| self.account.as_ref().map(|account| account.protocol.as_str()))
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]

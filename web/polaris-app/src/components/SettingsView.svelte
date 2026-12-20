@@ -409,6 +409,7 @@
                     {session}
                     mode="connect"
                     ui={plugin.ui}
+                    agent={plugin.agent}
                     create={() => {
                       selected = "";
                       editorPluginId = plugin.id;
@@ -525,6 +526,7 @@
                   {item}
                   mode="edit"
                   ui={editorPlugin.ui}
+                  agent={editorPlugin.agent}
                   onSaved={(id) => {
                     selected = id;
                   }}

@@ -18,6 +18,8 @@ const CURSOR_STREAM: &str = "agent-cursors";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PersistedCursors {
     session_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_key: Option<String>,
     cursors: BTreeMap<String, Value>,
 }
 
@@ -25,12 +27,25 @@ impl PersistedCursors {
     /// Guidance and recall are named projections of the same native window.
     /// Reuse its actual key, or refuse to append to an ambiguous window.
     fn cache_key(&self, guidance: bool, memory: bool) -> Option<String> {
-        let (_, key) = self.cursors.first_key_value()?.0.split_once(':')?;
-        (key.starts_with("agent:")
-            && self.cursors.len() == usize::from(guidance) + usize::from(memory)
-            && (!guidance || self.cursors.contains_key(&format!("guidance:{key}")))
-            && (!memory || self.cursors.contains_key(&format!("memory:{key}"))))
-            .then(|| key.to_owned())
+        let expected_count = usize::from(guidance) + usize::from(memory);
+        if expected_count == 0 {
+            return self
+                .cursors
+                .is_empty()
+                .then(|| self.cache_key.clone())
+                .flatten()
+                .filter(|key| key.starts_with("agent:"));
+        }
+        let derived = self
+            .cursors
+            .first_key_value()
+            .and_then(|(k, _)| k.split_once(':').map(|(_, rest)| rest))
+            .or(self.cache_key.as_deref())?;
+        (derived.starts_with("agent:")
+            && self.cursors.len() == expected_count
+            && (!guidance || self.cursors.contains_key(&format!("guidance:{derived}")))
+            && (!memory || self.cursors.contains_key(&format!("memory:{derived}"))))
+            .then(|| derived.to_owned())
     }
 }
 
@@ -39,6 +54,7 @@ struct ContextState {
     task: TaskId,
     agent: AgentId,
     session_key: Option<String>,
+    persisted: bool,
     guidance: bool,
     memory: Option<Arc<MemoryEnricher>>,
     template: LlmRequest,
@@ -65,19 +81,22 @@ fn join(messages: Vec<Message>) -> (String, Vec<ImageAttachment>) {
 
 impl ContextState {
     async fn commit_cursors(&mut self, next: BTreeMap<String, Value>) -> Result<()> {
-        if self.cursors == next {
+        if self.persisted && self.cursors == next {
             return Ok(());
         }
         self.cursors = if let Some(session_key) = &self.session_key {
             let saved = PersistedCursors {
                 session_key: session_key.clone(),
+                cache_key: self.template.prompt_cache_key.clone(),
                 cursors: next,
             };
             self.store
                 .put_context_state(self.task, self.agent, CURSOR_STREAM, &saved)
                 .await?;
+            self.persisted = true;
             saved.cursors
         } else {
+            self.persisted = true;
             next
         };
         Ok(())
@@ -211,6 +230,7 @@ impl AgentClient for TurnPipeline {
             task,
             agent,
             session_key: session_key.clone(),
+            persisted: resume,
             guidance: self.guidance,
             memory: self.memory.clone(),
             template,
@@ -381,5 +401,32 @@ impl AgentSession for ScopedSession {
             }
         }
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persisted_cursors_resolve_cache_key_with_or_without_guidance_and_memory() {
+        let bare = PersistedCursors {
+            session_key: "sess-b".into(),
+            cache_key: Some("agent:t1:a1:hash".into()),
+            cursors: BTreeMap::new(),
+        };
+        assert_eq!(bare.cache_key(false, false).as_deref(), Some("agent:t1:a1:hash"));
+        assert_eq!(bare.cache_key(true, false), None);
+
+        let mut cursors = BTreeMap::new();
+        cursors.insert("guidance:agent:t1:a1:hash".into(), Value::Null);
+        cursors.insert("memory:agent:t1:a1:hash".into(), Value::Null);
+        let full = PersistedCursors {
+            session_key: "sess-b".into(),
+            cache_key: Some("agent:t1:a1:hash".into()),
+            cursors,
+        };
+        assert_eq!(full.cache_key(true, true).as_deref(), Some("agent:t1:a1:hash"));
+        assert_eq!(full.cache_key(true, false), None);
     }
 }

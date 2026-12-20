@@ -13,6 +13,54 @@ use serde_json::Value;
 /// resume the persisted native session with the saved tool observation.
 pub const TOOL_CALLBACK_EXPIRED: &str = "工具回调已超时或被代理取消，需要恢复会话以继续";
 
+/// Returned by `AgentSession::input(..)` when the external agent session has
+/// already closed while the host was executing a tool or between turns. The
+/// runtime drains queued events so any underlying `Transient`/`Failed` error
+/// surfaces instead of a generic closed-session error.
+pub const AGENT_SESSION_CLOSED: &str = "代理会话已关闭";
+
+/// Returns `true` when an agent input error represents a closed external agent
+/// session whose queued events should be drained for the underlying failure.
+pub fn is_session_closed_error(message: &str) -> bool {
+    message == AGENT_SESSION_CLOSED
+}
+
+/// How an external agent exposes Polaris MCP tools to its underlying model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpToolMode {
+    /// Native MCP client exposes each Polaris tool directly by name (e.g.
+    /// Claude Code `--mcp-config` or standard MCP clients).
+    #[default]
+    Flat,
+    /// Host agent wraps MCP tools behind a generic dispatcher (e.g. Antigravity
+    /// `call_mcp_tool(ServerName="polaris", ToolName=..., Arguments=...)`).
+    WrappedCallMcpTool,
+}
+
+/// Structured capabilities declared by an external agent plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct AgentCapabilities {
+    /// Whether the agent supports resuming a persisted native session verbatim
+    /// via `session_key` + `resume: true`.
+    #[serde(default)]
+    pub native_resume: bool,
+    /// Whether the agent supports native shared read-only session creation and
+    /// branching (`start_shared` + `fork_from`).
+    #[serde(default)]
+    pub native_fork: bool,
+    /// Whether the plugin implements account sign-in / quota RPCs.
+    #[serde(default)]
+    pub account_management: bool,
+    /// Whether the plugin isolates third-party local memory/config directories
+    /// so Polaris MemoryService remains the sole long-term memory source.
+    #[serde(default)]
+    pub local_memory_isolated: bool,
+    /// How Polaris MCP tools are exposed to the external agent's model.
+    #[serde(default)]
+    pub mcp_tool_mode: McpToolMode,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAssignment {
     pub model: ModelId,
@@ -87,6 +135,11 @@ pub struct SharedSession {
 
 #[async_trait]
 pub trait AgentClient: Send + Sync {
+    /// Declare structured capabilities supported by this external agent.
+    fn capabilities(&self) -> AgentCapabilities {
+        AgentCapabilities::default()
+    }
+
     async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>>;
 
     /// Optional native support. This runs a single read-only turn without

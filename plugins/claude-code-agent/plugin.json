@@ -1,0 +1,144 @@
+{
+  "version": 3,
+  "id": "claude-code-agent",
+  "name": "Claude Code",
+  "description": "Use the local Claude Code CLI with Polaris scoped MCP tools, isolated configuration, native resume/fork, and unified memory.",
+  "kind": "agent",
+  "agent": {
+    "protocol": "claude-code",
+    "name": "Claude Code",
+    "cost_description": "Claude Code CLI (local auth or API key)",
+    "native_resume": true,
+    "native_fork": true,
+    "local_memory_isolated": true
+  },
+  "account": null,
+  "settings": [
+    {
+      "id": "cli-path",
+      "label": "Claude CLI path (optional)",
+      "placeholder": "claude",
+      "default": ""
+    },
+    {
+      "id": "cli-open-seconds",
+      "label": "CLI startup and check (s)",
+      "placeholder": "",
+      "default": "30",
+      "range": [1, 86400]
+    },
+    {
+      "id": "cli-idle-seconds",
+      "label": "CLI progress timeout (s)",
+      "placeholder": "",
+      "default": "300",
+      "range": [1, 86400]
+    },
+    {
+      "id": "cli-write-seconds",
+      "label": "CLI write timeout (s)",
+      "placeholder": "",
+      "default": "15",
+      "range": [1, 86400]
+    },
+    {
+      "id": "cli-close-seconds",
+      "label": "CLI shutdown (s)",
+      "placeholder": "",
+      "default": "3",
+      "range": [1, 86400]
+    },
+    {
+      "id": "session-close-seconds",
+      "label": "Session shutdown (s)",
+      "placeholder": "",
+      "default": "5",
+      "range": [1, 86400]
+    },
+    {
+      "id": "poll-seconds",
+      "label": "Event poll timeout (s)",
+      "placeholder": "",
+      "default": "10",
+      "range": [1, 86400]
+    },
+    {
+      "id": "poll-batch",
+      "label": "Events per poll",
+      "placeholder": "",
+      "default": "64",
+      "range": [1, 4096]
+    },
+    {
+      "id": "event-queue",
+      "label": "Queued events",
+      "placeholder": "",
+      "default": "128",
+      "range": [1, 4096]
+    },
+    {
+      "id": "message-queue",
+      "label": "Queued follow-ups",
+      "placeholder": "",
+      "default": "16",
+      "range": [1, 512]
+    },
+    {
+      "id": "cli-frame-kib",
+      "label": "CLI stream frame limit (KiB)",
+      "placeholder": "",
+      "default": "16384",
+      "range": [1, 16384]
+    },
+    {
+      "id": "mcp-clients",
+      "label": "MCP connections",
+      "placeholder": "",
+      "default": "64",
+      "range": [1, 256]
+    },
+    {
+      "id": "mcp-header-seconds",
+      "label": "MCP header timeout (s)",
+      "placeholder": "",
+      "default": "10",
+      "range": [1, 86400]
+    },
+    {
+      "id": "mcp-body-seconds",
+      "label": "MCP body timeout (s)",
+      "placeholder": "",
+      "default": "10",
+      "range": [1, 86400]
+    },
+    {
+      "id": "mcp-body-kib",
+      "label": "MCP request limit (KiB)",
+      "placeholder": "",
+      "default": "8192",
+      "range": [1, 8192]
+    },
+    {
+      "id": "mcp-inline-bytes",
+      "label": "MCP result page (bytes)",
+      "placeholder": "",
+      "default": "10240",
+      "range": [512, 65536]
+    },
+    {
+      "id": "mcp-before-bytes",
+      "label": "Before a search hit (bytes)",
+      "placeholder": "",
+      "default": "160",
+      "range": [0, 10240]
+    },
+    {
+      "id": "mcp-after-bytes",
+      "label": "After a search hit (bytes)",
+      "placeholder": "",
+      "default": "480",
+      "range": [0, 10240]
+    }
+  ],
+  "browser_extension": false
+}

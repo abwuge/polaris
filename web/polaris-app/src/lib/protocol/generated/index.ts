@@ -3,6 +3,7 @@ export * from "./AccountLoginMode";
 export * from "./AccountPluginUi";
 export * from "./AgentId";
 export * from "./AgentNode";
+export * from "./AgentPluginMeta";
 export * from "./AgentRole";
 export * from "./AgentStatus";
 export * from "./AgentUsageBucket";

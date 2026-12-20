@@ -838,6 +838,14 @@ export const enMessages = {
   "api.save": "Save API Config",
   "api.notice.saved": "Model configuration saved",
 
+  "agentPlugin.add": "Add {name}",
+  "agentPlugin.addTitle": "Add {name} Connection",
+  "agentPlugin.apiKey": "API Key (optional)",
+  "agentPlugin.apiKeyPlaceholder": "Leave empty to use local CLI login",
+  "agentPlugin.endpoint": "Custom API Base URL (optional)",
+  "agentPlugin.endpointPlaceholder": "Leave empty for default endpoint",
+  "agentPlugin.save": "Save Agent Connection",
+
   "account.notice.agentDisconnected": "Polaris disconnected; local account remains signed in.",
   "account.notice.signedOut": "Signed out",
   "account.notice.signedOutUnconfirmed": "Signed out locally. Remote revocation was not confirmed; disconnect Polaris in your account provider's settings.",

@@ -1,0 +1,329 @@
+//! Per-session isolated `CLAUDE_CONFIG_DIR` and scratch working directory.
+//! Keeps Claude Code strictly separated from `~/.claude` memory/projects and
+//! from the real project workspace while supporting native `--resume` and
+//! `--fork-session` snapshots.
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
+
+use anyhow::{bail, ensure, Context, Result};
+use polaris_plugin_sdk::llm::ModelId;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use tempfile::TempDir;
+
+const SESSION_META: &str = "session.json";
+const CLAUDE_CONFIG_SUBDIR: &str = "claude-config";
+const SCRATCH_SUBDIR: &str = "scratch";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedMeta {
+    session_id: String,
+    profile_id: String,
+    model_id: String,
+}
+
+/// Write a hardened `settings.json` inside the isolated `CLAUDE_CONFIG_DIR` so
+/// Claude Code never auto-writes local memory or auto-enables project MCP servers.
+fn write_isolated_settings(config_dir: &Path) -> Result<()> {
+    fs::create_dir_all(config_dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700));
+    }
+    let settings = json!({
+        "autoMemoryEnabled": false,
+        "enableAllProjectMcpServers": false,
+        "disabledMcpjsonServers": ["*"]
+    });
+    let settings_path = config_dir.join("settings.json");
+    let mut tmp = tempfile::NamedTempFile::new_in(config_dir)?;
+    serde_json::to_writer_pretty(&mut tmp, &settings)?;
+    tmp.flush()?;
+    tmp.persist(settings_path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// When the user did not store an explicit API key in Polaris for this profile,
+/// copy only `~/.claude/.credentials.json` (never `projects/`, `CLAUDE.md`, or
+/// local memory files) so existing local Claude CLI OAuth login remains usable.
+fn copy_local_credentials_only(config_dir: &Path) {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let source = home.join(".claude").join(".credentials.json");
+    if !source.is_file()
+        || source
+            .symlink_metadata()
+            .is_ok_and(|m| m.file_type().is_symlink())
+    {
+        return;
+    }
+    let dest = config_dir.join(".credentials.json");
+    if fs::copy(&source, &dest).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o600));
+        }
+    }
+}
+
+fn key_hash(key: &str) -> String {
+    let mut out = String::with_capacity(64);
+    for byte in Sha256::digest(key.as_bytes()) {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn session_root(data_dir: &Path, key: &str) -> PathBuf {
+    data_dir.join("sessions").join(key_hash(key))
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&from, &to)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to)?;
+        }
+    }
+    Ok(())
+}
+
+pub enum SessionDir {
+    Persistent(PathBuf),
+    Ephemeral(TempDir),
+}
+
+impl SessionDir {
+    pub fn open_new(data_dir: &Path, key: &str, use_local_auth: bool) -> Result<Self> {
+        let root = session_root(data_dir, key);
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        let dir = Self::Persistent(root);
+        dir.prepare(use_local_auth)?;
+        Ok(dir)
+    }
+
+    pub fn open_resume(
+        data_dir: &Path,
+        key: &str,
+        profile_id: &str,
+        use_local_auth: bool,
+    ) -> Result<(Self, String)> {
+        let root = session_root(data_dir, key);
+        let meta_path = root.join(SESSION_META);
+        let bytes = fs::read(&meta_path).context("找不到可恢复的 Claude Code 原生会话")?;
+        let meta: PersistedMeta =
+            serde_json::from_slice(&bytes).context("Claude Code 会话元数据损坏")?;
+        ensure!(
+            meta.profile_id == profile_id && !meta.session_id.trim().is_empty(),
+            "Claude Code 原生会话与当前配置不匹配"
+        );
+        let dir = Self::Persistent(root);
+        dir.prepare(use_local_auth)?;
+        Ok((dir, meta.session_id))
+    }
+
+    pub fn open_ephemeral(use_local_auth: bool) -> Result<Self> {
+        let temp = tempfile::tempdir()?;
+        let dir = Self::Ephemeral(temp);
+        dir.prepare(use_local_auth)?;
+        Ok(dir)
+    }
+
+    fn root(&self) -> &Path {
+        match self {
+            Self::Persistent(path) => path,
+            Self::Ephemeral(temp) => temp.path(),
+        }
+    }
+
+    pub fn claude_config_dir(&self) -> PathBuf {
+        self.root().join(CLAUDE_CONFIG_SUBDIR)
+    }
+
+    pub fn scratch_cwd(&self) -> PathBuf {
+        self.root().join(SCRATCH_SUBDIR)
+    }
+
+    fn prepare(&self, use_local_auth: bool) -> Result<()> {
+        fs::create_dir_all(self.scratch_cwd())?;
+        let cfg = self.claude_config_dir();
+        write_isolated_settings(&cfg)?;
+        if use_local_auth {
+            copy_local_credentials_only(&cfg);
+        }
+        Ok(())
+    }
+
+    pub fn save_session(&self, session_id: &str, profile_id: &str, model_id: &str) -> Result<()> {
+        if session_id.trim().is_empty() {
+            return Ok(());
+        }
+        let meta = PersistedMeta {
+            session_id: session_id.to_owned(),
+            profile_id: profile_id.to_owned(),
+            model_id: model_id.to_owned(),
+        };
+        let path = self.root().join(SESSION_META);
+        let mut tmp = tempfile::NamedTempFile::new_in(self.root())?;
+        serde_json::to_writer(&mut tmp, &meta)?;
+        tmp.flush()?;
+        tmp.persist(path).map_err(|e| e.error)?;
+        Ok(())
+    }
+}
+
+struct SealedShared {
+    session_id: String,
+    profile_id: String,
+    model_id: String,
+    config_dir: PathBuf,
+}
+
+/// Pins a sealed read-only Claude Code discovery session so parallel siblings
+/// can clone its isolated `CLAUDE_CONFIG_DIR` and invoke `--resume <id> --fork-session`.
+pub struct SharedProfile {
+    root: TempDir,
+    sealed: OnceLock<SealedShared>,
+}
+
+impl SharedProfile {
+    pub fn new() -> Result<Self> {
+        Ok(Self {
+            root: tempfile::tempdir()?,
+            sealed: OnceLock::new(),
+        })
+    }
+
+    pub fn create(&self, use_local_auth: bool) -> Result<SessionDir> {
+        let dir = SessionDir::Persistent(self.root.path().to_path_buf());
+        dir.prepare(use_local_auth)?;
+        Ok(dir)
+    }
+
+    pub fn publish(&self, session_id: String, profile_id: String, model: &ModelId) -> Result<()> {
+        ensure!(
+            !session_id.trim().is_empty(),
+            "Claude Code 共同调查未返回原生会话标识"
+        );
+        let config_dir = self.root.path().join(CLAUDE_CONFIG_SUBDIR);
+        self.sealed
+            .set(SealedShared {
+                session_id,
+                profile_id,
+                model_id: model.id.clone(),
+                config_dir,
+            })
+            .map_err(|_| anyhow::anyhow!("共同调查快照已封存"))?;
+        Ok(())
+    }
+
+    pub fn fork(
+        &self,
+        data_dir: &Path,
+        key: &str,
+        profile_id: &str,
+        model: &ModelId,
+        use_local_auth: bool,
+    ) -> Result<(SessionDir, String)> {
+        let Some(sealed) = self.sealed.get() else {
+            bail!("共同调查尚未完成，无法分叉原生会话");
+        };
+        ensure!(
+            sealed.profile_id == profile_id && sealed.model_id == model.id,
+            "共同调查快照与目标模型不匹配"
+        );
+        let root = session_root(data_dir, key);
+        if root.exists() {
+            fs::remove_dir_all(&root)?;
+        }
+        let target_cfg = root.join(CLAUDE_CONFIG_SUBDIR);
+        copy_dir_recursive(&sealed.config_dir, &target_cfg)?;
+        let dir = SessionDir::Persistent(root);
+        dir.prepare(use_local_auth)?;
+        Ok((dir, sealed.session_id.clone()))
+    }
+}
+
+pub fn forget(data_dir: &Path, key: &str) -> Result<()> {
+    let root = session_root(data_dir, key);
+    if root.exists() {
+        fs::remove_dir_all(root)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_config_disables_auto_memory_and_supports_resume_and_fork() {
+        let data = tempfile::tempdir().unwrap();
+        let dir = SessionDir::open_new(data.path(), "key-1", false).unwrap();
+        let settings: serde_json::Value = serde_json::from_slice(
+            &fs::read(dir.claude_config_dir().join("settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(settings["autoMemoryEnabled"], false);
+        assert_eq!(settings["enableAllProjectMcpServers"], false);
+        assert!(dir.scratch_cwd().is_dir());
+
+        dir.save_session("claude-sid-1", "prof-1", "claude-sonnet-4-6")
+            .unwrap();
+        let (_, resumed) = SessionDir::open_resume(data.path(), "key-1", "prof-1", false).unwrap();
+        assert_eq!(resumed, "claude-sid-1");
+
+        // Shared profile sealing and independent branch cloning.
+        let shared = SharedProfile::new().unwrap();
+        let scout_dir = shared.create(false).unwrap();
+        fs::write(
+            scout_dir.claude_config_dir().join("session-state.jsonl"),
+            "{\"turn\":1}\n",
+        )
+        .unwrap();
+        shared
+            .publish(
+                "shared-sid-99".into(),
+                "prof-1".into(),
+                &ModelId::new("claude-sonnet-4-6"),
+            )
+            .unwrap();
+        let (branch, parent_sid) = shared
+            .fork(
+                data.path(),
+                "branch-1",
+                "prof-1",
+                &ModelId::new("claude-sonnet-4-6"),
+                false,
+            )
+            .unwrap();
+        assert_eq!(parent_sid, "shared-sid-99");
+        assert!(branch
+            .claude_config_dir()
+            .join("session-state.jsonl")
+            .is_file());
+
+        forget(data.path(), "key-1").unwrap();
+        assert!(SessionDir::open_resume(data.path(), "key-1", "prof-1", false).is_err());
+    }
+}

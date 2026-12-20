@@ -312,10 +312,10 @@ impl Plugins {
         {
             let mut entries = self.entries.lock().await;
             anyhow::ensure!(!entries.contains_key(id) && !installed.exists(), "此插件已经安装");
-            if let Some(account) = &manifest.account {
+            if let Some(protocol) = manifest.provider_protocol() {
                 anyhow::ensure!(
-                    self.models.provider(&account.protocol).is_err() &&
-                    !entries.values().any(|e| e.manifest.account.as_ref().is_some_and(|a| a.protocol == account.protocol)),
+                    self.models.provider(protocol).is_err() &&
+                    !entries.values().any(|e| e.manifest.provider_protocol() == Some(protocol)),
                     "此账号接入协议已被使用",
                 );
             }
@@ -436,21 +436,20 @@ impl Plugins {
         read_web_source(&self.root.join(id))
     }
 
-    async fn agent_worker(&self, protocol: &str) -> Result<Arc<Worker>> {
-        self.entries
-            .lock()
-            .await
+    async fn agent_usage_worker(&self, protocol: &str) -> Result<Option<Arc<Worker>>> {
+        let entries = self.entries.lock().await;
+        let entry = entries
             .values()
             .find(|entry| {
                 entry.manifest.kind == PluginKind::Agent
-                    && entry
-                        .manifest
-                        .account
-                        .as_ref()
-                        .is_some_and(|account| account.protocol == protocol)
+                    && entry.manifest.provider_protocol() == Some(protocol)
             })
-            .and_then(|entry| entry.worker.clone())
-            .context("此连接未启用代理插件")
+            .context("此连接未启用代理插件")?;
+        let worker = entry.worker.clone().context("此连接未启用代理插件")?;
+        if entry.manifest.account.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(worker))
     }
 
     pub async fn clear_agent_usage_cache(&self) {
@@ -472,7 +471,7 @@ impl Plugins {
         profile: &polaris_core::ProviderProfile,
         max_age: Duration,
     ) -> Option<Vec<AgentUsageGroup>> {
-        self.agent_worker(&profile.protocol).await.ok()?;
+        self.agent_usage_worker(&profile.protocol).await.ok()??;
         let cache = self.agent_usage_cache.lock().await;
         cache
             .cached
@@ -518,7 +517,9 @@ impl Plugins {
         profile: &polaris_core::ProviderProfile,
         max_age: Option<Duration>,
     ) -> Result<Vec<AgentUsageGroup>> {
-        let worker = self.agent_worker(&profile.protocol).await?;
+        let Some(worker) = self.agent_usage_worker(&profile.protocol).await? else {
+            return Ok(Vec::new());
+        };
         let mut rx = {
             let mut cache = self.agent_usage_cache.lock().await;
             if let Some(max_age) = max_age {
@@ -674,13 +675,31 @@ impl Plugins {
         let mut embeddings = BTreeMap::new();
         for entry in entries.values() {
             let Some(worker) = &entry.worker else { continue; };
-            if let Some(account) = &entry.manifest.account {
+            if let Some(agent_meta) = &entry.manifest.agent {
+                let capabilities = polaris_plugin_sdk::agent::AgentCapabilities {
+                    native_resume: agent_meta.native_resume,
+                    native_fork: agent_meta.native_fork,
+                    account_management: entry.manifest.account.is_some(),
+                    local_memory_isolated: agent_meta.local_memory_isolated,
+                    mcp_tool_mode: polaris_plugin_sdk::agent::McpToolMode::Flat,
+                };
+                providers.push(Arc::new(AccountPlugin {
+                    worker: worker.clone(),
+                    protocols: [agent_meta.protocol.clone()],
+                    cost_description: agent_meta.cost_description.clone(),
+                    has_account: entry.manifest.account.is_some(),
+                    agent: Some((
+                        crate::model_plugin::AgentPrivacy::new(&self.home, &self.token),
+                        capabilities,
+                    )),
+                }));
+            } else if let Some(account) = &entry.manifest.account {
                 providers.push(Arc::new(AccountPlugin {
                     worker: worker.clone(),
                     protocols: [account.protocol.clone()],
                     cost_description: account.cost_description.clone(),
-                    agent: (entry.manifest.kind == PluginKind::Agent)
-                        .then(|| crate::model_plugin::AgentPrivacy::new(&self.home, &self.token)),
+                    has_account: true,
+                    agent: None,
                 }));
             }
             if let Some(space) = embedding_space(&entry.manifest, &entry.settings.config) {
@@ -801,7 +820,12 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
         "不支持此插件清单"
     );
     anyhow::ensure!(
-        manifest.account.is_some() == matches!(manifest.kind, PluginKind::Account | PluginKind::Agent)
+        manifest.agent.is_some() == (manifest.kind == PluginKind::Agent)
+            && match manifest.kind {
+                PluginKind::Account => manifest.account.is_some(),
+                PluginKind::Agent => true,
+                _ => manifest.account.is_none(),
+            }
             && manifest.embedding_space.is_some() == (manifest.kind == PluginKind::Embedding)
             && manifest.preview.is_some() == (manifest.kind == PluginKind::Preview)
             && manifest.locale.is_some() == (manifest.kind == PluginKind::Locale)
@@ -843,6 +867,18 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
             "Invalid embedding space settings"
         );
     }
+    if let Some(agent) = &manifest.agent {
+        anyhow::ensure!(
+            valid_id(&agent.protocol) && !agent.name.trim().is_empty(),
+            "代理插件协议或名称无效"
+        );
+        if let Some(account) = &manifest.account {
+            anyhow::ensure!(
+                agent.protocol == account.protocol,
+                "代理插件协议与账号协议不一致"
+            );
+        }
+    }
     if let Some(account) = &manifest.account {
         anyhow::ensure!(valid_id(&account.protocol), "账号接入协议无效");
         if let Some(usage_url) = &account.usage_url {
@@ -882,6 +918,17 @@ mod tests {
         });
         if kind == "embedding" {
             manifest["embedding_space"] = json!("test-space");
+        } else if kind == "agent" {
+            manifest["agent"] = json!({
+                "protocol": id,
+                "name": id,
+                "cost_description": "test quota",
+                "native_resume": true,
+                "native_fork": true,
+                "local_memory_isolated": true
+            });
+            manifest["account"] = json!({"protocol":id,"name":id,"login":"Login",
+                "pending":"Pending","usage_url":"https://example.com","cost_description":"test quota"});
         } else {
             manifest["account"] = json!({"protocol":id,"name":id,"login":"Login",
                 "pending":"Pending","usage_url":"https://example.com","cost_description":"test quota"});
@@ -1254,6 +1301,14 @@ for line in sys.stdin:
             "name": "Agent Cache Test",
             "description": "test",
             "kind": "agent",
+            "agent": {
+                "protocol": "agent-cache-test",
+                "name": "Agent Cache Test",
+                "cost_description": "test quota",
+                "native_resume": true,
+                "native_fork": true,
+                "local_memory_isolated": true
+            },
             "account": {
                 "protocol": "agent-cache-test",
                 "name": "Agent Cache Test",
@@ -1321,5 +1376,99 @@ for line in sys.stdin:
             .unwrap();
         assert_eq!(refreshed[0].buckets[0].remaining_fraction, Some(0.8));
         assert_eq!(fs::read_to_string(&counter_file).unwrap(), "2");
+    }
+
+    #[tokio::test]
+    async fn agent_plugin_without_account_installs_and_exposes_capabilities() {
+        let dir = tempfile::tempdir().unwrap();
+        let (plugins, _, models) = setup(dir.path()).await;
+
+        let script = format!(
+            "#!/usr/bin/env python3\nimport json, sys\nfor line in sys.stdin:\n    msg = json.loads(line)\n    if 'Cancel' in msg:\n        continue\n    req = msg['Request']\n    m = req['method']\n    if m == 'describe': res = {{'Ok': [{VERSION}, 'cli-agent-test']}}\n    elif m == 'ready': res = {{'Ok': True}}\n    elif m == 'models': res = {{'Ok': []}}\n    elif m == 'agent_usage': res = {{'Err': 'agent_usage must not be called for accountless agent'}}\n    else: res = {{'Ok': None}}\n    print(json.dumps({{'id': req['id'], 'result': res}}), flush=True)\n"
+        );
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let manifest = json!({
+            "version": VERSION,
+            "id": "cli-agent-test",
+            "name": "CLI Agent Test",
+            "description": "accountless agent",
+            "kind": "agent",
+            "agent": {
+                "protocol": "cli-agent-test",
+                "name": "CLI Agent Test",
+                "cost_description": "Local CLI",
+                "native_resume": true,
+                "native_fork": false,
+                "local_memory_isolated": true
+            },
+            "settings": [],
+            "browser_extension": false
+        });
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        #[cfg(unix)]
+        let exec_opts = options.unix_permissions(0o755);
+        #[cfg(not(unix))]
+        let exec_opts = options;
+        zip.start_file(worker_name(), exec_opts).unwrap();
+        zip.write_all(script.as_bytes()).unwrap();
+        let pkg = zip.finish().unwrap();
+
+        let (installed, _) = plugins.install(pkg).await.unwrap();
+        assert!(installed.account.is_none());
+        assert_eq!(installed.provider_protocol(), Some("cli-agent-test"));
+
+        let provider = models.provider("cli-agent-test").unwrap();
+        assert!(provider.agent_only());
+        assert!(provider.account("p1").await.unwrap().is_none());
+        assert_eq!(provider.forget("p1").await.unwrap(), None);
+        assert!(!provider.sign_out("p1").await.unwrap());
+        assert!(provider.begin(None).await.is_err());
+
+        let profile = ProviderProfile {
+            id: "p1".into(),
+            name: "CLI Agent".into(),
+            protocol: "cli-agent-test".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "sonnet".into(),
+        };
+        assert!(provider.ready(&profile).await.unwrap());
+        // Accountless agent plugins do not implement quota RPCs; usage queries
+        // must succeed with an empty list without invoking the worker.
+        assert!(plugins.agent_usage(&profile).await.unwrap().is_empty());
+        assert!(plugins
+            .agent_usage_cached(&profile, Duration::from_secs(60))
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(plugins
+            .cached_agent_usage(&profile, Duration::from_secs(60))
+            .await
+            .is_none());
+        let client = provider.client(&profile).await.unwrap();
+        let agent = client.agent().expect("agent client");
+        let caps = agent.capabilities();
+        assert!(caps.native_resume);
+        assert!(!caps.native_fork);
+        assert!(!caps.account_management);
+        assert!(caps.local_memory_isolated);
+        // Without native_fork, start_shared returns Ok(None) directly without RPC failure.
+        let shared = agent
+            .start_shared(polaris_plugin_sdk::agent::AgentAssignment {
+                model: ModelId::new("sonnet"),
+                instructions: String::new(),
+                goal: "discover".into(),
+                images: vec![],
+                tools: vec![],
+                session_key: None,
+                resume: false,
+                fork_from: None,
+            })
+            .await
+            .unwrap();
+        assert!(shared.is_none());
     }
 }

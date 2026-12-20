@@ -10,6 +10,53 @@ use polaris_plugin_sdk::{
 /// siblings. The scheduler admits only identical checkout snapshots.
 pub(crate) struct SharedReads(Vec<FileObservation>);
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EvidenceStep {
+    pub step: usize,
+    pub action: serde_json::Value,
+    pub observation: String,
+}
+
+/// Structured, provider-neutral evidence handoff built from verified host tool
+/// observations and SHA-256 workspace file locks. Used when crossing model or
+/// agent boundaries where native KV cache / session prefixes cannot be reused.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct EvidenceManifest {
+    pub source: String,
+    pub files: Vec<files::ObservedFileLock>,
+    pub steps: Vec<EvidenceStep>,
+}
+
+impl EvidenceManifest {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.steps.is_empty()
+    }
+
+    pub(crate) fn render(&self) -> String {
+        let mut out = format!(
+            "## Inherited Evidence Manifest ({})\n\
+            Verified workspace observations and SHA-256 file locks carried across agent/model boundary. \
+            Polaris enforces these file version locks on structured edits; re-read a file only if you need unread ranges or if it changed on disk.",
+            self.source
+        );
+        if !self.files.is_empty() {
+            let locks = serde_json::to_string(&self.files).unwrap_or_else(|_| "[]".into());
+            out.push_str("\n\nObserved file locks (SHA-256): ");
+            out.push_str(&locks);
+        }
+        if !self.steps.is_empty() {
+            out.push_str(&format!("\n\nVerified prior observations ({}):", self.steps.len()));
+            for item in &self.steps {
+                out.push_str(&format!(
+                    "\nstep {}: {}\nobservation: {}",
+                    item.step, item.action, item.observation
+                ));
+            }
+        }
+        out
+    }
+}
+
 pub(super) struct PendingFork {
     pub(super) seed: Arc<SharedSession>,
     files: Vec<FileObservation>,
@@ -71,6 +118,64 @@ impl Executor {
             })
             .collect::<io::Result<Vec<_>>>()
             .map(SharedReads)
+    }
+
+    pub(crate) fn evidence_manifest(
+        &self,
+        source: &str,
+        exclude_from: usize,
+        max_bytes: usize,
+    ) -> EvidenceManifest {
+        const MAX_OBSERVATION_BYTES: usize = 1200;
+        const MAX_FILES: usize = 64;
+
+        let files = self
+            .file_observations
+            .observed_file_locks(&self.state.workspace, MAX_FILES);
+        let total = exclude_from.min(self.history.len());
+        let mut selected = Vec::new();
+        let mut used = 0usize;
+        for index in (0..total).rev() {
+            let entry = &self.history[index];
+            let obs = truncate_utf8(&entry.observation, MAX_OBSERVATION_BYTES);
+            let observation = if obs.len() < entry.observation.len() {
+                format!("{obs}… [truncated]")
+            } else {
+                obs.to_owned()
+            };
+            let action = serde_json::to_value(&entry.step).unwrap_or(serde_json::Value::Null);
+            let cost = observation.len() + action.to_string().len() + 32;
+            if used.saturating_add(cost) > max_bytes && !selected.is_empty() {
+                break;
+            }
+            used = used.saturating_add(cost);
+            selected.push(EvidenceStep {
+                step: index + 1,
+                action,
+                observation,
+            });
+        }
+        selected.reverse();
+        EvidenceManifest {
+            source: source.to_owned(),
+            files,
+            steps: selected,
+        }
+    }
+
+    pub(crate) fn inherit_evidence_manifest(
+        &mut self,
+        manifest: &EvidenceManifest,
+        reads: &SharedReads,
+    ) -> io::Result<()> {
+        let files = self.rebase_reads(reads)?;
+        for file in files {
+            self.observe_file(file.path, file.target, file.version);
+        }
+        if !manifest.is_empty() {
+            self.append_context(manifest.render());
+        }
+        Ok(())
     }
 
     pub(crate) fn inherit_discovery(
@@ -203,5 +308,105 @@ mod tests {
             matches!(&event.kind, EventKind::ToolCall(c) if c.error.as_deref().is_some_and(|s| s.contains("changed")))
         );
         assert_eq!(std::fs::read_to_string(sibling.path().join("file")).unwrap(), "newer");
+    }
+
+    #[tokio::test]
+    async fn heterogeneous_peer_inherits_evidence_manifest_and_sha256_file_locks() {
+        let original = tempfile::tempdir().unwrap();
+        let sibling = tempfile::tempdir().unwrap();
+        for dir in [&original, &sibling] {
+            std::fs::write(dir.path().join("config.toml"), "mode = \"v1\"\n").unwrap();
+        }
+        let mut scout = Executor::new(
+            Script::new(vec![]),
+            ModelId::new("antigravity-pro"),
+            original.path().into(),
+            "scout".into(),
+            vec![],
+        );
+        let request = scout.discovery_request("inspect config");
+        scout
+            .discovery_tool(
+                FunctionCall {
+                    name: "read".into(),
+                    call_id: "c1".into(),
+                    arguments: json!({"intent":"read config","file":"config.toml"}).to_string(),
+                },
+                &request.tools,
+            )
+            .await
+            .unwrap();
+
+        let reads = scout.shared_reads().unwrap();
+        let manifest = scout.evidence_manifest("shared discovery by antigravity-pro", usize::MAX, 24 * 1024);
+        assert_eq!(manifest.files.len(), 1);
+        assert_eq!(manifest.files[0].path, "config.toml");
+        assert_eq!(manifest.files[0].kind, "full");
+        assert!(manifest.files[0].sha256.as_ref().is_some_and(|s| s.len() == 64));
+        assert_eq!(manifest.steps.len(), 1);
+
+        // Heterogeneous child (different model/agent) inherits both manifest and file locks.
+        let mut child = Executor::new(
+            Script::new(vec![]),
+            ModelId::new("claude-sonnet-4-6"),
+            sibling.path().into(),
+            "update config".into(),
+            vec![],
+        );
+        child.inherit_evidence_manifest(&manifest, &reads).unwrap();
+        // Context carries the rendered manifest with SHA-256 lock metadata.
+        let pending_text = child
+            .state
+            .pending_input
+            .iter()
+            .filter_map(|item| match item {
+                PendingInput::Message(m) => Some(m.content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(pending_text.contains("## Inherited Evidence Manifest"));
+        assert!(pending_text.contains("config.toml"));
+        assert!(pending_text.contains(manifest.files[0].sha256.as_deref().unwrap()));
+
+        // Editing an unchanged inherited file succeeds without a redundant re-read.
+        let ok_edit = child
+            .execute_step(
+                ExecutorStep::Replace {
+                    file: "config.toml".into(),
+                    old: "v1".into(),
+                    new: "v2".into(),
+                    intent: "bump config".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(&ok_edit.kind, EventKind::ToolCall(c) if c.error.is_none()));
+        assert_eq!(
+            std::fs::read_to_string(sibling.path().join("config.toml")).unwrap(),
+            "mode = \"v2\"\n"
+        );
+
+        // External modification breaks the inherited SHA-256 lock and blocks stale writes.
+        std::fs::write(sibling.path().join("config.toml"), "mode = \"external\"\n").unwrap();
+        let stale_edit = child
+            .execute_step(
+                ExecutorStep::Edit {
+                    file: "config.toml".into(),
+                    contents: "mode = \"stale\"\n".into(),
+                    intent: "stale write".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(&stale_edit.kind, EventKind::ToolCall(c) if c.error.as_deref().is_some_and(|s| s.contains("changed")))
+        );
+        assert_eq!(
+            std::fs::read_to_string(sibling.path().join("config.toml")).unwrap(),
+            "mode = \"external\"\n"
+        );
     }
 }

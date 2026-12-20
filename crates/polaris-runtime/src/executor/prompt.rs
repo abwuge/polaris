@@ -230,6 +230,7 @@ impl Policy {
                 text.push_str("Use conversation_send for peer coordination.\n");
             }
             if format == Format::Agent {
+                text.push_str("Polaris owns workspace access, task evidence, and long-term memory centrally. Use only Polaris tools and never write to or rely on third-party local memory files or external agent scratchpads.\n");
                 text.push_str("After a submission acknowledgement, end the turn without repeating it. Continue on any verification feedback.\n");
                 if controller {
                     let names = if conversations {

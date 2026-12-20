@@ -71,7 +71,11 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
     let mut plugin_by_protocol: HashMap<String, (PluginKind, Option<String>)> = HashMap::new();
     if let Some(plugins) = &state.plugins {
         for info in plugins.list().await {
-            if let Some(account) = info.manifest.account {
+            if let Some(agent) = info.manifest.agent {
+                let desc = (!agent.cost_description.trim().is_empty())
+                    .then_some(agent.cost_description);
+                plugin_by_protocol.insert(agent.protocol, (info.manifest.kind, desc));
+            } else if let Some(account) = info.manifest.account {
                 let desc = (!account.cost_description.trim().is_empty())
                     .then_some(account.cost_description);
                 plugin_by_protocol.insert(account.protocol, (info.manifest.kind, desc));

@@ -1,0 +1,6 @@
+{
+  "worker": "polaris-claude-code-agent",
+  "features": [],
+  "client": null,
+  "extra_binaries": []
+}

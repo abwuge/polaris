@@ -6,7 +6,11 @@ export const plugin: PluginInfo = {
   enabled: true, config: {}, error: null,
   manifest: {
     id: 'team', name: 'Team', description: 'Agent fixture', version: 3, kind: 'agent',
-    embedding_space: null, settings: [], browser_extension: false,
+    agent: {
+      protocol: 'team', name: 'Team profile', cost_description: 'subscription',
+      native_resume: true, native_fork: true, local_memory_isolated: true,
+    },
+    embedding_space: null, preview: null, locale: null, settings: [], browser_extension: false,
     account: {
       protocol: 'team', name: 'Team profile', login: '连接本机账号', pending: '正在连接本机账号',
       usage_url: null, cost_description: 'subscription',

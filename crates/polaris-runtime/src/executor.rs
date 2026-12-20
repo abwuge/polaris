@@ -28,7 +28,7 @@ mod acquisition_support;
 mod agent;
 mod command_receipt;
 mod discovery;
-pub(crate) use discovery::SharedReads;
+pub(crate) use discovery::{EvidenceManifest, SharedReads};
 mod files;
 mod frontier;
 mod native;
@@ -805,6 +805,16 @@ impl Executor {
             out.push_str(" Opened a fresh context window for the new model.");
         }
         out.push_str(" Rely on the goal, conversation messages, and prior step summary below, and re-read workspace files if you need exact current contents.");
+
+        let observed_locks = self
+            .file_observations
+            .observed_file_locks(&self.state.workspace, 64);
+        if !observed_locks.is_empty() {
+            if let Ok(locks_json) = serde_json::to_string(&observed_locks) {
+                out.push_str("\n\n## Observed file locks (SHA-256)\n");
+                out.push_str(&locks_json);
+            }
+        }
 
         let total = exclude_from.min(self.history.len());
         if total == 0 {
@@ -4515,5 +4525,112 @@ mod tests {
         );
         assert!(ex.state.agent_session.is_none());
         assert_eq!(ex.state.window_generation, 1);
+    }
+
+    #[tokio::test]
+    async fn cross_agent_hot_swap_preserves_sha256_file_locks_and_renders_manifest() {
+        use polaris_plugin_sdk::agent::{AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession};
+
+        struct DummyAgent;
+        struct DummySession;
+        #[async_trait::async_trait]
+        impl AgentSession for DummySession {
+            async fn input(&self, _: AgentInput) -> anyhow::Result<()> { Ok(()) }
+            async fn poll(&self) -> anyhow::Result<Vec<AgentEvent>> { Ok(vec![]) }
+        }
+        #[async_trait::async_trait]
+        impl AgentClient for DummyAgent {
+            async fn start(&self, _: AgentAssignment) -> anyhow::Result<Box<dyn AgentSession>> {
+                Ok(Box::new(DummySession))
+            }
+        }
+        struct AgentLlm(DummyAgent);
+        #[async_trait::async_trait]
+        impl LlmClient for AgentLlm {
+            fn agent(&self) -> Option<&dyn AgentClient> { Some(&self.0) }
+            async fn complete(&self, _: LlmRequest) -> std::result::Result<crate::llm::LlmResponse, LlmError> {
+                unreachable!()
+            }
+        }
+
+        let ws = tempfile::tempdir().unwrap();
+        std::fs::write(ws.path().join("notes.txt"), "initial-version").unwrap();
+
+        let client_a: Arc<dyn LlmClient> = Arc::new(AgentLlm(DummyAgent));
+        let client_b: Arc<dyn LlmClient> = Arc::new(AgentLlm(DummyAgent));
+        let mut ex = Executor::new(
+            client_a,
+            ModelId::from("gemini-pro"),
+            ws.path().to_owned(),
+            "edit notes".into(),
+            vec![],
+        );
+        ex.state.agent_session = Some("agy-1".into());
+        ex.state.initialized = true;
+        ex.state.bound_model = Some(BoundModel {
+            profile_id: "antigravity".into(),
+            model_id: "gemini-pro".into(),
+            is_agent: true,
+        });
+
+        // Agent A reads notes.txt, arming its SHA-256 version lock.
+        let read_event = ex
+            .execute_step(
+                ExecutorStep::Read {
+                    file: "notes.txt".into(),
+                    offset: 0,
+                    max_bytes: None,
+                    intent: "read notes".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(read_event.kind, EventKind::ToolCall(ref c) if c.error.is_none()));
+
+        // Switch from Antigravity to Claude Code (cross-service heterogeneous switch).
+        ex.hot_swap_model(
+            "claude-code",
+            client_b,
+            ModelId::from("claude-sonnet-4-6"),
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(ex.state.agent_session.is_none());
+        let handoff = ex
+            .state
+            .pending_input
+            .iter()
+            .filter_map(|item| match item {
+                PendingInput::Message(m) => Some(m.content.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(handoff.contains("## Observed file locks (SHA-256)"));
+        assert!(handoff.contains("notes.txt"));
+
+        // External write invalidates the carried SHA-256 lock and prevents Agent B from clobbering it.
+        std::fs::write(ws.path().join("notes.txt"), "external-update").unwrap();
+        let blocked = ex
+            .execute_step(
+                ExecutorStep::Edit {
+                    file: "notes.txt".into(),
+                    contents: "stale-overwrite".into(),
+                    intent: "overwrite notes".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(
+            matches!(blocked.kind, EventKind::ToolCall(ref c) if c.error.as_deref().is_some_and(|e| e.contains("changed")))
+        );
+        assert_eq!(
+            std::fs::read_to_string(ws.path().join("notes.txt")).unwrap(),
+            "external-update"
+        );
     }
 }

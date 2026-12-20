@@ -4,6 +4,14 @@
   "name": "Antigravity",
   "description": "Use your Google subscription via the local official agy CLI with Polaris task tools.",
   "kind": "agent",
+  "agent": {
+    "protocol": "antigravity",
+    "name": "Antigravity",
+    "cost_description": "Antigravity subscription quota",
+    "native_resume": true,
+    "native_fork": true,
+    "local_memory_isolated": true
+  },
   "account": {
     "protocol": "antigravity",
     "name": "Antigravity",

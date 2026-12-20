@@ -78,6 +78,7 @@ fn main() -> anyhow::Result<()> {
     export::<PendingAccountLogin>(&cfg)?;
     export::<polaris_protocol::AccountLoginMode>(&cfg)?;
     export::<polaris_protocol::AccountPluginUi>(&cfg)?;
+    export::<polaris_protocol::AgentPluginMeta>(&cfg)?;
     export::<polaris_protocol::PluginInfo>(&cfg)?;
     export::<polaris_protocol::PluginKind>(&cfg)?;
     export::<polaris_protocol::PluginManifest>(&cfg)?;

@@ -5,6 +5,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use polaris_core::{ModelOption, ProviderAccount, ProviderProfile};
 use polaris_plugin_sdk::{
+    agent::AgentCapabilities,
     llm::{
         models::{AccountLogin, AccountLoginMode, ModelProvider},
         CompactResponse, LlmClient, LlmError, LlmRequest, LlmResponse,
@@ -27,7 +28,8 @@ pub struct AccountPlugin {
     pub worker: Arc<Worker>,
     pub protocols: [String; 1],
     pub cost_description: String,
-    pub agent: Option<AgentPrivacy>,
+    pub has_account: bool,
+    pub agent: Option<(AgentPrivacy, AgentCapabilities)>,
 }
 
 #[async_trait]
@@ -40,11 +42,12 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        if let Some(privacy) = &self.agent {
+        if let Some((privacy, capabilities)) = &self.agent {
             return Ok(Arc::new(agent::Binding {
                 worker: self.worker.clone(),
                 profile: profile.clone(),
                 privacy: privacy.clone(),
+                capabilities: capabilities.clone(),
             }));
         }
         let binding: polaris_plugin_sdk::llm::models::ModelBinding = self.worker.call("model_binding", profile).await?;
@@ -61,6 +64,9 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn account(&self, id: &str) -> Result<Option<ProviderAccount>> {
+        if !self.has_account {
+            return Ok(None);
+        }
         self.worker.call("account", id).await
     }
 
@@ -69,6 +75,9 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn begin(&self, id: Option<String>) -> Result<AccountLogin> {
+        if !self.has_account {
+            anyhow::bail!("此代理插件不使用账号登录流程");
+        }
         self.begin_with_mode(id, None).await
     }
 
@@ -77,6 +86,9 @@ impl ModelProvider for AccountPlugin {
         id: Option<String>,
         mode: Option<AccountLoginMode>,
     ) -> Result<AccountLogin> {
+        if !self.has_account {
+            anyhow::bail!("此代理插件不使用账号登录流程");
+        }
         let reply: BeginLoginReply = match mode {
             Some(mode) => self.worker.call("begin_login_mode", (id, mode)).await?,
             None => self.worker.call("begin_login", id).await?,
@@ -98,22 +110,34 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn submit_login_code(&self, attempt: &str, code: &str) -> Result<()> {
+        if !self.has_account {
+            anyhow::bail!("此代理插件不使用账号登录流程");
+        }
         let attempt = Uuid::parse_str(attempt)?;
         let _: () = self.worker.call("submit_login_code", (attempt, code)).await?;
         Ok(())
     }
 
     async fn cancel_login(&self, attempt: &str) -> Result<()> {
+        if !self.has_account {
+            return Ok(());
+        }
         let attempt = Uuid::parse_str(attempt)?;
         let _: () = self.worker.call("cancel_login", attempt).await?;
         Ok(())
     }
 
     async fn sign_out(&self, id: &str) -> Result<bool> {
+        if !self.has_account {
+            return Ok(false);
+        }
         self.worker.call("sign_out", id).await
     }
 
     async fn forget(&self, id: &str) -> Result<Option<bool>> {
+        if !self.has_account {
+            return Ok(None);
+        }
         self.worker.call("forget", id).await
     }
 }

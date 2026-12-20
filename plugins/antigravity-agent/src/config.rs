@@ -3,7 +3,7 @@
 use std::{collections::BTreeMap, time::Duration};
 
 use anyhow::{ensure, Context, Result};
-use polaris_plugin_sdk::plugin_io::PluginConfiguration;
+use polaris_plugin_sdk::{mcp_bridge::PageLimits, plugin_io::PluginConfiguration};
 
 #[derive(Debug)]
 pub struct Config {
@@ -25,13 +25,6 @@ pub struct Config {
     pub body: Duration,
     pub body_bytes: usize,
     pub page: PageLimits,
-}
-
-#[derive(Debug, Clone, Copy)]
-pub struct PageLimits {
-    pub inline: usize,
-    pub before: usize,
-    pub after: usize,
 }
 
 const PLUGIN: &str = include_str!("../plugin.json");

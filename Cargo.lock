@@ -2949,12 +2949,16 @@ dependencies = [
  "async-trait",
  "dirs 6.0.0",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "polaris-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

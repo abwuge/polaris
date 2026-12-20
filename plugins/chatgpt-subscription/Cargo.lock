@@ -540,6 +540,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -1098,12 +1099,16 @@ dependencies = [
  "async-trait",
  "dirs",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "polaris-core",
  "serde",
  "serde_json",
  "tempfile",
  "thiserror 1.0.69",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

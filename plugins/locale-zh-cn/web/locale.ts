@@ -838,6 +838,14 @@ const messages: Record<string, string> = {
   "api.save": "保存 API 配置",
   "api.notice.saved": "模型配置已保存",
 
+  "agentPlugin.add": "添加 {name}",
+  "agentPlugin.addTitle": "添加 {name} 连接",
+  "agentPlugin.apiKey": "API 密钥（可选）",
+  "agentPlugin.apiKeyPlaceholder": "留空则复用本机 CLI 登录状态",
+  "agentPlugin.endpoint": "自定义 API 地址（可选）",
+  "agentPlugin.endpointPlaceholder": "留空使用默认接口地址",
+  "agentPlugin.save": "保存代理连接",
+
   "account.notice.agentDisconnected": "Polaris 已断开连接，本机账号仍保持登录。",
   "account.notice.signedOut": "已退出账号",
   "account.notice.signedOutUnconfirmed": "已在本机退出。远程撤销未确认，请在账号服务的设置中断开 Polaris。",

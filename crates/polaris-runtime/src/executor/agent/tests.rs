@@ -875,7 +875,7 @@ async fn transient_mid_turn_failure_and_closed_input_resume_persisted_session_wi
     let work = tempfile::tempdir().unwrap();
     let client = TransientClient::new(vec![
         // Session 1: calls edit tool, then dies while host runs the tool;
-        // input() returns "Antigravity 会话已关闭", while poll() still holds the Transient event.
+        // input() returns AGENT_SESSION_CLOSED, while poll() still holds the Transient event.
         (
             vec![
                 tool(
@@ -889,7 +889,7 @@ async fn transient_mid_turn_failure_and_closed_input_resume_persisted_session_wi
                     retry_after: Some(std::time::Duration::from_millis(10)),
                 },
             ],
-            Some("Antigravity 会话已关闭".into()),
+            Some(polaris_plugin_sdk::agent::AGENT_SESSION_CLOSED.into()),
         ),
         // Session 2 (resume attempt 1): hits login status timeout during resume startup.
         (

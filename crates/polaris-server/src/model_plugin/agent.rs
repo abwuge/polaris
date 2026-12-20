@@ -2,7 +2,8 @@
 //! Even if the start acknowledgement is lost, the host can revoke the session.
 use super::*;
 use polaris_plugin_sdk::agent::{
-    AgentAssignment, AgentClient, AgentEvent, AgentInput, AgentSession, SharedSession,
+    AgentAssignment, AgentCapabilities, AgentClient, AgentEvent, AgentInput, AgentSession,
+    SharedSession,
 };
 
 mod privacy;
@@ -12,6 +13,7 @@ pub(super) struct Binding {
     pub worker: Arc<Worker>,
     pub profile: ProviderProfile,
     pub privacy: Privacy,
+    pub capabilities: AgentCapabilities,
 }
 
 #[async_trait]
@@ -48,11 +50,18 @@ impl Binding {
 
 #[async_trait]
 impl AgentClient for Binding {
+    fn capabilities(&self) -> AgentCapabilities {
+        self.capabilities.clone()
+    }
+
     async fn start(&self, assignment: AgentAssignment) -> Result<Box<dyn AgentSession>> {
         Ok(self.open("agent_start", assignment).await?)
     }
 
     async fn start_shared(&self, assignment: AgentAssignment) -> Result<Option<SharedSession>> {
+        if !self.capabilities.native_fork {
+            return Ok(None);
+        }
         let session = self.open("agent_start_shared", assignment).await?;
         Ok(Some(SharedSession { id: session.id.to_string(), session }))
     }

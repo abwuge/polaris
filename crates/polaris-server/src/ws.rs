@@ -1867,8 +1867,12 @@ fn prewarm_agent_usage_after_task(state: &AppState) {
             .list()
             .await
             .into_iter()
-            .filter(|info| info.enabled && info.manifest.kind == polaris_protocol::PluginKind::Agent)
-            .filter_map(|info| info.manifest.account.map(|account| account.protocol))
+            .filter(|info| {
+                info.enabled
+                    && info.manifest.kind == polaris_protocol::PluginKind::Agent
+                    && info.manifest.account.is_some()
+            })
+            .filter_map(|info| info.manifest.provider_protocol().map(str::to_owned))
             .collect();
         if agent_protocols.is_empty() {
             return;

@@ -5,7 +5,9 @@ use std::{
 };
 
 use anyhow::{bail, ensure, Context, Result};
-use polaris_plugin_sdk::agent::{AgentAssignment, AgentEvent, AgentInput, TOOL_CALLBACK_EXPIRED};
+use polaris_plugin_sdk::agent::{
+    AgentAssignment, AgentEvent, AgentInput, AGENT_SESSION_CLOSED, TOOL_CALLBACK_EXPIRED,
+};
 use tokio::{
     sync::{mpsc, oneshot, Mutex, OwnedMutexGuard},
     task::JoinHandle,
@@ -20,7 +22,7 @@ pub enum Origin {
     Branch(Arc<SharedProfile>),
 }
 
-pub const CLOSED: &str = "Antigravity 会话已关闭";
+pub const CLOSED: &str = AGENT_SESSION_CLOSED;
 
 pub struct Session {
     pub shared: Option<Arc<SharedProfile>>,

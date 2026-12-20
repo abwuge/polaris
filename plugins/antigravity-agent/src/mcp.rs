@@ -1,59 +1,22 @@
-//! A disposable, role-scoped Streamable HTTP endpoint. ACP tool notifications
-//! and permission requests are never interpreted as host tool invocations.
+//! Antigravity adapter over the shared `polaris_plugin_sdk::mcp_bridge`.
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
-    convert::Infallible,
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
-    },
+    collections::HashSet,
+    sync::{Arc, Mutex},
 };
 
-use anyhow::{bail, ensure, Context, Result};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{
-    body::{Bytes, Incoming},
-    header::{CONTENT_TYPE, HOST, ORIGIN},
-    server::conn::http1,
-    service::service_fn,
-    Method, Request, Response, StatusCode,
-};
-use hyper_util::rt::TokioIo;
+use anyhow::Result;
 use polaris_plugin_sdk::{
-    agent::{AgentEvent, TOOL_CALLBACK_EXPIRED},
-    llm::FunctionCall,
+    agent::{AgentEvent, McpToolMode},
+    mcp_bridge::{self, McpBridgeConfig},
 };
-use serde_json::{json, Value};
-use tokio::{
-    net::TcpListener,
-    sync::{mpsc, oneshot, Notify},
-    task::JoinSet,
-    time::timeout,
-};
-use uuid::Uuid;
+use serde_json::Value;
+use tokio::sync::mpsc;
 
 use crate::Config;
 
-mod results;
-
 pub struct Server {
-    listener: TcpListener,
-    endpoint: Arc<Endpoint>,
-}
-
-struct Endpoint {
+    inner: mcp_bridge::Server,
     config: Arc<Config>,
-    host: String,
-    path: String,
-    tools: BTreeMap<String, Value>,
-    session: OnceLock<String>,
-    events: mpsc::Sender<AgentEvent>,
-    pending: Mutex<HashMap<String, oneshot::Sender<Value>>>,
-    expired: Arc<Mutex<HashSet<String>>>,
-    closing: AtomicBool,
-    expired_flag: AtomicBool,
-    callback_expired: Notify,
-    results: results::Pages,
 }
 
 impl Server {
@@ -62,514 +25,64 @@ impl Server {
         events: mpsc::Sender<AgentEvent>,
         config: Arc<Config>,
     ) -> Result<Self> {
-        let mut tools = BTreeMap::new();
-        for function in functions {
-            let name = function["name"]
-                .as_str()
-                .filter(|n| !n.is_empty())
-                .context("工具名缺失")?;
-            ensure!(
-                function["parameters"].is_object(),
-                "工具 {name} 缺少参数说明"
-            );
-            let tool = json!({
-                "name":name, "description":function["description"].as_str().unwrap_or_default(),
-                "inputSchema":function["parameters"]
-            });
-            ensure!(tools.insert(name.to_owned(), tool).is_none(), "工具名重复");
-        }
-        if !tools.is_empty() {
-            ensure!(
-                tools
-                    .insert(results::NAME.to_owned(), results::tool())
-                    .is_none(),
-                "工具名与代理结果读取工具冲突"
-            );
-        }
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = Arc::new(Endpoint {
-            host: listener.local_addr()?.to_string(),
-            path: format!("/mcp/{}", Uuid::new_v4()),
-            tools,
-            session: OnceLock::new(),
-            events,
-            pending: Mutex::default(),
-            expired: Arc::default(),
-            closing: AtomicBool::new(false),
-            expired_flag: AtomicBool::new(false),
-            callback_expired: Notify::new(),
-            results: results::Pages::new(config.page),
-            config,
-        });
-        Ok(Self { listener, endpoint })
+        let bridge_config = McpBridgeConfig {
+            server_name: "polaris".to_owned(),
+            server_version: env!("CARGO_PKG_VERSION").to_owned(),
+            tool_mode: McpToolMode::WrappedCallMcpTool,
+            clients: config.clients,
+            header: config.header,
+            body: config.body,
+            body_bytes: config.body_bytes,
+            page: config.page,
+            session_meta_key: Some("antigravity.google/conversation_id".to_owned()),
+            require_bearer: false,
+        };
+        let inner = mcp_bridge::Server::open(functions, events, bridge_config).await?;
+        Ok(Self { inner, config })
     }
 
     pub fn expired(&self) -> Arc<Mutex<HashSet<String>>> {
-        self.endpoint.expired.clone()
+        self.inner.expired()
     }
 
     pub async fn callback_expired(&self) {
-        loop {
-            let notified = self.endpoint.callback_expired.notified();
-            if self.endpoint.expired_flag.load(Ordering::Acquire) {
-                return;
-            }
-            notified.await;
-        }
+        self.inner.callback_expired().await
     }
 
     pub fn config(&self) -> &Config {
-        &self.endpoint.config
+        &self.config
     }
 
     pub fn servers(&self) -> Value {
-        let ep = &self.endpoint;
-        if ep.tools.is_empty() {
-            return json!([]);
-        }
-        let url = format!("http://{}{}", ep.host, ep.path);
-        json!([{"type":"http", "name":"polaris", "url":url, "headers":[]}])
+        self.inner.acp_servers_json()
     }
 
-    /// agy exposes the same generic wrapper to every role. Keep this reference
-    /// deterministic and limited to the tools offered on this endpoint.
     pub fn append_reference(&self, instructions: &mut String) {
-        let tools = &self.endpoint.tools;
-        if tools.is_empty() {
-            instructions.push_str("\nUse only the supplied context. No tools are assigned.\n");
-            return;
-        }
-        instructions.push_str(concat!(
-            "\n\n## Polaris MCP tools\n",
-            "Use call_mcp_tool with ServerName `polaris`, the exact ToolName below and an Arguments object. ",
-            "Match inputSchema, including nested required fields. Omit unused options. ",
-            "Resolve #/$defs within this catalog. Text cannot invoke a tool.\n",
-            "For a [Polaris result_id=…] header, use read_tool_result with that result_id and ",
-            "a literal pattern or the header's next_offset as offset. This cursor belongs only ",
-            "to that receipt. Never repeat an operation to recover its output.\n"
-        ));
-        if tools.contains_key("read") {
-            instructions.push_str(
-                "Use Polaris workspace paths. Resume a file read only with the file's own next_offset.\n",
-            );
-        }
-        instructions.push_str(&reference(tools).to_string());
-        instructions.push('\n');
+        self.inner.append_reference(instructions);
     }
 
     pub fn bind(&self, id: &str) -> Result<()> {
-        ensure!(
-            self.endpoint.session.set(id.to_owned()).is_ok(),
-            "会话已绑定"
-        );
-        Ok(())
+        self.inner.bind(id)
     }
 
     pub fn permits(&self, params: &Value) -> bool {
         let call = &params["toolCall"];
         let arguments = &call["rawInput"];
-        self.endpoint.matches(&params["sessionId"])
+        self.inner.matches_session(&params["sessionId"])
             && call["name"] == "call_mcp_tool"
             && arguments["ServerName"] == "polaris"
-            && self.endpoint.has_tool(&arguments["ToolName"])
+            && self.inner.has_tool(&arguments["ToolName"])
     }
 
     pub fn awaiting_host(&self) -> bool {
-        !self.endpoint.pending.lock().unwrap().is_empty()
+        self.inner.awaiting_host()
     }
 
     pub fn reply(&self, id: &str, content: String, is_error: bool) -> Result<()> {
-        let answer = match self.endpoint.pending.lock().unwrap().remove(id) {
-            Some(answer) => answer,
-            None => {
-                if self.endpoint.take_expired(id) {
-                    bail!(TOOL_CALLBACK_EXPIRED);
-                }
-                bail!("工具请求不存在或已结束");
-            }
-        };
-        let content = self.endpoint.results.first(id, content)?;
-        answer
-            .send(results::response(content, is_error))
-            .map_err(|_| {
-                self.endpoint.results.forget(id);
-                if !self.endpoint.closing.load(Ordering::Acquire) {
-                    self.endpoint.notify_expired();
-                    return anyhow::anyhow!(TOOL_CALLBACK_EXPIRED);
-                }
-                anyhow::anyhow!("Antigravity 已取消工具请求")
-            })
+        self.inner.reply(id, content, is_error)
     }
 
     pub async fn serve(&self) -> Result<()> {
-        let mut clients = JoinSet::new();
-        // Declared after `clients` so dropping `serve()` marks the endpoint
-        // closing before aborting in-flight HTTP tasks.
-        let _closing = Closing(&self.endpoint);
-        loop {
-            tokio::select! {
-                Some(_) = clients.join_next(), if !clients.is_empty() => {}
-                accepted = self.listener.accept(), if clients.len() < self.config().clients => {
-                    let (stream, _) = accepted?;
-                    let endpoint = self.endpoint.clone();
-                    clients.spawn(async move {
-                        let service = service_fn(|request| async {
-                            Ok::<_, Infallible>(endpoint.handle(request).await)
-                        });
-                        let _ = http1::Builder::new()
-                            .timer(hyper_util::rt::TokioTimer::new())
-                            .header_read_timeout(endpoint.config.header)
-                            .serve_connection(TokioIo::new(stream), service).await;
-                    });
-                }
-            }
-        }
-    }
-}
-
-// Repeated optional metadata can dominate a large tool catalog. Keep the
-// required fields inline and leave the actual MCP schemas fully expanded.
-fn reference(tools: &BTreeMap<String, Value>) -> Value {
-    let mut fields = BTreeMap::new();
-    for tool in tools.values() {
-        let schema = &tool["inputSchema"];
-        for (name, field) in schema["properties"].as_object().into_iter().flatten() {
-            if required(schema, name) {
-                continue;
-            }
-            let (first, count) = fields.entry(name).or_insert((field, 0usize));
-            if *first == field {
-                *count += 1;
-            }
-        }
-    }
-    let mut catalog: Vec<_> = tools.values().cloned().collect();
-    let mut defs = serde_json::Map::new();
-    for (name, (field, count)) in fields {
-        if count < 2 {
-            continue;
-        }
-        let pointer = name.replace('~', "~0").replace('/', "~1");
-        let link = json!({"$ref":format!("#/$defs/{pointer}")});
-        if field.to_string().len() * (count - 1) <= link.to_string().len() * count + name.len() {
-            continue;
-        }
-        defs.insert(name.to_owned(), field.clone());
-        for tool in &mut catalog {
-            let schema = &mut tool["inputSchema"];
-            if !required(schema, name) && schema["properties"].get(name) == Some(field) {
-                schema["properties"][name] = link.clone();
-            }
-        }
-    }
-    json!({"$defs":defs, "tools":catalog})
-}
-
-fn required(schema: &Value, key: &str) -> bool {
-    schema["required"]
-        .as_array()
-        .is_some_and(|keys| keys.iter().any(|k| k == key))
-}
-
-type HttpResponse = Response<Full<Bytes>>;
-
-fn status(code: StatusCode) -> HttpResponse {
-    let mut res = Response::new(Full::default());
-    *res.status_mut() = code;
-    res
-}
-
-impl Endpoint {
-    fn matches(&self, id: &Value) -> bool {
-        self.session
-            .get()
-            .is_some_and(|session| id.as_str() == Some(session.as_str()))
-    }
-
-    fn has_tool(&self, name: &Value) -> bool {
-        name.as_str().is_some_and(|n| self.tools.contains_key(n))
-    }
-
-    async fn handle(&self, request: Request<Incoming>) -> HttpResponse {
-        if request.uri().path() != self.path
-            || request.headers().contains_key(ORIGIN)
-            || request
-                .headers()
-                .get(HOST)
-                .is_none_or(|host| host != self.host.as_str())
-        {
-            return status(StatusCode::NOT_FOUND);
-        }
-        if request.method() != Method::POST {
-            return status(StatusCode::METHOD_NOT_ALLOWED);
-        }
-        let body = Limited::new(request.into_body(), self.config.body_bytes);
-        let Ok(Ok(bytes)) = timeout(self.config.body, body.collect()).await else {
-            return status(StatusCode::BAD_REQUEST);
-        };
-        let Ok(message) = serde_json::from_slice::<Value>(&bytes.to_bytes()) else {
-            return status(StatusCode::BAD_REQUEST);
-        };
-        let Some(id) = message.get("id") else {
-            return status(StatusCode::ACCEPTED);
-        };
-        let mut reply = json!({"jsonrpc":"2.0","id":id});
-        match self.rpc(&message).await {
-            Ok(data) => reply["result"] = data,
-            Err((code, message)) => reply["error"] = json!({"code":code,"message":message}),
-        }
-        let mut res = Response::new(Full::new(Bytes::from(reply.to_string())));
-        res.headers_mut()
-            .insert(CONTENT_TYPE, "application/json".parse().unwrap());
-        res
-    }
-
-    async fn rpc(&self, message: &Value) -> Result<Value, (i32, &'static str)> {
-        let params = &message["params"];
-        Ok(match message["method"].as_str() {
-            Some("initialize") => json!({
-                "protocolVersion":params["protocolVersion"], "capabilities":{"tools":{}},
-                "serverInfo":{"name":"polaris","version":env!("CARGO_PKG_VERSION")}
-            }),
-            Some("server/discover" | "ping") => json!({}),
-            Some("tools/list") => json!({"tools":self.tools.values().collect::<Vec<_>>()}),
-            Some("tools/call") => self.call(params).await?,
-            _ => return Err((-32601, "Method not found")),
-        })
-    }
-
-    fn notify_expired(&self) {
-        self.expired_flag.store(true, Ordering::Release);
-        self.callback_expired.notify_waiters();
-    }
-
-    fn mark_expired(&self, id: &str) {
-        self.expired.lock().unwrap().insert(id.to_owned());
-        self.notify_expired();
-    }
-
-    fn take_expired(&self, id: &str) -> bool {
-        self.expired.lock().unwrap().remove(id)
-    }
-
-    async fn call(&self, params: &Value) -> Result<Value, (i32, &'static str)> {
-        if !self.matches(&params["_meta"]["antigravity.google/conversation_id"])
-            || !self.has_tool(&params["name"])
-            || params.get("arguments").is_some_and(|v| !v.is_object())
-        {
-            return Err((-32602, "Tool or session is outside the assignment"));
-        }
-        if params["name"] == results::NAME {
-            return Ok(self.results.read(&params["arguments"]));
-        }
-        let call_id = Uuid::new_v4().to_string();
-        let (tx, rx) = oneshot::channel();
-        let closed = (-32000, "Assignment closed");
-        self.pending.lock().unwrap().insert(call_id.clone(), tx);
-        let mut pending = Pending {
-            endpoint: self,
-            id: &call_id,
-            dispatched: false,
-        };
-        let call = FunctionCall {
-            call_id: call_id.clone(),
-            name: params["name"].as_str().unwrap().to_owned(),
-            arguments: params
-                .get("arguments")
-                .map_or_else(|| "{}".into(), Value::to_string),
-        };
-        self.events
-            .send(AgentEvent::Tool(call))
-            .await
-            .map_err(|_| closed)?;
-        pending.dispatched = true;
-        rx.await.map_err(|_| closed)
-    }
-}
-
-struct Closing<'a>(&'a Endpoint);
-
-impl Drop for Closing<'_> {
-    fn drop(&mut self) {
-        self.0.closing.store(true, Ordering::Release);
-    }
-}
-
-/// Clean up a cancelled or disconnected HTTP request even if no host answer arrives.
-struct Pending<'a> {
-    endpoint: &'a Endpoint,
-    id: &'a str,
-    dispatched: bool,
-}
-
-impl Drop for Pending<'_> {
-    fn drop(&mut self) {
-        let unanswered = self.endpoint.pending.lock().unwrap().remove(self.id).is_some();
-        if self.dispatched && unanswered && !self.endpoint.closing.load(Ordering::Acquire) {
-            self.endpoint.mark_expired(self.id);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn prompt_depends_on_the_role_catalog_only() {
-        let render = |names: Vec<&'static str>| async move {
-            let tools = names
-                .into_iter()
-                .map(|name| json!({"name":name, "parameters":{"type":"object"}}))
-                .collect();
-            let (tx, _rx) = mpsc::channel(1);
-            let server = Server::open(tools, tx, Arc::new(Config::defaults().unwrap()))
-                .await
-                .unwrap();
-            let mut instructions = "assignment".to_owned();
-            server.append_reference(&mut instructions);
-            assert!(!instructions.contains(&server.endpoint.path));
-            instructions
-        };
-        let worker = render(vec!["read", "done"]).await;
-        assert_eq!(worker, render(vec!["done", "read"]).await);
-        assert!(!worker.contains("open_evidence"));
-        let review = render(vec!["open_evidence"]).await;
-        assert!(review.contains("read_tool_result"));
-        assert!(!review.contains("workspace paths"));
-        assert!(!render(vec![]).await.contains("call_mcp_tool"));
-    }
-
-    #[test]
-    fn compact_reference_preserves_required_and_nested_schemas() {
-        let nested = json!({
-            "type":"array","items":{"type":"object","properties":{"target":{"type":"string"}},
-            "required":["target"],"additionalProperties":false}
-        });
-        let tool = |required: Vec<&str>| {
-            json!({"inputSchema":{
-                "type":"object", "properties":{"metadata":nested}, "required":required
-            }})
-        };
-        let tools = BTreeMap::from([
-            ("a".into(), tool(vec![])),
-            ("b".into(), tool(vec![])),
-            ("c".into(), tool(vec!["metadata"])),
-        ]);
-        let compact = reference(&tools);
-        assert_eq!(compact["$defs"]["metadata"], nested);
-        assert_eq!(
-            compact["tools"][0]["inputSchema"]["properties"]["metadata"]["$ref"],
-            "#/$defs/metadata"
-        );
-        assert_eq!(compact["tools"][2], tools["c"]);
-        assert_eq!(tools["a"]["inputSchema"]["properties"]["metadata"], nested);
-    }
-
-    #[tokio::test]
-    async fn cancelled_tool_callbacks_revoke_the_reply_handle() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let server = Server::open(
-            vec![json!({"name":"open","parameters":{"type":"object"}})],
-            tx,
-            Arc::new(Config::defaults().unwrap()),
-        )
-        .await
-        .unwrap();
-        server.bind("owner").unwrap();
-        let expired = server.expired();
-        let endpoint = server.endpoint.clone();
-        let handler = tokio::spawn(async move {
-            endpoint
-                .call(
-                    &json!({"name":"open","_meta":{"antigravity.google/conversation_id":"owner"}}),
-                )
-                .await
-        });
-        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
-            panic!()
-        };
-        assert!(server.awaiting_host());
-        handler.abort();
-        assert!(handler.await.unwrap_err().is_cancelled());
-        assert!(!server.awaiting_host());
-        timeout(std::time::Duration::from_secs(1), server.callback_expired())
-            .await
-            .expect("callback_expired should wake immediately");
-        assert!(expired.lock().unwrap().contains(&call.call_id));
-        let err = server
-            .reply(&call.call_id, String::new(), false)
-            .unwrap_err();
-        assert_eq!(err.to_string(), TOOL_CALLBACK_EXPIRED);
-        // Consumed or unknown call IDs still fail as missing rather than expired.
-        let second = server
-            .reply(&call.call_id, String::new(), false)
-            .unwrap_err();
-        assert_eq!(second.to_string(), "工具请求不存在或已结束");
-        let unknown = server.reply("unknown", String::new(), false).unwrap_err();
-        assert_eq!(unknown.to_string(), "工具请求不存在或已结束");
-    }
-
-    #[tokio::test]
-    async fn server_shutdown_does_not_mark_in_flight_calls_expired() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let server = Server::open(
-            vec![json!({"name":"open","parameters":{"type":"object"}})],
-            tx,
-            Arc::new(Config::defaults().unwrap()),
-        )
-        .await
-        .unwrap();
-        server.bind("owner").unwrap();
-        let expired = server.expired();
-        let endpoint = server.endpoint.clone();
-        let handler = tokio::spawn(async move {
-            endpoint
-                .call(
-                    &json!({"name":"open","_meta":{"antigravity.google/conversation_id":"owner"}}),
-                )
-                .await
-        });
-        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
-            panic!()
-        };
-        drop(Closing(&server.endpoint));
-        handler.abort();
-        assert!(handler.await.unwrap_err().is_cancelled());
-        assert!(!expired.lock().unwrap().contains(&call.call_id));
-        assert!(!server.endpoint.expired_flag.load(Ordering::Acquire));
-        let err = server
-            .reply(&call.call_id, String::new(), false)
-            .unwrap_err();
-        assert_eq!(err.to_string(), "工具请求不存在或已结束");
-    }
-
-    #[tokio::test]
-    async fn expired_call_ids_remain_visible_after_server_drops() {
-        let (tx, mut rx) = mpsc::channel(1);
-        let server = Server::open(
-            vec![json!({"name":"open","parameters":{"type":"object"}})],
-            tx,
-            Arc::new(Config::defaults().unwrap()),
-        )
-        .await
-        .unwrap();
-        server.bind("owner").unwrap();
-        let expired = server.expired();
-        let endpoint = server.endpoint.clone();
-        let handler = tokio::spawn(async move {
-            endpoint
-                .call(
-                    &json!({"name":"open","_meta":{"antigravity.google/conversation_id":"owner"}}),
-                )
-                .await
-        });
-        let Some(AgentEvent::Tool(call)) = rx.recv().await else {
-            panic!()
-        };
-        handler.abort();
-        assert!(handler.await.unwrap_err().is_cancelled());
-        drop(server);
-        assert!(expired.lock().unwrap().remove(&call.call_id));
+        self.inner.serve().await
     }
 }

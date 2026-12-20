@@ -4,7 +4,8 @@
 use super::*;
 use crate::llm::{FunctionCall, StreamEvent};
 use polaris_plugin_sdk::agent::{
-    AgentAssignment, AgentEvent, AgentInput, AgentSession, TOOL_CALLBACK_EXPIRED,
+    is_session_closed_error, AgentAssignment, AgentEvent, AgentInput, AgentSession,
+    TOOL_CALLBACK_EXPIRED,
 };
 use polaris_plugin_sdk::llm::TransientKind;
 use std::collections::{HashSet, VecDeque};
@@ -85,7 +86,7 @@ impl Assignment {
                 // while the host was executing a tool or between turns, drain
                 // queued events so the real Transient/Failed cause is surfaced
                 // instead of a generic "session closed" error.
-                if matches!(&error, LlmError::Provider(msg) if msg == "Antigravity 会话已关闭") {
+                if matches!(&error, LlmError::Provider(msg) if is_session_closed_error(msg)) {
                     for event in self.queued.drain(..) {
                         match event {
                             AgentEvent::Transient {

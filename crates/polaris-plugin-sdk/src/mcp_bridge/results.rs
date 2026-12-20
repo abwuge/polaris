@@ -1,21 +1,40 @@
-//! agy 1.5.29 and 1.5.30 replace MCP text over 10 KiB with a local path.
-//! A scoped agent has no filesystem tool. Keep large, already redacted replies
-//! inside this endpoint so a later read never repeats the original operation.
-use anyhow::{ensure, Result};
-use serde::Deserialize;
-use serde_json::{json, Value};
+//! In-session UTF-8 pagination and literal search for large MCP tool outputs.
+//! External agents may truncate or redirect oversized MCP replies to local paths
+//! outside the scoped sandbox. Keeping redacted outputs inside the disposable
+//! endpoint lets the model read additional pages without repeating the operation.
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
 };
 
-use crate::config::PageLimits;
+use anyhow::{ensure, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
 
-pub(super) const NAME: &str = "read_tool_result";
+/// Name of the built-in result pagination tool exposed on every non-empty MCP bridge.
+pub const READ_TOOL_RESULT_NAME: &str = "read_tool_result";
 
-pub(super) fn tool() -> Value {
+/// Byte budgets governing inline MCP tool outputs and search excerpts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PageLimits {
+    pub inline: usize,
+    pub before: usize,
+    pub after: usize,
+}
+
+impl Default for PageLimits {
+    fn default() -> Self {
+        Self {
+            inline: 10 * 1024,
+            before: 256,
+            after: 256,
+        }
+    }
+}
+
+pub(crate) fn tool() -> Value {
     json!({
-        "name": NAME,
+        "name": READ_TOOL_RESULT_NAME,
         "description": "Read another page of one tool result from this session without running the original operation. Optional literal pattern returns matching excerpts from the whole result, including the first page. Offset is a UTF-8 byte position in this result.",
         "inputSchema":{
             "type":"object",
@@ -30,7 +49,7 @@ pub(super) fn tool() -> Value {
     })
 }
 
-pub(super) fn response(content: String, is_error: bool) -> Value {
+pub(crate) fn response(content: String, is_error: bool) -> Value {
     json!({"content":[{"type":"text","text":content}], "isError":is_error})
 }
 
@@ -43,20 +62,20 @@ struct Read {
     pattern: Option<String>,
 }
 
-pub(super) struct Pages {
+pub(crate) struct Pages {
     data: Mutex<HashMap<String, Arc<String>>>,
     limits: PageLimits,
 }
 
 impl Pages {
-    pub(super) fn new(limits: PageLimits) -> Self {
+    pub(crate) fn new(limits: PageLimits) -> Self {
         Self {
             data: Mutex::default(),
             limits,
         }
     }
 
-    pub(super) fn first(&self, id: &str, text: String) -> Result<String> {
+    pub(crate) fn first(&self, id: &str, text: String) -> Result<String> {
         if text.len() <= self.limits.inline {
             return Ok(text);
         }
@@ -68,11 +87,11 @@ impl Pages {
         Ok(first)
     }
 
-    pub(super) fn forget(&self, id: &str) {
+    pub(crate) fn forget(&self, id: &str) {
         self.data.lock().unwrap().remove(id);
     }
 
-    pub(super) fn read(&self, arguments: &Value) -> Value {
+    pub(crate) fn read(&self, arguments: &Value) -> Value {
         let Ok(Read {
             result_id,
             offset,
@@ -108,7 +127,7 @@ impl Pages {
         let total = text.len();
         let header =
             format!("[Polaris result_id={id}, {label} from offset={offset}, total_bytes={total}, ");
-        let continuation = |at| format!("next_offset={at}, continue with {NAME}]\n");
+        let continuation = |at| format!("next_offset={at}, continue with {READ_TOOL_RESULT_NAME}]\n");
         // Every cursor fits in the decimal width of total. Reserve precisely
         // that much room before slicing, even for a non-ASCII result.
         let budget = self
@@ -185,7 +204,7 @@ mod tests {
     use uuid::Uuid;
 
     fn default_pages() -> Pages {
-        Pages::new(crate::Config::defaults().unwrap().page)
+        Pages::new(PageLimits::default())
     }
 
     #[test]
