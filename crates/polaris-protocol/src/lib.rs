@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.67";
+pub const PROTOCOL_VERSION: &str = "0.68";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -286,6 +286,22 @@ pub enum Command {
         id: String,
     },
     SaveSettings(Box<AppSettings>),
+    GetModelBehaviorProfiles {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        workspace: Option<String>,
+    },
+    ApplyProfileCalibration {
+        scope: polaris_core::ProfileScopeKey,
+        overrides: polaris_core::ExecutionKnobOverrides,
+        reason: String,
+    },
+    RollbackProfileCalibration {
+        revision_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        reason: Option<String>,
+    },
     SetApiKey {
         provider_id: String,
         key: String,
@@ -545,6 +561,13 @@ pub enum ServerEvent {
     },
     Settings {
         settings: Box<AppSettings>,
+    },
+    ModelBehaviorProfiles {
+        snapshot: Box<polaris_core::BehaviorProfileSnapshot>,
+    },
+    ProfileCalibrationUpdated {
+        revision: Box<polaris_core::CalibrationRevision>,
+        snapshot: Box<polaris_core::BehaviorProfileSnapshot>,
     },
     AccountLoginStarted {
         url: Option<String>,

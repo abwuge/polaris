@@ -653,6 +653,49 @@ pub async fn handle_text_connection(
                 Err(polaris_runtime::store::StoreError::Json(_)) => reply.error("设置格式错误，请在设置中恢复默认设置。"),
                 Err(e) => reply.error(e),
             },
+            Command::GetModelBehaviorProfiles { workspace } => {
+                match state.store.behavior_profile_snapshot(workspace.as_deref()).await {
+                    Ok(snapshot) => {
+                        reply.send(ServerEvent::ModelBehaviorProfiles {
+                            snapshot: Box::new(snapshot),
+                        });
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
+            Command::ApplyProfileCalibration {
+                scope,
+                overrides,
+                reason,
+            } => match state.store.apply_calibration(scope, overrides, reason).await {
+                Ok(revision) => match state.store.behavior_profile_snapshot(None).await {
+                    Ok(snapshot) => {
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                        reply.send(ServerEvent::ProfileCalibrationUpdated {
+                            revision: Box::new(revision),
+                            snapshot: Box::new(snapshot),
+                        });
+                    }
+                    Err(e) => reply.error(e),
+                },
+                Err(e) => reply.error(e),
+            },
+            Command::RollbackProfileCalibration {
+                revision_id,
+                reason,
+            } => match state.store.rollback_calibration(&revision_id, reason).await {
+                Ok(revision) => match state.store.behavior_profile_snapshot(None).await {
+                    Ok(snapshot) => {
+                        state.broadcast_global(ServerEvent::SettingsChanged);
+                        reply.send(ServerEvent::ProfileCalibrationUpdated {
+                            revision: Box::new(revision),
+                            snapshot: Box::new(snapshot),
+                        });
+                    }
+                    Err(e) => reply.error(e),
+                },
+                Err(e) => reply.error(e),
+            },
             Command::RestoreDefaultSettings => {
                 let settings = AppSettings::default();
                 match state.store.save_app_settings(&settings).await {

@@ -9,7 +9,12 @@ pub mod goal;
 pub mod memory;
 pub mod settings;
 pub mod tuning;
-pub use tuning::{PromptProfile, RuntimeTuning};
+pub use tuning::{
+    BehaviorProfileSnapshot, CalibrationMetricsSnapshot, CalibrationRecommendation,
+    CalibrationRevision, CalibrationRevisionStatus, ExecutionKnobOverrides, ExecutionKnobs,
+    ExecutionPolicySnapshot, ExecutionTransport, ModelBehaviorProfile, ProfileHealth,
+    ProfileScopeKey, PromptProfile, RuntimeTuning,
+};
 pub use memory::*;
 pub mod task;
 

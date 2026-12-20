@@ -4,8 +4,8 @@
 use super::*;
 use crate::llm::{FunctionCall, StreamEvent};
 use polaris_plugin_sdk::agent::{
-    is_session_closed_error, AgentAssignment, AgentEvent, AgentInput, AgentSession,
-    TOOL_CALLBACK_EXPIRED,
+    is_session_closed_error, AgentAssignment, AgentCapabilities, AgentEvent, AgentInput,
+    AgentSession, TOOL_CALLBACK_EXPIRED,
 };
 use polaris_plugin_sdk::llm::TransientKind;
 use std::collections::{HashSet, VecDeque};
@@ -14,6 +14,7 @@ type AgentResult<T> = std::result::Result<T, LlmError>;
 
 pub(super) struct Assignment {
     session: Box<dyn AgentSession>,
+    capabilities: AgentCapabilities,
     pub(super) session_key: String,
     queued: VecDeque<AgentEvent>,
     seen: HashSet<String>,
@@ -86,7 +87,9 @@ impl Assignment {
                 // while the host was executing a tool or between turns, drain
                 // queued events so the real Transient/Failed cause is surfaced
                 // instead of a generic "session closed" error.
-                if matches!(&error, LlmError::Provider(msg) if is_session_closed_error(msg)) {
+                if self.capabilities.drain_events_on_session_close
+                    && matches!(&error, LlmError::Provider(msg) if is_session_closed_error(msg))
+                {
                     for event in self.queued.drain(..) {
                         match event {
                             AgentEvent::Transient {
@@ -327,9 +330,11 @@ impl Executor {
             fork_from: if resume { None } else { self.pending_fork.as_ref().map(|f| f.seed.id.clone()) },
         };
         let client = self.client.agent().expect("agent binding");
+        let capabilities = client.capabilities();
         let session = client.start(assignment).await.map_err(provider)?;
         self.assignment = Some(Assignment {
             session,
+            capabilities,
             session_key,
             queued: VecDeque::new(),
             seen: HashSet::new(),

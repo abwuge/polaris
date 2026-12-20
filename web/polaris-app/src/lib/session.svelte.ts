@@ -57,11 +57,14 @@ import type {
   AutonomousItem,
   AutonomousLaunchpadStyle,
   AutonomousSnapshot,
+  BehaviorProfileSnapshot,
+  CalibrationRevision,
   Command,
   ChatMessage,
   ChatQuote,
   Decision,
   Event,
+  ExecutionKnobOverrides,
   GitCommitSummary,
   MemorySettings,
   MemorySnapshot,
@@ -69,6 +72,7 @@ import type {
   ModelOption,
   ModelSwitchTiming,
   PendingModelSwitch,
+  ProfileScopeKey,
   ProgressView,
   ProjectTodo,
   ProviderListItem,
@@ -381,6 +385,9 @@ export class Session {
   agentUsage = $state<Record<string, AgentUsageState>>({});
   usageNow = $state(Date.now());
   settings = $state<AppSettings | null>(null);
+  behaviorProfiles = $state<BehaviorProfileSnapshot | null>(null);
+  behaviorProfilesLoading = $state(false);
+  behaviorProfilesError = $state("");
   settingsError = $state("");
   #workspaceChoice = $state<{ profile: string; path: string } | null>(null);
   #rows = $state<TaskRow[]>([]);
@@ -1446,6 +1453,63 @@ export class Session {
       this.#refreshCommand({ type: "get_autonomous_snapshot" });
     }
   }
+  async loadBehaviorProfiles(workspace?: string | null): Promise<BehaviorProfileSnapshot | null> {
+    if (!this.connected) return null;
+    this.behaviorProfilesLoading = true;
+    this.behaviorProfilesError = "";
+    try {
+      const res = await this.request({
+        type: "get_model_behavior_profiles",
+        ...(workspace ? { workspace } : {}),
+      });
+      if (res.type === "model_behavior_profiles") {
+        this.behaviorProfiles = res.snapshot;
+        return res.snapshot;
+      }
+      return this.behaviorProfiles;
+    } catch (error) {
+      this.behaviorProfilesError = error instanceof Error ? error.message : String(error);
+      return null;
+    } finally {
+      this.behaviorProfilesLoading = false;
+    }
+  }
+  async applyProfileCalibration(
+    scope: ProfileScopeKey,
+    overrides: ExecutionKnobOverrides,
+    reason: string,
+  ): Promise<CalibrationRevision | null> {
+    this.behaviorProfilesError = "";
+    const res = await this.request({
+      type: "apply_profile_calibration",
+      scope,
+      overrides,
+      reason,
+    });
+    if (res.type === "profile_calibration_updated") {
+      this.behaviorProfiles = res.snapshot;
+      this.#refreshCommand({ type: "get_settings" });
+      return res.revision;
+    }
+    return null;
+  }
+  async rollbackProfileCalibration(
+    revisionId: string,
+    reason?: string,
+  ): Promise<CalibrationRevision | null> {
+    this.behaviorProfilesError = "";
+    const res = await this.request({
+      type: "rollback_profile_calibration",
+      revision_id: revisionId,
+      ...(reason ? { reason } : {}),
+    });
+    if (res.type === "profile_calibration_updated") {
+      this.behaviorProfiles = res.snapshot;
+      this.#refreshCommand({ type: "get_settings" });
+      return res.revision;
+    }
+    return null;
+  }
   refreshNotificationStatus(): BrowserNotificationSupport {
     const status = readNotificationSupport();
     this.notificationStatus = status;
@@ -2333,6 +2397,14 @@ export class Session {
         }
         this.settings = event.settings;
         this.settingsError = "";
+        break;
+      case "model_behavior_profiles":
+        this.behaviorProfiles = event.snapshot;
+        this.behaviorProfilesError = "";
+        break;
+      case "profile_calibration_updated":
+        this.behaviorProfiles = event.snapshot;
+        this.behaviorProfilesError = "";
         break;
       case "plugin_list":
         this.plugins = event.plugins;

@@ -3,12 +3,14 @@
 pub mod adaptive;
 mod artifacts;
 pub mod autonomous;
+pub mod calibration;
 mod command;
 pub mod executor;
 pub mod llm;
 pub(crate) mod acquisition;
 pub mod memory;
 pub mod orchestrator;
+pub(crate) mod profile;
 pub mod util;
 pub mod qa;
 pub mod roles;

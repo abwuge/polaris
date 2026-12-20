@@ -1,29 +1,105 @@
 {
-  "gemini-4-neon": {
-    "capabilities": "适合指挥、复杂判断与独立质检，也能执行。",
-    "cost_hint": "Gemini API 的单位 token 标准价高于 Gemini 4 Hydrogen。订阅实际额度不同。",
-    "economy_executor": {"model": "gemini-4-hydrogen", "protocols": ["antigravity", "gemini"]}
+  "families": {
+    "gpt": {
+      "guidance": "\nUse the smallest relevant file ranges and command output. After an interruption, check for the actual effect before repeating a command.\n"
+    },
+    "gemini": {
+      "guidance": "\nKeep file, receipt and transcript cursors separate. Continue only from the corresponding returned cursor. Recheck totals against the latest complete results.\n"
+    },
+    "claude": {
+      "guidance": "\nKeep quoted examples separate from live instructions. Use exact field names and argument types. Make the current decision without adding an explanatory wrapper.\n"
+    },
+    "deepseek": {
+      "guidance": "\nPreserve string, number and boolean types. Keep reasoning out of operation arguments and return only the selected action or answer in the required format.\n",
+      "qa_guidance": "\nReturn ONLY the single JSON review object with exact boolean/string fields and no surrounding prose or markdown fence.\n",
+      "knobs": {
+        "format_repairs": 3,
+        "review_receipt_kib": 32
+      }
+    },
+    "grok": {
+      "guidance": "\nBase current-state claims on dated evidence or fresh observations. Use only the capabilities supplied for this role and state any remaining uncertainty.\n"
+    },
+    "local": {
+      "guidance": "\nWork in narrow ranges. Prefer a short exact change to regenerating an unchanged file. Keep observations focused on the next decision.\n",
+      "qa_guidance": "\nReturn ONLY one strict JSON object matching the review schema (passed, criteria, reason) or open_evidence/run_check. Never wrap it in commentary.\n",
+      "knobs": {
+        "format_repairs": 4,
+        "replace_kib": 32,
+        "compact_at_pct": 80,
+        "review_receipt_kib": 32
+      },
+      "transports": {
+        "json": {
+          "format_repairs": 5
+        }
+      }
+    },
+    "generic": {
+      "guidance": ""
+    }
   },
-  "gemini-helium": {
-    "capabilities": "适合指挥、复杂判断、规划与独立质检，也能执行。",
-    "cost_hint": "高端规划模型；有明确接口、范围和验收条件的执行子任务可优先委派给 Gemini 4 Hydrogen。",
-    "economy_executor": {"model": "gemini-4-hydrogen", "protocols": ["antigravity", "gemini"]}
-  },
-  "gemini-4-carbon": {
-    "capabilities": "适合指挥、复杂判断与独立质检，也能执行。",
-    "cost_hint": "高端规划模型；有明确接口、范围和验收条件的执行子任务可优先委派给 Gemini 4 Hydrogen。",
-    "economy_executor": {"model": "gemini-4-hydrogen", "protocols": ["antigravity", "gemini"]}
-  },
-  "gemini-4-hydrogen": {
-    "capabilities": "适合有明确接口、文件范围和验收条件的实现或转换。",
-    "cost_hint": "Gemini API 标准的输入、缓存读和输出单价为 Neon 的一半，实际总开销与订阅计量取决于执行。"
-  },
-  "gpt-6.1-sol": {
-    "capabilities": "Polaris 的验证任务覆盖任务拆解、协作调度和最终验收。",
-    "cost_hint": "项目验证时用作规划模型。实际费用取决于所用连接。"
-  },
-  "gpt-6-luna": {
-    "capabilities": "Polaris 的验证任务覆盖编码子任务和并行执行。",
-    "cost_hint": "项目验证时用作执行模型。实际费用取决于所用连接。"
+  "transports": {},
+  "models": {
+    "gpt-6.3-astra": {
+      "family": "gpt",
+      "guidance": "\nUse inspect for literal searches and read with max_bytes for matching regions. When a command is necessary, bound large listings and logs at the source. Avoid resubmitting unchanged claims after review.\n"
+    },
+    "gpt-6.2-sol": {
+      "family": "gpt",
+      "guidance": "\nUse workspace-relative paths. If an expected file is missing, check the active checkout and prerequisites once before trying related paths. Group independent short reads when available.\n"
+    },
+    "gpt-6.1-sol": {
+      "family": "gpt",
+      "capabilities": "Polaris 的验证任务覆盖任务拆解、协作调度和最终验收。",
+      "cost_hint": "项目验证时用作规划模型。实际费用取决于所用连接。"
+    },
+    "gpt-6-luna": {
+      "family": "gpt",
+      "capabilities": "Polaris 的验证任务覆盖编码子任务和并行执行。",
+      "cost_hint": "项目验证时用作执行模型。实际费用取决于所用连接。"
+    },
+    "gemini-4-neon": {
+      "family": "gemini",
+      "guidance": "\nCopy the file's next_offset exactly. Never estimate UTF-8 positions from characters. For replace, choose a short unique anchor. On a conflict, re-read the affected region and revise the match.\n",
+      "capabilities": "适合指挥、复杂判断与独立质检，也能执行。",
+      "cost_hint": "Gemini API 的单位 token 标准价高于 Gemini 4 Hydrogen。订阅实际额度不同。",
+      "economy_executor": {
+        "model": "gemini-4-hydrogen",
+        "protocols": ["antigravity", "gemini"]
+      }
+    },
+    "gemini-helium": {
+      "family": "gemini",
+      "capabilities": "适合指挥、复杂判断、规划与独立质检，也能执行。",
+      "cost_hint": "高端规划模型；有明确接口、范围和验收条件的执行子任务可优先委派给 Gemini 4 Hydrogen。",
+      "economy_executor": {
+        "model": "gemini-4-hydrogen",
+        "protocols": ["antigravity", "gemini"]
+      }
+    },
+    "gemini-4-carbon": {
+      "family": "gemini",
+      "capabilities": "适合指挥、复杂判断与独立质检，也能执行。",
+      "cost_hint": "高端规划模型；有明确接口、范围和验收条件的执行子任务可优先委派给 Gemini 4 Hydrogen。",
+      "economy_executor": {
+        "model": "gemini-4-hydrogen",
+        "protocols": ["antigravity", "gemini"]
+      }
+    },
+    "gemini-4-hydrogen": {
+      "family": "gemini",
+      "guidance": "\nUse the returned @byte or next_offset instead of round-number guesses. Before repeating a failed check, verify its dependencies in this checkout.\n",
+      "capabilities": "适合有明确接口、文件范围和验收条件的实现或转换。",
+      "cost_hint": "Gemini API 标准的输入、缓存读和输出单价为 Neon 的一半，实际总开销与订阅计量取决于执行。"
+    },
+    "claude-sonnet-5-5": {
+      "family": "claude",
+      "guidance": "\nInspect workspace-relative paths. Verify what changed against the recorded result before treating a trigger or plan as completed work.\n"
+    },
+    "claude-opus-5-5": {
+      "family": "claude",
+      "guidance": "\nAnchor each replacement to a distinctive nearby line. After a conflict, use the reported positions to re-read the current text before revising the match.\n"
+    }
   }
 }

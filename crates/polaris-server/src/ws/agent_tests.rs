@@ -26,6 +26,7 @@ async fn setup(dir: &Path) -> AppState {
                 account_management: true,
                 local_memory_isolated: true,
                 mcp_tool_mode: polaris_plugin_sdk::agent::McpToolMode::Flat,
+                ..Default::default()
             },
         )),
         protocols: ["local".into()],

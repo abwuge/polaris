@@ -209,6 +209,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "dream_interval_secs": 15
   },
   "prompt_overrides": {},
+  "execution_overrides": {},
   "autonomous": {
     "enabled": false,
     "host_telemetry_enabled": false,

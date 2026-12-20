@@ -526,7 +526,23 @@ impl DurableTransport {
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
-        if state.due(&turn.settings, turn.limits, self.store.tuning().compact_at_pct) {
+        let transport = crate::profile::client_transport(self.inner.as_ref());
+        let role = if stream.starts_with("qa:") {
+            polaris_core::AgentRole::QualityGate
+        } else {
+            self.store
+                .agent(self.task, self.agent)
+                .await
+                .map(|node| node.role)
+                .unwrap_or(polaris_core::AgentRole::Executor)
+        };
+        let resolved_profile = self.store.resolve_profile_for(
+            &model.id,
+            self.inner.provider_protocol(),
+            role,
+            transport,
+        );
+        if state.due(&turn.settings, turn.limits, resolved_profile.knobs.compact_at_pct) {
             self.compact(
                 &stream,
                 CompactTarget {
@@ -538,6 +554,20 @@ impl DurableTransport {
                 task_tokens_left,
             )
             .await?;
+            self.store
+                .record_behavior_event(crate::calibration::BehaviorEventInput {
+                    task_id: self.task,
+                    workspace: String::new(),
+                    agent_id: Some(self.agent),
+                    role,
+                    connection_id: String::new(),
+                    model: model.id.clone(),
+                    transport,
+                    profile: resolved_profile.profile,
+                    kind: crate::calibration::BehaviorEventKind::Compaction,
+                    detail: None,
+                })
+                .await;
         }
         let mut normalized = state.normalize(addition, &instruction_hash);
         let original = turn.review_delta.get().and_then(|delta| {
@@ -820,5 +850,147 @@ mod tests {
             "SELECT kind FROM context_events WHERE task_id=? AND agent_id=? ORDER BY seq"
         ).bind(task.to_string()).bind(agent.to_string()).fetch_all(&store.pool).await.unwrap();
         assert_eq!(events, ["request", "response", "request", "request", "response"]);
+    }
+
+    #[tokio::test]
+    async fn assistant_scoped_compact_at_pct_override_applies_and_records_assistant_role() {
+        struct MeteredProvider;
+
+        #[async_trait::async_trait]
+        impl LlmClient for MeteredProvider {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+            async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
+                Ok(LlmResponse {
+                    text: "ok".into(),
+                    tool_calls: vec![],
+                    usage: TokenUsage {
+                        input_tokens: 75,
+                        output_tokens: 5,
+                        cached_input_tokens: None,
+                        embedding_tokens: 0,
+                    },
+                    replay: None,
+                })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("compact.db")).await.unwrap());
+        let goal = Goal { id: GoalId::new(), text: "assistant compact".into() };
+        store.put_goal(&goal).await.unwrap();
+        let task = TaskId::new();
+        store
+            .put_task(&TaskState { id: task, goal_id: goal.id, status: TaskStatus::Running }, "/ws-compact")
+            .await
+            .unwrap();
+        let assistant = AgentId::new();
+        store
+            .put_agent(&polaris_core::AgentNode {
+                id: assistant,
+                task_id: task,
+                parent_id: None,
+                role: polaris_core::AgentRole::Assistant,
+                model_binding: None,
+                title: "Assistant".into(),
+                instruction: String::new(),
+                verification: Default::default(),
+                status: polaris_core::AgentStatus::Running,
+                wait_reason: None,
+                wait_target: None,
+                result: String::new(),
+            })
+            .await
+            .unwrap();
+        let executor = AgentId::new();
+        store
+            .put_agent(&polaris_core::AgentNode {
+                id: executor,
+                task_id: task,
+                parent_id: Some(assistant),
+                role: polaris_core::AgentRole::Executor,
+                model_binding: None,
+                title: "Executor".into(),
+                instruction: String::new(),
+                verification: Default::default(),
+                status: polaris_core::AgentStatus::Running,
+                wait_reason: None,
+                wait_target: None,
+                result: String::new(),
+            })
+            .await
+            .unwrap();
+
+        // Apply compact_at_pct=75 specifically on (model-c, assistant, functions) while global default stays 90.
+        store
+            .apply_calibration(
+                polaris_core::ProfileScopeKey {
+                    model: "model-c".into(),
+                    role: polaris_core::AgentRole::Assistant,
+                    transport: polaris_core::ExecutionTransport::Functions,
+                },
+                polaris_core::ExecutionKnobOverrides {
+                    compact_at_pct: Some(75),
+                    ..Default::default()
+                },
+                "lower assistant compaction threshold".into(),
+            )
+            .await
+            .unwrap();
+
+        let provider = Arc::new(MeteredProvider);
+        let settings = ContextSettings {
+            enabled: true,
+            keep_recent_steps: 1,
+            trigger_bytes: None,
+        };
+        let limits = Some(ModelLimits { context: Some(100), input: None, output: None });
+
+        let make_req = |msg: &str| LlmRequest {
+            tools: vec![],
+            replay: None,
+            context_items: vec![],
+            prompt_cache_key: Some("stable".into()),
+            model: "model-c".into(),
+            system: Some("sys".into()),
+            messages: vec![Message { role: Role::User, content: msg.into(), images: vec![] }],
+            temperature: None,
+            max_tokens: None,
+        };
+
+        // Assistant node: turn 2 sees 80/100 (80%) >= 75% override -> compacts & records role = assistant.
+        let assistant_client = scoped(provider.clone(), store.clone(), task, assistant);
+        let (res1, _, compacted1) = Turn::new(Uuid::new_v4(), settings.clone(), limits)
+            .complete(assistant_client.complete(make_req("turn 1")))
+            .await;
+        res1.unwrap();
+        assert!(!compacted1);
+        let (res2, _, compacted2) = Turn::new(Uuid::new_v4(), settings.clone(), limits)
+            .complete(assistant_client.complete(make_req("turn 2")))
+            .await;
+        res2.unwrap();
+        assert!(compacted2, "assistant-scoped compact_at_pct override must trigger compaction");
+
+        // Executor node: turn 2 sees 80/100 (80%) < 90% default -> does not compact.
+        let executor_client = scoped(provider, store.clone(), task, executor);
+        let (ex1, _, _) = Turn::new(Uuid::new_v4(), settings.clone(), limits)
+            .complete(executor_client.complete(make_req("turn 1")))
+            .await;
+        ex1.unwrap();
+        let (ex2, _, compacted_exec) = Turn::new(Uuid::new_v4(), settings, limits)
+            .complete(executor_client.complete(make_req("turn 2")))
+            .await;
+        ex2.unwrap();
+        assert!(!compacted_exec, "executor without override must stay at 90% threshold");
+
+        let recorded_roles: Vec<String> = sqlx::query_scalar(
+            "SELECT role FROM model_behavior_events WHERE task_id = ? AND kind = 'compaction'",
+        )
+        .bind(task.to_string())
+        .fetch_all(&store.pool)
+        .await
+        .unwrap();
+        assert_eq!(recorded_roles, vec!["assistant".to_owned()]);
     }
 }

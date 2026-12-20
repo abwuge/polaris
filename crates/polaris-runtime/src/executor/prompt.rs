@@ -1,7 +1,13 @@
 //! A role shares one execution contract. Only its transport selects the
 //! response syntax. A model preset cannot add tools or change permissions.
 use super::Executor;
-use polaris_core::{AgentRole, AppSettings, PromptProfile, RuntimeTuning};
+use crate::profile::{
+    automatic_profile, client_transport, guidance_for, model_name, resolve_execution_profile,
+};
+use polaris_core::{
+    AgentRole, AppSettings, ExecutionKnobs, ExecutionPolicySnapshot, ExecutionTransport,
+    PromptProfile, RuntimeTuning,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write;
 
@@ -51,41 +57,46 @@ enum Guidance {
     Model,
 }
 
-fn model_name(id: &str) -> &str {
-    id.rsplit('/').next().unwrap_or(id)
-}
-
 /// Match a complete family component, including gateway-prefixed model IDs.
 /// OpenAI-compatible endpoints and agent hosts can serve multiple vendors.
 pub(super) fn automatic(id: &str, protocol: Option<&str>) -> PromptProfile {
-    use PromptProfile::*;
-    let name = model_name(id).to_ascii_lowercase();
-    match name.split(['-', ':', '@']).next().unwrap_or_default() {
-        "gpt" | "chatgpt" | "o1" | "o3" | "o4" => Gpt,
-        "gemini" => Gemini,
-        "claude" => Claude,
-        "deepseek" => Deepseek,
-        "grok" => Grok,
-        _ => match protocol {
-            Some("anthropic") => Claude,
-            Some("gemini") => Gemini,
-            Some("deepseek") => Deepseek,
-            Some("xai") => Grok,
-            Some("ollama") => Local,
-            _ => Generic,
-        },
-    }
+    automatic_profile(id, protocol)
 }
 
 impl Executor {
     /// Bind before restoring the checkpoint. A resumed role keeps its original
     /// preset and write limit, even if the settings editor has since changed.
     pub(crate) fn configure_prompt(&mut self, settings: &AppSettings) {
-        let profile = match settings.prompt_profile(&self.model.id) {
-            PromptProfile::Auto => automatic(&self.model.id, self.client.provider_protocol()),
-            selected => selected,
-        };
-        self.state.prompt = Policy::new(profile, &settings.tuning);
+        let snapshot = ExecutionPolicySnapshot::from_settings(settings);
+        let transport = client_transport(self.client.as_ref());
+        let resolved = resolve_execution_profile(
+            &snapshot,
+            &self.model.id,
+            self.client.provider_protocol(),
+            self.role,
+            transport,
+        );
+        self.state.prompt = Policy::from_knobs(resolved.profile, resolved.knobs, &settings.tuning);
+    }
+
+    pub(crate) fn execution_transport(&self) -> ExecutionTransport {
+        client_transport(self.client.as_ref())
+    }
+
+    pub(crate) fn effective_knobs(&self) -> ExecutionKnobs {
+        let policy = self
+            .durable
+            .as_ref()
+            .map(|(store, ..)| store.execution_policy())
+            .unwrap_or_default();
+        resolve_execution_profile(
+            &policy,
+            &self.model.id,
+            self.client.provider_protocol(),
+            self.role,
+            self.execution_transport(),
+        )
+        .knobs
     }
 
     pub(crate) fn set_economy_worker(&mut self, worker: Option<polaris_core::RoleSettings>) {
@@ -145,6 +156,15 @@ impl Policy {
         Self {
             profile,
             replace_bytes: tuning.replace_kib as usize * 1024,
+            title_chars: tuning.task_title_chars as usize,
+            phase_chars: tuning.phase_chars as usize,
+        }
+    }
+
+    fn from_knobs(profile: PromptProfile, knobs: ExecutionKnobs, tuning: &RuntimeTuning) -> Self {
+        Self {
+            profile,
+            replace_bytes: knobs.replace_kib as usize * 1024,
             title_chars: tuning.task_title_chars as usize,
             phase_chars: tuning.phase_chars as usize,
         }
@@ -256,34 +276,7 @@ impl Policy {
 /// Short workflow hints for decisions observed in real work. Keep the
 /// common permissions, tool contracts and acceptance criteria above.
 fn guidance(profile: PromptProfile, model: &str) -> &'static str {
-    use PromptProfile::*;
-    match profile {
-        Gpt if model.eq_ignore_ascii_case("gpt-6.3-astra") =>
-            "\nUse inspect for literal searches and read with max_bytes for matching regions. When a command is necessary, bound large listings and logs at the source. Avoid resubmitting unchanged claims after review.\n",
-        Gpt if model.eq_ignore_ascii_case("gpt-6.2-sol") =>
-            "\nUse workspace-relative paths. If an expected file is missing, check the active checkout and prerequisites once before trying related paths. Group independent short reads when available.\n",
-        Gpt =>
-            "\nUse the smallest relevant file ranges and command output. After an interruption, check for the actual effect before repeating a command.\n",
-        Gemini if model.eq_ignore_ascii_case("gemini-4-neon") =>
-            "\nCopy the file's next_offset exactly. Never estimate UTF-8 positions from characters. For replace, choose a short unique anchor. On a conflict, re-read the affected region and revise the match.\n",
-        Gemini if model.eq_ignore_ascii_case("gemini-4-hydrogen") =>
-            "\nUse the returned @byte or next_offset instead of round-number guesses. Before repeating a failed check, verify its dependencies in this checkout.\n",
-        Gemini =>
-            "\nKeep file, receipt and transcript cursors separate. Continue only from the corresponding returned cursor. Recheck totals against the latest complete results.\n",
-        Claude if model.eq_ignore_ascii_case("claude-sonnet-5-5") =>
-            "\nInspect workspace-relative paths. Verify what changed against the recorded result before treating a trigger or plan as completed work.\n",
-        Claude if model.eq_ignore_ascii_case("claude-opus-5-5") =>
-            "\nAnchor each replacement to a distinctive nearby line. After a conflict, use the reported positions to re-read the current text before revising the match.\n",
-        Claude =>
-            "\nKeep quoted examples separate from live instructions. Use exact field names and argument types. Make the current decision without adding an explanatory wrapper.\n",
-        Deepseek =>
-            "\nPreserve string, number and boolean types. Keep reasoning out of operation arguments and return only the selected action or answer in the required format.\n",
-        Grok =>
-            "\nBase current-state claims on dated evidence or fresh observations. Use only the capabilities supplied for this role and state any remaining uncertainty.\n",
-        Local =>
-            "\nWork in narrow ranges. Prefer a short exact change to regenerating an unchanged file. Keep observations focused on the next decision.\n",
-        Generic | Auto => "",
-    }
+    guidance_for(profile, model)
 }
 
 #[cfg(test)]

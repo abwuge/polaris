@@ -593,6 +593,7 @@ async fn terminal_ack_expiry_does_not_mask_failures_or_release_other_requests() 
                 events: Default::default(),
                 fail_input: std::sync::Mutex::new(input_error.map(str::to_owned)),
             }),
+            capabilities: polaris_plugin_sdk::agent::AgentCapabilities::default(),
             session_key: "existing".into(),
             queued: failure
                 .map(|reason| AgentEvent::Failed(reason.into()))
@@ -1092,5 +1093,44 @@ async fn live_session_empty_followup_after_boundary_sends_continuation_message_i
             AgentInput::Message { text, .. } if text == "Continue from the current state."
         )),
         "expected continuation message on empty follow-up, got: {inputs:?}"
+    );
+}
+
+#[tokio::test]
+async fn session_close_event_draining_obeys_agent_capability_flag() {
+    use polaris_plugin_sdk::agent::{AgentCapabilities, AGENT_SESSION_CLOSED};
+
+    let mut assignment = Assignment {
+        session: Box::new(TransientSession {
+            events: std::sync::Mutex::new(
+                vec![AgentEvent::Transient {
+                    kind: TransientKind::InterruptedStream,
+                    message: "network reset".into(),
+                    retry_after: None,
+                }]
+                .into(),
+            ),
+            fail_input: std::sync::Mutex::new(Some(AGENT_SESSION_CLOSED.into())),
+        }),
+        capabilities: AgentCapabilities {
+            drain_events_on_session_close: false,
+            ..AgentCapabilities::default()
+        },
+        session_key: "cap-test".into(),
+        queued: VecDeque::new(),
+        seen: HashSet::new(),
+        failed: false,
+        turn_active: true,
+    };
+    let err = assignment
+        .input(AgentInput::Message {
+            text: "ping".into(),
+            images: vec![],
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, LlmError::Provider(ref msg) if msg == AGENT_SESSION_CLOSED),
+        "expected raw AGENT_SESSION_CLOSED when capability disabled, got: {err}"
     );
 }

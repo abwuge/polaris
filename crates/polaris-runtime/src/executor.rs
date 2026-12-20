@@ -1388,6 +1388,7 @@ impl Executor {
         self.reconcile_streamed_call().await?;
         self.close_interrupted_waiting_turn().await?;
         let tuning = self.tuning();
+        let knobs = self.effective_knobs();
         let mut format_repairs = 0;
         let mut recovered_callback = false;
         let mut agent_retry_budget = crate::llm::retry::RetryBudget::new(tuning);
@@ -1461,13 +1462,31 @@ impl Executor {
                     }
                 }
                 match input {
-                    Ok(response) => response,
-                    Err(LlmError::Repetition) if format_repairs < tuning.format_repairs => {
+                    Ok(response) => {
+                        self.record_behavior(crate::calibration::BehaviorEventKind::Turn, None).await;
+                        response
+                    }
+                    Err(LlmError::Repetition) if format_repairs < knobs.format_repairs => {
                         // The failed attempt was never committed. The frozen
                         // batch still owns its input and any prior tool output.
                         format_repairs += 1;
+                        self.record_behavior(crate::calibration::BehaviorEventKind::Turn, None).await;
+                        self.record_behavior(
+                            crate::calibration::BehaviorEventKind::Repetition,
+                            Some("repetition".into()),
+                        )
+                        .await;
                         self.append_context("Generation stopped on repeated output. No operation was accepted. Continue from the last confirmed result with one concise answer or one complete function call.".into());
                         continue;
+                    }
+                    Err(LlmError::Repetition) => {
+                        self.record_behavior(crate::calibration::BehaviorEventKind::Turn, None).await;
+                        self.record_behavior(
+                            crate::calibration::BehaviorEventKind::Repetition,
+                            Some("repetition_exhausted".into()),
+                        )
+                        .await;
+                        return Err(LlmError::Repetition.into());
                     }
                     Err(error @ LlmError::TaskBudget { embedding_tokens, .. }) => {
                         self.pending_usage.embedding_tokens = self.pending_usage.embedding_tokens.saturating_add(embedding_tokens);
@@ -1477,7 +1496,13 @@ impl Executor {
                     }
                     Err(error @ LlmError::Incomplete { .. }) => {
                         self.clear_preview();
-                        if format_repairs >= tuning.format_repairs {
+                        self.record_behavior(crate::calibration::BehaviorEventKind::Turn, None).await;
+                        self.record_behavior(
+                            crate::calibration::BehaviorEventKind::FormatRepair,
+                            Some("incomplete".into()),
+                        )
+                        .await;
+                        if format_repairs >= knobs.format_repairs {
                             return Err(error.into());
                         }
                         format_repairs += 1;
@@ -1700,10 +1725,15 @@ impl Executor {
                         < if self.assignment.is_some() && !response.tool_calls.is_empty() {
                             tuning.tool_repairs
                         } else {
-                            tuning.format_repairs
+                            knobs.format_repairs
                         } =>
                 {
                     format_repairs += 1;
+                    self.record_behavior(
+                        crate::calibration::BehaviorEventKind::FormatRepair,
+                        Some("parse_error".into()),
+                    )
+                    .await;
                     if let Some(call) = &mut self.state.pending_call {
                         let schema = self.assignment.as_mut().and_then(|assignment| {
                             assignment.failed = true;
@@ -1719,6 +1749,11 @@ impl Executor {
                 }
                 Err(error) => {
                     self.clear_preview();
+                    self.record_behavior(
+                        crate::calibration::BehaviorEventKind::FormatRepair,
+                        Some("parse_exhausted".into()),
+                    )
+                    .await;
                     return Err(ExecutorError::Parse(error, response.text));
                 }
             }
@@ -1821,6 +1856,36 @@ impl Executor {
 
     fn tuning(&self) -> polaris_core::RuntimeTuning {
         self.durable.as_ref().map(|(store, ..)| store.tuning()).unwrap_or_default()
+    }
+
+    async fn record_behavior(
+        &self,
+        kind: crate::calibration::BehaviorEventKind,
+        detail: Option<String>,
+    ) {
+        let Some((store, task_id, agent_id)) = self.durable.as_ref() else {
+            return;
+        };
+        let connection_id = self
+            .state
+            .bound_model
+            .as_ref()
+            .map(|binding| binding.profile_id.clone())
+            .unwrap_or_default();
+        store
+            .record_behavior_event(crate::calibration::BehaviorEventInput {
+                task_id: *task_id,
+                workspace: self.state.workspace.to_string_lossy().into_owned(),
+                agent_id: Some(*agent_id),
+                role: self.role,
+                connection_id,
+                model: self.model.id.clone(),
+                transport: self.execution_transport(),
+                profile: self.state.prompt.profile,
+                kind,
+                detail,
+            })
+            .await;
     }
 
     fn tool_room(&self) -> usize {
@@ -2482,8 +2547,26 @@ impl Executor {
                 }).await??;
                 let tool = if exact_replacement { "replace" } else { "edit" };
                 let (path, target, version, receipt, bytes, lines_changed, diff) = match written {
-                    Ok(value) => value,
+                    Ok(value) => {
+                        if exact_replacement {
+                            self.record_behavior(
+                                crate::calibration::BehaviorEventKind::ReplaceOk,
+                                None,
+                            )
+                            .await;
+                        }
+                        value
+                    }
                     Err(error) => {
+                        if exact_replacement {
+                            let tag = crate::calibration::classify_replace_error(&error)
+                                .unwrap_or("conflict");
+                            self.record_behavior(
+                                crate::calibration::BehaviorEventKind::ReplaceConflict,
+                                Some(tag.into()),
+                            )
+                            .await;
+                        }
                         let observation = format!("Edit conflict: {file}: {error}");
                         let line = StepEvent::tool(tool, intent, Some(file), None, None, None, Some(observation.clone()));
                         return Ok((observation, line, false));

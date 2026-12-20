@@ -296,7 +296,29 @@ impl QualityGate {
         let mut consumed_turn = None;
         // References may be chosen for new evidence before its first send.
         // An earlier review request and reply are never replaced by a new one.
-        let tuning = self.store.tuning();
+        let transport = crate::profile::client_transport(self.client.as_ref());
+        let resolved_profile = self.store.resolve_profile_for(
+            &model.id,
+            self.client.provider_protocol(),
+            polaris_core::AgentRole::QualityGate,
+            transport,
+        );
+        let qa_guidance = crate::profile::qa_guidance_for(resolved_profile.profile, &model.id);
+        let qa_prompt = if qa_guidance.is_empty() {
+            PROMPT.to_owned()
+        } else {
+            format!("{PROMPT}{qa_guidance}")
+        };
+        let native_review_turns = reviewer.is_some_and(|r| r.capabilities().native_review_turns);
+        let tuning = polaris_core::RuntimeTuning {
+            format_repairs: resolved_profile.knobs.format_repairs,
+            review_receipt_kib: resolved_profile.knobs.review_receipt_kib,
+            ..self.store.tuning()
+        };
+        let qa_workspace = execution
+            .as_ref()
+            .map(|c| c.workspace.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let initial_receipt_room = (u64::from(tuning.review_receipt_kib) * 1024)
             .min(execution.as_ref().and_then(|c|c.task_tokens_left).unwrap_or(u64::MAX));
         let mut agent_session = None;
@@ -459,7 +481,7 @@ impl QualityGate {
                         history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted, options)
                     }
                 };
-                let mut request = message_request(model, PROMPT, Some(cache_key.clone()), vec![submission]);
+                let mut request = message_request(model, &qa_prompt, Some(cache_key.clone()), vec![submission]);
                 if continue_incomplete {
                     // Unlike a malformed but committed reply, an incomplete
                     // turn did not commit its submission or requested evidence.
@@ -496,6 +518,20 @@ impl QualityGate {
                 };
                 match result {
                     Ok(response) => {
+                        self.store
+                            .record_behavior_event(crate::calibration::BehaviorEventInput {
+                                task_id,
+                                workspace: qa_workspace.clone(),
+                                agent_id: Some(self.quality),
+                                role: polaris_core::AgentRole::QualityGate,
+                                connection_id: String::new(),
+                                model: model.id.clone(),
+                                transport,
+                                profile: resolved_profile.profile,
+                                kind: crate::calibration::BehaviorEventKind::Turn,
+                                detail: None,
+                            })
+                            .await;
                         history=next;
                         consumed_turn = Some(turn_id);
                         requested = None;
@@ -513,6 +549,20 @@ impl QualityGate {
                         if !matches!(receipt, Ok(None)) {
                             return Err(failure(error, spent).await);
                         }
+                        self.store
+                            .record_behavior_event(crate::calibration::BehaviorEventInput {
+                                task_id,
+                                workspace: qa_workspace.clone(),
+                                agent_id: Some(self.quality),
+                                role: polaris_core::AgentRole::QualityGate,
+                                connection_id: String::new(),
+                                model: model.id.clone(),
+                                transport,
+                                profile: resolved_profile.profile,
+                                kind: crate::calibration::BehaviorEventKind::FormatRepair,
+                                detail: Some("incomplete".into()),
+                            })
+                            .await;
                         if let Some(billed) = usage { spent.add(billed); }
                         continuations += 1;
                         continue_incomplete = true;
@@ -541,6 +591,20 @@ impl QualityGate {
                 Ok(parsed) => parsed,
                 Err(error) => {
                     spent.add(error.usage);
+                    self.store
+                        .record_behavior_event(crate::calibration::BehaviorEventInput {
+                            task_id,
+                            workspace: qa_workspace.clone(),
+                            agent_id: Some(self.quality),
+                            role: polaris_core::AgentRole::QualityGate,
+                            connection_id: String::new(),
+                            model: model.id.clone(),
+                            transport,
+                            profile: resolved_profile.profile,
+                            kind: crate::calibration::BehaviorEventKind::FormatRepair,
+                            detail: Some("parse_error".into()),
+                        })
+                        .await;
                     if continuations < tuning.format_repairs {
                         continuations += 1;
                         tracing::warn!(
@@ -561,8 +625,22 @@ impl QualityGate {
             match decision {
                 ReviewDecision::Verdict(verdict) => {
                     if verdict.reason.trim().is_empty() {
-                        if reviewer.is_none() && continuations < tuning.format_repairs {
+                        if !native_review_turns && continuations < tuning.format_repairs {
                             continuations += 1;
+                            self.store
+                                .record_behavior_event(crate::calibration::BehaviorEventInput {
+                                    task_id,
+                                    workspace: qa_workspace.clone(),
+                                    agent_id: Some(self.quality),
+                                    role: polaris_core::AgentRole::QualityGate,
+                                    connection_id: String::new(),
+                                    model: model.id.clone(),
+                                    transport,
+                                    profile: resolved_profile.profile,
+                                    kind: crate::calibration::BehaviorEventKind::FormatRepair,
+                                    detail: Some("empty_reason".into()),
+                                })
+                                .await;
                             tracing::warn!(
                                 attempt = continuations,
                                 max = tuning.format_repairs,
@@ -592,7 +670,7 @@ impl QualityGate {
                         unconfirmed = true;
                         continue;
                     }
-                    if execution.is_none() && reviewer.is_none() && continuations < tuning.format_repairs {
+                    if execution.is_none() && !native_review_turns && continuations < tuning.format_repairs {
                         continuations += 1;
                         tracing::warn!(
                             attempt = continuations,
@@ -603,7 +681,7 @@ impl QualityGate {
                         continue;
                     }
                     if run_check.command.trim().is_empty() || run_check.intent.trim().is_empty() {
-                        if reviewer.is_none() && continuations < tuning.format_repairs {
+                        if !native_review_turns && continuations < tuning.format_repairs {
                             continuations += 1;
                             tracing::warn!(
                                 attempt = continuations,
@@ -642,8 +720,22 @@ impl QualityGate {
                         }
                     }
                     if next.is_empty() {
-                        if reviewer.is_none() && continuations < tuning.format_repairs {
+                        if !native_review_turns && continuations < tuning.format_repairs {
                             continuations += 1;
+                            self.store
+                                .record_behavior_event(crate::calibration::BehaviorEventInput {
+                                    task_id,
+                                    workspace: qa_workspace.clone(),
+                                    agent_id: Some(self.quality),
+                                    role: polaris_core::AgentRole::QualityGate,
+                                    connection_id: String::new(),
+                                    model: model.id.clone(),
+                                    transport,
+                                    profile: resolved_profile.profile,
+                                    kind: crate::calibration::BehaviorEventKind::FormatRepair,
+                                    detail: Some("open_evidence_loop".into()),
+                                })
+                                .await;
                             tracing::warn!(
                                 attempt = continuations,
                                 max = tuning.format_repairs,

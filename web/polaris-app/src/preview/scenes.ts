@@ -4,6 +4,7 @@ import type {
   AgentNode,
   AppSettings,
   ArtifactRef,
+  BehaviorProfileSnapshot,
   ChatMessage,
   Command,
   Decision,
@@ -63,6 +64,7 @@ export interface MockState {
   models: ModelAssignment[];
   progress: ProgressView;
   artifactData: Record<string, string>;
+  behaviorProfiles: BehaviorProfileSnapshot;
 }
 
 export function createMockState(previewPluginSource?: string): MockState {
@@ -452,6 +454,89 @@ export function createMockState(previewPluginSource?: string): MockState {
     jobs: [],
   };
 
+  const behaviorProfiles: BehaviorProfileSnapshot = {
+    generated_at: "2026-12-20T05:30:00Z",
+    profiles: [
+      {
+        scope: { model: "llama3:latest", role: "executor", transport: "json" },
+        profile: "local",
+        metrics: {
+          sample_tasks: 4,
+          turns: 16,
+          format_repairs: 4,
+          format_failure_rate: 0.25,
+          repetitions: 1,
+          repetition_rate: 0.063,
+          replace_calls: 6,
+          replace_conflicts: 2,
+          replace_size_conflicts: 0,
+          replace_conflict_rate: 0.333,
+          qa_reviews: 4,
+          qa_reworks: 1,
+          qa_rework_rate: 0.25,
+          compactions: 1,
+        },
+        effective_knobs: {
+          format_repairs: 5,
+          replace_kib: 32,
+          compact_at_pct: 80,
+          review_receipt_kib: 32,
+        },
+        health: "degraded",
+      },
+      {
+        scope: { model: "gpt-5.2", role: "assistant", transport: "functions" },
+        profile: "gpt",
+        metrics: {
+          sample_tasks: 9,
+          turns: 42,
+          format_repairs: 1,
+          format_failure_rate: 0.024,
+          repetitions: 0,
+          repetition_rate: 0,
+          replace_calls: 18,
+          replace_conflicts: 1,
+          replace_size_conflicts: 0,
+          replace_conflict_rate: 0.056,
+          qa_reviews: 9,
+          qa_reworks: 1,
+          qa_rework_rate: 0.111,
+          compactions: 2,
+        },
+        effective_knobs: {
+          format_repairs: 2,
+          replace_kib: 64,
+          compact_at_pct: 90,
+          review_receipt_kib: 0,
+        },
+        health: "healthy",
+      },
+    ],
+    recommendations: [
+      {
+        id: "preview-rec-local",
+        scope: { model: "llama3:latest", role: "executor", transport: "json" },
+        reason_code: "high_format_failure",
+        summary: "Elevated format/repetition failures (25% format, 6% repetition over 16 turns); raise format_repairs to 7.",
+        current_knobs: {
+          format_repairs: 5,
+          replace_kib: 32,
+          compact_at_pct: 80,
+          review_receipt_kib: 32,
+        },
+        proposed_overrides: { format_repairs: 7 },
+        proposed_knobs: {
+          format_repairs: 7,
+          replace_kib: 32,
+          compact_at_pct: 80,
+          review_receipt_kib: 32,
+        },
+        confidence: 0.81,
+      },
+    ],
+    revisions: [],
+  };
+
   return {
     settings,
     providers,
@@ -467,6 +552,7 @@ export function createMockState(previewPluginSource?: string): MockState {
     models,
     progress,
     artifactData: previewArtifactData,
+    behaviorProfiles,
   };
 }
 
@@ -521,6 +607,85 @@ export function createMockResponder(state: MockState) {
       }
       case "get_settings":
         return { type: "settings", settings: state.settings };
+      case "get_model_behavior_profiles":
+        return { type: "model_behavior_profiles", snapshot: state.behaviorProfiles };
+      case "apply_profile_calibration": {
+        const key = `${command.scope.model}::${command.scope.role}::${command.scope.transport}`;
+        const prev = state.settings.execution_overrides[key];
+        state.settings.execution_overrides = {
+          ...state.settings.execution_overrides,
+          [key]: command.overrides,
+        };
+        const version =
+          state.behaviorProfiles.revisions.filter(
+            (r) => `${r.scope.model}::${r.scope.role}::${r.scope.transport}` === key,
+          ).length + 1;
+        const revision = {
+          id: `preview-rev-${version}`,
+          version,
+          scope: command.scope,
+          ...(prev ? { previous_overrides: prev } : {}),
+          applied_overrides: command.overrides,
+          baseline_metrics:
+            state.behaviorProfiles.profiles.find(
+              (p) => `${p.scope.model}::${p.scope.role}::${p.scope.transport}` === key,
+            )?.metrics ?? {
+              sample_tasks: 0,
+              turns: 0,
+              format_repairs: 0,
+              format_failure_rate: 0,
+              repetitions: 0,
+              repetition_rate: 0,
+              replace_calls: 0,
+              replace_conflicts: 0,
+              replace_size_conflicts: 0,
+              replace_conflict_rate: 0,
+              qa_reviews: 0,
+              qa_reworks: 0,
+              qa_rework_rate: 0,
+              compactions: 0,
+            },
+          status: "active" as const,
+          reason: command.reason,
+          created_at: new Date().toISOString(),
+        };
+        state.behaviorProfiles = {
+          ...state.behaviorProfiles,
+          recommendations: state.behaviorProfiles.recommendations.filter(
+            (r) => `${r.scope.model}::${r.scope.role}::${r.scope.transport}` !== key,
+          ),
+          revisions: [revision, ...state.behaviorProfiles.revisions],
+        };
+        return {
+          type: "profile_calibration_updated",
+          revision,
+          snapshot: state.behaviorProfiles,
+        };
+      }
+      case "rollback_profile_calibration": {
+        const target = state.behaviorProfiles.revisions.find((r) => r.id === command.revision_id);
+        if (!target) return { type: "err", correlation: seq, message: "Calibration revision not found" };
+        const key = `${target.scope.model}::${target.scope.role}::${target.scope.transport}`;
+        const nextOverrides = { ...state.settings.execution_overrides };
+        if (target.previous_overrides) nextOverrides[key] = target.previous_overrides;
+        else delete nextOverrides[key];
+        state.settings.execution_overrides = nextOverrides;
+        const updated = {
+          ...target,
+          status: "rolled_back" as const,
+          rolled_back_at: new Date().toISOString(),
+          rollback_reason: command.reason ?? "Rolled back manually",
+        };
+        state.behaviorProfiles = {
+          ...state.behaviorProfiles,
+          revisions: state.behaviorProfiles.revisions.map((r) => (r.id === updated.id ? updated : r)),
+        };
+        return {
+          type: "profile_calibration_updated",
+          revision: updated,
+          snapshot: state.behaviorProfiles,
+        };
+      }
       case "save_settings": {
         const { type: _, ...settings } = command;
         state.settings = settings;

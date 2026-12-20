@@ -307,3 +307,53 @@ async fn history_scan_is_bounded_to_recent_tasks() {
     }
     assert!(store.model_outcomes("work").await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn model_outcomes_report_behavior_failure_rates_when_telemetry_present() {
+    use crate::calibration::{BehaviorEventInput, BehaviorEventKind};
+    use polaris_core::{ExecutionTransport, PromptProfile};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = Store::open(tmp.path().join("test.db")).await.unwrap();
+    let goal = Goal { id: polaris_core::GoalId::new(), text: "telemetry".into() };
+    store.put_goal(&goal).await.unwrap();
+    let plan = ModelPlan { executor: role("conn-a", "model-x"), ..ModelPlan::default() };
+    let task = finished_task(&store, &goal, &plan).await;
+    metered(&store, task, 1, None, AgentRole::Executor, "model-x", 50).await;
+
+    for (kind, detail) in [
+        (BehaviorEventKind::Turn, None),
+        (BehaviorEventKind::Turn, None),
+        (BehaviorEventKind::Turn, None),
+        (BehaviorEventKind::Turn, None),
+        (BehaviorEventKind::FormatRepair, Some("parse_error")),
+        (BehaviorEventKind::Repetition, Some("repetition")),
+        (BehaviorEventKind::ReplaceOk, None),
+        (BehaviorEventKind::ReplaceConflict, Some("no_match")),
+        (BehaviorEventKind::QaPass, None),
+        (BehaviorEventKind::QaRework, None),
+    ] {
+        store
+            .record_behavior_event(BehaviorEventInput {
+                task_id: task,
+                workspace: "work".into(),
+                agent_id: None,
+                role: AgentRole::Executor,
+                connection_id: "conn-a".into(),
+                model: "model-x".into(),
+                transport: ExecutionTransport::Functions,
+                profile: PromptProfile::Generic,
+                kind,
+                detail: detail.map(str::to_owned),
+            })
+            .await;
+    }
+
+    let outcomes = store.model_outcomes("work").await.unwrap();
+    assert_eq!(outcomes.len(), 1);
+    let o = &outcomes[0];
+    assert_eq!(o.format_failure_rate, Some(0.25));
+    assert_eq!(o.repetition_rate, Some(0.25));
+    assert_eq!(o.replace_conflict_rate, Some(0.5));
+    assert_eq!(o.qa_rework_rate, Some(0.5));
+}

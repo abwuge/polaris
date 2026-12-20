@@ -38,8 +38,12 @@ pub enum McpToolMode {
     WrappedCallMcpTool,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Structured capabilities declared by an external agent plugin.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCapabilities {
     /// Whether the agent supports resuming a persisted native session verbatim
     /// via `session_key` + `resume: true`.
@@ -59,6 +63,28 @@ pub struct AgentCapabilities {
     /// How Polaris MCP tools are exposed to the external agent's model.
     #[serde(default)]
     pub mcp_tool_mode: McpToolMode,
+    /// Whether `AgentSession::input` failing with `AGENT_SESSION_CLOSED` may
+    /// still have an underlying `Transient` or `Failed` event buffered in `poll()`.
+    #[serde(default = "default_true")]
+    pub drain_events_on_session_close: bool,
+    /// Whether read-only review turns run natively inside the agent session
+    /// without host-side empty-reason continuation prompts.
+    #[serde(default = "default_true")]
+    pub native_review_turns: bool,
+}
+
+impl Default for AgentCapabilities {
+    fn default() -> Self {
+        Self {
+            native_resume: false,
+            native_fork: false,
+            account_management: false,
+            local_memory_isolated: false,
+            mcp_tool_mode: McpToolMode::Flat,
+            drain_events_on_session_close: true,
+            native_review_turns: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

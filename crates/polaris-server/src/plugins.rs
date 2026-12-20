@@ -682,6 +682,7 @@ impl Plugins {
                     account_management: entry.manifest.account.is_some(),
                     local_memory_isolated: agent_meta.local_memory_isolated,
                     mcp_tool_mode: polaris_plugin_sdk::agent::McpToolMode::Flat,
+                    ..Default::default()
                 };
                 providers.push(Arc::new(AccountPlugin {
                     worker: worker.clone(),

@@ -5,11 +5,14 @@ use polaris_core::{
     AgentRole, AgentWaitReason, AppSettings, AutonomousCollaborationMode,
     AutonomousDecisionSummary, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
     AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings, AutonomousSnapshot,
-    BillingKind, Budget, BudgetUsage, ChatReviewStatus,
-    Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, FileSettings, Goal, GoalId,
-    HostTelemetrySample, InterventionLevel, LongTermTaskMeta, ModelSwitchTiming,
-    PendingModelSwitch, ProviderProfile, ProviderUsageFact, RoleSettings, RoleStatus, TaskId,
-    TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind, Verification,
+    BehaviorProfileSnapshot, BillingKind, Budget, BudgetUsage, CalibrationMetricsSnapshot,
+    CalibrationRecommendation, CalibrationRevision, CalibrationRevisionStatus, ChatReviewStatus,
+    Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, ExecutionKnobOverrides,
+    ExecutionKnobs, ExecutionTransport, FileSettings, Goal, GoalId, HostTelemetrySample,
+    InterventionLevel, LongTermTaskMeta, ModelBehaviorProfile, ModelSwitchTiming,
+    PendingModelSwitch, ProfileHealth, ProfileScopeKey, ProviderProfile, ProviderUsageFact,
+    RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind,
+    Verification,
 };
 use polaris_protocol::{
     AlertKind, ClientKind, Command, Frame, GitCommitSummary, PendingAccountLogin, ProgressView,
@@ -29,6 +32,17 @@ fn main() -> anyhow::Result<()> {
         .with_large_int("number");
 
     export::<AppSettings>(&cfg)?;
+    export::<ExecutionTransport>(&cfg)?;
+    export::<ExecutionKnobs>(&cfg)?;
+    export::<ExecutionKnobOverrides>(&cfg)?;
+    export::<ProfileScopeKey>(&cfg)?;
+    export::<ProfileHealth>(&cfg)?;
+    export::<CalibrationMetricsSnapshot>(&cfg)?;
+    export::<CalibrationRecommendation>(&cfg)?;
+    export::<CalibrationRevisionStatus>(&cfg)?;
+    export::<CalibrationRevision>(&cfg)?;
+    export::<ModelBehaviorProfile>(&cfg)?;
+    export::<BehaviorProfileSnapshot>(&cfg)?;
     export::<AutonomousSettings>(&cfg)?;
     export::<AutonomousCollaborationMode>(&cfg)?;
     export::<AutonomousLaunchpadStyle>(&cfg)?;

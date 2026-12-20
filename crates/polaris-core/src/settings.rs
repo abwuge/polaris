@@ -204,6 +204,8 @@ pub struct AppSettings {
     #[serde(default)]
     pub prompt_overrides: std::collections::BTreeMap<String, crate::PromptProfile>,
     #[serde(default)]
+    pub execution_overrides: std::collections::BTreeMap<String, crate::ExecutionKnobOverrides>,
+    #[serde(default)]
     pub autonomous: crate::AutonomousSettings,
     #[serde(default)]
     pub ignore_cross_service_switch_warning: bool,
@@ -222,6 +224,15 @@ impl AppSettings {
             id.is_empty() || id.trim() != id || id.chars().any(char::is_control)
         }) {
             return Err("请填写不含首尾空格和控制字符的模型 ID".into());
+        }
+        for (scope_key, overrides) in &self.execution_overrides {
+            if scope_key.is_empty()
+                || scope_key.trim() != scope_key
+                || scope_key.chars().any(char::is_control)
+            {
+                return Err("请填写不含首尾空格和控制字符的执行策略覆盖键".into());
+            }
+            overrides.validate()?;
         }
         Ok(())
     }

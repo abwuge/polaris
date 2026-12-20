@@ -171,6 +171,7 @@ pub struct Store {
     pub(crate) credentials_dir: PathBuf,
     pub(crate) secret_cache: Arc<tokio::sync::Mutex<Option<crate::secrets::SecretCache>>>,
     pub(crate) tuning: tokio::sync::watch::Sender<polaris_core::RuntimeTuning>,
+    pub(crate) execution_policy: tokio::sync::watch::Sender<polaris_core::ExecutionPolicySnapshot>,
     pub(crate) settings_writer: Arc<tokio::sync::Mutex<()>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
     updates: broadcast::Sender<TaskUpdate>,
@@ -215,7 +216,8 @@ impl Store {
         // unless the saved limits require different connection options.
         let defaults = polaris_core::RuntimeTuning::default();
         let mut pool = connect(&defaults).await?;
-        let tuning = Self::initialize_settings_schema(&pool).await?;
+        let policy = Self::initialize_settings_schema(&pool).await?;
+        let tuning = policy.tuning;
         if tuning.db_connections != defaults.db_connections
             || tuning.db_lock_timeout_ms != defaults.db_lock_timeout_ms
         {
@@ -228,6 +230,7 @@ impl Store {
             credentials_dir,
             secret_cache: Default::default(),
             tuning: tokio::sync::watch::channel(tuning).0,
+            execution_policy: tokio::sync::watch::channel(policy).0,
             settings_writer: Default::default(),
             chat_ready: broadcast::channel(tuning.chat_ready_queue as usize).0,
             updates: broadcast::channel(tuning.task_update_queue as usize).0,
@@ -240,6 +243,7 @@ impl Store {
             worktree_events: broadcast::channel(64).0,
         };
         store.initialize_schema().await?;
+        store.initialize_calibration_schema().await?;
         store.initialize_chat_schema().await?;
         store.initialize_memory_schema().await?;
         crate::acquisition::initialize(&store).await?;

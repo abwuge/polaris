@@ -2089,6 +2089,60 @@ impl RunContext {
             checks,
             evidence,
         }, None).await?;
+        if let Ok(node) = store.agent(self.task, subject).await {
+            let model_id = node
+                .model_binding
+                .as_ref()
+                .map(|b| b.model_override.clone())
+                .filter(|m| !m.is_empty());
+            if let Some(model_id) = model_id {
+                let connection_id = node
+                    .model_binding
+                    .as_ref()
+                    .map(|b| b.profile_id.clone())
+                    .unwrap_or_default();
+                let transport = match store.latest_agent_transport(self.task, subject).await {
+                    Some(transport) => transport,
+                    None => {
+                        let is_agent = store
+                            .context_state_text_field(
+                                self.task,
+                                subject,
+                                "executor",
+                                "$.bound_model.is_agent",
+                            )
+                            .await
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v == "true" || v == "1");
+                        if is_agent {
+                            polaris_core::ExecutionTransport::Agent
+                        } else {
+                            polaris_core::ExecutionTransport::Functions
+                        }
+                    }
+                };
+                let profile = store.resolve_prompt_profile_for(&model_id, None);
+                store
+                    .record_behavior_event(crate::calibration::BehaviorEventInput {
+                        task_id: self.task,
+                        workspace: String::new(),
+                        agent_id: Some(subject),
+                        role: node.role,
+                        connection_id,
+                        model: model_id,
+                        transport,
+                        profile,
+                        kind: if outcome.passed {
+                            crate::calibration::BehaviorEventKind::QaPass
+                        } else {
+                            crate::calibration::BehaviorEventKind::QaRework
+                        },
+                        detail: None,
+                    })
+                    .await;
+            }
+        }
         Ok(())
     }
 

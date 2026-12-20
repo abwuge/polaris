@@ -12,7 +12,9 @@ use crate::store::{Result, Store, StoreError};
 use polaris_plugin_sdk::credentials::write_credential;
 
 impl Store {
-    pub(crate) async fn initialize_settings_schema(pool: &sqlx::SqlitePool) -> Result<polaris_core::RuntimeTuning> {
+    pub(crate) async fn initialize_settings_schema(
+        pool: &sqlx::SqlitePool,
+    ) -> Result<polaris_core::ExecutionPolicySnapshot> {
         let stmts = [
             "CREATE TABLE IF NOT EXISTS providers (
                 id TEXT PRIMARY KEY,
@@ -35,7 +37,7 @@ impl Store {
             sqlx::query(s).execute(pool).await?;
         }
         match Self::read_app_settings(pool).await {
-            Ok(settings) => Ok(settings.tuning),
+            Ok(settings) => Ok(polaris_core::ExecutionPolicySnapshot::from_settings(&settings)),
             // A damaged row must still be visible to GetSettings and repairable
             // via RestoreDefaultSettings. Never overwrite it at startup.
             Err(StoreError::Json(_) | StoreError::Invalid(_)) => Ok(Default::default()),
@@ -303,11 +305,7 @@ impl Store {
         .bind(json)
         .execute(&self.pool)
         .await?;
-        self.tuning.send_if_modified(|policy| {
-            if *policy == s.tuning { return false; }
-            *policy = s.tuning;
-            true
-        });
+        self.publish_policy_snapshot(&normalized);
         self.notify_memory_work();
         Ok(())
     }

@@ -2,6 +2,7 @@
 import type { AutonomousSettings } from "./AutonomousSettings";
 import type { Budget } from "./Budget";
 import type { ContextSettings } from "./ContextSettings";
+import type { ExecutionKnobOverrides } from "./ExecutionKnobOverrides";
 import type { FileSettings } from "./FileSettings";
 import type { MemorySettings } from "./MemorySettings";
 import type { PromptProfile } from "./PromptProfile";
@@ -12,4 +13,4 @@ export type AppSettings = { memory: MemorySettings, executor: RoleSettings, prim
 /**
  * Optional runtime overrides. The server returns every effective value.
  */
-tuning: RuntimeTuning, prompt_overrides: { [key in string]: PromptProfile }, autonomous: AutonomousSettings, ignore_cross_service_switch_warning: boolean, default_max_revisions: number | null, };
+tuning: RuntimeTuning, prompt_overrides: { [key in string]: PromptProfile }, execution_overrides: { [key in string]: ExecutionKnobOverrides }, autonomous: AutonomousSettings, ignore_cross_service_switch_warning: boolean, default_max_revisions: number | null, };

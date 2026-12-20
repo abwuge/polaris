@@ -5,6 +5,7 @@
   import { inRange } from "../lib/runtime-settings";
   import type { Session } from "../lib/session.svelte";
   import InfoHint from "./InfoHint.svelte";
+  import ModelBehaviorPanel from "./ModelBehaviorPanel.svelte";
 
   let { session, settings = $bindable() }: { session: Session; settings: AppSettings } = $props();
   const defaults = DEFAULT_SETTINGS.tuning;
@@ -79,6 +80,8 @@
     <RotateCcw size={13} />
   </button>
 {/snippet}
+
+<ModelBehaviorPanel {session} bind:settings />
 
 <div class="runtime-controls">
   <input type="search" aria-label={t("tuning.search")} placeholder={t("tuning.search")} bind:value={search} />
