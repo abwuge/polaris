@@ -1,7 +1,10 @@
 <script lang="ts">
   import { getContext } from "svelte";
   import DOMPurify from "dompurify";
-  import { marked } from "marked";
+  import {
+    hydrateMathPlaceholders,
+    parseMarkdownWithMath,
+  } from "../lib/markdown-math";
   import {
     conversationFromLink,
     conversationReferenceContext,
@@ -54,10 +57,10 @@
   const BASE_ALLOWED_TAGS = [
     "p", "br", "strong", "em", "del", "code", "pre", "ul", "ol", "li",
     "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "table", "thead",
-    "tbody", "tr", "th", "td", "a",
+    "tbody", "tr", "th", "td", "a", "input",
   ];
   const RICH_ALLOWED_TAGS = [...BASE_ALLOWED_TAGS, "details", "summary"];
-  const BASE_ALLOWED_ATTR = ["href", "title", "start"];
+  const BASE_ALLOWED_ATTR = ["href", "title", "start", "align", "type", "checked", "disabled"];
   const RICH_ALLOWED_ATTR = [...BASE_ALLOWED_ATTR, "open"];
 
   const CALLOUT_LABELS: Record<string, string> = {
@@ -201,18 +204,84 @@
     return badge;
   }
 
+  function enhanceTaskLists(fragment: DocumentFragment): void {
+    for (const input of Array.from(fragment.querySelectorAll("input"))) {
+      const type = (input.getAttribute("type") ?? "").toLowerCase();
+      const li = input.closest("li");
+      const isLeadingTaskCheckbox =
+        type === "checkbox" &&
+        input.hasAttribute("disabled") &&
+        li !== null &&
+        (input.parentElement === li ||
+          (input.parentElement?.tagName === "P" &&
+            input.parentElement.parentElement === li &&
+            input.parentElement === li.firstElementChild)) &&
+        input.previousElementSibling === null &&
+        !(input.previousSibling?.textContent?.trim());
+
+      if (!isLeadingTaskCheckbox) {
+        input.remove();
+        continue;
+      }
+
+      const checked = input.hasAttribute("checked");
+      for (const attr of Array.from(input.attributes)) {
+        const name = attr.name.toLowerCase();
+        if (name !== "type" && name !== "disabled" && name !== "checked") {
+          input.removeAttribute(attr.name);
+        }
+      }
+      input.setAttribute("type", "checkbox");
+      input.setAttribute("disabled", "");
+      input.setAttribute("tabindex", "-1");
+      input.classList.add("task-list-checkbox");
+      if (checked) {
+        input.setAttribute("checked", "");
+      }
+
+      li.classList.add("task-list-item");
+      if (checked) {
+        li.classList.add("task-list-item-done");
+      }
+      const list = li.parentElement;
+      if (list && (list.tagName === "UL" || list.tagName === "OL")) {
+        list.classList.add("contains-task-list");
+      }
+    }
+  }
+
+  function sanitizeTableAlignment(fragment: DocumentFragment): void {
+    for (const el of Array.from(fragment.querySelectorAll("[align]"))) {
+      if (el.tagName !== "TH" && el.tagName !== "TD") {
+        el.removeAttribute("align");
+        continue;
+      }
+      const val = (el.getAttribute("align") ?? "").trim().toLowerCase();
+      if (val === "left" || val === "center" || val === "right") {
+        el.setAttribute("align", val);
+      } else {
+        el.removeAttribute("align");
+      }
+    }
+  }
+
   function renderMarkdown(raw: string, allowRich: boolean): RenderedMarkdown {
     const input = allowRich ? normalizeDetailsBlocks(raw) : raw;
-    const content = DOMPurify.sanitize(marked.parse(input, { async: false }), {
+    const parsed = parseMarkdownWithMath(input);
+    const content = DOMPurify.sanitize(parsed.html, {
       ALLOWED_TAGS: allowRich ? RICH_ALLOWED_TAGS : BASE_ALLOWED_TAGS,
       ALLOWED_ATTR: allowRich ? RICH_ALLOWED_ATTR : BASE_ALLOWED_ATTR,
+      ADD_URI_SAFE_ATTR: ["align", "type", "checked", "disabled"],
       ALLOWED_URI_REGEXP: /^(?:https?:\/\/|polaris:\/\/conversation\/)/i,
       ALLOW_DATA_ATTR: false,
       RETURN_DOM_FRAGMENT: true,
     });
+    enhanceTaskLists(content);
+    sanitizeTableAlignment(content);
     if (allowRich) {
       enhanceCallouts(content);
     }
+    hydrateMathPlaceholders(content, parsed.sentinel, parsed.entries);
 
     const candidateSet = new Set<string>();
     const activeWs = resolvedWorkspace;
@@ -300,7 +369,13 @@
     const plainText: Text[] = [];
     while (walker.nextNode()) {
       const node = walker.currentNode as Text;
-      if (!node.parentElement?.closest("a, code, pre, .entity-chip")) plainText.push(node);
+      if (
+        !node.parentElement?.closest(
+          "a, code, pre, .entity-chip, math, .math-inline, .math-block, .math-fallback",
+        )
+      ) {
+        plainText.push(node);
+      }
     }
     for (const node of plainText) {
       const segments = documentEntityParts(node.data, window.location, entityOptions);
@@ -447,8 +522,96 @@
   .markdown > :global(:last-child),
   .md-segment > :global(:last-child) { margin-bottom: 0; }
   .markdown :global(p), .markdown :global(ul), .markdown :global(ol), .markdown :global(pre), .markdown :global(blockquote), .markdown :global(table) { margin: 0.75em 0; }
-  .markdown :global(h1), .markdown :global(h2), .markdown :global(h3), .markdown :global(h4), .markdown :global(h5), .markdown :global(h6) { font-size: 1.15em; margin: 1em 0 0.4em; }
+  .markdown :global(h1),
+  .markdown :global(h2),
+  .markdown :global(h3),
+  .markdown :global(h4),
+  .markdown :global(h5),
+  .markdown :global(h6) {
+    font-weight: 650;
+    line-height: 1.35;
+    color: var(--text-primary);
+  }
+  .markdown :global(h1) {
+    font-size: 1.42em;
+    font-weight: 700;
+    margin: 1.1em 0 0.5em;
+    padding-bottom: 0.25em;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+  .markdown :global(h2) {
+    font-size: 1.24em;
+    font-weight: 670;
+    margin: 1.05em 0 0.42em;
+  }
+  .markdown :global(h3) {
+    font-size: 1.1em;
+    font-weight: 640;
+    margin: 0.95em 0 0.36em;
+  }
+  .markdown :global(h4) {
+    font-size: 1em;
+    font-weight: 620;
+    margin: 0.85em 0 0.3em;
+    color: var(--text-secondary);
+  }
+  .markdown :global(h5),
+  .markdown :global(h6) {
+    font-size: 0.92em;
+    font-weight: 600;
+    margin: 0.78em 0 0.25em;
+    color: var(--text-secondary);
+  }
   .markdown :global(ul), .markdown :global(ol) { padding-inline-start: 1.6em; }
+  .markdown :global(ul.contains-task-list),
+  .markdown :global(ol.contains-task-list) {
+    padding-inline-start: 0.25em;
+  }
+  .markdown :global(li ul.contains-task-list),
+  .markdown :global(li ol.contains-task-list) {
+    padding-inline-start: 1.45em;
+  }
+  .markdown :global(li.task-list-item) {
+    list-style: none;
+    position: relative;
+    padding-inline-start: 1.55em;
+  }
+  .markdown :global(li.task-list-item > p:first-child) {
+    margin-top: 0;
+  }
+  .markdown :global(li.task-list-item > input.task-list-checkbox),
+  .markdown :global(li.task-list-item > p:first-child > input.task-list-checkbox) {
+    appearance: none;
+    -webkit-appearance: none;
+    position: absolute;
+    left: 0;
+    top: 0.3em;
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    border-radius: 4px;
+    border: 1.5px solid var(--border-strong);
+    background: transparent;
+    cursor: default;
+    vertical-align: middle;
+  }
+  .markdown :global(li.task-list-item > input.task-list-checkbox:checked),
+  .markdown :global(li.task-list-item > p:first-child > input.task-list-checkbox:checked) {
+    border-color: var(--status-success);
+    background: var(--status-success);
+  }
+  .markdown :global(li.task-list-item > input.task-list-checkbox:checked::after),
+  .markdown :global(li.task-list-item > p:first-child > input.task-list-checkbox:checked::after) {
+    content: "";
+    position: absolute;
+    left: 3.5px;
+    top: 1px;
+    width: 4px;
+    height: 7.5px;
+    border: solid #ffffff;
+    border-width: 0 1.8px 1.8px 0;
+    transform: rotate(42deg);
+  }
   .markdown :global(code) {
     font-family: var(--font-mono);
     background: var(--bg-surface-2);
@@ -471,8 +634,48 @@
   .markdown :global(blockquote) { border-left: 2.5px solid var(--border-strong); padding-left: 12px; color: var(--text-secondary); }
   .markdown :global(table) { border-collapse: collapse; width: max-content; max-width: 100%; display: block; overflow-x: auto; }
   .markdown :global(th), .markdown :global(td) { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+  .markdown :global(th[align="left"]), .markdown :global(td[align="left"]) { text-align: left; }
+  .markdown :global(th[align="center"]), .markdown :global(td[align="center"]) { text-align: center; }
+  .markdown :global(th[align="right"]), .markdown :global(td[align="right"]) {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+  }
   .markdown :global(th) { background: var(--bg-surface-2); font-weight: 600; }
   .markdown :global(a) { color: var(--link-color); text-decoration: underline; text-underline-offset: 2px; }
+
+  /* KaTeX MathML rendering (100% offline, zero font bundle) */
+  .markdown :global(.math-inline) {
+    display: inline;
+    overflow-wrap: normal;
+  }
+  .markdown :global(.math-inline math) {
+    font-size: 1.02em;
+  }
+  .markdown :global(.math-block),
+  .markdown :global(.math-inline-display) {
+    display: block;
+    margin: 0.85em 0;
+    padding: 0.6em 0.85em;
+    overflow-x: auto;
+    overflow-y: hidden;
+    overflow-wrap: normal;
+    text-align: center;
+    background: color-mix(in srgb, var(--bg-surface-2) 55%, transparent);
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+  }
+  .markdown :global(.math-block math),
+  .markdown :global(.math-inline-display math) {
+    font-size: 1.08em;
+  }
+  .markdown :global(.math-fallback) {
+    font-family: var(--font-mono);
+    font-size: 0.9em;
+    color: var(--text-secondary);
+  }
+  .markdown :global(div.math-block.math-fallback) {
+    text-align: left;
+  }
 
   .markdown :global(.entity-chip) {
     display: inline;
