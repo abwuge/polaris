@@ -25,12 +25,67 @@ use polaris_core::{
     AgentRole, ContextTreeNode, ContextTreeRef, MemoryPurpose, MemoryRecord, TaskId,
 };
 use sqlx::{Row, Sqlite, Transaction};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub(crate) const KIND_ROOT: &str = "root";
 pub(crate) const KIND_PREFIX: &str = "prefix";
 pub(crate) const KIND_ROLE_BRANCH: &str = "role_branch";
 pub(crate) const KIND_TOPIC_BRANCH: &str = "topic_branch";
+
+/// Collect IDs of records superseded by any currently valid live record
+/// visible within `(scope, node_role)`.
+pub(crate) fn superseded_ids_for_scope<'a>(
+    live_records: &'a HashMap<String, MemoryRecord>,
+    scope: &str,
+    node_role: Option<AgentRole>,
+    now: chrono::DateTime<Utc>,
+) -> HashSet<&'a str> {
+    let mut superseded = HashSet::new();
+    for rec in live_records.values() {
+        if rec.supersedes.is_empty()
+            || rec
+                .id
+                .starts_with(crate::memory::store::CHAT_CORRECTION_PREFIX)
+            || crate::memory::valid(rec, now).is_some()
+        {
+            continue;
+        }
+        let scope_ok = rec.scope == scope || (scope != "global" && rec.scope == "global");
+        if !scope_ok {
+            continue;
+        }
+        let applies = node_role.is_none_or(|r| rec.roles.is_empty() || rec.roles.contains(&r));
+        if applies {
+            for target in &rec.supersedes {
+                superseded.insert(target.as_str());
+            }
+        }
+    }
+    superseded
+}
+
+/// Shared eligibility predicate for logical context-tree memory references.
+/// Reused by both `analytics` and `evolution` so expired, not-yet-valid,
+/// superseded, non-active, private chat-correction, cross-scope, or
+/// role-incompatible memories never enter or re-enter a tree node.
+pub(crate) fn is_tree_ref_eligible(
+    rec: &MemoryRecord,
+    scope: &str,
+    node_role: Option<AgentRole>,
+    superseded: &HashSet<&str>,
+    now: chrono::DateTime<Utc>,
+) -> bool {
+    rec.status == "active"
+        && crate::memory::valid(rec, now).is_none()
+        && !superseded.contains(rec.id.as_str())
+        && !rec
+            .id
+            .starts_with(crate::memory::store::CHAT_CORRECTION_PREFIX)
+        && (rec.scope == scope || (scope != "global" && rec.scope == "global"))
+        && node_role.map_or(rec.roles.is_empty(), |r| {
+            rec.roles.is_empty() || rec.roles.contains(&r)
+        })
+}
 
 pub(crate) fn role_to_str(role: AgentRole) -> &'static str {
     match role {
@@ -305,12 +360,16 @@ impl Store {
         .fetch_optional(&mut **tx)
         .await?;
 
-        let (effective_summary, prefix_changed) = match existing {
+        let (effective_summary, old_prefix_if_changed) = match existing {
             Some((old_m, old_p, old_summary)) if old_m == membership_hash => {
-                (old_summary, old_p != prefix_hash)
+                let changed = (old_p != prefix_hash).then_some(old_p);
+                (old_summary, changed)
             }
-            Some((_, old_p, _)) => (nav_summary.to_owned(), old_p != prefix_hash),
-            None => (nav_summary.to_owned(), false),
+            Some((_, old_p, _)) => {
+                let changed = (old_p != prefix_hash).then_some(old_p);
+                (nav_summary.to_owned(), changed)
+            }
+            None => (nav_summary.to_owned(), None),
         };
 
         sqlx::query(
@@ -375,15 +434,17 @@ impl Store {
             .await?;
         }
 
-        if prefix_changed {
+        if let Some(old_prefix) = old_prefix_if_changed {
             // Physical cache slots built on the old prefix sequence are no longer valid.
             sqlx::query(
                 "UPDATE context_cache_slots SET valid=0, updated_at=?
-                 WHERE node_id=? AND prefix_hash != ?",
+                 WHERE (node_id=? AND prefix_hash != ?)
+                    OR (node_id IS NULL AND prefix_hash = ?)",
             )
             .bind(&now)
             .bind(id)
             .bind(&prefix_hash)
+            .bind(&old_prefix)
             .execute(&mut **tx)
             .await?;
         }

@@ -9,6 +9,7 @@
 use crate::memory::usage::UsageAnalyticsRow;
 use crate::store::Result;
 use crate::Store;
+use chrono::Utc;
 use polaris_core::{AgentId, AgentRole, MemoryRecord, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -139,6 +140,7 @@ pub(crate) fn compute_report(
     live_records: &HashMap<String, MemoryRecord>,
     feedback: &HashMap<String, (u32, u32)>,
 ) -> RecallCooccurrenceReport {
+    let now = Utc::now();
     let mut all_tasks: HashSet<TaskId> = HashSet::new();
     let mut all_sessions: HashSet<(TaskId, Option<AgentId>)> = HashSet::new();
     let mut mem_acc: HashMap<String, MemoryAcc> = HashMap::new();
@@ -190,7 +192,7 @@ pub(crate) fn compute_report(
 
         for (mem_id, _ver) in &row.selected {
             // Skip private chat corrections from shared cross-session tree promotion.
-            if mem_id.starts_with("chat-correction:") {
+            if mem_id.starts_with(crate::memory::store::CHAT_CORRECTION_PREFIX) {
                 continue;
             }
             let acc = mem_acc.entry(mem_id.clone()).or_default();
@@ -282,6 +284,7 @@ pub(crate) fn compute_report(
         if total_scope_tasks < 2 {
             continue;
         }
+        let shared_superseded = super::superseded_ids_for_scope(live_records, scope, None, now);
         // Count per-memory task frequency within this scope.
         let mut mem_tasks: HashMap<&str, HashSet<TaskId>> = HashMap::new();
         for (task_id, mems) in tasks_map {
@@ -289,7 +292,8 @@ pub(crate) fn compute_report(
                 mem_tasks.entry(m.as_str()).or_default().insert(*task_id);
             }
         }
-        // Eligible common-prefix memories: active, non-conflicting, >= 2 distinct tasks,
+        // Eligible common-prefix memories: active, non-expired, non-superseded,
+        // scope-matching, role-agnostic, >= 2 distinct tasks,
         // negative_feedback <= positive_feedback + 1, and present across a strict
         // majority of scope tasks (>= 2/3, or 2/2 when only 2 tasks exist) so
         // two disjoint 50%/50% topic clusters become sibling branches instead of
@@ -298,7 +302,7 @@ pub(crate) fn compute_report(
             .iter()
             .filter_map(|(&mid, tset)| {
                 let rec = live_records.get(mid)?;
-                if rec.status != "active" || !rec.roles.is_empty() {
+                if !super::is_tree_ref_eligible(rec, scope, None, &shared_superseded, now) {
                     return None;
                 }
                 let stats = effective_map.get(mid)?;
@@ -351,9 +355,9 @@ pub(crate) fn compute_report(
                 .map(String::as_str)
                 .filter(|m| {
                     !prefix_set.contains(m)
-                        && live_records
-                            .get(*m)
-                            .is_some_and(|r| r.status == "active" && r.roles.is_empty())
+                        && live_records.get(*m).is_some_and(|r| {
+                            super::is_tree_ref_eligible(r, scope, None, &shared_superseded, now)
+                        })
                         && effective_map
                             .get(m)
                             .is_some_and(|s| s.negative_feedback <= s.positive_feedback + 1)
@@ -425,16 +429,23 @@ pub(crate) fn compute_report(
             if r_scope != scope || role_tasks.len() < 2 {
                 continue;
             }
+            let role_superseded =
+                super::superseded_ids_for_scope(live_records, scope, Some(*role), now);
             let mut role_freq: HashMap<&str, HashSet<TaskId>> = HashMap::new();
             for (tid, mems) in role_tasks {
                 for m in mems {
-                    let rec = match live_records.get(m) {
-                        Some(r) if r.status == "active" => r,
-                        _ => continue,
+                    let Some(rec) = live_records.get(m) else {
+                        continue;
                     };
                     if !prefix_set.contains(m.as_str())
                         && !rec.roles.is_empty()
-                        && rec.roles.contains(role)
+                        && super::is_tree_ref_eligible(
+                            rec,
+                            scope,
+                            Some(*role),
+                            &role_superseded,
+                            now,
+                        )
                     {
                         role_freq.entry(m.as_str()).or_default().insert(*tid);
                     }

@@ -1365,3 +1365,1526 @@ async fn m3_real_workload_benchmark_flat_vs_tree_navigation_and_cache_accounting
     assert_eq!(report.observed_cache.receipts_with_observed_hits, 3);
     assert_eq!(report.observed_cache.total_observed_cached_tokens, 4350);
 }
+
+#[tokio::test]
+async fn hardening_1_stale_node_excluded_from_verified_path_forces_flat_and_checks_role_structure() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let scope_str = crate::util::scope(ws);
+    let settings = service.store.load_app_settings().await.unwrap().memory;
+
+    // --- Sub-case A: clean root + partially stale branch (1 valid ref + 1 stale ref) ---
+    let root_mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Workspace root convention",
+        "Always keep deterministic workspace builds.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let branch_valid = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "OAuth token rotation rule",
+        "Rotate OAuth tokens with atomic lock.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let branch_stale = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "OAuth token expiry window",
+        "OAuth token expiry window is 15 minutes.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    // Bump version on branch_stale so v1 reference becomes stale.
+    let mut bumped = branch_stale.clone();
+    bumped.content = "OAuth token expiry window is 5 minutes.".into();
+    let branch_stale_v2 = service
+        .store
+        .memory_commit(bumped, branch_stale.version, "user", "bump version")
+        .await
+        .unwrap()
+        .after;
+
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let root_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "root:h1",
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Workspace Root",
+        "Workspace root convention",
+        &[(root_mem.id.clone(), root_mem.version)],
+        None,
+        0,
+        0,
+        3,
+        3.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    let _branch_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:h1_partial",
+        Some("root:h1"),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "OAuth token rotation",
+        "OAuth token rotation rule; OAuth token expiry window",
+        &[
+            (branch_valid.id.clone(), branch_valid.version),
+            (branch_stale.id.clone(), branch_stale.version), // stale v1!
+        ],
+        Some(&root_p),
+        1,
+        1,
+        3,
+        3.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let live_map: HashMap<&str, &MemoryRecord> = [
+        (root_mem.id.as_str(), &root_mem),
+        (branch_valid.id.as_str(), &branch_valid),
+        (branch_stale_v2.id.as_str(), &branch_stale_v2),
+    ]
+    .into_iter()
+    .collect();
+    let plan = service
+        .navigate_context_tree(
+            &scope_str,
+            AgentRole::Executor,
+            &[("query", "OAuth token rotation rule expiry window")],
+            &live_map,
+            &settings,
+        )
+        .await
+        .unwrap();
+
+    // Remaining valid refs still degrade gracefully into ordered_memories.
+    let mem_ids: Vec<&str> = plan
+        .ordered_memories
+        .iter()
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    assert!(mem_ids.contains(&root_mem.id.as_str()));
+    assert!(mem_ids.contains(&branch_valid.id.as_str()));
+    assert!(!mem_ids.contains(&branch_stale.id.as_str()));
+    // Stale branch MUST NOT enter verified_path or become primary_node_id / prefix_hash.
+    assert_eq!(plan.tree_path, vec!["root:h1".to_owned()]);
+    assert_eq!(plan.primary_node_id.as_deref(), Some("root:h1"));
+    assert_eq!(plan.prefix_hash.as_deref(), Some(root_p.as_str()));
+    // Any stale node forces explore_flat = true even on high-confidence lexical hit.
+    assert!(plan.explore_flat);
+
+    let nodes = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    assert!(nodes.iter().find(|n| n.id == "root:h1").unwrap().valid);
+    assert!(!nodes.iter().find(|n| n.id == "branch:h1_partial").unwrap().valid);
+
+    // --- Sub-case B: partially stale root must not route cache or record hit on root/descendant ---
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let bad_root_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "root:h1",
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Workspace Root",
+        "Workspace root convention; OAuth token expiry window",
+        &[
+            (root_mem.id.clone(), root_mem.version),
+            (branch_stale.id.clone(), branch_stale.version), // stale v1 on root!
+        ],
+        None,
+        0,
+        0,
+        3,
+        3.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:h1_clean_child",
+        Some("root:h1"),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "OAuth token rotation",
+        "OAuth token rotation rule",
+        &[(branch_valid.id.clone(), branch_valid.version)],
+        Some(&bad_root_p),
+        1,
+        1,
+        3,
+        3.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let hits_before = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap()
+        .iter()
+        .find(|n| n.id == "root:h1")
+        .unwrap()
+        .cross_session_hits;
+
+    let provider = ObservingProvider::new(
+        "responses",
+        7001,
+        vec![TokenUsage {
+            input_tokens: 400,
+            output_tokens: 40,
+            cached_input_tokens: Some(0),
+            embedding_tokens: 0,
+        }],
+    );
+    let t_run = task(&service, ws).await;
+    let client = service.client(provider.clone(), t_run, AgentRole::Executor, AgentId::new());
+    client
+        .complete(make_request(
+            "gpt-5.4",
+            "cold-fallback-key",
+            "OAuth token rotation rule",
+        ))
+        .await
+        .unwrap();
+    let captured = provider.captured();
+    assert_eq!(
+        captured[0].prompt_cache_key.as_deref(),
+        Some("cold-fallback-key"),
+        "stale root/prefix must never route to a physical polaris:ctx:* cache slot"
+    );
+    let after_nodes = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    let r_node = after_nodes.iter().find(|n| n.id == "root:h1").unwrap();
+    assert!(!r_node.valid);
+    assert_eq!(
+        r_node.cross_session_hits, hits_before,
+        "stale node must not record tree hit"
+    );
+    assert!(!after_nodes
+        .iter()
+        .find(|n| n.id == "branch:h1_clean_child")
+        .unwrap()
+        .valid);
+
+    // --- Sub-case C: structural role validation (role=None with role-restricted mem, and role=Some(Executor) with Assistant mem) ---
+    let exec_only = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Executor sandbox policy",
+        "Executor uses isolated build directory.",
+        MemoryPurpose::DesignDecision,
+        vec![AgentRole::Executor],
+        vec![],
+    )
+    .await;
+    let assistant_only = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Assistant reply formatting",
+        "Assistant uses concise summary bullets.",
+        MemoryPurpose::UserPreference,
+        vec![AgentRole::Assistant],
+        vec![],
+    )
+    .await;
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let role_root_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "root:h1_role_check",
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None, // role-agnostic node!
+        "Shared Prefix",
+        "Executor sandbox policy",
+        &[(exec_only.id.clone(), exec_only.version)], // role-restricted mem inside role=None node!
+        None,
+        0,
+        0,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:h1_role_mismatch",
+        Some("root:h1_role_check"),
+        &scope_str,
+        tree::KIND_ROLE_BRANCH,
+        Some(AgentRole::Executor),
+        "Executor Branch",
+        "Assistant reply formatting",
+        &[(assistant_only.id.clone(), assistant_only.version)], // Assistant mem inside Executor node!
+        Some(&role_root_p),
+        1,
+        1,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let role_live: HashMap<&str, &MemoryRecord> = [
+        (exec_only.id.as_str(), &exec_only),
+        (assistant_only.id.as_str(), &assistant_only),
+    ]
+    .into_iter()
+    .collect();
+    let role_plan = service
+        .navigate_context_tree(
+            &scope_str,
+            AgentRole::Executor,
+            &[("query", "Executor sandbox policy Assistant reply formatting")],
+            &role_live,
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert!(role_plan.tree_path.is_empty());
+    assert!(role_plan.primary_node_id.is_none());
+    assert!(role_plan.explore_flat);
+    let post_role = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    assert!(!post_role.iter().find(|n| n.id == "root:h1_role_check").unwrap().valid);
+    assert!(!post_role.iter().find(|n| n.id == "branch:h1_role_mismatch").unwrap().valid);
+}
+
+#[tokio::test]
+async fn hardening_2_eligibility_blocks_expired_superseded_cross_scope_and_role_oscillation() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let scope_str = crate::util::scope(ws);
+    let other_dir = tempfile::tempdir().unwrap();
+    let other_ws = other_dir.path().to_str().unwrap();
+
+    let m_ok = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Shared valid workspace invariant",
+        "Run cargo test --locked for Rust changes.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // 1. Expired active memory.
+    let ev_exp = service
+        .store
+        .memory_evidence(seed_task, "user_statement", "Temporary freeze rule")
+        .await
+        .unwrap();
+    let mut rec_exp = record(ws, ev_exp.id);
+    rec_exp.title = "Temporary freeze rule".into();
+    rec_exp.content = "Freeze deployments until yesterday.".into();
+    rec_exp.valid_until = Some("2020-01-01T00:00:00Z".into());
+    let m_expired = service
+        .store
+        .memory_commit(rec_exp, 0, "user", "expired fixture")
+        .await
+        .unwrap()
+        .after;
+
+    // 2. Superseded active memory.
+    let m_old = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Legacy lint command",
+        "Run legacy-lint.sh before commit.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let ev_new = service
+        .store
+        .memory_evidence(seed_task, "user_statement", "New lint command")
+        .await
+        .unwrap();
+    let mut rec_new = record(ws, ev_new.id);
+    rec_new.title = "Modern clippy command".into();
+    rec_new.content = "Run cargo clippy --workspace --all-targets -- -D warnings.".into();
+    rec_new.supersedes = vec![m_old.id.clone()];
+    let _m_replacement = service
+        .store
+        .memory_commit(rec_new, 0, "user", "supersede old lint")
+        .await
+        .unwrap()
+        .after;
+
+    // 3. Cross-scope memory (belongs to other_ws).
+    let other_task = task(&service, other_ws).await;
+    let m_foreign = commit_memory(
+        &service,
+        other_task,
+        other_ws,
+        "Foreign repo rule",
+        "Foreign repo uses bazel build.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // 4. Role-restricted memory.
+    let m_exec_only = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Executor build cache tip",
+        "Reuse incremental target dir in executor runs.",
+        MemoryPurpose::DesignDecision,
+        vec![AgentRole::Executor],
+        vec![],
+    )
+    .await;
+
+    // Record cross-session usage receipts referencing all of these memories across 3 tasks.
+    for _ in 0..3 {
+        let tid = task(&service, ws).await;
+        let items: Vec<ContextItem> = [&m_ok, &m_expired, &m_old, &m_foreign, &m_exec_only]
+            .iter()
+            .map(|m| ContextItem {
+                memory_id: m.id.clone(),
+                version: m.version,
+                title: m.title.clone(),
+                content: m.content.clone(),
+                content_start: 0,
+                content_total: m.content.chars().count() as u32,
+                confidence: m.confidence,
+                status: m.status.clone(),
+                source_ids: m.source_ids.clone(),
+                purpose: "Executor: Some(DesignDecision)".into(),
+                reason: "fixture".into(),
+            })
+            .collect();
+        let usage = MemoryUsage {
+            id: Uuid::new_v4().to_string(),
+            task_id: tid,
+            agent_id: Some(AgentId::new()),
+            turn_index: Some(0),
+            trigger: Some("initial".into()),
+            model: Some("gpt-5.4".into()),
+            provider_protocol: Some("responses".into()),
+            connection_key: None,
+            prompt_cache_key: None,
+            decision_source: Some("flat".into()),
+            tree_path: vec![],
+            dynamic_additions: vec![],
+            candidates: vec![],
+            observed_input_tokens: None,
+            observed_cached_tokens: None,
+            packet: ContextPacket {
+                scope: scope_str.clone(),
+                role: AgentRole::Executor,
+                items,
+                estimated_chars: 200,
+            },
+            embedding_tokens: 0,
+            excluded: Default::default(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        service.store.memory_save_usage(&usage).await.unwrap();
+    }
+
+    // Seed an invalidated role-agnostic node holding all 5 refs.
+    let root_id = format!("root:{}", &crate::util::hash(&scope_str)[..16]);
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        &root_id,
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Project Root",
+        "stale summary",
+        &[
+            (m_ok.id.clone(), m_ok.version),
+            (m_expired.id.clone(), m_expired.version),
+            (m_old.id.clone(), m_old.version),
+            (m_foreign.id.clone(), m_foreign.version),
+            (m_exec_only.id.clone(), m_exec_only.version),
+        ],
+        None,
+        0,
+        0,
+        3,
+        3.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE context_tree_nodes SET valid = 0 WHERE id = ?")
+        .bind(&root_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Analytics must exclude expired, superseded, foreign-scope, and role-restricted from shared prefix.
+    let report = service.analyze_recall_cooccurrence(Some(ws)).await.unwrap();
+    let prefix = report
+        .common_prefixes
+        .iter()
+        .find(|c| c.scope == scope_str)
+        .expect("common prefix for valid memory");
+    assert_eq!(prefix.memory_ids, vec![m_ok.id.clone()]);
+    assert!(report.branch_clusters.iter().all(|c| {
+        !c.memory_ids.contains(&m_expired.id)
+            && !c.memory_ids.contains(&m_old.id)
+            && !c.memory_ids.contains(&m_foreign.id)
+    }));
+
+    // Evolution repairs root to contain ONLY `m_ok` and stays stable across navigation & next evolution (no oscillation!).
+    let evo1 = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo1.repaired_nodes >= 1);
+    let nodes = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    let root = nodes.iter().find(|n| n.id == root_id).unwrap();
+    assert!(root.valid);
+    assert_eq!(
+        root.refs.iter().map(|r| r.memory_id.as_str()).collect::<Vec<_>>(),
+        vec![m_ok.id.as_str()]
+    );
+
+    // Navigate as Executor: must stay valid and NOT trigger invalidation.
+    let settings = service.store.load_app_settings().await.unwrap().memory;
+    let live: HashMap<&str, &MemoryRecord> = [
+        (m_ok.id.as_str(), &m_ok),
+        (m_exec_only.id.as_str(), &m_exec_only),
+    ]
+    .into_iter()
+    .collect();
+    let plan = service
+        .navigate_context_tree(
+            &scope_str,
+            AgentRole::Executor,
+            &[("query", "Shared valid workspace invariant")],
+            &live,
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert!(plan.tree_path.contains(&root_id));
+    let nodes_after_nav = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    assert!(nodes_after_nav.iter().find(|n| n.id == root_id).unwrap().valid);
+
+    // Second evolution must NOT re-repair (0 oscillation).
+    let evo2 = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert_eq!(evo2.repaired_nodes, 0);
+}
+
+#[tokio::test]
+async fn hardening_3_evolution_tx_snapshot_parent_cascade_sibling_merge_and_demotion_safety() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let scope_str = crate::util::scope(ws);
+    let root_id = format!("root:{}", &crate::util::hash(&scope_str)[..16]);
+
+    let m_s1 = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Shared invariant Alpha",
+        "Shared invariant Alpha details.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let m_s2 = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Shared invariant Beta",
+        "Shared invariant Beta details.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let m_extra = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Standalone topic Gamma",
+        "Standalone topic Gamma details.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // --- Part A0: repair_invalid_nodes updates snapshot inside the same tx so Step 2 sees post-repair root ---
+    let mut m_s1_v2 = m_s1.clone();
+    m_s1_v2.content = "Shared invariant Alpha details v2.".into();
+    let m_s1_v2 = service
+        .store
+        .memory_commit(m_s1_v2, m_s1.version, "user", "bump alpha to v2")
+        .await
+        .unwrap()
+        .after;
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        &root_id,
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Project Root",
+        "Project Root: Shared invariant Alpha",
+        &[(m_s1.id.clone(), m_s1.version)], // stale v1!
+        None,
+        0,
+        0,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE context_tree_nodes SET valid = 0 WHERE id = ?")
+        .bind(&root_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let evo_repair = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo_repair.repaired_nodes >= 1);
+    assert_eq!(
+        evo_repair.promoted_prefixes, 0,
+        "Step 2 should see the post-repair valid root from load_scope_nodes_tx instead of re-promoting"
+    );
+    let m_s1 = m_s1_v2;
+
+    // --- Part A: root prefix promotion cascades to existing active child branches not in branch_clusters ---
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let old_root_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        &root_id,
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Project Root",
+        "Project Root: Shared invariant Alpha",
+        &[(m_s1.id.clone(), m_s1.version)],
+        None,
+        0,
+        0,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    let old_partial_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:partial_cascade",
+        Some(&root_id),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Partial Cascade",
+        "Partial Cascade: Shared invariant Beta; Standalone topic Gamma",
+        &[
+            (m_s2.id.clone(), m_s2.version),
+            (m_extra.id.clone(), m_extra.version),
+        ],
+        Some(&old_root_p),
+        1,
+        1,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    let old_absorbed_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:absorbed_cascade",
+        Some(&root_id),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Absorbed Cascade",
+        "Absorbed Cascade: Shared invariant Beta",
+        &[(m_s2.id.clone(), m_s2.version)],
+        Some(&old_root_p),
+        1,
+        2,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Register valid physical cache slots on both branches' old prefixes.
+    let partial_domain = PhysicalCacheDomain {
+        scope: scope_str.clone(),
+        node_id: Some("branch:partial_cascade".into()),
+        prefix_hash: old_partial_p.clone(),
+        provider_protocol: "responses".into(),
+        auth_domain: "auth:test".into(),
+        model: "gpt-5.4".into(),
+        config_hash: "cfg:1".into(),
+    };
+    let absorbed_domain = PhysicalCacheDomain {
+        scope: scope_str.clone(),
+        node_id: Some("branch:absorbed_cascade".into()),
+        prefix_hash: old_absorbed_p.clone(),
+        provider_protocol: "responses".into(),
+        auth_domain: "auth:test".into(),
+        model: "gpt-5.4".into(),
+        config_hash: "cfg:1".into(),
+    };
+    let slot_partial = service
+        .store
+        .resolve_cache_slot(&partial_domain)
+        .await
+        .unwrap()
+        .unwrap();
+    let slot_absorbed = service
+        .store
+        .resolve_cache_slot(&absorbed_domain)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Record 3 tasks where both m_s1 and m_s2 appear so Step 2 promotes m_s2 into root!
+    for _ in 0..3 {
+        let tid = task(&service, ws).await;
+        let items: Vec<ContextItem> = [&m_s1, &m_s2]
+            .iter()
+            .map(|m| ContextItem {
+                memory_id: m.id.clone(),
+                version: m.version,
+                title: m.title.clone(),
+                content: m.content.clone(),
+                content_start: 0,
+                content_total: m.content.chars().count() as u32,
+                confidence: m.confidence,
+                status: m.status.clone(),
+                source_ids: m.source_ids.clone(),
+                purpose: "Executor: Some(DesignDecision)".into(),
+                reason: "fixture".into(),
+            })
+            .collect();
+        let usage = MemoryUsage {
+            id: Uuid::new_v4().to_string(),
+            task_id: tid,
+            agent_id: Some(AgentId::new()),
+            turn_index: Some(0),
+            trigger: Some("initial".into()),
+            model: Some("gpt-5.4".into()),
+            provider_protocol: Some("responses".into()),
+            connection_key: None,
+            prompt_cache_key: None,
+            decision_source: Some("flat".into()),
+            tree_path: vec![],
+            dynamic_additions: vec![],
+            candidates: vec![],
+            observed_input_tokens: None,
+            observed_cached_tokens: None,
+            packet: ContextPacket {
+                scope: scope_str.clone(),
+                role: AgentRole::Executor,
+                items,
+                estimated_chars: 120,
+            },
+            embedding_tokens: 0,
+            excluded: Default::default(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        service.store.memory_save_usage(&usage).await.unwrap();
+    }
+
+    let evo = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo.promoted_prefixes >= 1);
+
+    let nodes = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    let new_root = nodes.iter().find(|n| n.id == root_id).unwrap();
+    assert_ne!(new_root.prefix_hash, old_root_p);
+    assert_eq!(new_root.refs.len(), 2);
+
+    // Partial branch: deduplicated m_s2, recomputed prefix_hash from new_root, refreshed nav_summary, invalidated old slot!
+    let partial = nodes.iter().find(|n| n.id == "branch:partial_cascade").unwrap();
+    assert_eq!(
+        partial.refs.iter().map(|r| r.memory_id.as_str()).collect::<Vec<_>>(),
+        vec![m_extra.id.as_str()]
+    );
+    let expected_partial_p = tree::compute_prefix_hash(
+        &scope_str,
+        None,
+        Some(&new_root.prefix_hash),
+        &partial.membership_hash,
+    );
+    assert_eq!(partial.prefix_hash, expected_partial_p);
+    assert_ne!(partial.prefix_hash, old_partial_p);
+    assert!(!partial.nav_summary.contains("Shared invariant Beta"));
+    assert!(partial.nav_summary.contains("Standalone topic Gamma"));
+    assert!(!service
+        .store
+        .get_cache_slot(&slot_partial.slot_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .valid);
+
+    // Absorbed branch: archived and slot invalidated!
+    assert!(nodes.iter().all(|n| n.id != "branch:absorbed_cascade"));
+    let absorbed_status: (String, i64) = sqlx::query_as(
+        "SELECT status, valid FROM context_tree_nodes WHERE id = 'branch:absorbed_cascade'",
+    )
+    .fetch_one(&service.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(absorbed_status, ("archived".to_owned(), 0));
+    assert!(!service
+        .store
+        .get_cache_slot(&slot_absorbed.slot_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .valid);
+
+    // --- Part B: merge_duplicate_siblings reparents subtree + recomputes prefix_hash + invalidates slots ---
+    let mut ms = Vec::new();
+    for i in 0..7 {
+        ms.push(
+            commit_memory(
+                &service,
+                seed_task,
+                ws,
+                &format!("Merge item {i}"),
+                &format!("Merge item {i} body."),
+                MemoryPurpose::DesignDecision,
+                vec![],
+                vec![],
+            )
+            .await,
+        );
+    }
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let keeper_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:merge_keeper",
+        Some(&root_id),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Keeper Branch",
+        "Keeper",
+        &[
+            (ms[0].id.clone(), ms[0].version),
+            (ms[1].id.clone(), ms[1].version),
+            (ms[2].id.clone(), ms[2].version),
+            (ms[3].id.clone(), ms[3].version),
+        ],
+        Some(&new_root.prefix_hash),
+        1,
+        10,
+        5,
+        8.0, // higher stability -> keeper
+        "active",
+    )
+    .await
+    .unwrap();
+    let dup_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:merge_dup",
+        Some(&root_id),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Duplicate Branch",
+        "Duplicate",
+        &[
+            (ms[0].id.clone(), ms[0].version),
+            (ms[1].id.clone(), ms[1].version),
+            (ms[2].id.clone(), ms[2].version),
+            (ms[3].id.clone(), ms[3].version),
+            (ms[4].id.clone(), ms[4].version), // 4/5 = 0.80 overlap, distinct prefix_hash!
+        ],
+        Some(&new_root.prefix_hash),
+        1,
+        11,
+        2,
+        2.0, // lower stability -> archived into keeper
+        "active",
+    )
+    .await
+    .unwrap();
+    let old_child_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:merge_child",
+        Some("branch:merge_dup"),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Reparented Child",
+        "Child",
+        &[(ms[5].id.clone(), ms[5].version)],
+        Some(&dup_p),
+        2,
+        1,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    let old_grand_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:merge_grandchild",
+        Some("branch:merge_child"),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Reparented Grandchild",
+        "Grandchild",
+        &[(ms[6].id.clone(), ms[6].version)],
+        Some(&old_child_p),
+        3,
+        1,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let child_slot = service
+        .store
+        .resolve_cache_slot(&PhysicalCacheDomain {
+            scope: scope_str.clone(),
+            node_id: Some("branch:merge_child".into()),
+            prefix_hash: old_child_p.clone(),
+            provider_protocol: "responses".into(),
+            auth_domain: "auth:test".into(),
+            model: "gpt-5.4".into(),
+            config_hash: "cfg:merge".into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let grand_slot = service
+        .store
+        .resolve_cache_slot(&PhysicalCacheDomain {
+            scope: scope_str.clone(),
+            node_id: Some("branch:merge_grandchild".into()),
+            prefix_hash: old_grand_p.clone(),
+            provider_protocol: "responses".into(),
+            auth_domain: "auth:test".into(),
+            model: "gpt-5.4".into(),
+            config_hash: "cfg:merge".into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let evo_merge = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo_merge.merged_branches >= 1);
+
+    let after_merge = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    let child = after_merge
+        .iter()
+        .find(|n| n.id == "branch:merge_child")
+        .unwrap();
+    let grand = after_merge
+        .iter()
+        .find(|n| n.id == "branch:merge_grandchild")
+        .unwrap();
+    assert_eq!(child.parent_id.as_deref(), Some("branch:merge_keeper"));
+    let expected_child_p = tree::compute_prefix_hash(
+        &scope_str,
+        None,
+        Some(&keeper_p),
+        &child.membership_hash,
+    );
+    assert_eq!(child.prefix_hash, expected_child_p);
+    assert_ne!(child.prefix_hash, old_child_p);
+    let expected_grand_p = tree::compute_prefix_hash(
+        &scope_str,
+        None,
+        Some(&expected_child_p),
+        &grand.membership_hash,
+    );
+    assert_eq!(grand.prefix_hash, expected_grand_p);
+    assert_ne!(grand.prefix_hash, old_grand_p);
+    assert!(!service
+        .store
+        .get_cache_slot(&child_slot.slot_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .valid);
+    assert!(!service
+        .store
+        .get_cache_slot(&grand_slot.slot_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .valid);
+
+    // --- Part C: demote_low_value_nodes protects kind='prefix' root & cascades valid=0 + slot invalidation ---
+    // Give both the prefix root and `branch:merge_keeper` high negative feedback.
+    sqlx::query(
+        "UPDATE context_tree_nodes SET negative_feedback = 5, positive_feedback = 0
+         WHERE id IN (?, 'branch:merge_keeper')",
+    )
+    .bind(&root_id)
+    .execute(&service.store.pool)
+    .await
+    .unwrap();
+    let keeper_slot = service
+        .store
+        .resolve_cache_slot(&PhysicalCacheDomain {
+            scope: scope_str.clone(),
+            node_id: Some("branch:merge_keeper".into()),
+            prefix_hash: keeper_p.clone(),
+            provider_protocol: "responses".into(),
+            auth_domain: "auth:test".into(),
+            model: "gpt-5.4".into(),
+            config_hash: "cfg:demote".into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let child_new_slot = service
+        .store
+        .resolve_cache_slot(&PhysicalCacheDomain {
+            scope: scope_str.clone(),
+            node_id: Some("branch:merge_child".into()),
+            prefix_hash: expected_child_p.clone(),
+            provider_protocol: "responses".into(),
+            auth_domain: "auth:test".into(),
+            model: "gpt-5.4".into(),
+            config_hash: "cfg:demote".into(),
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let evo_demote = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo_demote.demoted_nodes >= 3); // keeper + child + grandchild
+
+    let after_demote = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    // Root with kind='prefix' (parent_id IS NULL) MUST remain active & valid!
+    let root_after = after_demote.iter().find(|n| n.id == root_id).unwrap();
+    assert_eq!(root_after.kind, tree::KIND_PREFIX);
+    assert_eq!(root_after.status, "active");
+    assert!(root_after.valid);
+
+    // Demoted branch and all its descendants must be status='demoted' AND valid=false.
+    for nid in [
+        "branch:merge_keeper",
+        "branch:merge_child",
+        "branch:merge_grandchild",
+    ] {
+        let n = after_demote.iter().find(|n| n.id == nid).unwrap();
+        assert_eq!(n.status, "demoted", "{nid} should be demoted");
+        assert!(!n.valid, "{nid} should be marked valid=0");
+    }
+    assert!(!service
+        .store
+        .get_cache_slot(&keeper_slot.slot_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .valid);
+    assert!(!service
+        .store
+        .get_cache_slot(&child_new_slot.slot_key)
+        .await
+        .unwrap()
+        .unwrap()
+        .valid);
+
+    // Next evolution cycle must NOT flip demoted nodes back to valid=1.
+    let evo_next = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert_eq!(evo_next.repaired_nodes, 0);
+    let after_next = service
+        .store
+        .context_tree_nodes(Some(ws), true)
+        .await
+        .unwrap();
+    assert!(!after_next
+        .iter()
+        .find(|n| n.id == "branch:merge_keeper")
+        .unwrap()
+        .valid);
+}
+
+#[tokio::test]
+async fn hardening_4_memory_usage_feedback_counts_do_not_drift_on_edits_or_flips() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let scope_str = crate::util::scope(ws);
+
+    let mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Feedback stability rule",
+        "Use atomic commits when updating feedback counters.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:fb_drift",
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Feedback Root",
+        "Feedback stability rule",
+        &[(mem.id.clone(), mem.version)],
+        None,
+        0,
+        0,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let usage_id = Uuid::new_v4().to_string();
+    let usage = MemoryUsage {
+        id: usage_id.clone(),
+        task_id: seed_task,
+        agent_id: Some(AgentId::new()),
+        turn_index: Some(0),
+        trigger: Some("initial".into()),
+        model: Some("gpt-5.4".into()),
+        provider_protocol: Some("responses".into()),
+        connection_key: None,
+        prompt_cache_key: None,
+        decision_source: Some("tree_deterministic".into()),
+        tree_path: vec!["branch:fb_drift".into()],
+        dynamic_additions: vec![],
+        candidates: vec![],
+        observed_input_tokens: None,
+        observed_cached_tokens: None,
+        packet: ContextPacket {
+            scope: scope_str.clone(),
+            role: AgentRole::Executor,
+            items: vec![ContextItem {
+                memory_id: mem.id.clone(),
+                version: mem.version,
+                title: mem.title.clone(),
+                content: mem.content.clone(),
+                content_start: 0,
+                content_total: mem.content.chars().count() as u32,
+                confidence: mem.confidence,
+                status: mem.status.clone(),
+                source_ids: mem.source_ids.clone(),
+                purpose: "Executor: Some(DesignDecision)".into(),
+                reason: "fixture".into(),
+            }],
+            estimated_chars: 100,
+        },
+        embedding_tokens: 0,
+        excluded: Default::default(),
+        created_at: chrono::Utc::now().to_rfc3339(),
+    };
+    service.store.memory_save_usage(&usage).await.unwrap();
+
+    let counts = || async {
+        let nodes = service
+            .store
+            .context_tree_nodes(Some(ws), true)
+            .await
+            .unwrap();
+        let n = nodes.iter().find(|n| n.id == "branch:fb_drift").unwrap();
+        (n.positive_feedback, n.negative_feedback)
+    };
+
+    // 1. First positive submission -> (1, 0)
+    service
+        .store
+        .memory_usage_feedback(&usage_id, &mem.id, "correct", "note 1")
+        .await
+        .unwrap();
+    assert_eq!(counts().await, (1, 0));
+
+    // 2. Editing note in the same positive bucket -> still (1, 0)
+    service
+        .store
+        .memory_usage_feedback(&usage_id, &mem.id, "correct", "edited note 2")
+        .await
+        .unwrap();
+    assert_eq!(counts().await, (1, 0));
+
+    // 3. Flip positive -> negative ("inapplicable") -> (0, 1)
+    service
+        .store
+        .memory_usage_feedback(&usage_id, &mem.id, "inapplicable", "not applicable")
+        .await
+        .unwrap();
+    assert_eq!(counts().await, (0, 1));
+
+    // 4. Switch within negative bucket ("inapplicable" -> "error") -> still (0, 1)
+    service
+        .store
+        .memory_usage_feedback(&usage_id, &mem.id, "error", "actually wrong")
+        .await
+        .unwrap();
+    assert_eq!(counts().await, (0, 1));
+
+    // 5. Flip negative -> positive ("correct") -> (1, 0)
+    service
+        .store
+        .memory_usage_feedback(&usage_id, &mem.id, "correct", "reconfirmed")
+        .await
+        .unwrap();
+    assert_eq!(counts().await, (1, 0));
+}
+
+#[tokio::test]
+async fn hardening_5_prefix_hash_valid_fails_closed_for_unknown_or_deleted_hashes() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let scope_str = crate::util::scope(ws);
+
+    // Completely unknown hash must fail closed (false).
+    assert!(!service
+        .store
+        .prefix_hash_valid("unknown-nonexistent-prefix-hash")
+        .await
+        .unwrap());
+
+    // Ad-hoc warm cache slot (node_id = None): valid while slot exists with valid=1, false once deleted.
+    let adhoc_hash = "adhoc-warm-prefix-hash-001";
+    let adhoc_domain = PhysicalCacheDomain {
+        scope: scope_str.clone(),
+        node_id: None,
+        prefix_hash: adhoc_hash.into(),
+        provider_protocol: "responses".into(),
+        auth_domain: "auth:adhoc".into(),
+        model: "gpt-5.4".into(),
+        config_hash: "cfg:adhoc".into(),
+    };
+    let slot = service
+        .store
+        .resolve_cache_slot(&adhoc_domain)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(service.store.prefix_hash_valid(adhoc_hash).await.unwrap());
+
+    sqlx::query("DELETE FROM context_cache_slots WHERE slot_key = ?")
+        .bind(&slot.slot_key)
+        .execute(&service.store.pool)
+        .await
+        .unwrap();
+    assert!(!service.store.prefix_hash_valid(adhoc_hash).await.unwrap());
+
+    // Deleted logical tree node hash must also fail closed (false).
+    let mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Fork prefix rule",
+        "Prefix hash must exist to allow fork.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let node_hash = Store::upsert_tree_node_tx(
+        &mut tx,
+        "root:h5_fork",
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Fork Root",
+        "Fork prefix rule",
+        &[(mem.id.clone(), mem.version)],
+        None,
+        0,
+        0,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(service.store.prefix_hash_valid(&node_hash).await.unwrap());
+
+    sqlx::query("DELETE FROM context_tree_nodes WHERE id = 'root:h5_fork'")
+        .execute(&service.store.pool)
+        .await
+        .unwrap();
+    assert!(!service.store.prefix_hash_valid(&node_hash).await.unwrap());
+
+    // Cross-task SharedWindow::fork_from_task rejects unknown prefix hashes.
+    let provider = NativePrefixProvider::new();
+    let owner = AgentId::new();
+    let shared = SharedWindow::new(owner);
+    let t1 = crate::llm::durable::scoped(provider.clone(), service.store.clone(), seed_task, owner);
+    let (res, _, _) = crate::llm::durable::complete_window(
+        &ContextSettings::default(),
+        None,
+        Uuid::new_v4(),
+        t1.complete(make_request("gpt-5.4", &shared.cache_key(), "seed window")),
+    )
+    .await;
+    res.unwrap();
+    let target_task = task(&service, ws).await;
+    let err = shared
+        .fork_from_task(
+            &service.store,
+            seed_task,
+            target_task,
+            AgentId::new(),
+            "target-stream",
+            Some("unknown-nonexistent-prefix-hash".into()),
+        )
+        .await;
+    assert!(err.is_err());
+}
+
+#[tokio::test]
+async fn hardening_6_direct_user_correction_not_evicted_by_large_tree_prefix_while_preserving_prefix_order() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let scope_str = crate::util::scope(ws);
+
+    // Create 3 large standing prefix memories (~360 chars each) so together they exceed tight budget.
+    let mut prefix_mems = Vec::new();
+    for (idx, tag) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        let body = format!(
+            "Prefix convention {tag}: follow workspace deployment checklist section {idx} {}.",
+            "detail_padding_segment_".repeat(12)
+        );
+        prefix_mems.push(
+            commit_memory(
+                &service,
+                seed_task,
+                ws,
+                &format!("Prefix convention {tag}"),
+                &body,
+                MemoryPurpose::UserPreference,
+                vec![],
+                vec![],
+            )
+            .await,
+        );
+    }
+
+    // Seed a valid canonical prefix tree node containing all 3 large prefix memories.
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        "root:h6_large_prefix",
+        None,
+        &scope_str,
+        tree::KIND_PREFIX,
+        None,
+        "Large Project Prefix",
+        "Prefix convention alpha; Prefix convention beta; Prefix convention gamma",
+        &prefix_mems
+            .iter()
+            .map(|m| (m.id.clone(), m.version))
+            .collect::<Vec<_>>(),
+        None,
+        0,
+        0,
+        4,
+        5.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Register a real authorized standing user correction via submit_user_message.
+    let origin = service
+        .store
+        .queue_task("部署规则纠正".into(), ws, true)
+        .await
+        .unwrap();
+    let root_agent = service.store.agents(origin).await.unwrap().remove(0);
+    let corr_msg_id = Uuid::new_v4();
+    let corr_text = "Project correction: 每次交付部署前必须核对回滚镜像并验证签名";
+    service
+        .store
+        .submit_user_message(crate::chat::UserMessage {
+            task: origin,
+            id: corr_msg_id,
+            content: corr_text.into(),
+            recipients: vec![root_agent.id],
+            broadcast: false,
+            confirmation: None,
+            private: false,
+            quote: None,
+            images: vec![],
+            files: Vec::new(),
+        })
+        .await
+        .unwrap();
+    let corr_mem_id = format!("chat-correction:{corr_msg_id}");
+    let corr_rec = service.store.memory_record(&corr_mem_id).await.unwrap();
+    assert!(corr_rec.content.contains("回滚镜像"));
+
+    // Configure a tight recall budget: enough for 1+ prefix item AND the direct correction,
+    // but too small for all 3 large prefix items + correction (without protection, the 3 prefix
+    // items would consume the entire budget and evict the correction!).
+    let mut app_settings = service.store.load_app_settings().await.unwrap();
+    app_settings.memory.recall_max_chars = Some(1100);
+    service.store.save_app_settings(&app_settings).await.unwrap();
+
+    let next_task = task(&service, ws).await;
+    let provider = ObservingProvider::new(
+        "responses",
+        8008,
+        vec![TokenUsage {
+            input_tokens: 900,
+            output_tokens: 50,
+            cached_input_tokens: Some(0),
+            embedding_tokens: 0,
+        }],
+    );
+    let client = service.client(provider.clone(), next_task, AgentRole::Assistant, AgentId::new());
+    client
+        .complete(make_request(
+            "gpt-5.4",
+            "h6-budget-key",
+            "准备交付部署，检查回滚镜像、签名与 deployment checklist",
+        ))
+        .await
+        .unwrap();
+
+    let latest = &service.store.usage_history(Some(ws), 1).await.unwrap()[0];
+    let item_ids: Vec<&str> = latest
+        .packet
+        .items
+        .iter()
+        .map(|i| i.memory_id.as_str())
+        .collect();
+    let corr_pos = item_ids
+        .iter()
+        .position(|&id| id == corr_mem_id)
+        .expect("direct user correction must not be evicted by large tree prefix");
+    let corr_item = &latest.packet.items[corr_pos];
+    assert!(
+        corr_item.content.contains("回滚镜像"),
+        "direct user correction content must remain intact, got: {:?}",
+        corr_item
+    );
+
+    // Canonical tree prefix items that were admitted MUST remain ahead of the correction
+    // and in their exact relative canonical order.
+    let prefix_positions: Vec<(usize, usize)> = prefix_mems
+        .iter()
+        .enumerate()
+        .filter_map(|(p_idx, m)| {
+            item_ids
+                .iter()
+                .position(|&id| id == m.id)
+                .map(|pos| (p_idx, pos))
+        })
+        .collect();
+    assert!(
+        !prefix_positions.is_empty(),
+        "at least the leading canonical tree prefix item should still be included"
+    );
+    assert!(
+        prefix_positions.len() < prefix_mems.len(),
+        "tight budget must genuinely trim trailing tree prefix items rather than fitting everything"
+    );
+    for (_, pos) in &prefix_positions {
+        assert!(
+            *pos < corr_pos,
+            "canonical tree prefix must stay before direct correction for KV-cache prefix stability: {item_ids:?}"
+        );
+    }
+    for pair in prefix_positions.windows(2) {
+        assert!(pair[0].1 < pair[1].1, "canonical prefix order must be preserved");
+    }
+
+    // Verify the actual serialized request sent to the model carries the correction text.
+    let wire = serde_json::to_string(&provider.captured()[0].response_input()).unwrap();
+    assert!(wire.contains("回滚镜像"), "actual model request must include the direct correction");
+}

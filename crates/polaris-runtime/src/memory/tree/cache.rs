@@ -332,14 +332,21 @@ impl Store {
             return Ok(true);
         }
         // If no logical tree node owns this hash (e.g. ad-hoc warm discovery slot),
-        // check whether any cache slot with this prefix hash is explicitly invalidated.
+        // require at least one valid registered cache slot and no invalidated slot
+        // (fail-closed for unknown or deleted prefix hashes).
         let slot_invalid: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM context_cache_slots WHERE prefix_hash = ? AND valid = 0",
         )
         .bind(prefix_hash)
         .fetch_one(&self.pool)
         .await?;
-        Ok(slot_invalid == 0)
+        let slot_valid: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM context_cache_slots WHERE prefix_hash = ? AND valid = 1",
+        )
+        .bind(prefix_hash)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(slot_invalid == 0 && slot_valid > 0)
     }
 }
 

@@ -7,14 +7,15 @@
 
 use super::{
     analytics::{self, CooccurringCluster},
-    build_nav_summary, compute_membership_hash, role_to_str, KIND_PREFIX, KIND_ROLE_BRANCH,
-    KIND_ROOT, KIND_TOPIC_BRANCH,
+    build_nav_summary, compute_membership_hash, compute_prefix_hash, is_tree_ref_eligible,
+    role_to_str, str_to_role, superseded_ids_for_scope, KIND_PREFIX, KIND_ROLE_BRANCH, KIND_ROOT,
+    KIND_TOPIC_BRANCH,
 };
 use crate::store::Result;
 use crate::util::hash;
 use crate::Store;
-use chrono::Utc;
-use polaris_core::{AgentRole, ContextTreeNode, MemoryRecord};
+use chrono::{DateTime, Utc};
+use polaris_core::{AgentRole, ContextTreeNode, ContextTreeRef, MemoryRecord};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, Transaction};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -49,6 +50,7 @@ pub(crate) async fn evolve_context_tree(
     let report = analytics::analyze_recall_cooccurrence(store, target_scope, 5000).await?;
     let live_records = load_all_live_records(store, target_scope).await?;
     let mut outcome = TreeEvolutionOutcome::default();
+    let now = Utc::now();
 
     let mut scopes: BTreeSet<String> = BTreeSet::new();
     for c in &report.common_prefixes {
@@ -64,7 +66,6 @@ pub(crate) async fn evolve_context_tree(
 
     for scope in scopes {
         outcome.scopes_evaluated = outcome.scopes_evaluated.saturating_add(1);
-        let existing = load_scope_nodes(store, &scope).await?;
         let prefix_cluster = report.common_prefixes.iter().find(|c| c.scope == scope);
         let branch_clusters: Vec<&CooccurringCluster> = report
             .branch_clusters
@@ -73,17 +74,28 @@ pub(crate) async fn evolve_context_tree(
             .collect();
 
         let mut tx = store.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let existing = load_scope_nodes_tx(&mut tx, &scope).await?;
 
         // 1. Repair invalidated nodes whose memories were updated/archived/deleted.
-        let repaired = repair_invalid_nodes(&mut tx, &existing, &live_records).await?;
+        let repaired = repair_invalid_nodes(&mut tx, &existing, &live_records, now).await?;
         outcome.repaired_nodes = outcome.repaired_nodes.saturating_add(repaired);
+
+        // Reload scope snapshot inside the same transaction so Step 2 / Step 3
+        // always observe the post-repair nodes and refs instead of stale pre-repair data.
+        let existing = if repaired > 0 {
+            load_scope_nodes_tx(&mut tx, &scope).await?
+        } else {
+            existing
+        };
 
         // 2. Ensure scope root exists when we have any prefix or branch cluster.
         let root_id = format!("root:{}", &hash(&scope)[..16]);
-        let mut root_prefix_hash = existing
-            .iter()
-            .find(|n| n.id == root_id)
-            .map(|n| n.prefix_hash.clone());
+        let existing_root = existing.iter().find(|n| n.id == root_id);
+        let prev_root_prefix_hash = existing_root.map(|n| n.prefix_hash.clone());
+        let prev_root_ref_ids: HashSet<String> = existing_root
+            .map(|n| n.refs.iter().map(|r| r.memory_id.clone()).collect())
+            .unwrap_or_default();
+        let mut root_prefix_hash = prev_root_prefix_hash.clone();
 
         if prefix_cluster.is_some() || !branch_clusters.is_empty() {
             let root_label = if scope == "global" {
@@ -93,7 +105,7 @@ pub(crate) async fn evolve_context_tree(
                 format!("Project Root ({tail})")
             };
             let prefix_refs = prefix_cluster
-                .map(|c| resolve_active_refs(&c.memory_ids, &live_records))
+                .map(|c| resolve_active_refs(&c.memory_ids, &scope, None, &live_records, now))
                 .unwrap_or_default();
 
             // Stability hysteresis: if an active warm root already exists with
@@ -101,10 +113,9 @@ pub(crate) async fn evolve_context_tree(
             // its current valid refs are a strict subset/superset differing by
             // only 1 item without enough extra cross-session support, keep its
             // exact prefix order stable instead of thrashing warm KV caches!
-            let existing_root = existing.iter().find(|n| n.id == root_id);
             let should_update_root = match existing_root {
                 None => true,
-                Some(old) if !old.valid => true,
+                Some(old) if !old.valid || old.status != "active" => true,
                 Some(old) => {
                     let old_refs: Vec<(String, u32)> = old
                         .refs
@@ -180,6 +191,11 @@ pub(crate) async fn evolve_context_tree(
         .await?
         .into_iter()
         .collect();
+        let root_changed =
+            root_prefix_hash != prev_root_prefix_hash || parent_ref_ids != prev_root_ref_ids;
+
+        let mut touched_branch_ids: HashSet<String> = HashSet::new();
+        let mut step3_changed = false;
 
         if let Some(parent_prefix) = root_prefix_hash.as_deref() {
             for (idx, cluster) in branch_clusters.iter().enumerate() {
@@ -189,7 +205,8 @@ pub(crate) async fn evolve_context_tree(
                     .filter(|id| !parent_ref_ids.contains(*id))
                     .cloned()
                     .collect();
-                let refs = resolve_active_refs(&delta_ids, &live_records);
+                let refs =
+                    resolve_active_refs(&delta_ids, &scope, cluster.role, &live_records, now);
                 if refs.is_empty() {
                     continue;
                 }
@@ -226,9 +243,15 @@ pub(crate) async fn evolve_context_tree(
                 };
 
                 let new_membership = compute_membership_hash(&refs);
+                let expected_prefix =
+                    compute_prefix_hash(&scope, cluster.role, Some(parent_prefix), &new_membership);
                 if matched_existing.is_some_and(|n| {
-                    n.valid && n.membership_hash == new_membership && n.parent_id.as_deref() == Some(root_id.as_str())
+                    n.valid
+                        && n.membership_hash == new_membership
+                        && n.prefix_hash == expected_prefix
+                        && n.parent_id.as_deref() == Some(root_id.as_str())
                 }) {
+                    touched_branch_ids.insert(node_id);
                     continue;
                 }
 
@@ -261,8 +284,29 @@ pub(crate) async fn evolve_context_tree(
                     "active",
                 )
                 .await?;
+                touched_branch_ids.insert(node_id);
+                step3_changed = true;
                 outcome.created_or_updated_branches =
                     outcome.created_or_updated_branches.saturating_add(1);
+            }
+
+            // 3b. Cascade root prefix/ref changes (or Step 1/3 parent changes) to
+            //     all remaining active descendants so they deduplicate parent refs,
+            //     recompute prefix_hash, refresh nav_summary when membership changes,
+            //     archive if fully absorbed, and invalidate stale cache slots.
+            if root_changed || step3_changed || repaired > 0 {
+                let cascaded = sync_descendants_after_parent_change_tx(
+                    &mut tx,
+                    &scope,
+                    &root_id,
+                    parent_prefix,
+                    &parent_ref_ids,
+                    &touched_branch_ids,
+                    &live_records,
+                )
+                .await?;
+                outcome.created_or_updated_branches =
+                    outcome.created_or_updated_branches.saturating_add(cascaded);
             }
         }
 
@@ -307,15 +351,88 @@ async fn load_all_live_records(
     Ok(map)
 }
 
-async fn load_scope_nodes(store: &Store, scope: &str) -> Result<Vec<ContextTreeNode>> {
-    let all = store.context_tree_nodes(Some(scope), true).await?;
-    Ok(all.into_iter().filter(|n| n.scope == scope).collect())
+async fn load_scope_nodes_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    scope: &str,
+) -> Result<Vec<ContextTreeNode>> {
+    let rows = sqlx::query(
+        "SELECT id, parent_id, scope, kind, role, label, nav_summary,
+                membership_hash, prefix_hash, valid, invalidated_reason,
+                depth, sort_order, cross_session_hits, distinct_tasks,
+                positive_feedback, negative_feedback, stability_score,
+                status, created_at, updated_at, last_used_at
+         FROM context_tree_nodes
+         WHERE scope = ? AND status != 'archived'
+         ORDER BY depth ASC, sort_order ASC, id ASC",
+    )
+    .bind(scope)
+    .fetch_all(&mut **tx)
+    .await?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<String> = rows.iter().map(|r| r.get::<String, _>("id")).collect();
+    let ref_rows = sqlx::query(
+        "SELECT node_id, position, memory_id, memory_version
+         FROM context_tree_refs
+         WHERE node_id IN (SELECT value FROM json_each(?))
+         ORDER BY node_id ASC, position ASC",
+    )
+    .bind(serde_json::to_string(&ids)?)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut refs_by_node: HashMap<String, Vec<ContextTreeRef>> = HashMap::new();
+    for rr in ref_rows {
+        refs_by_node
+            .entry(rr.get::<String, _>("node_id"))
+            .or_default()
+            .push(ContextTreeRef {
+                position: rr.get::<i64, _>("position") as u32,
+                memory_id: rr.get("memory_id"),
+                memory_version: rr.get::<i64, _>("memory_version") as u32,
+            });
+    }
+    let mut nodes = Vec::with_capacity(rows.len());
+    for r in rows {
+        let id: String = r.get("id");
+        let role_raw: Option<String> = r.get("role");
+        nodes.push(ContextTreeNode {
+            parent_id: r.get("parent_id"),
+            scope: r.get("scope"),
+            kind: r.get("kind"),
+            role: role_raw.as_deref().and_then(str_to_role),
+            label: r.get("label"),
+            nav_summary: r.get("nav_summary"),
+            membership_hash: r.get("membership_hash"),
+            prefix_hash: r.get("prefix_hash"),
+            valid: r.get::<i64, _>("valid") != 0,
+            invalidated_reason: r.get("invalidated_reason"),
+            depth: r.get::<i64, _>("depth") as u32,
+            sort_order: r.get::<i64, _>("sort_order") as i32,
+            cross_session_hits: r.get::<i64, _>("cross_session_hits") as u32,
+            distinct_tasks: r.get::<i64, _>("distinct_tasks") as u32,
+            positive_feedback: r.get::<i64, _>("positive_feedback") as u32,
+            negative_feedback: r.get::<i64, _>("negative_feedback") as u32,
+            stability_score: r.get("stability_score"),
+            status: r.get("status"),
+            refs: refs_by_node.remove(&id).unwrap_or_default(),
+            created_at: r.get("created_at"),
+            updated_at: r.get("updated_at"),
+            last_used_at: r.get("last_used_at"),
+            id,
+        });
+    }
+    Ok(nodes)
 }
 
 fn resolve_active_refs(
     ids: &[String],
+    scope: &str,
+    node_role: Option<AgentRole>,
     live_records: &HashMap<String, MemoryRecord>,
+    now: DateTime<Utc>,
 ) -> Vec<(String, u32)> {
+    let superseded = superseded_ids_for_scope(live_records, scope, node_role, now);
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for id in ids {
@@ -323,7 +440,7 @@ fn resolve_active_refs(
             continue;
         }
         if let Some(rec) = live_records.get(id) {
-            if rec.status == "active" {
+            if is_tree_ref_eligible(rec, scope, node_role, &superseded, now) {
                 out.push((rec.id.clone(), rec.version));
             }
         }
@@ -335,36 +452,82 @@ async fn repair_invalid_nodes(
     tx: &mut Transaction<'_, Sqlite>,
     existing: &[ContextTreeNode],
     live_records: &HashMap<String, MemoryRecord>,
+    now: DateTime<Utc>,
 ) -> Result<u32> {
     let mut repaired = 0u32;
     let mut prefix_by_id: HashMap<String, String> = existing
         .iter()
         .map(|n| (n.id.clone(), n.prefix_hash.clone()))
         .collect();
+    let mut archived_ids: HashSet<String> = HashSet::new();
     // Existing nodes are already ordered by depth ASC so parents repair before children.
     for node in existing {
-        if node.valid || node.status == "archived" {
+        if node.valid || node.status != "active" {
             continue;
         }
-        let mut new_refs: Vec<(String, u32)> = Vec::new();
-        for r in &node.refs {
-            if let Some(live) = live_records.get(&r.memory_id) {
-                if live.status == "active" {
-                    new_refs.push((live.id.clone(), live.version));
-                }
-            }
-        }
-        let now = Utc::now().to_rfc3339();
-        if new_refs.is_empty() && node.kind != KIND_ROOT {
+        let ts = Utc::now().to_rfc3339();
+        if node
+            .parent_id
+            .as_deref()
+            .is_some_and(|pid| archived_ids.contains(pid))
+        {
             sqlx::query(
                 "UPDATE context_tree_nodes
                  SET status='archived', valid=0, updated_at=?
                  WHERE id=?",
             )
-            .bind(&now)
+            .bind(&ts)
             .bind(&node.id)
             .execute(&mut **tx)
             .await?;
+            sqlx::query(
+                "UPDATE context_cache_slots
+                 SET valid=0, updated_at=?
+                 WHERE node_id=? OR prefix_hash=?",
+            )
+            .bind(&ts)
+            .bind(&node.id)
+            .bind(&node.prefix_hash)
+            .execute(&mut **tx)
+            .await?;
+            archived_ids.insert(node.id.clone());
+            repaired = repaired.saturating_add(1);
+            continue;
+        }
+        let superseded = superseded_ids_for_scope(live_records, &node.scope, node.role, now);
+        let mut seen = HashSet::new();
+        let mut new_refs: Vec<(String, u32)> = Vec::new();
+        for r in &node.refs {
+            if !seen.insert(r.memory_id.as_str()) {
+                continue;
+            }
+            if let Some(live) = live_records.get(&r.memory_id) {
+                if is_tree_ref_eligible(live, &node.scope, node.role, &superseded, now) {
+                    new_refs.push((live.id.clone(), live.version));
+                }
+            }
+        }
+        if new_refs.is_empty() && node.parent_id.is_some() {
+            sqlx::query(
+                "UPDATE context_tree_nodes
+                 SET status='archived', valid=0, updated_at=?
+                 WHERE id=?",
+            )
+            .bind(&ts)
+            .bind(&node.id)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query(
+                "UPDATE context_cache_slots
+                 SET valid=0, updated_at=?
+                 WHERE node_id=? OR prefix_hash=?",
+            )
+            .bind(&ts)
+            .bind(&node.id)
+            .bind(&node.prefix_hash)
+            .execute(&mut **tx)
+            .await?;
+            archived_ids.insert(node.id.clone());
             repaired = repaired.saturating_add(1);
             continue;
         }
@@ -378,12 +541,17 @@ async fn repair_invalid_nodes(
             .filter_map(|(id, _)| live_records.get(id))
             .collect();
         let summary = build_nav_summary(&node.label, &ref_recs);
+        let repaired_kind = if node.parent_id.is_none() && new_refs.is_empty() {
+            KIND_ROOT
+        } else {
+            node.kind.as_str()
+        };
         let new_prefix = Store::upsert_tree_node_tx(
             tx,
             &node.id,
             node.parent_id.as_deref(),
             &node.scope,
-            &node.kind,
+            repaired_kind,
             node.role,
             &node.label,
             &summary,
@@ -402,12 +570,226 @@ async fn repair_invalid_nodes(
     Ok(repaired)
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn sync_descendants_after_parent_change_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    scope: &str,
+    root_id: &str,
+    root_prefix_hash: &str,
+    root_ref_ids: &HashSet<String>,
+    touched_branch_ids: &HashSet<String>,
+    live_records: &HashMap<String, MemoryRecord>,
+) -> Result<u32> {
+    let nodes = load_scope_nodes_tx(tx, scope).await?;
+    let mut prefix_by_id: HashMap<String, String> = HashMap::new();
+    prefix_by_id.insert(root_id.to_owned(), root_prefix_hash.to_owned());
+    let mut ancestor_refs_by_id: HashMap<String, HashSet<String>> = HashMap::new();
+    ancestor_refs_by_id.insert(root_id.to_owned(), root_ref_ids.clone());
+    // When a branch is archived because all of its refs were absorbed by its
+    // parent, remap any deeper descendants onto its effective parent.
+    let mut reparent_map: HashMap<String, (String, u32)> = HashMap::new();
+    let mut updated = 0u32;
+
+    // `nodes` is ordered by depth ASC so parents are always processed before children.
+    for node in nodes {
+        if node.id == root_id || node.status != "active" {
+            continue;
+        }
+        let Some(raw_pid) = node.parent_id.as_deref() else {
+            continue;
+        };
+        let (eff_pid, eff_depth, reparented) =
+            if let Some((new_pid, new_parent_depth)) = reparent_map.get(raw_pid) {
+                (new_pid.clone(), new_parent_depth.saturating_add(1), true)
+            } else {
+                (raw_pid.to_owned(), node.depth, false)
+            };
+        let Some(parent_prefix) = prefix_by_id.get(&eff_pid).cloned() else {
+            continue;
+        };
+        let parent_ancestors = ancestor_refs_by_id
+            .get(&eff_pid)
+            .cloned()
+            .unwrap_or_default();
+
+        if !reparented && touched_branch_ids.contains(&node.id) {
+            prefix_by_id.insert(node.id.clone(), node.prefix_hash.clone());
+            let mut combined = parent_ancestors;
+            combined.extend(node.refs.iter().map(|r| r.memory_id.clone()));
+            ancestor_refs_by_id.insert(node.id.clone(), combined);
+            continue;
+        }
+
+        let mut seen = HashSet::new();
+        let deduped_refs: Vec<(String, u32)> = node
+            .refs
+            .iter()
+            .filter(|r| {
+                !parent_ancestors.contains(&r.memory_id) && seen.insert(r.memory_id.as_str())
+            })
+            .map(|r| (r.memory_id.clone(), r.memory_version))
+            .collect();
+
+        if deduped_refs.is_empty() {
+            let ts = Utc::now().to_rfc3339();
+            sqlx::query(
+                "UPDATE context_tree_nodes
+                 SET status = 'archived', valid = 0,
+                     invalidated_reason = 'absorbed by parent prefix',
+                     updated_at = ?
+                 WHERE id = ?",
+            )
+            .bind(&ts)
+            .bind(&node.id)
+            .execute(&mut **tx)
+            .await?;
+            sqlx::query(
+                "UPDATE context_cache_slots
+                 SET valid = 0, updated_at = ?
+                 WHERE node_id = ? OR prefix_hash = ?",
+            )
+            .bind(&ts)
+            .bind(&node.id)
+            .bind(&node.prefix_hash)
+            .execute(&mut **tx)
+            .await?;
+            reparent_map.insert(node.id.clone(), (eff_pid, eff_depth.saturating_sub(1)));
+            updated = updated.saturating_add(1);
+            continue;
+        }
+
+        let new_membership = compute_membership_hash(&deduped_refs);
+        let new_prefix = compute_prefix_hash(
+            &node.scope,
+            node.role,
+            Some(&parent_prefix),
+            &new_membership,
+        );
+        if reparented || new_membership != node.membership_hash || new_prefix != node.prefix_hash {
+            let summary = if new_membership != node.membership_hash {
+                let ref_recs: Vec<&MemoryRecord> = deduped_refs
+                    .iter()
+                    .filter_map(|(id, _)| live_records.get(id))
+                    .collect();
+                build_nav_summary(&node.label, &ref_recs)
+            } else {
+                node.nav_summary.clone()
+            };
+            let persisted_prefix = Store::upsert_tree_node_tx(
+                tx,
+                &node.id,
+                Some(&eff_pid),
+                &node.scope,
+                &node.kind,
+                node.role,
+                &node.label,
+                &summary,
+                &deduped_refs,
+                Some(&parent_prefix),
+                eff_depth,
+                node.sort_order,
+                node.distinct_tasks,
+                node.stability_score,
+                "active",
+            )
+            .await?;
+            if persisted_prefix != node.prefix_hash {
+                let ts = Utc::now().to_rfc3339();
+                sqlx::query(
+                    "UPDATE context_cache_slots
+                     SET valid = 0, updated_at = ?
+                     WHERE (node_id = ? AND prefix_hash != ?) OR prefix_hash = ?",
+                )
+                .bind(&ts)
+                .bind(&node.id)
+                .bind(&persisted_prefix)
+                .bind(&node.prefix_hash)
+                .execute(&mut **tx)
+                .await?;
+            }
+            prefix_by_id.insert(node.id.clone(), persisted_prefix);
+            updated = updated.saturating_add(1);
+        } else {
+            prefix_by_id.insert(node.id.clone(), node.prefix_hash.clone());
+        }
+
+        let mut combined = parent_ancestors;
+        combined.extend(deduped_refs.iter().map(|(id, _)| id.clone()));
+        ancestor_refs_by_id.insert(node.id.clone(), combined);
+    }
+
+    Ok(updated)
+}
+
+async fn recompute_subtree_prefix_hashes_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    parent_id: &str,
+    parent_prefix_hash: &str,
+    now: &str,
+) -> Result<()> {
+    let mut frontier: Vec<(String, String)> =
+        vec![(parent_id.to_owned(), parent_prefix_hash.to_owned())];
+    while !frontier.is_empty() {
+        let mut next_frontier = Vec::new();
+        for (pid, p_prefix) in frontier {
+            let children = sqlx::query(
+                "SELECT id, scope, role, membership_hash, prefix_hash
+                 FROM context_tree_nodes
+                 WHERE parent_id = ? AND status != 'archived'",
+            )
+            .bind(&pid)
+            .fetch_all(&mut **tx)
+            .await?;
+            for child in children {
+                let child_id: String = child.get("id");
+                let child_scope: String = child.get("scope");
+                let child_role_raw: Option<String> = child.get("role");
+                let child_membership: String = child.get("membership_hash");
+                let old_prefix: String = child.get("prefix_hash");
+                let child_role = child_role_raw.as_deref().and_then(str_to_role);
+                let new_prefix = compute_prefix_hash(
+                    &child_scope,
+                    child_role,
+                    Some(&p_prefix),
+                    &child_membership,
+                );
+                if new_prefix != old_prefix {
+                    sqlx::query(
+                        "UPDATE context_tree_nodes
+                         SET prefix_hash = ?, updated_at = ?
+                         WHERE id = ?",
+                    )
+                    .bind(&new_prefix)
+                    .bind(now)
+                    .bind(&child_id)
+                    .execute(&mut **tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE context_cache_slots
+                         SET valid = 0, updated_at = ?
+                         WHERE (node_id = ? AND prefix_hash != ?) OR prefix_hash = ?",
+                    )
+                    .bind(now)
+                    .bind(&child_id)
+                    .bind(&new_prefix)
+                    .bind(&old_prefix)
+                    .execute(&mut **tx)
+                    .await?;
+                }
+                next_frontier.push((child_id, new_prefix));
+            }
+        }
+        frontier = next_frontier;
+    }
+    Ok(())
+}
+
 async fn merge_duplicate_siblings(
     tx: &mut Transaction<'_, Sqlite>,
     scope: &str,
 ) -> Result<u32> {
     let rows = sqlx::query(
-        "SELECT id, parent_id, role, stability_score, distinct_tasks
+        "SELECT id, parent_id, role, prefix_hash, stability_score, distinct_tasks
          FROM context_tree_nodes
          WHERE scope = ? AND status = 'active' AND valid = 1 AND parent_id IS NOT NULL
          ORDER BY stability_score DESC, distinct_tasks DESC, id ASC",
@@ -440,6 +822,7 @@ async fn merge_duplicate_siblings(
         }
         let keeper_parent: Option<String> = rows[i].get("parent_id");
         let keeper_role: Option<String> = rows[i].get("role");
+        let keeper_prefix: String = rows[i].get("prefix_hash");
         let keeper_mems: Vec<&str> = refs_map
             .get(&keeper_id)
             .map(|v| v.iter().map(String::as_str).collect())
@@ -454,6 +837,7 @@ async fn merge_duplicate_siblings(
             }
             let other_parent: Option<String> = other.get("parent_id");
             let other_role: Option<String> = other.get("role");
+            let other_prefix: String = other.get("prefix_hash");
             if keeper_parent != other_parent || keeper_role != other_role {
                 continue;
             }
@@ -462,8 +846,9 @@ async fn merge_duplicate_siblings(
                 .map(|v| v.iter().map(String::as_str).collect())
                 .unwrap_or_default();
             if overlap_ratio_ids(&keeper_mems, &other_mems) >= 0.80 {
-                // Re-parent any children of the duplicate onto the higher-stability keeper.
-                sqlx::query(
+                // Re-parent any children of the duplicate onto the higher-stability keeper,
+                // then recursively recompute their prefix hashes in topological order.
+                let reparented = sqlx::query(
                     "UPDATE context_tree_nodes SET parent_id = ?, updated_at = ?
                      WHERE parent_id = ?",
                 )
@@ -471,7 +856,12 @@ async fn merge_duplicate_siblings(
                 .bind(&now)
                 .bind(&other_id)
                 .execute(&mut **tx)
-                .await?;
+                .await?
+                .rows_affected();
+                if reparented > 0 {
+                    recompute_subtree_prefix_hashes_tx(tx, &keeper_id, &keeper_prefix, &now)
+                        .await?;
+                }
                 sqlx::query(
                     "UPDATE context_tree_nodes
                      SET status = 'archived', valid = 0,
@@ -483,13 +873,26 @@ async fn merge_duplicate_siblings(
                 .bind(&other_id)
                 .execute(&mut **tx)
                 .await?;
-                sqlx::query(
-                    "UPDATE context_cache_slots SET valid = 0, updated_at = ? WHERE node_id = ?",
-                )
-                .bind(&now)
-                .bind(&other_id)
-                .execute(&mut **tx)
-                .await?;
+                if other_prefix != keeper_prefix {
+                    sqlx::query(
+                        "UPDATE context_cache_slots SET valid = 0, updated_at = ?
+                         WHERE node_id = ? OR prefix_hash = ?",
+                    )
+                    .bind(&now)
+                    .bind(&other_id)
+                    .bind(&other_prefix)
+                    .execute(&mut **tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE context_cache_slots SET valid = 0, updated_at = ?
+                         WHERE node_id = ?",
+                    )
+                    .bind(&now)
+                    .bind(&other_id)
+                    .execute(&mut **tx)
+                    .await?;
+                }
                 archived_ids.insert(other_id);
                 merged = merged.saturating_add(1);
             }
@@ -500,17 +903,59 @@ async fn merge_duplicate_siblings(
 
 async fn demote_low_value_nodes(tx: &mut Transaction<'_, Sqlite>, scope: &str) -> Result<u32> {
     let now = Utc::now().to_rfc3339();
-    // Demote branches whose negative feedback exceeds positive feedback by >= 2
-    // (or exceeds distinct_tasks), without touching underlying memory records.
+    // Demote only non-root active branches (parent_id IS NOT NULL) whose negative
+    // feedback outweighs positive use, cascading demotion + valid=0 + cache-slot
+    // invalidation to all non-archived descendants in the same transaction.
+    let affected: Vec<(String, String)> = sqlx::query_as(
+        "WITH RECURSIVE demote_roots(id) AS (
+            SELECT id FROM context_tree_nodes
+            WHERE scope = ? AND status = 'active'
+              AND parent_id IS NOT NULL AND kind != 'root'
+              AND negative_feedback >= 2
+              AND negative_feedback > positive_feedback + 1
+        ),
+        affected(id) AS (
+            SELECT id FROM demote_roots
+            UNION
+            SELECT n.id FROM context_tree_nodes n
+            JOIN affected a ON n.parent_id = a.id
+            WHERE n.status != 'archived'
+        )
+        SELECT n.id, n.prefix_hash
+        FROM context_tree_nodes n
+        JOIN affected a ON n.id = a.id",
+    )
+    .bind(scope)
+    .fetch_all(&mut **tx)
+    .await?;
+    if affected.is_empty() {
+        return Ok(0);
+    }
+    let ids: Vec<&str> = affected.iter().map(|(id, _)| id.as_str()).collect();
+    let hashes: Vec<&str> = affected.iter().map(|(_, h)| h.as_str()).collect();
+    let ids_json = serde_json::to_string(&ids)?;
+    let hashes_json = serde_json::to_string(&hashes)?;
     let res = sqlx::query(
         "UPDATE context_tree_nodes
-         SET status = 'demoted', updated_at = ?
-         WHERE scope = ? AND status = 'active' AND kind != 'root'
-           AND negative_feedback >= 2
-           AND negative_feedback > positive_feedback + 1",
+         SET status = 'demoted',
+             valid = 0,
+             invalidated_reason = 'demoted due to negative feedback',
+             updated_at = ?
+         WHERE id IN (SELECT value FROM json_each(?))",
     )
     .bind(&now)
-    .bind(scope)
+    .bind(&ids_json)
+    .execute(&mut **tx)
+    .await?;
+    sqlx::query(
+        "UPDATE context_cache_slots
+         SET valid = 0, updated_at = ?
+         WHERE node_id IN (SELECT value FROM json_each(?))
+            OR prefix_hash IN (SELECT value FROM json_each(?))",
+    )
+    .bind(&now)
+    .bind(&ids_json)
+    .bind(&hashes_json)
     .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected() as u32)

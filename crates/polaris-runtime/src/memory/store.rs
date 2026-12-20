@@ -862,6 +862,13 @@ impl Store {
         let note = self.redact(note.trim()).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (task, version, project) = Self::usage_item_revision(&mut tx, usage_id, memory_id).await?;
+        let previous_kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM memory_feedback WHERE usage_id = ? AND memory_id = ?",
+        )
+        .bind(usage_id)
+        .bind(memory_id)
+        .fetch_optional(&mut *tx)
+        .await?;
         sqlx::query("INSERT INTO memory_feedback VALUES(?,?,?,?) ON CONFLICT(usage_id,memory_id) DO UPDATE SET kind=excluded.kind,note=excluded.note")
             .bind(usage_id).bind(memory_id).bind(kind).bind(&note).execute(&mut *tx).await?;
         // One explicit endorsement per receipt. Editing its note is not
@@ -875,30 +882,71 @@ impl Store {
                 .bind(memory_id).bind(usage_id).execute(&mut *tx).await?;
         }
         Self::advance_recall(&mut tx, &project).await?;
-        match kind {
-            "correct" => {
-                sqlx::query(
-                    "UPDATE context_tree_nodes
-                     SET positive_feedback = positive_feedback + 1, updated_at = ?
-                     WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
-                )
-                .bind(Utc::now().to_rfc3339())
-                .bind(memory_id)
-                .execute(&mut *tx)
-                .await?;
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum FeedbackBucket {
+            Positive,
+            Negative,
+        }
+        let bucket = |k: &str| match k {
+            "correct" => Some(FeedbackBucket::Positive),
+            "inapplicable" | "error" => Some(FeedbackBucket::Negative),
+            _ => None,
+        };
+        let old_bucket = previous_kind.as_deref().and_then(bucket);
+        let new_bucket = bucket(kind);
+        if old_bucket != new_bucket {
+            let now = Utc::now().to_rfc3339();
+            match (old_bucket, new_bucket) {
+                (None, Some(FeedbackBucket::Positive)) => {
+                    sqlx::query(
+                        "UPDATE context_tree_nodes
+                         SET positive_feedback = positive_feedback + 1, updated_at = ?
+                         WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
+                    )
+                    .bind(&now)
+                    .bind(memory_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                (None, Some(FeedbackBucket::Negative)) => {
+                    sqlx::query(
+                        "UPDATE context_tree_nodes
+                         SET negative_feedback = negative_feedback + 1, updated_at = ?
+                         WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
+                    )
+                    .bind(&now)
+                    .bind(memory_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                (Some(FeedbackBucket::Positive), Some(FeedbackBucket::Negative)) => {
+                    sqlx::query(
+                        "UPDATE context_tree_nodes
+                         SET positive_feedback = MAX(0, positive_feedback - 1),
+                             negative_feedback = negative_feedback + 1,
+                             updated_at = ?
+                         WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
+                    )
+                    .bind(&now)
+                    .bind(memory_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                (Some(FeedbackBucket::Negative), Some(FeedbackBucket::Positive)) => {
+                    sqlx::query(
+                        "UPDATE context_tree_nodes
+                         SET negative_feedback = MAX(0, negative_feedback - 1),
+                             positive_feedback = positive_feedback + 1,
+                             updated_at = ?
+                         WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
+                    )
+                    .bind(&now)
+                    .bind(memory_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                _ => {}
             }
-            "inapplicable" | "error" => {
-                sqlx::query(
-                    "UPDATE context_tree_nodes
-                     SET negative_feedback = negative_feedback + 1, updated_at = ?
-                     WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
-                )
-                .bind(Utc::now().to_rfc3339())
-                .bind(memory_id)
-                .execute(&mut *tx)
-                .await?;
-            }
-            _ => {}
         }
         if kind == "error" {
             // A complaint about an older projection cannot revive a deleted claim

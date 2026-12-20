@@ -204,12 +204,25 @@ impl MemoryService {
         });
 
         let now = Utc::now();
+        let eligible_by_id: HashMap<&str, &ContextTreeNode> =
+            eligible.iter().map(|n| (n.id.as_str(), n)).collect();
         let mut seen_mem = HashSet::new();
         let mut ordered_memories = Vec::new();
         let mut verified_path = Vec::new();
         let mut stale_nodes = Vec::new();
+        let mut stale_ids: HashSet<String> = HashSet::new();
 
         for node in &selected_nodes {
+            let mut ancestor_stale = false;
+            let mut cursor = node.parent_id.as_deref();
+            while let Some(pid) = cursor {
+                if stale_ids.contains(pid) {
+                    ancestor_stale = true;
+                    break;
+                }
+                cursor = eligible_by_id.get(pid).and_then(|p| p.parent_id.as_deref());
+            }
+
             let mut node_had_valid_ref = false;
             let mut node_stale = false;
             for r in &node.refs {
@@ -218,10 +231,20 @@ impl MemoryService {
                     continue;
                 };
                 // Strict live re-verification: version, status, validity window,
-                // scope, role authorization, and non-private guarantees.
+                // scope, structural node-role compatibility, caller role authorization,
+                // and non-private guarantees.
+                let role_incompatible = match node.role {
+                    None => !live.roles.is_empty(),
+                    Some(r) => !live.roles.is_empty() && !live.roles.contains(&r),
+                };
+                let scope_incompatible = live.scope != node.scope
+                    && !(node.scope != "global" && live.scope == "global");
                 if live.version != r.memory_version
+                    || live.status != "active"
                     || valid(live, now).is_some()
                     || (live.scope != project && live.scope != "global")
+                    || scope_incompatible
+                    || role_incompatible
                     || (!live.roles.is_empty() && !live.roles.contains(&role))
                     || live.id.starts_with(crate::memory::store::CHAT_CORRECTION_PREFIX)
                 {
@@ -237,24 +260,31 @@ impl MemoryService {
                 }
             }
             if node_stale {
+                stale_ids.insert(node.id.clone());
                 stale_nodes.push(node.id.clone());
-            }
-            if node_had_valid_ref {
+            } else if ancestor_stale {
+                stale_ids.insert(node.id.clone());
+            } else if node_had_valid_ref {
                 verified_path.push(node.id.clone());
             }
         }
 
         // Immediately invalidate any node discovered to hold a stale version
         // (defense-in-depth alongside transactional write invalidation).
+        let had_stale_nodes = !stale_nodes.is_empty();
         for stale_id in stale_nodes {
             let _ = self
                 .store
                 .invalidate_tree_node(&stale_id, "runtime version/validity mismatch")
                 .await;
         }
+        if had_stale_nodes {
+            explore_flat = true;
+        }
 
         if verified_path.is_empty() {
             return Ok(TreeNavigationPlan {
+                ordered_memories,
                 explore_flat: true,
                 router_tokens,
                 ..Default::default()

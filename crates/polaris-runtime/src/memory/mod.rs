@@ -151,8 +151,13 @@ impl RecallProjection {
             if room.covers(&projection) {
                 break;
             }
-            let item = packet.items.last_mut().expect("nonempty packet");
-            let item_size = serde_json::to_string(&item)?.chars().count();
+            let idx = packet
+                .items
+                .iter()
+                .rposition(|item| !item.memory_id.starts_with(store::CHAT_CORRECTION_PREFIX))
+                .unwrap_or(packet.items.len() - 1);
+            let item = &mut packet.items[idx];
+            let item_size = serde_json::to_string(item)?.chars().count();
             let keep = if item.memory_id.starts_with(store::CHAT_CORRECTION_PREFIX) {
                 let had_content = !item.content.is_empty();
                 item.content.clear();
@@ -162,9 +167,10 @@ impl RecallProjection {
             };
             packet.estimated_chars = packet.estimated_chars.saturating_sub(item_size as u32);
             if keep {
-                packet.estimated_chars += serde_json::to_string(&item)?.chars().count() as u32;
+                packet.estimated_chars +=
+                    serde_json::to_string(&packet.items[idx])?.chars().count() as u32;
             } else {
-                packet.items.pop();
+                packet.items.remove(idx);
             }
         }
         Ok(())
@@ -1109,6 +1115,60 @@ impl MemoryService {
         let rest = candidates.iter().filter(|(r,_,_)| !reorder || !protected(r)).map(Some);
         let mut current_sources = acquired.map(|a| a.known_source_ids.clone()).unwrap_or_default();
         let mut added_text = Vec::new();
+        // Reserve budget for eligible direct user corrections so large canonical
+        // tree prefixes stay first for KV-cache stability without starving
+        // current-session direct corrections under "召回材料长度限制".
+        let mut reserved_corrections: HashMap<String, (u32, u32)> = HashMap::new();
+        let mut reserved_bytes = 0u32;
+        let mut reserved_chars = 0u32;
+        if lookup.is_none() && !corrections.is_empty() {
+            let mut reservable = available;
+            for (r, score, reason) in &candidates {
+                if !corrections.contains(&r.id) || tree_order.contains_key(&r.id) {
+                    continue;
+                }
+                if retrieval::covered_source(r, &current_files, &current_sources)
+                    || validation
+                        .decision_page
+                        .as_ref()
+                        .is_some_and(|page| page.ids.contains(&r.id))
+                    || *score < policy.minimum
+                {
+                    continue;
+                }
+                let total = r.content.chars().count();
+                let proj = retrieval::passage(&r.content, 0, total);
+                if retrieval::covered(&proj, visible_context, &policy) {
+                    continue;
+                }
+                let mut item = ContextItem {
+                    memory_id: r.id.clone(),
+                    version: r.version,
+                    title: r.title.clone(),
+                    content: proj,
+                    content_start: 0,
+                    content_total: total as u32,
+                    confidence: r.confidence,
+                    status: r.status.clone(),
+                    source_ids: source_refs(r),
+                    purpose: format!("{role:?}: {:?}", r.purpose),
+                    reason: reason.clone(),
+                };
+                let mut encoded = serde_json::to_string(&item)?;
+                if !selection_room.covers(&encoded) {
+                    item.content.clear();
+                    encoded = serde_json::to_string(&item)?;
+                }
+                if reservable.covers(&encoded) {
+                    let bytes = u32::try_from(encoded.len()).unwrap_or(u32::MAX);
+                    let chars = u32::try_from(encoded.chars().count()).unwrap_or(u32::MAX);
+                    reservable.charge(&encoded);
+                    reserved_bytes = reserved_bytes.saturating_add(bytes);
+                    reserved_chars = reserved_chars.saturating_add(chars);
+                    reserved_corrections.insert(r.id.clone(), (bytes, chars));
+                }
+            }
+        }
         for candidate in first.chain([None]).chain(rest) {
             let Some((r, score, reason)) = candidate else {
                 if let Some(found) = acquired {
@@ -1126,6 +1186,10 @@ impl MemoryService {
                 }
                 continue;
             };
+            if let Some((rb, rc)) = reserved_corrections.remove(&r.id) {
+                reserved_bytes = reserved_bytes.saturating_sub(rb);
+                reserved_chars = reserved_chars.saturating_sub(rc);
+            }
             if read_id.is_none() && retrieval::covered_source(r,&current_files,&current_sources) {
                 *usage.excluded.entry("已读取该导航指向的权威来源".into()).or_default() += 1;
                 continue;
@@ -1184,8 +1248,16 @@ impl MemoryService {
                 item.content.clear();
                 encoded = serde_json::to_string(&item)?;
             }
-            if !available.covers(&encoded) {
-                if !whole_rule && shorten_content(&mut item.content, &encoded, available, direct.is_some())? {
+            let item_room = if corrections.contains(&r.id) {
+                available
+            } else {
+                Room {
+                    bytes: available.bytes.saturating_sub(reserved_bytes),
+                    chars: available.chars.saturating_sub(reserved_chars),
+                }
+            };
+            if !item_room.covers(&encoded) {
+                if !whole_rule && shorten_content(&mut item.content, &encoded, item_room, direct.is_some())? {
                     encoded = serde_json::to_string(&item)?;
                 } else if searching && !usage.packet.items.is_empty()
                     && (selection_room.covers(&encoded)
