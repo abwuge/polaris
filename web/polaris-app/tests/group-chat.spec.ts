@@ -1,3 +1,4 @@
+import { confirmCandidate } from './composition-events';
 import { expect, test } from '@playwright/test';
 import type { AgentNode, ChatMessage, Command } from '../src/lib/protocol/generated';
 import { openFixtureApp, runningTask } from './app-fixture';
@@ -140,6 +141,8 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   const textbox = page.getByRole('textbox', { name: 'Chat message' });
   await textbox.fill(mainlinePrompt);
   await textbox.dispatchEvent('keydown', { key: 'Enter', isComposing: true });
+  await confirmCandidate(textbox);
+  await expect(textbox).toHaveValue(mainlinePrompt);
   expect(sent).toHaveLength(0);
   await textbox.press('Shift+Enter');
   await expect(textbox).toHaveValue(`${mainlinePrompt}\n`);
@@ -171,6 +174,8 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   await expect(mentionList.getByRole('option', { name: /@Independent QA #1/ })).toBeVisible();
   await expect(mentionList.getByRole('option', { name: /@Independent QA #2/ })).toBeVisible();
   await textbox.press('ArrowDown');
+  await confirmCandidate(textbox);
+  await expect(mentionList).toBeVisible();
   await textbox.press('Enter');
   await expect(page.getByLabel('Selected recipients')).toContainText('@Independent QA #2');
   await textbox.fill('Please check layout');
@@ -187,7 +192,11 @@ test('opens assistant primary view by default, supports Enter send, group @ auto
   await expect(dialog).toBeVisible();
   const confirmBtn = dialog.getByRole('button', { name: 'Send Broadcast' });
   await expect(confirmBtn).toBeDisabled();
-  await dialog.getByRole('textbox', { name: 'Type YES to confirm broadcast' }).fill('YES');
+  const confirmation = dialog.getByRole('textbox', { name: 'Type YES to confirm broadcast' });
+  await confirmation.fill('YES');
+  await confirmCandidate(confirmation);
+  await expect(dialog).toBeVisible();
+  expect(sent).toHaveLength(2);
   await expect(confirmBtn).toBeEnabled();
   await confirmBtn.click();
   await expect.poll(() => sent.length).toBe(3);

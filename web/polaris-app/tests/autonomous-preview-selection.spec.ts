@@ -1,3 +1,4 @@
+import { confirmCandidate } from './composition-events';
 import { expect, test, type Page } from '@playwright/test';
 import type { AutonomousItem, AutonomousSnapshot, Command, ServerEvent } from '../src/lib/protocol/generated';
 import { fixtureSettings, openFixtureApp } from './app-fixture';
@@ -115,6 +116,9 @@ test('keeps failed decisions editable and reuses a request only for an unchanged
   const submit = dialog.getByRole('button', { name: 'Accept selected' });
   await choice.click();
   await input.fill('Keep my edits');
+  await confirmCandidate(input);
+  await expect(input).toHaveValue('Keep my edits');
+  expect(actions).toHaveLength(0);
   await submit.click();
   await expect(dialog.getByRole('alert')).toContainText('project is unavailable');
   await expect(input).toHaveValue('Keep my edits');

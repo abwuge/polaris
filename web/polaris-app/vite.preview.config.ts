@@ -103,6 +103,7 @@ const outDir = process.env.POLARIS_PREVIEW_OUT
 export default defineConfig({
   plugins: [svelte(), previewVirtualPlugin(), singleFilePreviewPlugin()],
   base: "./",
+  optimizeDeps: { entries: ["preview.html"] },
   build: {
     outDir,
     emptyOutDir: false,

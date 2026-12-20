@@ -1,3 +1,4 @@
+import { confirmCandidate } from './composition-events';
 import { expect, test, type WebSocketRoute } from '@playwright/test';
 import type { AutonomousItem, AutonomousSnapshot, ServerEvent } from '../src/lib/protocol/generated';
 import { fixtureSettings, openFixtureApp } from './app-fixture';
@@ -288,6 +289,9 @@ test('expanding an ask card opens mini-chat without infinite subscribe loop, sup
   await expect(input).toHaveValue('');
   await expect(dialog.getByRole('alert')).toHaveCount(0);
   await input.fill('Check the logs');
+  await confirmCandidate(input);
+  await expect(input).toHaveValue('Check the logs');
+  expect(sentMessages).toEqual(['Go ahead and deploy']);
   await input.press('Enter');
   await expect(dialog).toContainText('Check the logs');
   expect(sentMessages).toEqual(['Go ahead and deploy', 'Check the logs']);
