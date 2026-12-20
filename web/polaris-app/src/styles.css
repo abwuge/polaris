@@ -159,6 +159,10 @@
   box-sizing: border-box;
 }
 
+[hidden]:not([hidden="until-found"]) {
+  display: none !important;
+}
+
 html,
 body,
 #app {
@@ -361,7 +365,7 @@ summary:focus-visible {
   outline-offset: 2px;
 }
 
-input:not([type="checkbox"]):not([type="range"]),
+input:where(:not([type="checkbox"], [type="range"], [type="file"], [type="hidden"], [type="radio"])),
 select,
 textarea {
   display: block;
@@ -379,7 +383,7 @@ textarea {
     background 0.15s ease;
 }
 
-input:not([type="checkbox"]):not([type="range"]):focus,
+input:where(:not([type="checkbox"], [type="range"], [type="file"], [type="hidden"], [type="radio"])):focus,
 select:focus,
 textarea:focus {
   border-color: var(--accent-border);

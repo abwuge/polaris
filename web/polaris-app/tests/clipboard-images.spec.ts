@@ -208,11 +208,13 @@ test('attaches arbitrary files via quiet icon button and drag-and-drop in both c
     }
   } });
 
-  // 1. Quiet icon-only attach button in TaskView with unrestricted multi-file input.
+  // 1. Quiet icon-only attach button in TaskView with unrestricted hidden multi-file input.
   const attachBtn = page.getByRole('button', { name: 'Attach files' });
   await expect(attachBtn).toBeVisible();
   expect((await attachBtn.innerText()).trim()).toBe('');
   const taskFileInput = page.locator('form.composer-card input[type="file"]');
+  await expect(taskFileInput).toBeHidden();
+  await expect(taskFileInput).toHaveCSS('display', 'none');
   await expect(taskFileInput).not.toHaveAttribute('accept', /.+/);
 
   // 2. Window-level drag guard prevents browser navigation on outside drop and keeps draft intact.
@@ -278,10 +280,13 @@ test('attaches arbitrary files via quiet icon button and drag-and-drop in both c
   await expect.poll(() => initial?.files?.map((f) => f.name)).toEqual(['report.pdf']);
   await expect(page.locator('#chat-message-goal')).toContainText('report.pdf');
 
-  // 5. ChatComposer also offers quiet icon-only attach button + drag-and-drop for non-image files + failed retry.
+  // 5. ChatComposer also offers quiet icon-only attach button + hidden file input + drag-and-drop for non-image files + failed retry.
   const chatAttachBtn = page.locator('form.chat-composer').getByRole('button', { name: 'Attach files' });
   await expect(chatAttachBtn).toBeVisible();
   expect((await chatAttachBtn.innerText()).trim()).toBe('');
+  const chatFileInput = page.locator('form.chat-composer input[type="file"]');
+  await expect(chatFileInput).toBeHidden();
+  await expect(chatFileInput).toHaveCSS('display', 'none');
 
   const chatForm = page.locator('form.chat-composer');
   await chatForm.evaluate((el) => {
