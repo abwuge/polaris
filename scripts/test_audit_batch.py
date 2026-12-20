@@ -1,4 +1,5 @@
 """Synthetic checks for audited reductions, without starting Polaris."""
+from contextlib import closing
 import importlib.util
 import json
 from pathlib import Path
@@ -16,7 +17,7 @@ t=lambda n:f'2026-01-02T00:00:{n:02d}+00:00'
 SECRET='synthetic-personal-content-must-not-be-reported'
 
 def seed(p):
-    with sqlite3.connect(p) as c:
+    with closing(sqlite3.connect(p)) as c, c:
         c.executescript("""
 CREATE TABLE tasks(id,status,created_at,updated_at,memory_enabled,owner_task_id);
 CREATE TABLE events(task_id,seq,timestamp,agent_id,kind_type,input_tokens,output_tokens,cached_tokens,kind_json);
@@ -68,7 +69,7 @@ class CollectAudit(unittest.TestCase):
             self.assertEqual(a['created_to_subscription_s'],1)
             self.assertEqual(a['duration_s'],9)
             self.assertEqual(a['first_tool_s'],3)
-            self.assertEqual(a['bindings_reported']['assistant'],[{'model_matches':True,'high':True,'pinned_provider':True}])
+            self.assertEqual(a['bindings_reported']['assistant'],[{'model_matches':True,'effort':'high','pinned_provider':True}])
             self.assertEqual(a['wire_capture']['not_captured_count'],4)
             self.assertEqual(a['wire_capture']['replayed_event_rows'],1)
             self.assertEqual(a['wire_capture']['repeated_lifetime_usage_snapshots'],1)
@@ -116,7 +117,7 @@ class CollectAudit(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             db=Path(d)/'polaris.db';seed(db)
             child='10000000-0000-4000-8000-000000000004'
-            with sqlite3.connect(db) as c:
+            with closing(sqlite3.connect(db)) as c, c:
                 c.execute('UPDATE tasks SET updated_at=? WHERE id=?',(t(22),FIRST))
                 c.execute("UPDATE tasks SET status='failed',updated_at=? WHERE id=?",(t(17),SECOND))
                 c.execute("INSERT INTO tasks VALUES(?, 'succeeded', ?,?,0,?)",(child,t(14),t(18),FIRST))

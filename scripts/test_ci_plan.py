@@ -143,7 +143,12 @@ class PlanTests(unittest.TestCase):
                              (True, False, False, False, set()))
 
     def test_planner_and_hygiene_only(self):
-        paths = {"scripts/ci_plan.py", "scripts/test_ci_plan.py", "scripts/check-repo-hygiene.py"}
+        paths = {
+            "scripts/ci_plan.py", "scripts/test_ci_plan.py", "scripts/check-repo-hygiene.py",
+            "scripts/audit-batch.py", "scripts/test_audit_batch.py", "scripts/audit-models.py",
+            "scripts/test_audit_models.py", "scripts/audit_decisions.py", "scripts/audit_metrics.py",
+            "scripts/audit-task.mjs", "scripts/test_audit_task.mjs",
+        }
         self.assertEqual(select(paths, PLUGINS, PROTOCOL, DESKTOP), (False, False, False, False, set()))
         self.assertEqual(select(paths | {"crates/sdk/src/lib.rs"}, PLUGINS, PROTOCOL, DESKTOP),
                          (True, False, False, False, set(PLUGINS)))

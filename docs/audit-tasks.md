@@ -1,5 +1,7 @@
 # Parallel Task Auditing
 
+For model behavior, first-pass QA and post-approval wait time, see [Evaluating models on project work](model-evaluation.md).
+
 `scripts/audit-batch.py` summarizes explicitly specified tasks and their descendant sub-tasks. It reads only the local SQLite database and optional sampling files—it does not invoke models, modify settings, or export chat bodies, tool output, commands, file paths, or account details.
 
 ```sh
@@ -21,7 +23,7 @@ Replace the example UUIDs with real task IDs. By default the script reads `~/.po
   python3 scripts/audit-resources.py --normalized --seconds 180 --interval 2 --out ./resources.jsonl
   ```
   Reports CPU, memory footprint, and I/O for `polaris-server`, its child processes, and attributable WebKit processes. This reflects host-level overhead rather than per-task cost, may miss short-lived processes, and does not measure SSD wear. `--normalized` strips raw PIDs, spawn counts, command lines, and paths, storing only counters and per-sample anonymous process indices.
-- **Protocol observation (`--observer-dir`)**: Optional per-task-label directories containing `events.ndjson` and a matching `admission.json`. Events are deduplicated by sequence number to compare persisted messages against live-observed frames (role bindings and progress summaries only—avoid capturing full response payloads). Without observer data, drop rates and binding checks are omitted.
+- **Protocol observation (`--observer-dir`)** uses one optional directory per task label containing `events.ndjson` from `scripts/audit-task.mjs`. The subscription record must identify the requested task. The observer records each event sequence number once, including when a refreshed snapshot overlaps live updates. Progress records from snapshots and live updates contain cumulative usage for that task. Use the latest totals even if the event window covers only part of the task. Without observer data, drop rates and binding checks are omitted.
 
 ## Auditing Retries Only
 

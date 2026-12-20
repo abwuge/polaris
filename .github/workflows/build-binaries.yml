@@ -66,8 +66,13 @@ jobs:
         shell: bash
         run: |
           python3 scripts/check-repo-hygiene.py
-      - name: test CI selection
-        run: python3 -m unittest discover -s scripts -p test_ci_plan.py
+      - name: test CI selection and local audit reports
+        run: python3 -m unittest discover -s scripts -p 'test_*.py'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: test the task observer offline
+        run: node --test scripts/test_audit_task.mjs
       - name: select affected modules
         id: plan
         env:

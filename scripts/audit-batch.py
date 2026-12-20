@@ -6,7 +6,6 @@ error text are exported. Task/agent identifiers are only used as join keys.
 """
 from collections import Counter, defaultdict
 from contextlib import closing
-from datetime import datetime
 import argparse
 import json
 import os
@@ -16,6 +15,8 @@ import sqlite3
 import statistics
 from time import time
 from uuid import UUID
+
+from audit_metrics import ROLES, TOOL_NAMES, enum, normalize_usage, stamp
 
 TASKS = """
 WITH RECURSIVE tree(id) AS (
@@ -59,15 +60,6 @@ FROM chat_messages WHERE task_id=? AND (kind IN ('tool','delivery') OR sender_ty
 ORDER BY seq
 """
 TERMINAL = {'succeeded', 'failed', 'halted', 'aborted'}
-ROLES = {'assistant', 'tech_director', 'executor', 'quality_gate', 'reflection'}
-TOOL_NAMES = {'inspect', 'read', 'edit', 'replace', 'run', 'delegate', 'recall', 'conversation',
-              'list_models', 'generate_image', 'deliver', 'finish', 'other'}
-
-def enum(val, allowed):
-    return val if val in allowed else 'other'
-
-def stamp(x):
-    return datetime.fromisoformat(x.replace('Z','+00:00')).timestamp()
 
 def delta(a, b):
     return None if a is None or b is None else round(b-a,3)
@@ -80,20 +72,6 @@ def observed(path):
     with path.open('rb') as f:
         return [json.loads(line) for line in f if line.endswith(b'\n')]
 
-def normalize_usage(tuples):
-    cnt=Counter()
-    for inputs, outputs, cached in tuples:
-        if not (inputs or outputs):
-            continue
-        cnt['metered_events']+=1
-        cnt['input_including_cached']+=inputs
-        cnt['output']+=outputs
-        if cached is None:
-            cnt['input_cache_breakdown_missing']+=inputs
-        else:
-            cnt['cached_input_known']+=min(max(cached,0),inputs)
-        cnt['reported_rows_with_cache']+=cached is not None
-    return dict(cnt) if cnt else None
 
 def per_task(db, root, aliases, expected_model, observer, clock, after=None):
     # Child event sequences are independent; no child watermark was supplied.
@@ -196,7 +174,7 @@ def per_task(db, root, aliases, expected_model, observer, clock, after=None):
     for r in wire:
         for b in r['models']:
             role=enum(b['role'],ROLES)
-            bindings[role].add((b['model']==expected_model,b['effort']=='high',bool(b['pinned_provider'])))
+            bindings[role].add((b['model']==expected_model,b['effort'],b['pinned_provider']))
     sent,subscribed=('retry_sent','retry_ack') if scoped else ('request_sent','subscribed')
     stages={key:next((stamp(r['at']) for r in observer if r.get('kind')==kind),None)
             for key,kind in [('request_sent',sent),('subscribed',subscribed)]}
@@ -237,7 +215,8 @@ def per_task(db, root, aliases, expected_model, observer, clock, after=None):
                       'repeated_lifetime_usage_snapshots':len(progress_rows)-progress_distinct},
       'qa_observation':qa_state, 'provider_context_peak_tokens':None,
       'provider_physical_requests':None,
-      'bindings_reported':{a:[{'model_matches':m,'high':h,'pinned_provider':p} for m,h,p in sorted(v)]
+      'bindings_reported':{a:[{'model_matches':m,'effort':e,'pinned_provider':p}
+                              for m,e,p in sorted(v,key=lambda x: (x[0],x[1] or '',str(x[2])))]
                            for a,v in bindings.items()},
       'execution_roles':sorted(phase,key=lambda r:r['first_s']),
       'recorded_usage_by_role':{role:normalize_usage(v) for role,v in usages.items()},
@@ -372,10 +351,10 @@ def cli():
         for k,v in ids.items():
             folder=args.observer_dir/k
             if (folder/'events.ndjson').is_file():
-                admission=json.loads((folder/'admission.json').read_text())
-                if str(UUID(admission['task_id']))!=str(UUID(v)):
+                rows=observed(folder/'events.ndjson')
+                if {r.get('task_id') for r in rows if r.get('kind')=='subscribed'}!={str(UUID(v))}:
                     p.error(f'observer does not belong to task label {k}')
-                obs[k]=observed(folder/'events.ndjson')
+                obs[k]=rows
     try:
         result=rollup(args.data_dir/'polaris.db',ids,args.model,obs,observed(args.resources),after=after)
     except ValueError as error:

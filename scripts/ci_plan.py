@@ -154,7 +154,12 @@ def select(changes, plugins, protocol_deps, desktop_deps):
     for path in changes:
         if non_build_path(path):
             continue
-        if path in {"scripts/ci_plan.py", "scripts/test_ci_plan.py", "scripts/check-repo-hygiene.py"}:
+        if path in {
+            "scripts/ci_plan.py", "scripts/test_ci_plan.py", "scripts/check-repo-hygiene.py",
+            "scripts/audit-batch.py", "scripts/test_audit_batch.py", "scripts/audit-models.py",
+            "scripts/test_audit_models.py", "scripts/audit_decisions.py", "scripts/audit_metrics.py",
+            "scripts/audit-task.mjs", "scripts/test_audit_task.mjs",
+        }:
             # The planning/hygiene job always checks these. They do not change
             # the inputs or commands of any build/validation job.
             continue
