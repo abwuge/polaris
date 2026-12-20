@@ -10,6 +10,12 @@ use polaris_plugin_sdk::{
 /// siblings. The scheduler admits only identical checkout snapshots.
 pub(crate) struct SharedReads(Vec<FileObservation>);
 
+impl SharedReads {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct EvidenceStep {
     pub step: usize,

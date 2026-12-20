@@ -228,7 +228,7 @@ fn restored_prompt_advertises_only_the_live_economy_binding() {
         let prompt = restored.instructions();
         assert_eq!(prompt.contains("An economy worker is available"), enabled);
         assert_eq!(prompt.contains("gemini-4-hydrogen"), enabled);
-        assert_eq!(prompt.contains("omit model and reasoning_effort"), enabled);
+        assert_eq!(prompt.contains("set economy: true in delegate and omit model"), enabled);
         assert_eq!(prompt, build(enabled).instructions());
     }
 }

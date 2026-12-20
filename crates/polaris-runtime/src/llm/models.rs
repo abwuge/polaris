@@ -203,13 +203,30 @@ impl Models {
         }))
     }
 
-    fn cached_catalog(&self, profile: &ProviderProfile) -> Option<Arc<Vec<ModelOption>>> {
+    fn cached_catalog_with_source(
+        &self,
+        profile: &ProviderProfile,
+    ) -> Option<(Arc<Vec<ModelOption>>, &'static str)> {
         let signature = serde_json::to_string(profile).ok()?;
         let ttl = self.catalog_ttl(profile);
         let inventory = self.inventory.lock().unwrap();
         let slot = inventory.get(&profile.id).filter(|entry| entry.signature == signature)?;
-        let catalog = slot.catalog.get().filter(|entry| entry.fetched.elapsed() < ttl)?;
-        catalog.options.as_ref().ok().cloned()
+        if let Some(options) = slot
+            .catalog
+            .get()
+            .filter(|entry| entry.fetched.elapsed() < ttl)
+            .and_then(|entry| entry.options.as_ref().ok())
+        {
+            return Some((options.clone(), "fresh"));
+        }
+        slot.last_good
+            .as_ref()
+            .map(|options| (options.clone(), "last_good"))
+    }
+
+    fn cached_catalog(&self, profile: &ProviderProfile) -> Option<Arc<Vec<ModelOption>>> {
+        self.cached_catalog_with_source(profile)
+            .map(|(options, _)| options)
     }
 
     // Each connection shares one in-flight fetch. Invalidating its slot detaches
@@ -737,5 +754,77 @@ mod tests {
         models.invalidate_provider(&profile.id);
         let err = models.model_options(&profile).await.unwrap_err();
         assert!(err.to_string().contains("检查 Antigravity 登录状态超时"));
+    }
+
+    #[tokio::test]
+    async fn cached_catalog_reuses_last_good_after_ttl_and_respects_signature_and_invalidation() {
+        struct StaticProvider;
+        #[async_trait::async_trait]
+        impl ModelProvider for StaticProvider {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["antigravity"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn crate::llm::LlmClient>> {
+                unreachable!()
+            }
+            async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
+                Ok(vec![
+                    ModelOption {
+                        id: "gemini-helium".into(),
+                        name: "Helium".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+                        default_reasoning_effort: Some("high".into()),
+                    },
+                    ModelOption {
+                        id: "gemini-4-hydrogen".into(),
+                        name: "Hydrogen".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("medium".into()),
+                    },
+                ])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("cached.db")).await.unwrap());
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.tuning.catalog_ttl_secs = 0;
+        store.save_app_settings(&settings).await.unwrap();
+
+        let profile = ProviderProfile {
+            id: "agy".into(),
+            name: "Antigravity".into(),
+            protocol: "antigravity".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "gemini-helium".into(),
+        };
+        store.put_provider(&profile).await.unwrap();
+        let models = Models::new(store, vec![Arc::new(StaticProvider)]);
+
+        assert!(models.cached_catalog(&profile).is_none());
+        let _ = models.model_options(&profile).await.unwrap();
+
+        // With TTL=0, the fresh entry is immediately expired, yet cached_catalog reuses last_good.
+        let (cached, source) = models
+            .cached_catalog_with_source(&profile)
+            .expect("last_good should remain usable after TTL expiry");
+        assert_eq!(source, "last_good");
+        assert_eq!(cached.len(), 2);
+
+        // Changing profile signature must not reuse stale inventory.
+        let mut changed = profile.clone();
+        changed.endpoint = "https://other.example".into();
+        assert!(models.cached_catalog(&changed).is_none());
+
+        // Explicit invalidation clears cached_catalog too.
+        models.invalidate_provider(&profile.id);
+        assert!(models.cached_catalog(&profile).is_none());
     }
 }

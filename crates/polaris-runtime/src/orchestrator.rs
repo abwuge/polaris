@@ -793,14 +793,50 @@ impl RunContext {
         model: &ModelId,
     ) -> Option<RoleSettings> {
         let selection = self.runner.config.roles.dynamic_models()?;
-        if self.all_roles || selection.settings.executor != RoleSettings::default()
-            || !matches!(role, AgentRole::Assistant | AgentRole::TechDirector) {
+        if !matches!(role, AgentRole::Assistant | AgentRole::TechDirector) {
+            return None;
+        }
+        if self.all_roles {
+            tracing::debug!(
+                task = %self.task,
+                ?role,
+                model = %model.id,
+                reason = "all_roles_pinned",
+                "skipped economy worker"
+            );
+            return None;
+        }
+        if selection.settings.executor != RoleSettings::default() {
+            tracing::debug!(
+                task = %self.task,
+                ?role,
+                model = %model.id,
+                reason = "manual_executor_override",
+                "skipped economy worker"
+            );
             return None;
         }
         let profile_id = match assigned.filter(|binding| !binding.profile_id.is_empty()) {
             Some(binding) => binding.profile_id.clone(),
-            None if role == AgentRole::Assistant => selection.primary.id.clone(),
-            None => self.runner.store.task_model_plan(self.task).await.ok().flatten()?.tech_director.profile_id,
+            None if role == AgentRole::Assistant => self
+                .runner
+                .store
+                .task_model_plan(self.task)
+                .await
+                .ok()
+                .flatten()
+                .map(|plan| plan.assistant.profile_id)
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| selection.primary.id.clone()),
+            None => self
+                .runner
+                .store
+                .task_model_plan(self.task)
+                .await
+                .ok()
+                .flatten()?
+                .tech_director
+                .profile_id,
         };
         selection.models.economy_worker(&profile_id, model).await
     }

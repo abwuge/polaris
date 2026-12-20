@@ -4,6 +4,16 @@
     "cost_hint": "Gemini API 的单位 token 标准价高于 Gemini 4 Hydrogen。订阅实际额度不同。",
     "economy_executor": {"model": "gemini-4-hydrogen", "protocols": ["antigravity", "gemini"]}
   },
+  "gemini-helium": {
+    "capabilities": "适合指挥、复杂判断、规划与独立质检，也能执行。",
+    "cost_hint": "高端规划模型；有明确接口、范围和验收条件的执行子任务可优先委派给 Gemini 4 Hydrogen。",
+    "economy_executor": {"model": "gemini-4-hydrogen", "protocols": ["antigravity", "gemini"]}
+  },
+  "gemini-4-carbon": {
+    "capabilities": "适合指挥、复杂判断与独立质检，也能执行。",
+    "cost_hint": "高端规划模型；有明确接口、范围和验收条件的执行子任务可优先委派给 Gemini 4 Hydrogen。",
+    "economy_executor": {"model": "gemini-4-hydrogen", "protocols": ["antigravity", "gemini"]}
+  },
   "gemini-4-hydrogen": {
     "capabilities": "适合有明确接口、文件范围和验收条件的实现或转换。",
     "cost_hint": "Gemini API 标准的输入、缓存读和输出单价为 Neon 的一半，实际总开销与订阅计量取决于执行。"

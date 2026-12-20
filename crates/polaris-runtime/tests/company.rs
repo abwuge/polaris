@@ -750,6 +750,399 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
 }
 
 #[tokio::test]
+async fn helium_economy_delegation_handles_stale_catalog_downgraded_effort_and_grouped_shared_discovery() {
+    struct HeliumMixedModels {
+        planner: Arc<Script>,
+        scout_calls: Arc<AtomicUsize>,
+        scout_goals: Arc<Mutex<Vec<String>>>,
+        shared_prefix: Arc<Mutex<Option<Vec<Value>>>>,
+        shared_key: Arc<Mutex<Option<String>>>,
+        branch_turns: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+        catalog_calls: AtomicUsize,
+    }
+
+    struct HeliumMixedClient {
+        planner: Arc<Script>,
+        scout_calls: Arc<AtomicUsize>,
+        scout_goals: Arc<Mutex<Vec<String>>>,
+        shared_prefix: Arc<Mutex<Option<Vec<Value>>>>,
+        shared_key: Arc<Mutex<Option<String>>>,
+        branch_turns: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+    }
+
+    #[async_trait]
+    impl models::ModelProvider for HeliumMixedModels {
+        fn protocols(&self) -> Vec<&str> {
+            vec!["antigravity"]
+        }
+        async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+            Ok(Arc::new(HeliumMixedClient {
+                planner: self.planner.clone(),
+                scout_calls: self.scout_calls.clone(),
+                scout_goals: self.scout_goals.clone(),
+                shared_prefix: self.shared_prefix.clone(),
+                shared_key: self.shared_key.clone(),
+                branch_turns: self.branch_turns.clone(),
+            }))
+        }
+        async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
+            self.catalog_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![
+                serde_json::from_value(json!({
+                    "id":"gemini-helium",
+                    "name":"Helium",
+                    "reasoning_efforts":["low","medium","high","xhigh"],
+                    "default_reasoning_effort":"high"
+                }))?,
+                serde_json::from_value(json!({
+                    "id":"gemini-4-hydrogen",
+                    "name":"Hydrogen",
+                    "reasoning_efforts":["low","medium","high"],
+                    "default_reasoning_effort":"medium"
+                }))?,
+            ])
+        }
+    }
+
+    #[async_trait]
+    impl LlmClient for HeliumMixedClient {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let system = request.system.as_deref().unwrap_or_default();
+            if system.contains("independent acceptance review") {
+                return Quality.complete(request).await;
+            }
+            if system.starts_with("The root") {
+                let mut reply = self.planner.complete(request.clone()).await?;
+                let mut step: Value = serde_json::from_str(&reply.text).unwrap();
+                let name = step.as_object_mut().unwrap().remove("step").unwrap();
+                let call_id = format!("root-{}", self.planner.calls.lock().unwrap().len());
+                reply.text.clear();
+                reply.tool_calls.push(FunctionCall {
+                    name: name.as_str().unwrap().to_owned(),
+                    call_id,
+                    arguments: step.to_string(),
+                });
+                return Ok(reply);
+            }
+
+            let mut input = request
+                .replay
+                .as_ref()
+                .map(|r| r.input.clone())
+                .unwrap_or_default();
+            input.extend(request.response_input());
+            let body = serde_json::to_string(&input).unwrap();
+            let sent_len = input.len();
+            let wrap = |mut input: Vec<Value>, mut step: Value, ready_text: Option<&str>, cache_prefix: bool| {
+                let mut out = LlmResponse {
+                    text: String::new(),
+                    tool_calls: Vec::new(),
+                    usage: TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 2,
+                        ..Default::default()
+                    },
+                    replay: None,
+                };
+                if let Some(text) = ready_text {
+                    out.text = text.into();
+                    input.push(json!({"type":"message","role":"assistant","content":text}));
+                } else {
+                    let name = step.as_object_mut().unwrap().remove("step").unwrap();
+                    let call_id = format!("call-{}-{}", request.model.id, input.len());
+                    let arguments = step.to_string();
+                    input.push(json!({
+                        "type": "function_call",
+                        "name": name,
+                        "call_id": call_id,
+                        "arguments": arguments,
+                    }));
+                    out.tool_calls.push(FunctionCall {
+                        name: name.as_str().unwrap().to_owned(),
+                        call_id,
+                        arguments,
+                    });
+                }
+                if cache_prefix {
+                    *self.shared_prefix.lock().unwrap() = Some(input.clone());
+                }
+                out.replay = Some(ReplayHistory {
+                    input,
+                    scope: "endpoint:helium-mixed".into(),
+                    sent_len,
+                    parameters: json!({
+                        "model": request.model.id,
+                        "prompt_cache_key": request.prompt_cache_key,
+                        "tools": request.tools,
+                    }),
+                });
+                out
+            };
+
+            // Shared discovery scout turn (must ONLY run for the 2x Hydrogen medium subgroup).
+            if request.prompt_cache_key.as_deref().is_some_and(|k| k.starts_with("polaris:shared:"))
+                && !body.contains("BRANCH-ECON-A")
+                && !body.contains("BRANCH-ECON-B")
+            {
+                assert_eq!(request.model.id, "gemini-4-hydrogen");
+                assert_eq!(request.model.effort.as_str(), "medium");
+                if let Some(msg) = request.messages.first() {
+                    self.scout_goals.lock().unwrap().push(msg.content.clone());
+                }
+                let key = request.prompt_cache_key.clone().unwrap();
+                *self.shared_key.lock().unwrap() = Some(key);
+                return match self.scout_calls.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let calls = vec![
+                            FunctionCall {
+                                name: "read".into(),
+                                call_id: "shared-a".into(),
+                                arguments: json!({"file":"a.txt","intent":"读取共享文件 a"}).to_string(),
+                            },
+                            FunctionCall {
+                                name: "read".into(),
+                                call_id: "shared-b".into(),
+                                arguments: json!({"file":"b.txt","intent":"读取共享文件 b"}).to_string(),
+                            },
+                        ];
+                        for call in &calls {
+                            input.push(json!({
+                                "type": "function_call",
+                                "name": call.name,
+                                "call_id": call.call_id,
+                                "arguments": call.arguments,
+                            }));
+                        }
+                        Ok(LlmResponse {
+                            text: String::new(),
+                            tool_calls: calls,
+                            usage: TokenUsage { input_tokens: 6, output_tokens: 2, ..Default::default() },
+                            replay: Some(ReplayHistory {
+                                input,
+                                scope: "endpoint:helium-mixed".into(),
+                                sent_len,
+                                parameters: json!({
+                                    "model": request.model.id,
+                                    "prompt_cache_key": request.prompt_cache_key,
+                                    "tools": request.tools,
+                                }),
+                            }),
+                        })
+                    }
+                    1 => Ok(wrap(input, json!({}), Some("READY."), true)),
+                    _ => panic!("unexpected extra scout call"),
+                };
+            }
+
+            let branch = if body.contains("BRANCH-ECON-A") {
+                ("econ-a", "a.txt", true)
+            } else if body.contains("BRANCH-ECON-B") {
+                ("econ-b", "b.txt", true)
+            } else if body.contains("BRANCH-MAIN") {
+                ("main-only", "c.txt", false)
+            } else if body.contains("BRANCH-XHIGH") {
+                ("econ-xhigh", "d.txt", false)
+            } else {
+                panic!("unknown worker prompt: {body}");
+            };
+            let turn = {
+                let mut turns = self.branch_turns.lock().unwrap();
+                let entry = turns.entry(branch.0.to_owned()).or_insert(0);
+                let current = *entry;
+                *entry += 1;
+                current
+            };
+            if branch.2 {
+                // Grouped Hydrogen medium workers inherit shared discovery and edit directly without re-reading.
+                assert_eq!(request.model.id, "gemini-4-hydrogen");
+                assert_eq!(request.model.effort.as_str(), "medium");
+                assert_eq!(request.prompt_cache_key, *self.shared_key.lock().unwrap());
+                assert!(input.starts_with(self.shared_prefix.lock().unwrap().as_ref().unwrap()));
+                let step = match turn {
+                    0 => edit(branch.1, "updated"),
+                    1 => verify(&check_file(branch.1)),
+                    2 => done(),
+                    _ => panic!("extra turn for {}", branch.0),
+                };
+                Ok(wrap(input, step, None, false))
+            } else {
+                // Main and unsupported-effort workers run independently on Helium.
+                assert_eq!(request.model.id, "gemini-helium");
+                assert_ne!(request.prompt_cache_key, *self.shared_key.lock().unwrap());
+                let step = match turn {
+                    0 => json!({"step":"read","file":branch.1,"intent":"独立读取目标文件"}),
+                    1 => edit(branch.1, "updated"),
+                    2 => verify(&check_file(branch.1)),
+                    3 => done(),
+                    _ => panic!("extra turn for {}", branch.0),
+                };
+                Ok(wrap(input, step, None, false))
+            }
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        std::fs::write(work.path().join(file), format!("orig-{file}")).unwrap();
+    }
+
+    let mut delegated_mixed = delegate(vec![
+        json!({
+            "title": "econ-a",
+            "instruction": "BRANCH-ECON-A: update a.txt",
+            "role": "executor",
+            "economy": true,
+            "reasoning_effort": "medium",
+            "dod": {"criteria": ["a.txt updated"], "checks": [check_file("a.txt")]}
+        }),
+        json!({
+            "title": "econ-b",
+            "instruction": "BRANCH-ECON-B: update b.txt",
+            "role": "executor",
+            "economy": true,
+            "reasoning_effort": "medium",
+            "dod": {"criteria": ["b.txt updated"], "checks": [check_file("b.txt")]}
+        }),
+        json!({
+            "title": "main-only",
+            "instruction": "BRANCH-MAIN: update c.txt",
+            "role": "executor",
+            "economy": false,
+            "dod": {"criteria": ["c.txt updated"], "checks": [check_file("c.txt")]}
+        }),
+    ]);
+    delegated_mixed["shared_context"] = json!("检查共享文件并在分支中各自修改");
+
+    let delegated_xhigh = delegate(vec![json!({
+        "title": "econ-xhigh",
+        "instruction": "BRANCH-XHIGH: update d.txt",
+        "role": "executor",
+        "economy": true,
+        "reasoning_effort": "xhigh",
+        "dod": {"criteria": ["d.txt updated"], "checks": [check_file("d.txt")]}
+    })]);
+
+    let planner = Script::new(vec![delegated_mixed, delegated_xhigh, done()]);
+    let scout_calls = Arc::new(AtomicUsize::new(0));
+    let scout_goals = Arc::new(Mutex::new(Vec::new()));
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+    let primary = ProviderProfile {
+        id: "agy".into(),
+        name: "Antigravity".into(),
+        protocol: "antigravity".into(),
+        model_catalog_url: None,
+        endpoint: String::new(),
+        default_model: "gemini-helium".into(),
+    };
+    store.put_provider(&primary).await.unwrap();
+
+    // TTL=0 simulates a >30s expired catalog cache before the root role starts:
+    // cached_catalog must reuse last_good so Hydrogen stays advertised and active.
+    let mut settings = AppSettings::default();
+    settings.tuning.catalog_ttl_secs = 0;
+    let high = ReasoningEffort::new("high").unwrap();
+    let helium_binding = RoleSettings {
+        profile_id: primary.id.clone(),
+        model_override: "gemini-helium".into(),
+        reasoning_effort: Some(high.clone()),
+    };
+    settings.quality_gate = helium_binding.clone();
+    store.save_app_settings(&settings).await.unwrap();
+
+    let provider = Arc::new(HeliumMixedModels {
+        planner: planner.clone(),
+        scout_calls: scout_calls.clone(),
+        scout_goals: scout_goals.clone(),
+        shared_prefix: Arc::new(Mutex::new(None)),
+        shared_key: Arc::new(Mutex::new(None)),
+        branch_turns: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        catalog_calls: AtomicUsize::new(0),
+    });
+    let models = Arc::new(models::Models::new(store.clone(), vec![provider.clone()]));
+    let assistant = models.binding_with_effort(&helium_binding, &high).await.unwrap();
+
+    let mut plan = models::ModelPlan::new(&settings, &primary);
+    plan.reasoning_effort = high.clone();
+    plan.executor = helium_binding.clone();
+
+    let runner = Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().into(),
+            budget: Budget::default(),
+            context: ContextSettings::default(),
+            files: FileSettings::default(),
+            preview_formats: Vec::new(),
+            max_revisions: Some(2),
+            roles: RoleClients::dynamic(assistant, models, settings, primary, |_| {}),
+        },
+    );
+    let task = prepare_checked_fixture(
+        &runner,
+        &store,
+        "Run mixed Helium and Hydrogen batch".into(),
+        Verification::default(),
+    )
+    .await
+    .unwrap();
+    store.save_task_model_plan(task, &plan).await.unwrap();
+
+    let report = tokio::time::timeout(Duration::from_secs(15), runner.run_prepared(task))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    // 1. Stale catalog (TTL=0) still advertised Hydrogen to Helium via last_good.
+    {
+        let planner_calls = planner.calls.lock().unwrap();
+        assert!(planner_calls[0]
+            .system
+            .as_deref()
+            .unwrap()
+            .contains("An economy worker is available (gemini-4-hydrogen"));
+    }
+
+    // 2. Shared discovery ran ONCE (2 scout turns: 1 parallel read batch + 1 READY.)
+    //    and ONLY planned branches for the 2x Hydrogen medium subgroup.
+    assert_eq!(scout_calls.load(Ordering::SeqCst), 2);
+    {
+        let goals = scout_goals.lock().unwrap();
+        assert!(goals[0].contains(r#"["econ-a","econ-b"]"#));
+        assert!(!goals[0].contains("main-only"));
+        assert!(!goals[0].contains("econ-xhigh"));
+    }
+
+    // 3. Verify exact model + effort bindings for every child in the mixed batch.
+    let nodes = store.agents(task).await.unwrap();
+    let find_node = |title: &str| nodes.iter().find(|n| n.title == title).unwrap();
+    for title in ["econ-a", "econ-b"] {
+        let binding = find_node(title).model_binding.as_ref().unwrap();
+        assert_eq!(binding.model_override, "gemini-4-hydrogen");
+        assert_eq!(binding.reasoning_effort.as_ref().unwrap().as_str(), "medium");
+    }
+    let xhigh_binding = find_node("econ-xhigh").model_binding.as_ref().unwrap();
+    assert_eq!(xhigh_binding.model_override, "gemini-helium");
+    assert_eq!(xhigh_binding.reasoning_effort.as_ref().unwrap().as_str(), "xhigh");
+    let items = store.events_after(task, EventSeq::ZERO).await.unwrap();
+    assert!(items.iter().any(|e| e.agent_id == Some(find_node("main-only").id)
+        && matches!(&e.kind, EventKind::RoleActivity { model, status: RoleStatus::Completed, .. } if model == "gemini-helium")));
+
+    // 4. All 4 files merged cleanly.
+    for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+        assert_eq!(
+            std::fs::read_to_string(work.path().join(file)).unwrap(),
+            "updated"
+        );
+    }
+}
+
+#[tokio::test]
 async fn delegated_roles_receive_the_assignment_once_and_see_project_coordination() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();

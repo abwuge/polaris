@@ -175,6 +175,14 @@ fn is_auto(settings: &RoleSettings) -> bool {
     settings.profile_id.is_empty() && settings.model_override.is_empty()
 }
 
+fn catalog_notes(model_id: &str) -> Option<&'static ModelNotes> {
+    MODEL_CATALOG.get(model_id).or_else(|| {
+        model_id
+            .rsplit_once('/')
+            .and_then(|(_, name)| MODEL_CATALOG.get(name))
+    })
+}
+
 impl Models {
     pub async fn model_options(
         &self,
@@ -182,7 +190,7 @@ impl Models {
     ) -> Result<Vec<polaris_core::ModelOption>> {
         let mut options = (*self.catalog(profile).await?).clone();
         for option in &mut options {
-            if let Some(notes) = MODEL_CATALOG.get(&option.id) {
+            if let Some(notes) = catalog_notes(&option.id) {
                 option.capabilities = Some(notes.capabilities.clone());
                 option.cost_hint = Some(notes.cost_hint.clone());
             }
@@ -190,26 +198,101 @@ impl Models {
         Ok(options)
     }
 
-    /// A known cheaper worker on the planner's connection, with the same effort.
-    /// Use the inventory already loaded while starting the planner. No extra
-    /// model or discovery request just to advertise an optional delegation.
+    /// A known cheaper worker on the planner's connection.
+    /// Uses the inventory already loaded while starting the planner (including
+    /// `last_good` after TTL expiry) so advertising an optional delegation
+    /// never triggers an extra discovery request.
     pub(crate) async fn economy_worker(
-        &self, profile_id: &str, planner: &crate::llm::ModelId,
+        &self,
+        profile_id: &str,
+        planner: &crate::llm::ModelId,
     ) -> Option<RoleSettings> {
-        let candidate = MODEL_CATALOG.get(&planner.id)?.economy_executor.as_ref()?;
+        let Some(candidate) = catalog_notes(&planner.id).and_then(|notes| notes.economy_executor.as_ref()) else {
+            tracing::debug!(
+                profile = profile_id,
+                planner = %planner.id,
+                reason = "not_in_catalog",
+                "economy worker unavailable"
+            );
+            return None;
+        };
         // A task can override the model. The cached catalog is keyed by the
         // persisted connection, including its original default model.
-        let profile = self.profile(profile_id).await.ok()?;
-        if !candidate.protocols.contains(&profile.protocol) { return None; }
-        let options = self.cached_catalog(&profile)?;
-        let option = options.iter().find(|option| option.id == candidate.model)?;
-        let effort = planner.effort.as_str();
-        if !option.reasoning_efforts.as_ref()?.iter().any(|item| item == effort) {
+        let Ok(profile) = self.profile(profile_id).await else {
+            tracing::debug!(
+                profile = profile_id,
+                planner = %planner.id,
+                reason = "profile_not_found",
+                "economy worker unavailable"
+            );
+            return None;
+        };
+        if !candidate.protocols.contains(&profile.protocol) {
+            tracing::debug!(
+                profile = %profile.id,
+                protocol = %profile.protocol,
+                planner = %planner.id,
+                reason = "protocol_mismatch",
+                "economy worker unavailable"
+            );
             return None;
         }
+        let Some((options, cache_source)) = self.cached_catalog_with_source(&profile) else {
+            tracing::debug!(
+                profile = %profile.id,
+                planner = %planner.id,
+                reason = "catalog_cache_miss",
+                "economy worker unavailable"
+            );
+            return None;
+        };
+        let Some(option) = options.iter().find(|option| option.id == candidate.model) else {
+            tracing::debug!(
+                profile = %profile.id,
+                planner = %planner.id,
+                economy_model = %candidate.model,
+                cache = cache_source,
+                reason = "economy_model_not_listed",
+                "economy worker unavailable"
+            );
+            return None;
+        };
+        let effort = super::resolve_effort(Some(option), None, Some(&planner.effort));
+        tracing::debug!(
+            profile = %profile.id,
+            planner = %planner.id,
+            planner_effort = %planner.effort.as_str(),
+            economy_model = %option.id,
+            economy_effort = %effort.as_str(),
+            cache = cache_source,
+            "resolved economy worker"
+        );
         let mut selected = binding(&profile, &option.id);
-        selected.reasoning_effort = Some(planner.effort.clone());
+        selected.reasoning_effort = Some(effort);
         Some(selected)
+    }
+
+    /// Check against the already-cached inventory whether an economy model
+    /// advertises support for an explicit delegated reasoning effort.
+    pub(crate) async fn economy_supports_effort(
+        &self,
+        profile_id: &str,
+        model: &str,
+        effort: &polaris_core::ReasoningEffort,
+    ) -> bool {
+        let Ok(profile) = self.profile(profile_id).await else {
+            return false;
+        };
+        let Some(options) = self.cached_catalog(&profile) else {
+            return false;
+        };
+        let Some(option) = options.iter().find(|option| option.id == model) else {
+            return false;
+        };
+        match option.reasoning_efforts.as_deref() {
+            Some(levels) if !levels.is_empty() => levels.iter().any(|item| item == effort.as_str()),
+            _ => true,
+        }
     }
 
     pub async fn choose(
@@ -1040,5 +1123,138 @@ mod tests {
         assert_eq!(reflection.output_tokens, 300);
         assert_eq!(reflection.timeout_runs, Some(1));
         assert_eq!(reflection.avg_duration_ms, Some(102000));
+    }
+
+    #[tokio::test]
+    async fn economy_worker_supports_helium_carbon_stale_last_good_and_effort_checks() {
+        use polaris_core::{ModelOption, ReasoningEffort};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        struct AgyCatalog {
+            calls: AtomicUsize,
+        }
+        #[async_trait::async_trait]
+        impl super::super::ModelProvider for AgyCatalog {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["antigravity"]
+            }
+            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn crate::llm::LlmClient>> {
+                unreachable!()
+            }
+            async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Ok(vec![
+                    ModelOption {
+                        id: "gemini-helium".into(),
+                        name: "Helium".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
+                        default_reasoning_effort: Some("high".into()),
+                    },
+                    ModelOption {
+                        id: "gemini-4-carbon".into(),
+                        name: "Carbon".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("high".into()),
+                    },
+                    ModelOption {
+                        id: "gemini-4-hydrogen".into(),
+                        name: "Hydrogen".into(),
+                        capabilities: None,
+                        cost_hint: None,
+                        limits: None,
+                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
+                        default_reasoning_effort: Some("medium".into()),
+                    },
+                ])
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("econ.db")).await.unwrap());
+        let mut settings = store.load_app_settings().await.unwrap();
+        settings.tuning.catalog_ttl_secs = 0;
+        store.save_app_settings(&settings).await.unwrap();
+
+        let profile = ProviderProfile {
+            id: "agy".into(),
+            name: "Antigravity".into(),
+            protocol: "antigravity".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "gemini-helium".into(),
+        };
+        store.put_provider(&profile).await.unwrap();
+        let provider = Arc::new(AgyCatalog {
+            calls: AtomicUsize::new(0),
+        });
+        let models = Models::new(store, vec![provider.clone()]);
+
+        // Populate catalog once; TTL=0 means it is immediately stale, leaving only last_good.
+        let _ = models.model_options(&profile).await.unwrap();
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+
+        let helium_high = crate::llm::ModelId::new("gemini-helium")
+            .with_effort(ReasoningEffort::new("high").unwrap());
+        let econ_helium = models
+            .economy_worker(&profile.id, &helium_high)
+            .await
+            .expect("gemini-helium should map to gemini-4-hydrogen via last_good");
+        assert_eq!(econ_helium.model_override, "gemini-4-hydrogen");
+        assert_eq!(econ_helium.reasoning_effort.as_ref().unwrap().as_str(), "high");
+
+        let carbon_high = crate::llm::ModelId::new("gemini-4-carbon")
+            .with_effort(ReasoningEffort::new("high").unwrap());
+        let econ_carbon = models
+            .economy_worker(&profile.id, &carbon_high)
+            .await
+            .expect("gemini-4-carbon should map to gemini-4-hydrogen");
+        assert_eq!(econ_carbon.model_override, "gemini-4-hydrogen");
+
+        // Planner at xhigh (unsupported by Hydrogen) still resolves Hydrogen at its supported default.
+        let helium_xhigh = crate::llm::ModelId::new("gemini-helium")
+            .with_effort(ReasoningEffort::new("xhigh").unwrap());
+        let econ_xhigh = models
+            .economy_worker(&profile.id, &helium_xhigh)
+            .await
+            .expect("xhigh planner should still expose Hydrogen at a supported effort");
+        assert_eq!(econ_xhigh.model_override, "gemini-4-hydrogen");
+        assert_eq!(econ_xhigh.reasoning_effort.as_ref().unwrap().as_str(), "medium");
+
+        // Explicit effort checks use cached inventory with zero extra fetches.
+        assert!(
+            models
+                .economy_supports_effort(
+                    &profile.id,
+                    "gemini-4-hydrogen",
+                    &ReasoningEffort::new("medium").unwrap()
+                )
+                .await
+        );
+        assert!(
+            models
+                .economy_supports_effort(
+                    &profile.id,
+                    "gemini-4-hydrogen",
+                    &ReasoningEffort::new("low").unwrap()
+                )
+                .await
+        );
+        assert!(
+            !models
+                .economy_supports_effort(
+                    &profile.id,
+                    "gemini-4-hydrogen",
+                    &ReasoningEffort::new("xhigh").unwrap()
+                )
+                .await
+        );
+        assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     }
 }

@@ -529,9 +529,6 @@ impl RunContext {
         if let Some(roles) = self.runner.config.roles.dynamic_models() {
             executor.configure_prompt(&roles.settings);
         }
-        executor.set_economy_worker(
-            self.economy_worker(node.role, node.model_binding.as_ref(), &binding.model).await,
-        );
         if node.parent_id.is_some() {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
             executor.inherit_activity(ids);
@@ -562,11 +559,32 @@ impl RunContext {
                 )
                 .await?;
         }
+        // Synchronize the live economy worker after checkpoint restoration and
+        // model binding reconciliation so restored prompts never drift.
+        executor.set_economy_worker(
+            self.economy_worker(node.role, node.model_binding.as_ref(), &binding.model).await,
+        );
         // Native generation reserves each call against the task allowance.
         // An external agent session only reports a total when it finishes.
         let can_share = !has_saved && (self.allowance.is_none() || binding.client.agent().is_none());
-        if let Some(shared) = discovery.filter(|_| can_share) {
-            self.wait(Some(stop), Box::pin(shared.join(self, node, &binding, &mut executor))).await?;
+        if let Some(shared) = discovery {
+            if can_share {
+                self.wait(Some(stop), Box::pin(shared.join(self, node, &binding, &mut executor))).await?;
+            } else {
+                let reason = if has_saved {
+                    "has_saved_context"
+                } else {
+                    "agent_provider_with_token_budget"
+                };
+                tracing::info!(
+                    task = %self.task,
+                    agent = %node.id,
+                    title = %node.title,
+                    model = %binding.model.id,
+                    reason,
+                    "skipped shared discovery join"
+                );
+            }
         }
         if has_saved {
             if !same_assignment {
@@ -2371,12 +2389,13 @@ impl RunContext {
     ) -> Result<DelegationResult> {
         let stop = self.runner.active_roles.token(parent.id).expect("delegating role is active");
         let source = Snapshot::capture_async(workspace.to_owned()).await?;
-        let discovery = Discovery::plan(&delegation);
+        let shared_context = delegation.shared_context.clone();
         let tasks = delegation.tasks;
         let parent_effort = &parent_effort;
         let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
+        let mut prepared = Vec::with_capacity(tasks.len());
         for task in tasks {
             if self.all_roles && task.reasoning_effort.as_ref().is_some_and(|effort| effort != parent_effort) {
                 observations.push(format!("{}：此任务所有角色的思考强度已固定为 {}，请省略该参数重新委派。",
@@ -2402,27 +2421,103 @@ impl RunContext {
                     }
                 }
             } else { None };
+            let mut economy_selected = false;
             let mut model_binding = match task.model {
-                Some(model) => match self.delegated_binding(task.role.into(), &model).await? {
-                    Some(binding) => Some(binding),
-                    None => {
-                        observations.push(format!(
-                            "{}：已连接的模型服务未列出 {model}，子任务未启动。",
-                            task.title
-                        ));
-                        continue;
+                Some(model) => {
+                    if task.economy {
+                        tracing::info!(
+                            task = %self.task,
+                            child = %task.title,
+                            explicit_model = %model,
+                            reason = "explicit_model",
+                            "skipped economy worker for subtask"
+                        );
                     }
+                    match self.delegated_binding(task.role.into(), &model).await? {
+                        Some(binding) => Some(binding),
+                        None => {
+                            observations.push(format!(
+                                "{}：已连接的模型服务未列出 {model}，子任务未启动。",
+                                task.title
+                            ));
+                            continue;
+                        }
+                    }
+                }
+                None => match previous.as_ref().and_then(|node| node.model_binding.clone()) {
+                    Some(prior) => {
+                        if task.economy {
+                            tracing::info!(
+                                task = %self.task,
+                                child = %task.title,
+                                reason = "resume_agent",
+                                "skipped economy worker for subtask"
+                            );
+                        }
+                        Some(prior)
+                    }
+                    None if task.economy => {
+                        if task.resume_agent.is_some() {
+                            tracing::info!(
+                                task = %self.task,
+                                child = %task.title,
+                                reason = "resume_agent",
+                                "skipped economy worker for subtask"
+                            );
+                            None
+                        } else if AgentRole::from(task.role) != AgentRole::Executor {
+                            tracing::info!(
+                                task = %self.task,
+                                child = %task.title,
+                                role = ?AgentRole::from(task.role),
+                                reason = "non_executor_role",
+                                "skipped economy worker for subtask"
+                            );
+                            None
+                        } else if let Some(econ) = economy.as_ref() {
+                            let effort_ok = match task.reasoning_effort.as_ref() {
+                                None => true,
+                                Some(requested) => {
+                                    if let Some(selection) = self.runner.config.roles.dynamic_models() {
+                                        selection
+                                            .models
+                                            .economy_supports_effort(
+                                                &econ.profile_id,
+                                                &econ.model_override,
+                                                requested,
+                                            )
+                                            .await
+                                    } else {
+                                        requested == parent_effort
+                                    }
+                                }
+                            };
+                            if effort_ok {
+                                economy_selected = true;
+                                Some(econ.clone())
+                            } else {
+                                tracing::info!(
+                                    task = %self.task,
+                                    child = %task.title,
+                                    economy_model = %econ.model_override,
+                                    requested_effort = task.reasoning_effort.as_ref().map(|e| e.as_str()).unwrap_or(""),
+                                    reason = "unsupported_effort",
+                                    "skipped economy worker for subtask"
+                                );
+                                None
+                            }
+                        } else {
+                            tracing::info!(
+                                task = %self.task,
+                                child = %task.title,
+                                reason = "economy_unavailable",
+                                "skipped economy worker for subtask"
+                            );
+                            None
+                        }
+                    }
+                    None => None,
                 },
-                None => previous.as_ref().and_then(|node| node.model_binding.clone()).or_else(|| {
-                    if task.economy && task.resume_agent.is_none()
-                        && AgentRole::from(task.role) == AgentRole::Executor
-                        && task.reasoning_effort.as_ref().is_none_or(|effort| effort == parent_effort)
-                    {
-                        economy.clone()
-                    } else {
-                        None
-                    }
-                }),
             };
             // A per-child choice overrides the role plan. A technical director's
             // children inherit the director's own effort, including overrides.
@@ -2437,7 +2532,10 @@ impl RunContext {
                     }
                 };
                 binding.reasoning_effort = task.reasoning_effort.or_else(|| {
-                    previous.as_ref().and_then(|node| node.model_binding.as_ref()?.reasoning_effort.clone())
+                    previous
+                        .as_ref()
+                        .and_then(|node| node.model_binding.as_ref()?.reasoning_effort.clone())
+                        .or_else(|| binding.reasoning_effort.clone())
                 });
                 let effective = if let Some(selection) = self.runner.config.roles.dynamic_models() {
                     selection.models.assigned_model(&binding, parent_effort).await
@@ -2445,6 +2543,15 @@ impl RunContext {
                 } else {
                     binding.reasoning_effort.unwrap_or_else(|| parent_effort.clone())
                 };
+                if economy_selected {
+                    tracing::info!(
+                        task = %self.task,
+                        child = %task.title,
+                        economy_model = %binding.model_override,
+                        effort = %effective.as_str(),
+                        "delegated subtask to economy worker"
+                    );
+                }
                 binding.reasoning_effort = Some(effective);
                 model_binding = Some(binding);
             }
@@ -2507,17 +2614,40 @@ impl RunContext {
                     None,
                 )
                 .await?;
-            // Schedule descendants separately rather than polling the full tree on one stack.
+            let fresh = previous.is_none() && checkout.matches_source(&source);
+            prepared.push((node, checkout, fresh));
+        }
+        let candidates: Vec<_> = prepared
+            .iter()
+            .map(|(node, _, fresh)| discovery::DiscoveryCandidate {
+                title: node.title.as_str(),
+                fresh: *fresh,
+                key: discovery::DiscoveryGroupKey {
+                    role: node.role,
+                    binding: node.model_binding.clone(),
+                },
+            })
+            .collect();
+        let plan = Discovery::plan_groups(shared_context.as_deref(), &candidates);
+        if shared_context.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+            tracing::info!(
+                task = %self.task,
+                total = prepared.len(),
+                groups = plan.group_count,
+                grouped = plan.grouped_tasks,
+                independent = prepared.len().saturating_sub(plan.grouped_tasks),
+                skipped_reason = ?plan.skipped_reason,
+                "planned shared discovery groups"
+            );
+        }
+        // Schedule descendants separately rather than polling the full tree on one stack.
+        for ((node, checkout, _), common) in prepared.into_iter().zip(plan.groups) {
             let context = Arc::clone(self);
-            let common = discovery.as_ref().filter(|_| checkout.matches_source(&source)).cloned();
             children.spawn(async move {
                 let result = context.node(node.clone(), checkout.path().to_owned(), common).await;
                 (node, checkout, result)
             });
         }
-        // Only unstarted forks still need the sealed provider profile. Drop it
-        // after the last first response instead of holding it through review.
-        drop(discovery);
         // Keep each checkout until all workers are quiescent, then integrate serially.
         let mut finished = Vec::new();
         while let Some(child) = children.join_next().await {

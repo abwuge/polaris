@@ -170,10 +170,15 @@ impl Policy {
             text.push('\n');
             text.push_str(include_str!("../../../../prompts/controller.md"));
             if let Some(worker) = economy_worker {
+                let effort_hint = worker
+                    .reasoning_effort
+                    .as_ref()
+                    .map(|effort| format!("defaulting to {}", effort.as_str()))
+                    .unwrap_or_else(|| "at your current reasoning effort".into());
                 writeln!(
                     text,
-                    "\nAn economy worker is available ({} at your current reasoning effort). For a new executor with a settled approach and a check that can reject a wrong result, set economy: true in delegate and omit model and reasoning_effort. Give the inputs, decision, deliverable and check. Keep ambiguous diagnosis and trade-offs at the planning tier.",
-                    worker.model_override
+                    "\nAn economy worker is available ({} {}). For a new executor with a settled approach and a check that can reject a wrong result, set economy: true in delegate and omit model (optionally pass a reasoning_effort supported by {}, or omit reasoning_effort to inherit). Give the inputs, decision, deliverable and check. Keep ambiguous diagnosis and trade-offs at the planning tier.",
+                    worker.model_override, effort_hint, worker.model_override
                 )
                 .unwrap();
             }

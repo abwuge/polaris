@@ -233,3 +233,205 @@ async fn invalid_discovery_never_writes_or_hands_off_a_partial_window() {
         exercise(native, true).await;
     }
 }
+
+#[tokio::test]
+async fn responses_scout_allows_parallel_read_batch_and_punctuated_ready() {
+    struct ParallelBatchWorker {
+        overlap: Barrier,
+        scout_turns: AtomicUsize,
+        branches: [AtomicUsize; 2],
+        prefix: Mutex<Option<Vec<Value>>>,
+        key: Mutex<Option<String>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for ParallelBatchWorker {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let mut input = request
+                .replay
+                .as_ref()
+                .map(|r| r.input.clone())
+                .unwrap_or_default();
+            input.extend(request.response_input());
+            let body = serde_json::to_string(&input).unwrap();
+            let (a, b) = (body.contains("PRIVATE-A"), body.contains("PRIVATE-B"));
+            let sent_len = input.len();
+            if !a && !b {
+                let key = request.prompt_cache_key.clone().unwrap();
+                assert!(key.starts_with("polaris:shared:"));
+                assert_eq!(self.key.lock().unwrap().get_or_insert(key.clone()), &key);
+                match self.scout_turns.fetch_add(1, Ordering::SeqCst) {
+                    0 => {
+                        let calls = vec![
+                            FunctionCall {
+                                name: "read".into(),
+                                call_id: "batch-read-a".into(),
+                                arguments: json!({"file":"a.txt","intent":"并行读取 a.txt"}).to_string(),
+                            },
+                            FunctionCall {
+                                name: "read".into(),
+                                call_id: "batch-read-b".into(),
+                                arguments: json!({"file":"b.txt","intent":"并行读取 b.txt"}).to_string(),
+                            },
+                        ];
+                        for call in &calls {
+                            input.push(json!({
+                                "type": "function_call",
+                                "name": call.name,
+                                "call_id": call.call_id,
+                                "arguments": call.arguments,
+                            }));
+                        }
+                        Ok(LlmResponse {
+                            text: String::new(),
+                            tool_calls: calls,
+                            usage: TokenUsage {
+                                input_tokens: 9,
+                                output_tokens: 4,
+                                ..Default::default()
+                            },
+                            replay: Some(ReplayHistory {
+                                input,
+                                scope: "endpoint:connection".into(),
+                                sent_len,
+                                parameters: json!({
+                                    "model": request.model.id,
+                                    "prompt_cache_key": request.prompt_cache_key,
+                                    "tools": request.tools,
+                                }),
+                            }),
+                        })
+                    }
+                    1 => {
+                        // Both parallel function_call_outputs must be delivered together.
+                        assert_eq!(request.context_items.len(), 2);
+                        assert_eq!(request.context_items[0]["type"], "function_call_output");
+                        assert_eq!(request.context_items[0]["call_id"], "batch-read-a");
+                        assert_eq!(request.context_items[1]["type"], "function_call_output");
+                        assert_eq!(request.context_items[1]["call_id"], "batch-read-b");
+                        let ready_text = "READY.\n已并发读取 a.txt 与 b.txt。";
+                        input.push(json!({"type":"message","role":"assistant","content":ready_text}));
+                        *self.prefix.lock().unwrap() = Some(input.clone());
+                        Ok(LlmResponse {
+                            text: ready_text.into(),
+                            tool_calls: Vec::new(),
+                            usage: TokenUsage {
+                                input_tokens: 11,
+                                output_tokens: 3,
+                                cached_input_tokens: Some(6),
+                                ..Default::default()
+                            },
+                            replay: Some(ReplayHistory {
+                                input,
+                                scope: "endpoint:connection".into(),
+                                sent_len,
+                                parameters: json!({
+                                    "model": request.model.id,
+                                    "prompt_cache_key": request.prompt_cache_key,
+                                    "tools": request.tools,
+                                }),
+                            }),
+                        })
+                    }
+                    _ => panic!("unexpected extra scout turn"),
+                }
+            } else {
+                assert_ne!(a, b);
+                let index = usize::from(b);
+                let file = ["a.txt", "b.txt"][index];
+                {
+                    let prefix = self.prefix.lock().unwrap();
+                    assert!(input.starts_with(prefix.as_ref().unwrap()));
+                }
+                assert_eq!(request.prompt_cache_key, *self.key.lock().unwrap());
+                assert!(body.contains("original-a.txt") && body.contains("original-b.txt"));
+                let turn = self.branches[index].fetch_add(1, Ordering::SeqCst);
+                if turn == 0 {
+                    self.overlap.wait().await;
+                }
+                let mut step = match turn {
+                    0 => edit(file, "batch-changed"),
+                    1 => verify(&check_file(file)),
+                    2 => done(),
+                    _ => panic!("unexpected extra branch turn"),
+                };
+                let name = step.as_object_mut().unwrap().remove("step").unwrap();
+                let call_id = format!("branch-{index}-{turn}");
+                let arguments = step.to_string();
+                input.push(json!({
+                    "type": "function_call",
+                    "name": name,
+                    "call_id": call_id,
+                    "arguments": arguments,
+                }));
+                Ok(LlmResponse {
+                    text: String::new(),
+                    tool_calls: vec![FunctionCall {
+                        name: name.as_str().unwrap().to_owned(),
+                        call_id,
+                        arguments,
+                    }],
+                    usage: TokenUsage::default(),
+                    replay: Some(ReplayHistory {
+                        input,
+                        scope: "endpoint:connection".into(),
+                        sent_len,
+                        parameters: json!({
+                            "model": request.model.id,
+                            "prompt_cache_key": request.prompt_cache_key,
+                            "tools": request.tools,
+                        }),
+                    }),
+                })
+            }
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    for file in ["a.txt", "b.txt"] {
+        std::fs::write(work.path().join(file), format!("original-{file}")).unwrap();
+    }
+    let mut delegated = delegate(vec![
+        subtask("first", "executor", "PRIVATE-A", &check_file("a.txt")),
+        subtask("second", "executor", "PRIVATE-B", &check_file("b.txt")),
+    ]);
+    delegated["shared_context"] = json!("并发读取共享输入文件");
+    let root = Script::new(vec![delegated, done()]);
+    let worker = Arc::new(ParallelBatchWorker {
+        overlap: Barrier::new(2),
+        scout_turns: AtomicUsize::new(0),
+        branches: Default::default(),
+        prefix: Mutex::new(None),
+        key: Mutex::new(None),
+    });
+    let quality = Script::new(vec![json!({"passed":true,"reason":"Verified"}); 3]);
+    let (runner, _store) = setup_with_allowance(
+        &work,
+        &db,
+        root.clone(),
+        worker.clone(),
+        root.clone(),
+        quality,
+        Some(1_000_000),
+    )
+    .await;
+    let task = runner.prepare("Batch parallel discovery".into()).await.unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), runner.run_prepared(task))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    // 2 turns total: turn 0 issued both reads in parallel, turn 1 emitted "READY.\n..."
+    assert_eq!(worker.scout_turns.load(Ordering::SeqCst), 2);
+    for file in ["a.txt", "b.txt"] {
+        assert_eq!(
+            std::fs::read_to_string(work.path().join(file)).unwrap(),
+            "batch-changed"
+        );
+    }
+}

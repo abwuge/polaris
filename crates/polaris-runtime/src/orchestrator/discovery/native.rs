@@ -17,27 +17,94 @@ fn user(content: String) -> Message {
     }
 }
 
+enum DiscoveryAction {
+    Ready,
+    Calls(Vec<FunctionCall>),
+}
+
+fn strip_ready_wrapper(line: &str) -> &str {
+    line.trim()
+        .trim_matches(['`', '*', '_', '"', '\'', '「', '」', '【', '】'])
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！', ':', '：', ';', '；'])
+        .trim()
+}
+
+fn is_ready_signal(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut lines = trimmed.lines().map(str::trim).filter(|line| !line.is_empty());
+    let Some(first) = lines.next() else {
+        return false;
+    };
+    let last = lines.next_back().unwrap_or(first);
+    if strip_ready_wrapper(first).eq_ignore_ascii_case("READY")
+        || strip_ready_wrapper(last).eq_ignore_ascii_case("READY")
+    {
+        return true;
+    }
+    let unwrapped = first
+        .trim_start_matches(['`', '*', '_', '"', '\'', '「', '【'])
+        .trim_start();
+    if unwrapped
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("READY"))
+    {
+        let rest = unwrapped
+            .get(5..)
+            .unwrap_or_default()
+            .trim_start_matches(['`', '*', '"', '\'', '」', '】']);
+        if rest.is_empty()
+            || rest.starts_with(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '.' | '!' | ':' | ';' | ',' | '-' | '—' | '。' | '！' | '：' | '，')
+            })
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// JSON backends don't implement native function calls. The ID is local to
 /// validation and bookkeeping; only the actual messages enter their history.
 fn action(
-    mut response: LlmResponse,
+    response: LlmResponse,
     native: bool,
-) -> std::result::Result<Option<FunctionCall>, RoleError> {
+) -> std::result::Result<DiscoveryAction, RoleError> {
     match (native, response.tool_calls.len()) {
-        (true, 1) => Ok(response.tool_calls.pop()),
-        (true, 0) if response.text.trim() == "READY" => Ok(None),
+        (true, n) if n >= 1 => Ok(DiscoveryAction::Calls(response.tool_calls)),
+        (true, 0) if is_ready_signal(&response.text) => Ok(DiscoveryAction::Ready),
         (false, 0) => {
             let (mut args, _) = parse_response::<Value>(response)?;
             let step = args
                 .as_object_mut()
                 .and_then(|fields| fields.remove("step"));
-            match step.as_ref().and_then(Value::as_str) {
-                Some("ready") if args == json!({}) => Ok(None),
-                Some(name @ ("read" | "inspect")) => Ok(Some(FunctionCall {
+            match step
+                .as_ref()
+                .and_then(Value::as_str)
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("ready") => {
+                    let valid_meta = args.as_object().is_some_and(|fields| {
+                        fields
+                            .keys()
+                            .all(|key| matches!(key.as_str(), "intent" | "summary" | "reason"))
+                    });
+                    if valid_meta {
+                        Ok(DiscoveryAction::Ready)
+                    } else {
+                        Err(RoleError::new("共同调查结束参数无效"))
+                    }
+                }
+                Some(name @ ("read" | "inspect")) => Ok(DiscoveryAction::Calls(vec![FunctionCall {
                     name: name.to_owned(),
                     arguments: args.to_string(),
                     call_id: Uuid::new_v4().to_string(),
-                })),
+                }])),
                 _ => Err(RoleError::new("共同调查需要一个读取操作或明确结束")),
             }
         }
@@ -89,7 +156,7 @@ impl RunContext {
         loop {
             self.check_budget().await?;
             self.check_request_admission()?;
-            let (response, mut usage, _) = durable::complete_window(
+            let (response, mut usage, _) = durable::complete_discovery_window(
                 &self.runner.config.context,
                 scout.model_limits,
                 Uuid::new_v4(),
@@ -117,11 +184,13 @@ impl RunContext {
                 }
             };
             usage.add(response.usage);
+            let tool_call_count = response.tool_calls.len();
+            let text_preview: String = response.text.trim().chars().take(80).collect();
             let next = action(response, native);
-            self.charge(usage, u64::from(matches!(&next, Ok(None))))
+            self.charge(usage, u64::from(matches!(&next, Ok(DiscoveryAction::Ready))))
                 .await?;
             let (ready, status, summary) = match &next {
-                Ok(None) => {
+                Ok(DiscoveryAction::Ready) => {
                     let (ready, label) = queries.outcome(true);
                     (ready, RoleStatus::Completed, label)
                 }
@@ -129,26 +198,147 @@ impl RunContext {
             };
             self.role_event(node, scout.model(), status, summary, usage)
                 .await?;
-            let Some(call) = next? else {
-                return Ok(ready.then_some(Seed::Native(seed)));
+            let calls = match next {
+                Ok(DiscoveryAction::Ready) => {
+                    return Ok(ready.then_some(Seed::Native(seed)));
+                }
+                Ok(DiscoveryAction::Calls(calls)) => calls,
+                Err(error) => {
+                    tracing::warn!(
+                        task = %self.task,
+                        agent = %node.id,
+                        native,
+                        tool_calls = tool_call_count,
+                        text_preview = %text_preview,
+                        error = %error,
+                        reason = "invalid_discovery_response",
+                        "rejected native shared discovery response"
+                    );
+                    return Err(error.into());
+                }
             };
-            let reply = self
-                .observe_shared(node, scout, &mut queries, call, &assignment.tools)
-                .await?;
-            let AgentInput::ToolResult {
-                call_id, content, ..
-            } = reply
-            else {
-                return Err(RoleError::new("共同调查缺少工具结果").into());
-            };
+            // Pre-validate every call in a parallel batch before executing any read.
+            let mut batch_ids = HashSet::with_capacity(calls.len());
+            for call in &calls {
+                if !matches!(call.name.as_str(), "read" | "inspect") {
+                    return Err(RoleError::new("公共调查只允许读取工作区").into());
+                }
+                if call.call_id.trim().is_empty()
+                    || queries.calls.contains(&call.call_id)
+                    || !batch_ids.insert(call.call_id.as_str())
+                {
+                    return Err(RoleError::new("共同调查工具调用标识为空或重复").into());
+                }
+            }
             request.messages.clear();
             if native {
-                request.context_items = vec![json!({
-                    "type":"function_call_output", "call_id":call_id, "output":content
-                })];
+                let mut outputs = Vec::with_capacity(calls.len());
+                for call in calls {
+                    let reply = self
+                        .observe_shared(node, scout, &mut queries, call, &assignment.tools)
+                        .await?;
+                    let AgentInput::ToolResult {
+                        call_id, content, ..
+                    } = reply
+                    else {
+                        return Err(RoleError::new("共同调查缺少工具结果").into());
+                    };
+                    outputs.push(json!({
+                        "type":"function_call_output", "call_id":call_id, "output":content
+                    }));
+                }
+                request.context_items = outputs;
             } else {
-                request.messages.push(user(content));
+                for call in calls {
+                    let reply = self
+                        .observe_shared(node, scout, &mut queries, call, &assignment.tools)
+                        .await?;
+                    let AgentInput::ToolResult { content, .. } = reply else {
+                        return Err(RoleError::new("共同调查缺少工具结果").into());
+                    };
+                    request.messages.push(user(content));
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn resp(text: &str, calls: Vec<FunctionCall>) -> LlmResponse {
+        LlmResponse {
+            text: text.into(),
+            tool_calls: calls,
+            usage: TokenUsage::default(),
+            replay: None,
+        }
+    }
+
+    #[test]
+    fn ready_signal_accepts_common_variants_and_rejects_negations() {
+        for ok in [
+            "READY",
+            "READY.",
+            "  ready!  ",
+            "**READY**",
+            "`READY`",
+            "READY。",
+            "READY: 已收集共同上下文",
+            "READY - ready to split",
+            "已读完相关文件。\nREADY.",
+            "READY\nAll shared files have been read.",
+        ] {
+            assert!(is_ready_signal(ok), "expected ready for {ok:?}");
+        }
+        for bad in [
+            "",
+            "   ",
+            "NOT READY",
+            "I am not ready yet",
+            "READY_TO_CONTINUE",
+            "READ",
+            "我还需要继续读文件",
+            "需要进一步查看代码",
+            r#"{"step":"edit","file":"a.txt"}"#,
+        ] {
+            assert!(!is_ready_signal(bad), "expected non-ready for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn action_accepts_parallel_native_calls_and_lenient_ready_responses() {
+        let calls = vec![
+            FunctionCall {
+                name: "read".into(),
+                arguments: json!({"file":"a.txt","intent":"读 a"}).to_string(),
+                call_id: "c1".into(),
+            },
+            FunctionCall {
+                name: "inspect".into(),
+                arguments: json!({"path":".","intent":"列目录"}).to_string(),
+                call_id: "c2".into(),
+            },
+        ];
+        match action(resp("", calls), true).unwrap() {
+            DiscoveryAction::Calls(items) => assert_eq!(items.len(), 2),
+            DiscoveryAction::Ready => panic!("expected parallel tool calls"),
+        }
+        assert!(matches!(
+            action(resp("READY.", Vec::new()), true).unwrap(),
+            DiscoveryAction::Ready
+        ));
+        assert!(action(resp("NOT READY", Vec::new()), true).is_err());
+
+        assert!(matches!(
+            action(resp(r#"{"step":"ready","intent":"done"}"#, Vec::new()), false).unwrap(),
+            DiscoveryAction::Ready
+        ));
+        assert!(matches!(
+            action(resp(r#"{"step":"READY"}"#, Vec::new()), false).unwrap(),
+            DiscoveryAction::Ready
+        ));
+        assert!(action(resp(r#"{"step":"ready","file":"a.txt"}"#, Vec::new()), false).is_err());
     }
 }

@@ -50,28 +50,150 @@ impl Queries {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DiscoveryGroupKey {
+    pub role: AgentRole,
+    pub binding: Option<RoleSettings>,
+}
+
+pub(super) struct DiscoveryCandidate<'a> {
+    pub title: &'a str,
+    pub fresh: bool,
+    pub key: DiscoveryGroupKey,
+}
+
+pub(super) struct DiscoveryPlan {
+    pub groups: Vec<Option<Arc<Discovery>>>,
+    pub group_count: usize,
+    pub grouped_tasks: usize,
+    pub skipped_reason: Option<&'static str>,
+}
+
 impl Discovery {
-    pub(super) fn plan(batch: &Delegation) -> Option<Arc<Self>> {
-        let question = batch.shared_context.as_deref()?.trim();
-        let first = batch.tasks.first()?;
-        if question.is_empty()
-            || batch.tasks.len() < 2
-            || batch
-                .tasks
-                .iter()
-                .any(|t| t.resume_agent.is_some() || t.role != first.role)
-        {
-            return None;
+    /// Partition a delegation batch into shared discovery subgroups:
+    /// 1. Homogeneous subgroups of 2+ fresh peers sharing the same role and
+    ///    resolved model binding get their own native KV-cache / prefix fork.
+    /// 2. Remaining ungrouped fresh peers of the same role (2+) form a
+    ///    cross-model / cross-agent subgroup sharing via `EvidenceManifest`.
+    pub(super) fn plan_groups(
+        shared_context: Option<&str>,
+        candidates: &[DiscoveryCandidate<'_>],
+    ) -> DiscoveryPlan {
+        let len = candidates.len();
+        let Some(question) = shared_context.map(str::trim).filter(|q| !q.is_empty()) else {
+            return DiscoveryPlan {
+                groups: vec![None; len],
+                group_count: 0,
+                grouped_tasks: 0,
+                skipped_reason: Some("no_shared_context"),
+            };
+        };
+        if len < 2 {
+            return DiscoveryPlan {
+                groups: vec![None; len],
+                group_count: 0,
+                grouped_tasks: 0,
+                skipped_reason: Some("single_task"),
+            };
         }
-        // Public titles show where the branches diverge. Each role's private
-        // instructions and verification remain in its own assignment.
-        let titles: Vec<_> = batch.tasks.iter().map(|task| task.title.as_str()).collect();
-        let goal = format!("{question}\n\nPlanned branches: {}", serde_json::json!(titles));
-        let (leader, _) = watch::channel(None);
-        Some(Arc::new(Self {
-            phase: Mutex::new(Phase::Pending(goal)),
-            leader,
-        }))
+        let mut buckets: Vec<(&DiscoveryGroupKey, Vec<usize>)> = Vec::new();
+        let mut fresh_count = 0usize;
+        for (idx, candidate) in candidates.iter().enumerate() {
+            if !candidate.fresh {
+                continue;
+            }
+            fresh_count += 1;
+            if let Some((_, indices)) = buckets.iter_mut().find(|(key, _)| **key == candidate.key) {
+                indices.push(idx);
+            } else {
+                buckets.push((&candidate.key, vec![idx]));
+            }
+        }
+        let mut groups = vec![None; len];
+        let mut group_count = 0usize;
+        let mut grouped_tasks = 0usize;
+        let mut leftover_by_role: Vec<(AgentRole, Vec<usize>)> = Vec::new();
+        let make_group = |indices: &[usize]| {
+            // Public titles show where the branches diverge. Each role's private
+            // instructions and verification remain in its own assignment.
+            let titles: Vec<_> = indices.iter().map(|&idx| candidates[idx].title).collect();
+            let goal = format!("{question}\n\nPlanned branches: {}", serde_json::json!(titles));
+            let (leader, _) = watch::channel(None);
+            Arc::new(Self {
+                phase: Mutex::new(Phase::Pending(goal)),
+                leader,
+            })
+        };
+        for (key, indices) in buckets {
+            if indices.len() >= 2 {
+                let discovery = make_group(&indices);
+                for idx in &indices {
+                    groups[*idx] = Some(Arc::clone(&discovery));
+                }
+                group_count += 1;
+                grouped_tasks += indices.len();
+            } else if let Some((_, role_indices)) =
+                leftover_by_role.iter_mut().find(|(role, _)| *role == key.role)
+            {
+                role_indices.extend(indices);
+            } else {
+                leftover_by_role.push((key.role, indices));
+            }
+        }
+        // Remaining heterogeneous peers of the same role (2+) share discovery
+        // via structured EvidenceManifest + SHA-256 file locks.
+        for (_, indices) in leftover_by_role {
+            if indices.len() < 2 {
+                continue;
+            }
+            let discovery = make_group(&indices);
+            for idx in &indices {
+                groups[*idx] = Some(Arc::clone(&discovery));
+            }
+            group_count += 1;
+            grouped_tasks += indices.len();
+        }
+        let skipped_reason = if group_count > 0 {
+            None
+        } else if fresh_count < 2 {
+            Some("fewer_than_two_fresh_tasks")
+        } else {
+            Some("no_same_role_subgroup")
+        };
+        DiscoveryPlan {
+            groups,
+            group_count,
+            grouped_tasks,
+            skipped_reason,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn plan(batch: &Delegation) -> DiscoveryPlan {
+        let candidates: Vec<_> = batch
+            .tasks
+            .iter()
+            .map(|task| {
+                let model_override = match (&task.model, task.economy) {
+                    (Some(model), _) => model.clone(),
+                    (None, true) => "__economy__".into(),
+                    (None, false) => String::new(),
+                };
+                DiscoveryCandidate {
+                    title: task.title.as_str(),
+                    fresh: task.resume_agent.is_none(),
+                    key: DiscoveryGroupKey {
+                        role: AgentRole::from(task.role),
+                        binding: Some(RoleSettings {
+                            profile_id: String::new(),
+                            model_override,
+                            reasoning_effort: task.reasoning_effort.clone(),
+                        }),
+                    },
+                }
+            })
+            .collect();
+        Self::plan_groups(batch.shared_context.as_deref(), &candidates)
     }
 
     pub(super) async fn join(
@@ -144,22 +266,50 @@ impl Discovery {
             };
             match result {
                 Ok(Some(seed)) => {
+                    let reads = scout.shared_reads()?;
                     let manifest = scout.evidence_manifest(
                         &format!("shared discovery by {}", binding.model.id),
                         usize::MAX,
                         24 * 1024,
+                    );
+                    tracing::info!(
+                        task = %run.task,
+                        agent = %node.id,
+                        title = %node.title,
+                        model = %binding.model.id,
+                        effort = %binding.model.effort.as_str(),
+                        shared_reads = reads.len(),
+                        "shared discovery leader completed"
                     );
                     *phase = Phase::Ready(Box::new(ReadyDiscovery {
                         seed: Some(seed),
                         model: binding.model.clone(),
                         binding: node.model_binding.clone(),
                         identity: binding.client.execution_identity(),
-                        reads: scout.shared_reads()?,
+                        reads,
                         manifest,
                     }));
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    tracing::info!(
+                        task = %run.task,
+                        agent = %node.id,
+                        title = %node.title,
+                        model = %binding.model.id,
+                        reason = "no_shared_seed",
+                        "shared discovery fell back to independent execution"
+                    );
+                }
                 Err(OrchestratorError::Role(error)) if !error.budget_blocked => {
+                    tracing::warn!(
+                        task = %run.task,
+                        agent = %node.id,
+                        title = %node.title,
+                        model = %binding.model.id,
+                        error = %error,
+                        reason = "scout_failed",
+                        "shared discovery failed; falling back to independent execution"
+                    );
                     run.role_event(
                         node,
                         &binding.model,
@@ -185,12 +335,32 @@ impl Discovery {
                 && assigned == &node.model_binding
                 && *identity == binding.client.execution_identity();
             if homogeneous {
+                tracing::info!(
+                    task = %run.task,
+                    agent = %node.id,
+                    title = %node.title,
+                    model = %binding.model.id,
+                    effort = %binding.model.effort.as_str(),
+                    shared_reads = reads.len(),
+                    mode = "native_fork",
+                    "joined shared discovery fork"
+                );
                 match seed {
                     Some(Seed::Provider(session)) => executor.inherit_discovery(session, reads)?,
                     Some(Seed::Native(window)) => executor.fork_discovery(window, reads).await?,
                     None => executor.inherit_evidence_manifest(manifest, reads)?,
                 }
             } else {
+                tracing::info!(
+                    task = %run.task,
+                    agent = %node.id,
+                    title = %node.title,
+                    leader_model = %model.id,
+                    actual_model = %binding.model.id,
+                    shared_reads = reads.len(),
+                    mode = "evidence_manifest",
+                    "joined cross-model shared discovery via evidence manifest"
+                );
                 executor.inherit_evidence_manifest(manifest, reads)?;
             }
         }
@@ -384,20 +554,35 @@ mod tests {
                 shared_context: Some(text.into()),
             })
         };
-        assert!(plan(&entry, "same files").is_some());
-        assert!(plan(&entry, "  ").is_none());
-        assert!(Discovery::plan(&Delegation {
+        let matched = plan(&entry, "same files");
+        assert_eq!(matched.group_count, 1);
+        assert_eq!(matched.grouped_tasks, 2);
+        assert!(matched.skipped_reason.is_none());
+        assert!(Arc::ptr_eq(
+            matched.groups[0].as_ref().unwrap(),
+            matched.groups[1].as_ref().unwrap()
+        ));
+
+        let blank = plan(&entry, "  ");
+        assert_eq!(blank.group_count, 0);
+        assert_eq!(blank.skipped_reason, Some("no_shared_context"));
+
+        let single = Discovery::plan(&Delegation {
             tasks: vec![serde_json::from_value(entry.clone()).unwrap()],
             shared_context: Some("single".into()),
-        })
-        .is_none());
+        });
+        assert_eq!(single.group_count, 0);
+        assert_eq!(single.skipped_reason, Some("single_task"));
+
         for (key, value) in [
             ("role", json!("technical")),
             ("resume_agent", json!(AgentId::new())),
         ] {
             let mut other = entry.clone();
             other[key] = value;
-            assert!(plan(&other, "same files").is_none());
+            let mismatched = plan(&other, "same files");
+            assert_eq!(mismatched.group_count, 0, "expected no group for mismatch on {key}");
+            assert!(mismatched.groups.iter().all(Option::is_none));
         }
         for (key, value) in [
             ("model", json!("other")),
@@ -406,10 +591,68 @@ mod tests {
         ] {
             let mut other = entry.clone();
             other[key] = value;
-            assert!(
-                plan(&other, "same files").is_some(),
-                "heterogeneous peers of the same role should share discovery via EvidenceManifest"
+            let cross_model = plan(&other, "same files");
+            assert_eq!(
+                cross_model.group_count, 1,
+                "heterogeneous peers of the same role should share discovery via EvidenceManifest ({key})"
             );
+            assert!(Arc::ptr_eq(
+                cross_model.groups[0].as_ref().unwrap(),
+                cross_model.groups[1].as_ref().unwrap()
+            ));
         }
+    }
+
+    #[test]
+    fn mixed_batch_forms_shared_discovery_subgroups_for_each_homogeneous_pair() {
+        let econ_a = json!({"role":"executor", "title":"econ-a", "economy":true, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let econ_b = json!({"role":"executor", "title":"econ-b", "economy":true, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let main_a = json!({"role":"executor", "title":"main-a", "economy":false, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let main_b = json!({"role":"executor", "title":"main-b", "economy":false, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let tech = json!({"role":"technical", "title":"tech", "instruction":"plan", "dod":{"criteria":[],"checks":[]}});
+        let resumed = json!({"role":"executor", "title":"resumed", "economy":true, "resume_agent":AgentId::new(), "instruction":"continue", "dod":{"criteria":[],"checks":[]}});
+
+        // 2x Hydrogen + 1x Main + 1x Tech + 1x Resumed -> only the 2 fresh Hydrogen tasks share a scout.
+        let mixed = Discovery::plan(&Delegation {
+            tasks: serde_json::from_value(json!([econ_a, main_a, econ_b, tech, resumed])).unwrap(),
+            shared_context: Some("Inspect shared modules".into()),
+        });
+        assert_eq!(mixed.group_count, 1);
+        assert_eq!(mixed.grouped_tasks, 2);
+        assert!(mixed.skipped_reason.is_none());
+        assert!(mixed.groups[0].is_some());
+        assert!(mixed.groups[1].is_none());
+        assert!(mixed.groups[2].is_some());
+        assert!(mixed.groups[3].is_none());
+        assert!(mixed.groups[4].is_none());
+        assert!(Arc::ptr_eq(
+            mixed.groups[0].as_ref().unwrap(),
+            mixed.groups[2].as_ref().unwrap()
+        ));
+        let Phase::Pending(goal) = &*mixed.groups[0].as_ref().unwrap().phase.try_lock().unwrap() else {
+            panic!("expected pending shared discovery goal");
+        };
+        assert!(goal.contains(r#"["econ-a","econ-b"]"#));
+        assert!(!goal.contains("main-a"));
+
+        // 2x Hydrogen + 2x Main -> two independent shared discovery groups.
+        let two_groups = Discovery::plan(&Delegation {
+            tasks: serde_json::from_value(json!([econ_a, main_a, econ_b, main_b])).unwrap(),
+            shared_context: Some("Inspect shared modules".into()),
+        });
+        assert_eq!(two_groups.group_count, 2);
+        assert_eq!(two_groups.grouped_tasks, 4);
+        assert!(Arc::ptr_eq(
+            two_groups.groups[0].as_ref().unwrap(),
+            two_groups.groups[2].as_ref().unwrap()
+        ));
+        assert!(Arc::ptr_eq(
+            two_groups.groups[1].as_ref().unwrap(),
+            two_groups.groups[3].as_ref().unwrap()
+        ));
+        assert!(!Arc::ptr_eq(
+            two_groups.groups[0].as_ref().unwrap(),
+            two_groups.groups[1].as_ref().unwrap()
+        ));
     }
 }

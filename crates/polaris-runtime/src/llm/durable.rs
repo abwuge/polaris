@@ -51,6 +51,7 @@ pub(crate) struct Turn {
     id: Uuid,
     settings: ContextSettings,
     limits: Option<ModelLimits>,
+    allow_parallel_calls: bool,
     updates: Mutex<BTreeMap<String, Value>>,
     revocation: Mutex<Option<&'static str>>,
     // Costs outside the model receipt. Only a committed compaction changes
@@ -64,7 +65,13 @@ pub(crate) struct Turn {
 
 impl Turn {
     pub(crate) fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
-        Arc::new(Self { id, settings, limits, updates: Default::default(), revocation: Default::default(),
+        Arc::new(Self { id, settings, limits, allow_parallel_calls: false, updates: Default::default(), revocation: Default::default(),
+            extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
+            review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
+    }
+
+    pub(crate) fn with_parallel_calls(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
+        Arc::new(Self { id, settings, limits, allow_parallel_calls: true, updates: Default::default(), revocation: Default::default(),
             extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
             review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
     }
@@ -144,6 +151,13 @@ where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
     Turn::new(id, settings.clone(), limits).complete(call).await
 }
 
+pub(crate) async fn complete_discovery_window<F>(
+    settings: &ContextSettings, limits: Option<ModelLimits>, id: Uuid, call: F,
+) -> (Result<LlmResponse,LlmError>,TokenUsage,bool)
+where F: std::future::Future<Output=Result<LlmResponse,LlmError>> {
+    Turn::with_parallel_calls(id, settings.clone(), limits).complete(call).await
+}
+
 /// Only one physical representation is active: native provider items, or
 /// the exact original messages for a provider without native replay support.
 #[derive(Default, Serialize, Deserialize)]
@@ -172,8 +186,34 @@ struct Receipt {
     id: Uuid,
     #[serde(skip_serializing_if = "Option::is_none")]
     call: Option<super::FunctionCall>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    calls: Vec<super::FunctionCall>,
     text: String,
     usage: TokenUsage,
+}
+
+impl Receipt {
+    fn from_response(id: Uuid, response: &LlmResponse) -> Self {
+        Self {
+            id,
+            call: response.tool_calls.first().cloned(),
+            calls: if response.tool_calls.len() > 1 {
+                response.tool_calls.clone()
+            } else {
+                Vec::new()
+            },
+            text: response.text.clone(),
+            usage: response.usage,
+        }
+    }
+
+    fn tool_calls(&self) -> Vec<super::FunctionCall> {
+        if !self.calls.is_empty() {
+            self.calls.clone()
+        } else {
+            self.call.clone().into_iter().collect()
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -291,7 +331,7 @@ pub(crate) async fn receipt(store:&Store,task:TaskId,agent:AgentId,key:&str,id:U
     let receipt: Option<Receipt> = store
         .context_state_json_path(task, agent, &stream, "$.receipt")
         .await.map_err(storage)?;
-    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse { tool_calls: r.call.into_iter().collect(),
+    Ok(receipt.filter(|r| r.id == id).map(|r| LlmResponse { tool_calls: r.tool_calls(),
         text: r.text, usage: r.usage, replay: None,
     }))
 }
@@ -471,7 +511,7 @@ impl DurableTransport {
         let mut state = self.window(&stream, revoked.is_some()).await?;
         if let Some(receipt) = state.receipt.as_ref().filter(|r| r.id == turn.id) {
             *turn.reused.lock().unwrap() = true;
-            let response = LlmResponse { tool_calls: receipt.call.clone().into_iter().collect(), text: receipt.text.clone(), usage: receipt.usage, replay: None };
+            let response = LlmResponse { tool_calls: receipt.tool_calls(), text: receipt.text.clone(), usage: receipt.usage, replay: None };
             self.cache.lock().unwrap().insert(stream, state);
             return Ok((response, true));
         }
@@ -539,10 +579,11 @@ impl DurableTransport {
                 result => break result?,
             }
         };
-        // The execution ledger accepts one call per decision. Never commit
+        // The execution ledger accepts one call per decision unless the caller
+        // explicitly runs a parallel read-only discovery window. Never commit
         // several IDs to native history while saving just the first one in
         // the receipt. Recovery must see either the entire turn or none of it.
-        if response.tool_calls.len() > 1 {
+        if response.tool_calls.len() > 1 && !turn.allow_parallel_calls {
             return Err(LlmError::Incomplete { usage: Some(response.usage) });
         }
         let offset = revoked.is_none().then(|| state.offset(response.replay.as_ref()));
@@ -576,7 +617,7 @@ impl DurableTransport {
         });
         // Replay belongs to the transport. Callers consume only text and usage.
         state.replay = response.replay.take();
-        state.receipt = Some(Receipt{id:turn.id,call:response.tool_calls.first().cloned(),text:response.text.clone(),usage:response.usage});
+        state.receipt = Some(Receipt::from_response(turn.id, &response));
         let mut updates = turn.updates.lock().unwrap().clone();
         for (k, v) in extra_updates {
             updates.insert(k.clone(), v.clone());
