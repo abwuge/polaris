@@ -18,8 +18,8 @@ use polaris_core::TaskStatus;
 use polaris_protocol::ServerEvent;
 use polaris_runtime::store::StoreError;
 use polaris_runtime::worktree::{
-    finalize_integrated_worktree, integrate_pending_worktree, repo_conflict_fingerprint,
-    IntegrationOutcome, WorktreeEvent,
+    finalize_integrated_worktree, git_in_progress, integrate_reviewed_worktree,
+    repo_conflict_fingerprint, IntegrationOutcome, IntegrationRetry, WorktreeEvent,
 };
 use tokio::sync::{broadcast, watch};
 use tokio::time::Instant;
@@ -52,14 +52,17 @@ impl ProcessReport {
 
 struct Checkout {
     fingerprint: Option<String>,
-    missing: HashSet<PathBuf>,
+    unavailable: HashSet<PathBuf>,
 }
 
 impl Checkout {
     async fn changed(&self, repo: &Path) -> bool {
-        self.missing.iter().any(|path| path.is_dir())
-            || self.fingerprint.is_none()
-            || self.fingerprint != repo_conflict_fingerprint(repo).await
+        for path in &self.unavailable {
+            if path.is_dir() && !git_in_progress(path).await.unwrap_or(false) {
+                return true;
+            }
+        }
+        self.fingerprint.is_none() || self.fingerprint != repo_conflict_fingerprint(repo).await
     }
 }
 
@@ -240,7 +243,7 @@ async fn process_pending_integrations_detailed(
         }
 
         let pending = state.store.pending_worktree_integration(task_id).await;
-        let Ok(Some((wt, pending))) = pending else {
+        let Ok(Some((wt, mut pending))) = pending else {
             if let Err(error) = pending {
                 warn!(%task_id, %error, "failed to reload pending integration");
                 report.retry = true;
@@ -251,21 +254,28 @@ async fn process_pending_integrations_detailed(
             continue;
         };
 
+        // The list can predate a declined authorization on a concurrent pass.
+        if pending.requires_user {
+            drop(chat_guard);
+            drop(lock);
+            state.pool.prune_chat_lock(task_id).await;
+            continue;
+        }
+
         // Observe BEFORE the attempt. If an external checkout clears the
         // blockage during integration, the next tick must see a change.
         let checkout = Checkout {
             fingerprint: repo_conflict_fingerprint(&repo_root).await,
-            missing: HashSet::new(),
+            unavailable: HashSet::new(),
         };
-        match integrate_pending_worktree(&state.store, &wt, &pending.subject).await {
-            Ok(
-                outcome @ (IntegrationOutcome::Integrated { .. }
-                | IntegrationOutcome::AlreadyApplied
-                | IntegrationOutcome::NoChanges),
-            ) => {
+        let mut approval = pending.approval.clone();
+        match integrate_reviewed_worktree(&state.store, &wt, &pending.subject, &mut approval).await {
+            outcome @ (IntegrationOutcome::Integrated { .. }
+            | IntegrationOutcome::AlreadyApplied
+            | IntegrationOutcome::NoChanges) => {
                 let completed = match state
                     .store
-                    .complete_pending_worktree_integration(task_id, &pending)
+                    .complete_pending_worktree_integration(task_id, &pending, &approval)
                     .await
                 {
                     Ok(completed) => completed,
@@ -280,6 +290,9 @@ async fn process_pending_integrations_detailed(
                 };
                 if completed {
                     finalize_integrated_worktree(&state.store, &wt, &outcome).await;
+                    if let Err(error) = state.store.publish_integration_agent(task_id, pending.role_id).await {
+                        warn!(%task_id, %error, "failed to publish integrated agent result");
+                    }
                     if state
                         .store
                         .memory_task_enabled(task_id)
@@ -344,18 +357,14 @@ async fn process_pending_integrations_detailed(
                     state.pool.prune_chat_lock(task_id).await;
                 }
             }
-            Ok(IntegrationOutcome::RebaseConflict {
+            IntegrationOutcome::RebaseConflict {
                 target_branch,
                 main_head,
                 conflicting_files,
                 detail,
-            }) => {
+            } => {
                 let branch_desc = target_branch.as_deref().unwrap_or("HEAD");
-                let files_desc = if conflicting_files.is_empty() {
-                    "(未解析出具体文件列表)".to_owned()
-                } else {
-                    conflicting_files.join(", ")
-                };
+                let files_desc = conflicting_files.join(", ");
                 let short_head = &main_head[..main_head.len().min(7)];
                 let notice = format!(
                     "Polaris 事件唤醒自动合入时检测到 rebase 冲突：主分支 `{branch_desc}` 已推进至 {short_head}，冲突文件：{files_desc}。已自动中止 rebase，主工作区未被修改，你的临时工作区保持完整。请在当前 worktree 中基于最新主线（`git rebase {short_head}`）解决冲突、重新验证后再提交完成；不得依赖其他对话或用户手动介入。\n详情：{detail}"
@@ -376,6 +385,7 @@ async fn process_pending_integrations_detailed(
                         report.handled += 1;
                     }
                     Err(error) => {
+                        pending.approval = approval;
                         warn!(%task_id, %error, "failed to auto-resume task for rebase conflict; keeping queued quietly");
                         let _ = state
                             .store
@@ -386,18 +396,25 @@ async fn process_pending_integrations_detailed(
                     }
                 }
             }
-            Ok(IntegrationOutcome::CheckoutBlocked { .. }) => {
-                report.blocked.entry(repo_root).or_insert(checkout);
-                drop(chat_guard);
-                drop(lock);
-                state.pool.prune_chat_lock(task_id).await;
-            }
-            Err(error) => {
-                warn!(%task_id, %error, "event-driven pending worktree integration failed");
-                if !wt.worktree_root.is_dir() {
-                    report.blocked.entry(repo_root).or_insert(checkout).missing.insert(wt.worktree_root);
+            IntegrationOutcome::CheckoutBlocked { retry, files, detail, .. } => {
+                let manual = retry == IntegrationRetry::UserRequested;
+                if pending.detail != detail || pending.files != files || pending.approval != approval || manual {
+                    pending.approval = approval;
+                    pending.requires_user = manual;
+                    pending.detail = detail;
+                    pending.files = files;
+                    if let Err(error) = state.store.update_integration_wait(task_id, &pending).await {
+                        warn!(%task_id, %error, "failed to persist Git blocker");
+                    }
+                }
+                if manual {
+                    state.broadcast_global(ServerEvent::TasksChanged);
+                    crate::ws::emit_task_completion_notifications(state, task_id, TaskStatus::Halted).await;
                 } else {
-                    report.retry = true;
+                    let blocked = report.blocked.entry(repo_root).or_insert(checkout);
+                    if retry == IntegrationRetry::WorktreeAvailable {
+                        blocked.unavailable.insert(wt.worktree_root);
+                    }
                 }
                 drop(chat_guard);
                 drop(lock);
@@ -794,6 +811,125 @@ mod tests {
         assert!(!wt.worktree_root.exists());
     }
 
+    fn reject_fixture_signature(repo: &Path) {
+        git(repo, &["config", "gpg.format", "openpgp"]);
+        git(repo, &["config", "gpg.openpgp.program", "polaris-missing-gpg-for-test"]);
+        git(repo, &["config", "user.signingkey", "fixture@example.invalid"]);
+        git(repo, &["config", "commit.gpgsign", "true"]);
+    }
+
+    #[tokio::test]
+    async fn rejected_signature_waits_for_explicit_resume_then_delivers_without_a_model() {
+        use polaris_protocol::{ClientKind, Command, PROTOCOL_VERSION};
+        use crate::ws::{handle_text_connection, roundtrip};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (state, store) = build_state(dir.path(), None).await;
+        reject_fixture_signature(&repo);
+        let (task_id, wt) = run_task_into_main_dirty_conflict(
+            &store, &repo, "approved\n", "feat: signed integration",
+        ).await;
+        let (_, pending) = store.pending_worktree_integration(task_id).await.unwrap().unwrap();
+        assert!(pending.requires_user);
+        assert!(!store.awaiting_automatic_integration(task_id).await.unwrap());
+        assert!(store.agent(task_id, pending.role_id).await.unwrap().result.contains("继续"));
+        assert_eq!(git(&wt.worktree_root, &["rev-parse", "HEAD"]), wt.base_commit);
+        let initial = store.last_event_seq(task_id).await.unwrap();
+
+        // Restoring the fixture's Git policy alone cannot trigger a second signature attempt.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        assert_eq!(process_pending_integrations(&state, None).await, 0);
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), wt.base_commit);
+        let mut worktrees = store.subscribe_worktree_events();
+        store.notify_worktree_pending_if_present(task_id).await;
+        assert!(matches!(worktrees.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+
+        let (tx, receiver) = tokio::sync::mpsc::channel(1);
+        let (out, mut rx) = tokio::sync::mpsc::channel(8);
+        let connection = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "git-retry-test"));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: state.token.clone(),
+            client_id: Uuid::new_v4(),
+            client_kind: ClientKind::Web,
+            protocol_version: PROTOCOL_VERSION.into(),
+        }).await, ServerEvent::HelloAccepted { .. }));
+        let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
+        for seq in [2, 3] {
+            assert!(matches!(roundtrip(&tx, &mut rx, seq, command.clone()).await,
+                ServerEvent::TaskStarted { task_id: id } if id == task_id));
+        }
+        assert!(matches!(worktrees.try_recv(), Ok(WorktreeEvent::IntegrationPending { .. })));
+        assert!(matches!(worktrees.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        assert_eq!(process_pending_integrations(&state, None).await, 1);
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "approved\n");
+        assert_eq!(store.agent(task_id, pending.role_id).await.unwrap().result, pending.summary);
+        assert!(!wt.worktree_root.exists());
+        let events = store.events_after(task_id, initial).await.unwrap();
+        assert!(matches!(events.as_slice(), [polaris_core::Event {
+            kind: polaris_core::EventKind::AgentChanged { node }, ..
+        }] if node.status == polaris_core::AgentStatus::Succeeded));
+        drop(tx);
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn signing_failure_after_waiting_does_not_spawn_conflict_resolution_or_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (state, store) = build_state(dir.path(), None).await;
+        std::fs::write(repo.join("shared.txt"), "peer dirty\n").unwrap();
+        let (task_id, wt) = run_task_into_main_dirty_conflict(
+            &store, &repo, "approved\n", "feat: preserve approved work",
+        ).await;
+        git(&repo, &["checkout", "--", "shared.txt"]);
+        std::fs::write(repo.join("other.txt"), "other\n").unwrap();
+        git(&repo, &["add", "other.txt"]);
+        git(&repo, &["commit", "-m", "unrelated"]);
+        reject_fixture_signature(&repo);
+        let report = process_pending_integrations_detailed(&state, None).await;
+        assert_eq!(report.handled, 0);
+        assert!(report.blocked.is_empty() && report.busy.is_empty() && !report.retry);
+        let (_, pending) = store.pending_worktree_integration(task_id).await.unwrap().unwrap();
+        assert!(pending.requires_user);
+        assert!(store.agent(task_id, pending.role_id).await.unwrap().result.contains("签名"));
+        assert!(store.list_pending_worktree_integrations().await.unwrap().is_empty());
+        assert!(wt.worktree_root.is_dir());
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        assert_eq!(process_pending_integrations(&state, None).await, 0);
+        assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Halted);
+    }
+
+    #[tokio::test]
+    async fn clearing_only_the_index_lock_wakes_integration_in_either_checkout() {
+        for linked in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().join("repo");
+            init_repo(&repo);
+            let (state, store) = build_state(dir.path(), None).await;
+            std::fs::write(repo.join("shared.txt"), "peer dirty\n").unwrap();
+            let (task_id, wt) = run_task_into_main_dirty_conflict(
+                &store, &repo, "approved\n", "feat: resume after lock",
+            ).await;
+            git(&repo, &["checkout", "--", "shared.txt"]);
+            let root = if linked { &wt.worktree_root } else { &repo };
+            let lock = PathBuf::from(git(root, &["rev-parse", "--absolute-git-dir"])).join("index.lock");
+            std::fs::write(&lock, "peer lock").unwrap();
+            let mut report = process_pending_integrations_detailed(&state, None).await;
+            let blocked = &report.blocked[&wt.repo_root];
+            assert!(!blocked.changed(&wt.repo_root).await);
+            assert_eq!(std::fs::read_to_string(&lock).unwrap(), "peer lock");
+            std::fs::remove_file(lock).unwrap();
+            assert!(blocked.changed(&wt.repo_root).await);
+            report.refresh_repo(&state, &wt.repo_root).await;
+            assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
+            assert_eq!(std::fs::read_to_string(repo.join("shared.txt")).unwrap(), "approved\n");
+        }
+    }
+
     #[tokio::test]
     async fn restored_worktree_is_retried_without_a_main_checkout_change() {
         let dir = tempfile::tempdir().unwrap();
@@ -1080,8 +1216,16 @@ mod tests {
             task_id, Uuid::new_v4(), "请核实合入结果".into(), vec![], false, None,
         ).await.unwrap();
         git(&repo, &["checkout", "--", "shared.txt"]);
+        // The original commit must be rebased while the follow-up is offline.
+        let (_, before) = store.pending_worktree_integration(task_id).await.unwrap().unwrap();
+        std::fs::write(repo.join("other.txt"), "peer commit\n").unwrap();
+        git(&repo, &["add", "other.txt"]);
+        git(&repo, &["commit", "-m", "unrelated"]);
         assert_eq!(process_pending_integrations(&offline, None).await, 0);
-        assert!(store.has_pending_worktree_integration(task_id).await.unwrap());
+        let (_, after) = store.pending_worktree_integration(task_id).await.unwrap().unwrap();
+        assert_ne!(after.approval, before.approval);
+        assert_eq!(after.approval, polaris_runtime::worktree::WorktreeApproval::capture(&wt).await.unwrap());
+        assert!(!after.requires_user);
         assert!(wt.worktree_root.is_dir());
         assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Halted);
         let landed = git(&repo, &["rev-parse", "main"]);

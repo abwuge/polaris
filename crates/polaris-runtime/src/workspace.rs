@@ -72,6 +72,22 @@ enum Entry {
     Link(PathBuf),
 }
 
+impl Entry {
+    fn add_to(&self, fingerprint: &mut Sha256) {
+        match self {
+            Self::File { digest, executable } => {
+                fingerprint.update([1, u8::from(*executable)]);
+                fingerprint.update(digest);
+            }
+            Self::Link(link) => {
+                fingerprint.update([2]);
+                fingerprint.update(link.as_os_str().as_encoded_bytes());
+                fingerprint.update([0]);
+            }
+        }
+    }
+}
+
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Snapshot {
     // Checkpoints and blocking evidence readers share an immutable baseline.
@@ -157,7 +173,36 @@ impl Snapshot {
 
     fn capture_paths(root: &Path, files: impl IntoIterator<Item = PathBuf>) -> io::Result<Self> {
         let mut entries = BTreeMap::new();
-        for path in files {
+        // A retained path can outlive its parent directory. If a directory
+        // became a link, record the link and treat the former children as
+        // deleted. symlink_metadata alone follows intermediate links.
+        let mut directories = BTreeMap::new();
+        'paths: for path in files {
+            let mut parents = path.components();
+            if !matches!(parents.next_back(), Some(std::path::Component::Normal(_))) {
+                return Err(io::Error::new(ErrorKind::InvalidInput, "invalid snapshot path"));
+            }
+            let mut dir = PathBuf::new();
+            for part in parents {
+                let std::path::Component::Normal(name) = part else {
+                    return Err(io::Error::new(ErrorKind::InvalidInput, "invalid snapshot path"));
+                };
+                dir.push(name);
+                let visible = if let Some(visible) = directories.get(&dir) {
+                    *visible
+                } else {
+                    let visible = match fs::symlink_metadata(root.join(&dir)) {
+                        Ok(meta) => meta.is_dir(),
+                        Err(error) if error.kind() == ErrorKind::NotFound => false,
+                        Err(error) => return Err(error),
+                    };
+                    directories.insert(dir.clone(), visible);
+                    visible
+                };
+                if !visible {
+                    continue 'paths;
+                }
+            }
             let full = root.join(&path);
             let meta = match fs::symlink_metadata(&full) {
                 Ok(meta) => meta,
@@ -181,6 +226,22 @@ impl Snapshot {
             entries.insert(path, entry);
         }
         Ok(Self { entries: Arc::new(entries) })
+    }
+
+    /// Include deleted paths and the bytes of additions regardless of whether
+    /// they have since moved from untracked to staged.
+    pub(crate) fn changed_digest(root: &Path, files: BTreeSet<PathBuf>) -> io::Result<[u8; 32]> {
+        let snapshot = Self::capture_paths(root, files.iter().cloned())?;
+        let mut digest = Sha256::new();
+        for path in files {
+            digest.update(path.as_os_str().as_encoded_bytes());
+            digest.update([0]);
+            match snapshot.entries.get(&path) {
+                Some(entry) => entry.add_to(&mut digest),
+                None => digest.update([3]),
+            }
+        }
+        Ok(digest.finalize().into())
     }
 
     // Both snapshots are sorted. Advance once through each so unchanged paths
@@ -237,19 +298,7 @@ impl Snapshot {
             fingerprint.update([0]);
             let action = match after.entries.get(*path) {
                 Some(entry) => {
-                    match entry {
-                        Entry::File {
-                            digest, executable, ..
-                        } => {
-                            fingerprint.update([1, u8::from(*executable)]);
-                            fingerprint.update(digest);
-                        }
-                        Entry::Link(link) => {
-                            fingerprint.update([2]);
-                            fingerprint.update(link.as_os_str().as_encoded_bytes());
-                            fingerprint.update([0]);
-                        }
-                    }
+                    entry.add_to(&mut fingerprint);
                     if self.entries.contains_key(*path) {
                         "modified"
                     } else {
@@ -522,6 +571,27 @@ fn copy_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn removed_files_stay_deleted_when_a_directory_becomes_a_link() {
+        let root = tempfile::tempdir().unwrap();
+        let external = tempfile::tempdir().unwrap();
+        let file = PathBuf::from("folder/text");
+        fs::create_dir(root.path().join("folder")).unwrap();
+        fs::write(root.path().join(&file), "old").unwrap();
+        let before = Snapshot::capture(root.path()).unwrap();
+        fs::remove_dir_all(root.path().join("folder")).unwrap();
+        fs::write(external.path().join("text"), "old").unwrap();
+        std::os::unix::fs::symlink(external.path(), root.path().join("folder")).unwrap();
+        let after = Snapshot::capture_including(root.path(), before.entries.keys()).unwrap();
+        assert!(matches!(after.entries.get(Path::new("folder")), Some(Entry::Link(_))));
+        assert!(!after.entries.contains_key(&file));
+        let paths = BTreeSet::from([PathBuf::from("folder"), file]);
+        let approved = Snapshot::changed_digest(root.path(), paths.clone()).unwrap();
+        fs::write(external.path().join("text"), "changed elsewhere").unwrap();
+        assert_eq!(Snapshot::changed_digest(root.path(), paths).unwrap(), approved);
+    }
 
     #[test]
     fn discovery_rejects_a_checkout_copied_after_a_source_change() {

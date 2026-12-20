@@ -1594,10 +1594,31 @@ impl Store {
         &self,
         task: TaskId,
         pending: &crate::worktree::PendingWorktreeIntegration,
+        landed: &crate::worktree::WorktreeApproval,
     ) -> Result<bool> {
         let content = self.redact(&pending.summary).await;
         let recipient = serde_json::to_string(&pending.role_id)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        // A delayed commit or rebase can move the reviewed HEAD. Keep that
+        // revision even when a newer message prevents completion and its
+        // follow-up cannot start yet. Never replace a newer or revoked request.
+        let saved = sqlx::query(
+            "UPDATE task_worktrees
+             SET pending_integration_json=json_set(pending_integration_json, '$.approval', json(?)),
+                 updated_at=?
+             WHERE task_id=? AND status='active' AND pending_conflict_notice IS NULL
+               AND pending_integration_json=? AND json_extract(pending_integration_json, '$.requires_user')=0
+               AND EXISTS(SELECT 1 FROM tasks WHERE id=task_worktrees.task_id AND status='halted')",
+        )
+        .bind(serde_json::to_string(landed)?)
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.to_string())
+        .bind(serde_json::to_string(pending)?)
+        .execute(&mut *tx)
+        .await?;
+        if saved.rows_affected() != 1 {
+            return Err(StoreError::Invalid("任务的合入记录或授权已变化，未确认交付。".into()));
+        }
         let updated = sqlx::query(
             "UPDATE tasks SET status='succeeded', updated_at=?, round_json=NULL
              WHERE id=? AND status='halted'

@@ -19,6 +19,9 @@ use crate::project_peers::git_common_dir;
 use crate::store::{Result as StoreResult, StoreError};
 use crate::Store;
 
+mod approval;
+pub use approval::WorktreeApproval;
+
 /// Per-repository serialization locks keyed by canonical `git-common-dir`.
 static REPO_LOCKS: LazyLock<Mutex<HashMap<PathBuf, Weak<AsyncMutex<()>>>>> =
     LazyLock::new(Mutex::default);
@@ -100,13 +103,21 @@ pub enum IntegrationOutcome {
         conflicting_files: Vec<String>,
         detail: String,
     },
-    /// The original checkout is unavailable or has overlapping local edits.
-    /// Wait for it to become writable without changing the user's branch.
+    /// Keep the approved delivery until Git can apply it. Only a real
+    /// content conflict warrants a new model turn.
     CheckoutBlocked {
+        retry: IntegrationRetry,
         target_branch: Option<String>,
         files: Vec<String>,
         detail: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IntegrationRetry {
+    CheckoutChanged,
+    WorktreeAvailable,
+    UserRequested,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,7 +138,9 @@ pub enum WorktreeEvent {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingWorktreeIntegration {
+    pub approval: WorktreeApproval,
     pub subject: String,
+    pub requires_user: bool,
     #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]
@@ -142,6 +155,16 @@ pub struct PendingWorktreeIntegration {
     #[serde(default)]
     pub supersede_ids: Vec<Uuid>,
     pub queued_at: DateTime<Utc>,
+}
+
+impl PendingWorktreeIntegration {
+    pub(crate) fn wait_reason(&self) -> String {
+        if self.requires_user {
+            format!("任务暂停：{}", self.detail)
+        } else {
+            format!("等待自动合入：{}", self.detail)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -175,26 +198,6 @@ impl Store {
              ON task_worktrees(repo_root, status) WHERE status = 'active'",
         ] {
             sqlx::query(stmt).execute(&self.pool).await?;
-        }
-        // Safe migration for existing databases created before event-driven wakeup.
-        let columns = sqlx::query("PRAGMA table_info(task_worktrees)")
-            .fetch_all(&self.pool)
-            .await?;
-        let has_col = |name: &str| {
-            columns.iter().any(|row| {
-                row.try_get::<String, _>("name")
-                    .is_ok_and(|col| col == name)
-            })
-        };
-        if !has_col("pending_integration_json") {
-            sqlx::query("ALTER TABLE task_worktrees ADD COLUMN pending_integration_json TEXT")
-                .execute(&self.pool)
-                .await?;
-        }
-        if !has_col("pending_conflict_notice") {
-            sqlx::query("ALTER TABLE task_worktrees ADD COLUMN pending_conflict_notice TEXT")
-                .execute(&self.pool)
-                .await?;
         }
         Ok(())
     }
@@ -297,13 +300,56 @@ impl Store {
         .bind(task.to_string())
         .fetch_optional(&self.pool)
         .await?;
-        if let Some(repo_root) = repo_root {
-            self.notify_worktree_event(WorktreeEvent::IntegrationPending {
-                task_id: task,
-                repo_root: PathBuf::from(repo_root),
-            });
+        if !pending.requires_user {
+            if let Some(repo_root) = repo_root {
+                self.notify_worktree_event(WorktreeEvent::IntegrationPending {
+                    task_id: task,
+                    repo_root: PathBuf::from(repo_root),
+                });
+            }
         }
         Ok(())
+    }
+
+    /// The caller holds the task lock. Keep a changed Git blocker visible
+    /// on the root role even after reconnect, without a new inference.
+    pub async fn update_integration_wait(
+        &self,
+        task: TaskId,
+        pending: &PendingWorktreeIntegration,
+    ) -> StoreResult<()> {
+        let reason = pending.wait_reason();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query(
+            "UPDATE task_worktrees SET pending_integration_json=?, updated_at=?
+             WHERE task_id=? AND status='active' AND pending_integration_json IS NOT NULL",
+        )
+        .bind(serde_json::to_string(pending)?)
+        .bind(Utc::now().to_rfc3339())
+        .bind(task.to_string())
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE agent_nodes SET body=json_set(body, '$.result', ?) WHERE task_id=? AND id=?")
+            .bind(reason)
+            .bind(task.to_string())
+            .bind(pending.role_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        self.publish_integration_agent(task, pending.role_id).await
+    }
+
+    /// Emit the result of a headless Git attempt to an already-open chat.
+    pub async fn publish_integration_agent(&self, task: TaskId, id: AgentId) -> StoreResult<()> {
+        let node = self.agent(task, id).await?;
+        self.append_event(&polaris_core::Event {
+            seq: self.last_event_seq(task).await?.next(),
+            task_id: task,
+            agent_id: Some(id),
+            timestamp: Utc::now(),
+            kind: polaris_core::EventKind::AgentChanged { node },
+            executor_intent: None,
+        }).await
     }
 
     /// Re-persist a pending worktree integration and clear any stale conflict
@@ -329,21 +375,25 @@ impl Store {
         Ok(())
     }
 
-    /// Emit `WorktreeEvent::IntegrationPending` if `task` currently has an active
-    /// pending worktree integration. Callers invoke this immediately after
-    /// releasing `chat_lock` so an unblock during the lock-release window can
-    /// never be missed.
-    pub async fn notify_worktree_pending_if_present(&self, task: TaskId) {
-        let repo_root: Option<String> = sqlx::query_scalar(
+    async fn automatic_integration_root(&self, task: TaskId) -> StoreResult<Option<String>> {
+        Ok(sqlx::query_scalar(
             "SELECT repo_root FROM task_worktrees
-             WHERE task_id = ? AND status = 'active' AND pending_integration_json IS NOT NULL",
+             WHERE task_id = ? AND status = 'active' AND pending_integration_json IS NOT NULL
+               AND json_extract(pending_integration_json, '$.requires_user') = 0",
         )
         .bind(task.to_string())
         .fetch_optional(&self.pool)
-        .await
-        .ok()
-        .flatten();
-        if let Some(repo_root) = repo_root {
+        .await?)
+    }
+
+    pub async fn awaiting_automatic_integration(&self, task: TaskId) -> StoreResult<bool> {
+        Ok(self.automatic_integration_root(task).await?.is_some())
+    }
+
+    /// Notify after releasing the chat lock. A rejected signing request
+    /// must never be retried on background events or server restart.
+    pub async fn notify_worktree_pending_if_present(&self, task: TaskId) {
+        if let Ok(Some(repo_root)) = self.automatic_integration_root(task).await {
             self.notify_worktree_event(WorktreeEvent::IntegrationPending {
                 task_id: task,
                 repo_root: PathBuf::from(repo_root),
@@ -409,6 +459,7 @@ impl Store {
                     pending_integration_json
              FROM task_worktrees
              WHERE status = 'active' AND pending_integration_json IS NOT NULL
+               AND json_extract(pending_integration_json, '$.requires_user') = 0
              ORDER BY updated_at ASC",
         )
         .fetch_all(&self.pool)
@@ -486,9 +537,9 @@ fn parse_worktree_row(row: sqlx::sqlite::SqliteRow) -> StoreResult<TaskWorktree>
     })
 }
 
-async fn run_git(dir: &Path, args: &[&str]) -> io::Result<Output> {
+fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(dir).args(args).kill_on_drop(true);
+    cmd.current_dir(dir).kill_on_drop(true);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
@@ -498,7 +549,11 @@ async fn run_git(dir: &Path, args: &[&str]) -> io::Result<Output> {
             cmd.env_remove(key);
         }
     }
-    cmd.output().await
+    cmd
+}
+
+async fn run_git(dir: &Path, args: &[&str]) -> io::Result<Output> {
+    git_command(dir).args(args).output().await
 }
 
 async fn run_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
@@ -530,63 +585,87 @@ fn combined_output_text(output: &Output) -> String {
     out
 }
 
-fn is_missing_identity_error(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("author identity unknown")
-        || lower.contains("committer identity unknown")
-        || lower.contains("please tell me who you are")
-        || lower.contains("unable to auto-detect email address")
+pub fn is_commit_hash(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_signing_error(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("failed to write commit object")
-        || lower.contains("gpg failed to sign")
-        || lower.contains("signing failed")
-        || lower.contains("gpg.ssh.program")
-        || lower.contains("ssh-keygen")
-        || lower.contains("op-ssh-sign")
+async fn checkout_git_dir(root: &Path) -> io::Result<PathBuf> {
+    let dir = root.join(".git");
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    run_git_stdout(root, &["rev-parse", "--absolute-git-dir"])
+        .await
+        .map(PathBuf::from)
+        .ok_or_else(|| io::Error::other("无法定位 Git 工作树目录"))
 }
 
-/// Run a commit/rebase git command, respecting user git config by default and
-/// only falling back to local Polaris identity or unsigned commits when the
-/// non-interactive environment lacks author identity or fails GPG/SSH signing.
-async fn run_git_write_op(dir: &Path, args: &[&str]) -> io::Result<Output> {
-    let first = run_git(dir, args).await?;
-    if first.status.success() {
-        return Ok(first);
-    }
-    let text = combined_output_text(&first);
-    let need_identity = is_missing_identity_error(&text);
-    let need_nosign = is_signing_error(&text);
-    if !need_identity && !need_nosign {
-        return Ok(first);
-    }
-    let mut retry_args: Vec<&str> = Vec::with_capacity(args.len() + 6);
-    if need_identity {
-        retry_args.extend(["-c", "user.name=Polaris", "-c", "user.email=polaris@local"]);
-    }
-    if need_nosign {
-        retry_args.extend(["-c", "commit.gpgsign=false"]);
-    }
-    retry_args.extend_from_slice(args);
-    let second = run_git(dir, &retry_args).await?;
-    if second.status.success() {
-        return Ok(second);
-    }
-    // If identity fallback succeeded past identity check and then hit signing,
-    // retry once more with both fallbacks enabled.
-    let second_text = combined_output_text(&second);
-    if !need_nosign && is_signing_error(&second_text) {
-        let mut third_args: Vec<&str> = Vec::with_capacity(args.len() + 6);
-        if need_identity {
-            third_args.extend(["-c", "user.name=Polaris", "-c", "user.email=polaris@local"]);
+/// Read only this checkout's Git state, including when the project itself
+/// is a linked worktree. Never remove locks or abort a pre-existing operation.
+pub async fn git_in_progress(root: &Path) -> io::Result<bool> {
+    let dir = checkout_git_dir(root).await?;
+    for marker in [
+        "index.lock", "rebase-apply", "rebase-merge", "MERGE_HEAD",
+        "CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer",
+    ] {
+        if dir.join(marker).try_exists()? {
+            return Ok(true);
         }
-        third_args.extend(["-c", "commit.gpgsign=false"]);
-        third_args.extend_from_slice(args);
-        return run_git(dir, &third_args).await;
     }
-    Ok(second)
+    Ok(false)
+}
+
+// A marker can appear between preflight and the command. Only undo the
+// rebase Git actually started for this pair of tips.
+fn owns_rebase(dir: &Path, original: &str, onto: &str) -> bool {
+    ["rebase-merge", "rebase-apply"].iter().any(|name| {
+        let state = dir.join(name);
+        let matches = |file: &str, expected: &str| {
+            std::fs::read_to_string(state.join(file)).is_ok_and(|v| v.trim() == expected)
+        };
+        matches("orig-head", original) && matches("onto", onto)
+    })
+}
+
+/// Record the sequencer's tip before post-rewrite runs. Counting commits
+/// cannot distinguish a hook's extra commit from a skipped upstream patch.
+async fn record_rebase_tip(
+    root: &Path,
+    onto: &str,
+    command: &mut Command,
+) -> io::Result<Option<tempfile::TempPath>> {
+    let hook = run_git_stdout(root, &[
+        "rev-parse", "--path-format=absolute", "--git-path", "hooks/post-rewrite",
+    ]).await.ok_or_else(|| io::Error::other("无法定位 Git 变基钩子"))?;
+    let hook = root.join(hook);
+    let installed = hook.try_exists()? || (cfg!(windows) && hook.with_extension("exe").try_exists()?);
+    if !installed {
+        return Ok(None);
+    }
+    // All patches may already be upstream. Each successful pick replaces
+    // the initial tip. Keep paths out of the shell command itself.
+    let path = tempfile::NamedTempFile::new()?.into_temp_path();
+    tokio::fs::write(&path, onto).await?;
+    // --exec otherwise keeps commits that become empty during the rebase.
+    command.env("POLARIS_REBASE_TIP", path.as_os_str()).args([
+        "--empty=drop",
+        "--exec",
+        r#"git rev-parse --verify HEAD > "$POLARIS_REBASE_TIP""#,
+    ]);
+    Ok(Some(path))
+}
+
+fn needs_attention(wt: &TaskWorktree, operation: &str, detail: &str) -> IntegrationOutcome {
+    let detail = crate::util::scrub(detail);
+    IntegrationOutcome::CheckoutBlocked {
+        target_branch: wt.base_branch.clone(),
+        files: Vec::new(),
+        retry: IntegrationRetry::UserRequested,
+        detail: format!(
+            "{operation}失败。已保留改动和验收结果，请检查 Git 配置或签名授权后点「继续」。\n{}",
+            detail.chars().take(1200).collect::<String>()
+        ),
+    }
 }
 
 async fn checkout_head(dir: &Path) -> io::Result<(String, Option<String>)> {
@@ -690,7 +769,11 @@ pub async fn repo_conflict_fingerprint(repo_root: &Path) -> Option<String> {
     )
     .await
     .ok()?;
-    status.status.success().then(|| String::from_utf8_lossy(&status.stdout).into_owned())
+    if !status.status.success() {
+        return None;
+    }
+    let busy = git_in_progress(repo_root).await.ok()?;
+    Some(format!("{busy}\n{}", String::from_utf8_lossy(&status.stdout)))
 }
 
 /// A saved worktree can be temporarily unavailable during a restart. Validate
@@ -856,26 +939,32 @@ fn sanitize_commit_subject(raw: &str) -> String {
 }
 
 fn extract_overwritten_files(stderr: &str) -> Vec<String> {
-    let mut files = Vec::new();
-    let mut capturing = false;
-    for line in stderr.lines() {
-        let lower = line.to_ascii_lowercase();
-        if lower.contains("would be overwritten") || lower.contains("not uptodate") {
-            capturing = true;
-            continue;
-        }
-        if capturing {
-            if line.starts_with('\t') || line.starts_with("  ") {
-                let entry = line.trim();
-                if !entry.is_empty() {
-                    files.push(entry.to_owned());
-                }
-            } else if !line.trim().is_empty() {
-                capturing = false;
-            }
-        }
+    // Both file and directory collisions list paths with a tab. The headings
+    // vary by locale, and whitespace after the tab belongs to the filename.
+    stderr
+        .lines()
+        .filter_map(|line| line.strip_prefix('\t'))
+        .filter(|path| !path.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+async fn has_ignored_collision(root: &Path, files: &[String]) -> io::Result<bool> {
+    if files.is_empty() {
+        return Ok(false);
     }
-    files
+    // Only check paths Git actually refused. Unrelated ignored files must
+    // not disable automatic retries for normal tracked or untracked edits.
+    let mut args = vec![
+        "--literal-pathspecs", "ls-files", "--others", "--ignored", "--exclude-standard",
+        "--directory", "--no-empty-directory", "--",
+    ];
+    args.extend(files.iter().map(String::as_str));
+    let output = run_git(root, &args).await?;
+    if !output.status.success() {
+        return Err(io::Error::other(stderr_text(&output)));
+    }
+    Ok(!output.stdout.is_empty())
 }
 
 async fn is_ancestor(dir: &Path, ancestor: &str, descendant: &str) -> bool {
@@ -913,29 +1002,44 @@ pub(crate) async fn integrate_task_worktree(
     wt: &TaskWorktree,
     commit_subject: &str,
 ) -> io::Result<IntegrationOutcome> {
-    let outcome = integrate_task_worktree_deferred(store, wt, commit_subject).await?;
+    let outcome = integrate_task_worktree_deferred(store, wt, commit_subject).await;
     finalize_integrated_worktree(store, wt, &outcome).await;
     Ok(outcome)
 }
 
-/// Linearly integrate `wt` onto `wt.repo_root` while deferring directory removal
-/// until `finalize_integrated_worktree` confirms the turn's completion commit.
-pub(crate) async fn integrate_task_worktree_deferred(
+#[cfg(test)]
+async fn integrate_task_worktree_deferred(
     store: &Store,
     wt: &TaskWorktree,
     commit_subject: &str,
-) -> io::Result<IntegrationOutcome> {
+) -> IntegrationOutcome {
+    match WorktreeApproval::capture(wt).await {
+        Ok(mut approval) => integrate_reviewed_worktree(store, wt, commit_subject, &mut approval).await,
+        Err(error) => needs_attention(wt, "核对工作区", &error.to_string()),
+    }
+}
+
+/// Only advance the reviewed revision across our own successful Git operations.
+/// The caller persists it with any blocker and finalizes after saving delivery.
+pub async fn integrate_reviewed_worktree(
+    store: &Store,
+    wt: &TaskWorktree,
+    commit_subject: &str,
+    approval: &mut WorktreeApproval,
+) -> IntegrationOutcome {
     // A missing worktree cannot be repaired by another model turn in that
     // directory. Save the verified delivery for the coordinator to retry.
-    match integrate_pending_worktree(store, wt, commit_subject).await {
+    match integrate_pending_worktree(store, wt, commit_subject, approval).await {
         Err(error) if error.kind() == io::ErrorKind::NotFound && !wt.worktree_root.is_dir() => {
-            Ok(IntegrationOutcome::CheckoutBlocked {
+            IntegrationOutcome::CheckoutBlocked {
+                retry: IntegrationRetry::WorktreeAvailable,
                 target_branch: wt.base_branch.clone(),
                 files: Vec::new(),
                 detail: error.to_string(),
-            })
+            }
         }
-        result => result,
+        Err(error) => needs_attention(wt, "合入", &error.to_string()),
+        Ok(outcome) => outcome,
     }
 }
 
@@ -988,10 +1092,11 @@ pub async fn finalize_integrated_worktree(
 
 /// Integrate approved changes. The caller finalizes the worktree only after
 /// it has persisted the delivery.
-pub async fn integrate_pending_worktree(
+async fn integrate_pending_worktree(
     store: &Store,
     wt: &TaskWorktree,
     commit_subject: &str,
+    approval: &mut WorktreeApproval,
 ) -> io::Result<IntegrationOutcome> {
     let common_dir = worktree_common_dir(wt).await?;
     let lock = repo_lock(&common_dir);
@@ -999,19 +1104,31 @@ pub async fn integrate_pending_worktree(
 
     let (main_head, main_branch) = checkout_head(&wt.repo_root).await?;
 
-    // 1. Inspect worktree dirty status & HEAD.
-    let status_out = run_git(&wt.worktree_root, &["--no-optional-locks", "status", "--porcelain=v1", "-unormal"]).await?;
-    if !status_out.status.success() {
-        return Err(io::Error::other(format!(
-            "git status in worktree failed: {}",
-            stderr_text(&status_out)
-        )));
+    if git_in_progress(&wt.worktree_root).await? {
+        return Ok(IntegrationOutcome::CheckoutBlocked {
+            retry: IntegrationRetry::WorktreeAvailable,
+            target_branch: wt.base_branch.clone(),
+            files: Vec::new(),
+            detail: "任务工作区正在执行 Git 操作，结束后将自动合入。".into(),
+        });
     }
-    let dirty = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
 
-    let mut wt_head = run_git_stdout(&wt.worktree_root, &["rev-parse", "--verify", "HEAD"])
-        .await
-        .ok_or_else(|| io::Error::other("无法读取临时工作区 HEAD"))?;
+    // The coordinator can resume hours later. Never stage a different checkout
+    // or include files added after the last review.
+    let (current, staging) = WorktreeApproval::inspect(wt).await?;
+    if current != *approval {
+        return Ok(approval::changed(wt));
+    }
+    if staging == approval::Staging::Partial {
+        return Ok(IntegrationOutcome::CheckoutBlocked {
+            retry: IntegrationRetry::UserRequested,
+            target_branch: wt.base_branch.clone(),
+            files: Vec::new(),
+            detail: "任务工作区中同一路径的暂存内容与工作文件不同，已保留两个版本。请先整理暂存区，再发送消息要求重新验收。".into(),
+        });
+    }
+    let dirty = approval.dirty();
+    let mut wt_head = approval.head.clone();
 
     // A read-only task has nothing to land, even if the user switched branches.
     if !dirty && wt_head == wt.base_commit && wt.integrated_commits.is_empty() {
@@ -1019,6 +1136,7 @@ pub async fn integrate_pending_worktree(
     }
 
     let blocked = |detail: String| IntegrationOutcome::CheckoutBlocked {
+        retry: IntegrationRetry::CheckoutChanged,
         target_branch: wt.base_branch.clone(),
         files: Vec::new(),
         detail,
@@ -1031,31 +1149,51 @@ pub async fn integrate_pending_worktree(
         )));
     }
 
+    if git_in_progress(&wt.repo_root).await? {
+        return Ok(blocked("主工作区正在执行 Git 操作，结束后将自动合入。".into()));
+    }
+
     // 2. Commit any uncommitted non-ignored changes in the worktree first.
-    if dirty {
+    if staging == approval::Staging::NeedsAdd {
         let add = run_git(&wt.worktree_root, &["add", "-A"]).await?;
         if !add.status.success() {
-            return Err(io::Error::other(format!(
-                "git add in worktree failed: {}",
-                stderr_text(&add)
-            )));
+            return Ok(needs_attention(wt, "暂存改动", &combined_output_text(&add)));
         }
-        let has_staged = !run_git(&wt.worktree_root, &["diff", "--cached", "--quiet"])
-            .await?
-            .status
-            .success();
+        let (staged_state, staging) = WorktreeApproval::inspect(wt).await?;
+        if staging != approval::Staging::Ready || !approval.same_contents(&staged_state) {
+            return Ok(approval::changed(wt));
+        }
+        *approval = staged_state;
+    }
+    if dirty {
+        let staged = run_git(&wt.worktree_root, &["diff", "--cached", "--quiet"]).await?;
+        let has_staged = match staged.status.code() {
+            Some(0) => false,
+            Some(1) => true,
+            _ => return Ok(needs_attention(wt, "检查暂存区", &combined_output_text(&staged))),
+        };
         if has_staged {
+            let tree = run_git_stdout(&wt.worktree_root, &["write-tree"]).await
+                .ok_or_else(|| io::Error::other("无法核对暂存区文件"))?;
             let subject = sanitize_commit_subject(commit_subject);
-            let commit = run_git_write_op(&wt.worktree_root, &["commit", "-m", &subject]).await?;
+            let commit = run_git(&wt.worktree_root, &["commit", "-m", &subject]).await?;
+            let after = WorktreeApproval::observe(wt).await?;
             if !commit.status.success() {
-                return Err(io::Error::other(format!(
-                    "在临时工作区提交改动失败：{}",
-                    combined_output_text(&commit)
-                )));
+                if after != *approval {
+                    return Ok(approval::changed(wt));
+                }
+                return Ok(needs_attention(wt, "提交改动", &combined_output_text(&commit)));
             }
-            wt_head = run_git_stdout(&wt.worktree_root, &["rev-parse", "--verify", "HEAD"])
-                .await
-                .ok_or_else(|| io::Error::other("提交后无法读取临时工作区 HEAD"))?;
+            // A hook may change the index, write another commit or leave
+            // unstaged edits while an external signer is open.
+            let identity = run_git_stdout(&wt.worktree_root, &["show", "-s", "--format=%P %T", &after.head]).await;
+            if after.dirty() || identity != Some(format!("{wt_head} {tree}")) {
+                return Ok(approval::changed(wt));
+            }
+            wt_head.clone_from(&after.head);
+            *approval = after;
+        } else {
+            return Ok(approval::changed(wt));
         }
     }
 
@@ -1085,13 +1223,12 @@ pub async fn integrate_pending_worktree(
     let rebased_head = if effective_base == main_head && !has_internal_merges {
         wt_head
     } else {
-        let rebase = run_git_write_op(
-            &wt.worktree_root,
-            &["rebase", "--onto", &main_head, &effective_base],
-        )
-        .await?;
+        let mut command = git_command(&wt.worktree_root);
+        command.args(["rebase", "--no-autostash", "--no-update-refs"]);
+        let expected = record_rebase_tip(&wt.worktree_root, &main_head, &mut command).await?;
+        let rebase = command.args(["--onto", &main_head, &effective_base]).output().await?;
         if !rebase.status.success() {
-            let conflicting_files = run_git_stdout(
+            let conflicting_files: Vec<String> = run_git_stdout(
                 &wt.worktree_root,
                 &["diff", "--name-only", "--diff-filter=U"],
             )
@@ -1105,7 +1242,19 @@ pub async fn integrate_pending_worktree(
             })
             .unwrap_or_default();
             let detail = combined_output_text(&rebase);
-            let _ = run_git(&wt.worktree_root, &["rebase", "--abort"]).await;
+            // Git can stop before applying a patch, for example when a
+            // signing program or hook refuses a commit. No file to resolve.
+            let dir = checkout_git_dir(&wt.worktree_root).await?;
+            if !owns_rebase(&dir, &wt_head, &main_head) {
+                return Ok(needs_attention(wt, "变基", &detail));
+            }
+            let abort = run_git(&wt.worktree_root, &["rebase", "--abort"]).await?;
+            if !abort.status.success() {
+                return Ok(needs_attention(wt, "中止变基", &combined_output_text(&abort)));
+            }
+            if conflicting_files.is_empty() {
+                return Ok(needs_attention(wt, "变基", &detail));
+            }
             return Ok(IntegrationOutcome::RebaseConflict {
                 target_branch: main_branch,
                 main_head,
@@ -1113,9 +1262,17 @@ pub async fn integrate_pending_worktree(
                 detail,
             });
         }
-        run_git_stdout(&wt.worktree_root, &["rev-parse", "--verify", "HEAD"])
-            .await
-            .ok_or_else(|| io::Error::other("rebase 后无法读取临时工作区 HEAD"))?
+        let after = WorktreeApproval::observe(wt).await?;
+        if after.dirty() || !is_ancestor(&wt.worktree_root, &main_head, &after.head).await {
+            return Ok(approval::changed(wt));
+        }
+        if let Some(path) = expected {
+            if tokio::fs::read_to_string(&path).await?.trim_end() != after.head {
+                return Ok(approval::changed(wt));
+            }
+        }
+        *approval = after;
+        approval.head.clone()
     };
 
     let landed_range = format!("{main_head}..{rebased_head}");
@@ -1138,13 +1295,33 @@ pub async fn integrate_pending_worktree(
         return Ok(blocked("合入期间主工作区的分支或提交已变化，将自动重试。".into()));
     }
 
-    // 4. Advance main checkout strictly via --ff-only (guarantees linear commit history,
-    //    preserves unrelated uncommitted changes in main_ws, and aborts atomically on overlap).
-    let ff = run_git(&wt.repo_root, &["merge", "--ff-only", &rebased_head]).await?;
+    if git_in_progress(&wt.repo_root).await? {
+        return Ok(blocked("主工作区正在执行 Git 操作，结束后将自动合入。".into()));
+    }
+
+    // A fast-forward alone can overwrite ignored files or auto-stash a
+    // user's edits when merge.autoStash is configured.
+    let ff = run_git(
+        &wt.repo_root,
+        &["merge", "--ff-only", "--no-overwrite-ignore", "--no-autostash", &rebased_head],
+    ).await?;
     if !ff.status.success() {
         let detail = combined_output_text(&ff);
-        let files = extract_overwritten_files(&detail);
+        let files = extract_overwritten_files(&stderr_text(&ff));
+        // Ignored files are invisible to the coordinator's status watcher.
+        if has_ignored_collision(&wt.repo_root, &files).await? {
+            return Ok(IntegrationOutcome::CheckoutBlocked {
+                retry: IntegrationRetry::UserRequested,
+                target_branch: main_branch,
+                files,
+                detail: format!(
+                    "合入会覆盖主工作区中被 Git 忽略的文件。请先移开冲突的本地文件，再点「继续」。\n{}",
+                    crate::util::scrub(&detail)
+                ),
+            });
+        }
         return Ok(IntegrationOutcome::CheckoutBlocked {
+            retry: IntegrationRetry::CheckoutChanged,
             target_branch: main_branch,
             files,
             detail,
@@ -1234,7 +1411,7 @@ pub(crate) fn worktree_context_notice(wt: &TaskWorktree) -> String {
         .map(|b| format!(" (branch `{b}` @ {})", &wt.base_commit[..wt.base_commit.len().min(7)]))
         .unwrap_or_else(|| format!(" (@ {})", &wt.base_commit[..wt.base_commit.len().min(7)]));
     format!(
-        "Isolated task worktree active: run commands and edit files in `{}` for project `{}`{branch_note}. Coordinate only shared resources, releases and cross-task contracts. Finish independently of slower peers. Polaris lands commits linearly on the original checkout and removes the clean worktree. Leave the user's checkout untouched. If its branch changes or local edits overlap, Polaris waits and retries automatically. Resolve rebase conflicts here and verify the result.",
+        "Isolated task worktree active: work in `{}` for project `{}`{branch_note}. This checkout starts at the committed tree. Uncommitted project files and ignored dependencies are absent. If a required input is missing, check its source or coordinate with the owning task before rebuilding it. Use relative tool paths (`.` for the root). Leave the user's checkout untouched. Polaris integrates verified work on the original branch and waits for overlapping edits. Resolve rebase conflicts here and verify the result.",
         wt.execution_workspace.display(),
         wt.project_workspace.display(),
     )
@@ -1245,6 +1422,7 @@ mod tests {
     use super::*;
     use polaris_core::{Goal, TaskState, TaskStatus};
 
+    mod checked_delivery;
     mod recovery;
 
     fn git(dir: &Path, args: &[&str]) -> String {
@@ -1382,6 +1560,8 @@ mod tests {
 
         let now = Utc::now();
         let p2 = PendingWorktreeIntegration {
+            approval: WorktreeApproval::capture(&wt_2).await.unwrap(),
+            requires_user: false,
             subject: "second".into(),
             files: vec!["base.txt".into()],
             detail: "dirty".into(),
@@ -1394,6 +1574,8 @@ mod tests {
             queued_at: now + chrono::Duration::seconds(5),
         };
         let p1 = PendingWorktreeIntegration {
+            approval: WorktreeApproval::capture(&wt_1).await.unwrap(),
+            requires_user: false,
             subject: "first".into(),
             files: vec!["base.txt".into()],
             detail: "dirty".into(),

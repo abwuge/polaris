@@ -193,7 +193,9 @@ async fn concurrent_orchestrator_task_runs_in_isolated_worktree_and_lands_as_lin
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        first_call_text.contains("Isolated task worktree active:"),
+        first_call_text.contains("Isolated task worktree active:")
+            && first_call_text.contains("Uncommitted project files and ignored dependencies are absent")
+            && first_call_text.contains("relative tool paths"),
         "missing worktree notice in prompt: {first_call_text}"
     );
     assert!(
@@ -555,19 +557,20 @@ async fn main_dirty_conflict_queues_event_driven_wakeup_without_peer_or_user_dep
         .await
         .unwrap()
         .expect("pending integration must be persisted");
-    let outcome = polaris_runtime::worktree::integrate_pending_worktree(
+    let mut approval = pending.approval.clone();
+    let outcome = polaris_runtime::worktree::integrate_reviewed_worktree(
         &store,
         &wt,
         &pending.subject,
+        &mut approval,
     )
-    .await
-    .unwrap();
+    .await;
     assert!(matches!(
         outcome,
         polaris_runtime::worktree::IntegrationOutcome::Integrated { .. }
     ));
     assert!(store
-        .complete_pending_worktree_integration(report.task_id, &pending)
+        .complete_pending_worktree_integration(report.task_id, &pending, &approval)
         .await
         .unwrap());
     polaris_runtime::worktree::finalize_integrated_worktree(&store, &wt, &outcome).await;

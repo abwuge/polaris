@@ -1721,7 +1721,7 @@ async fn run_task_round(
         let awaiting_worktree = row.status == TaskStatus::Halted
             && state
                 .store
-                .has_pending_worktree_integration(task)
+                .awaiting_automatic_integration(task)
                 .await
                 .unwrap_or(false);
         if !awaiting_worktree {
@@ -1933,6 +1933,17 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
         row.status == TaskStatus::Failed || (resume && matches!(row.status, TaskStatus::Aborted | TaskStatus::Halted)),
         if resume { "只能继续已暂停、停止或失败的任务" } else { "只能重试失败的任务" }
     );
+    if resume && row.status == TaskStatus::Halted
+        && state.store.has_pending_worktree_integration(task).await?
+    {
+        let queued = state.store.retry_submitted_integration(request.0, request.1, task).await?;
+        drop(chat_guard);
+        state.pool.prune_chat_lock(task).await;
+        if queued {
+            state.store.notify_worktree_pending_if_present(task).await;
+        }
+        return Ok(task);
+    }
     let workspace = std::fs::canonicalize(workspace)?;
     let use_memory = state.store.memory_task_enabled(task).await?;
     let mut selected = state.store.task_model_plan(task).await?;
@@ -2140,36 +2151,43 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
 }
 
 #[cfg(test)]
+pub(crate) async fn roundtrip(
+    tx: &mpsc::Sender<String>,
+    rx: &mut mpsc::Receiver<String>,
+    seq: u64,
+    command: Command,
+) -> ServerEvent {
+    tx.send(
+        serde_json::to_string(&Frame {
+            seq,
+            correlation: None,
+            payload: command,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    loop {
+        let frame = receive(rx).await;
+        if frame.correlation == Some(seq) {
+            return frame.payload;
+        }
+    }
+}
+
+#[cfg(test)]
+async fn receive(rx: &mut mpsc::Receiver<String>) -> Frame<ServerEvent> {
+    let text = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+#[cfg(test)]
 mod memory_protocol_tests {
     use super::*;
     use polaris_core::*;
     use std::sync::Arc;
     use tokio::sync::{broadcast, mpsc};
     use uuid::Uuid;
-    async fn roundtrip(
-        tx: &mpsc::Sender<String>,
-        rx: &mut mpsc::Receiver<String>,
-        seq: u64,
-        command: Command,
-    ) -> ServerEvent {
-        tx.send(
-            serde_json::to_string(&Frame {
-                seq,
-                correlation: None,
-                payload: command,
-            })
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-        loop {
-            let frame = receive(rx).await;
-            if frame.correlation == Some(seq) {
-                return frame.payload;
-            }
-        }
-    }
-
     fn assert_recovery_request(
         request: &polaris_runtime::llm::LlmRequest,
         action: &str,

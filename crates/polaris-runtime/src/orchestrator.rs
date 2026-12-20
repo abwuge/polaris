@@ -44,7 +44,7 @@ pub enum OrchestratorError {
     BudgetExhausted,
     #[error("任务暂停：{0}")]
     Blocked(String),
-    #[error("等待事件驱动自动合入主线：{0}")]
+    #[error("等待自动合入：{0}")]
     AwaitingWorktreeIntegration(String),
     #[error("node could not complete: {0}")]
     Incomplete(String),

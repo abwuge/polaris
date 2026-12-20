@@ -196,9 +196,12 @@ impl ReviewProgress {
         }
     }
 
-    fn review_signature(fingerprint: Option<[u8;32]>, user_seq: u64, verification: &Verification, summary: &str) -> String {
+    fn review_signature(
+        fingerprint: Option<[u8;32]>, user_seq: u64, verification: &Verification, summary: &str,
+        worktree: Option<&crate::worktree::WorktreeApproval>,
+    ) -> String {
         crate::util::hash(&serde_json::json!({
-            "fingerprint": fingerprint, "request":user_seq, "verification":verification,"proposal":summary,
+            "fingerprint": fingerprint, "request":user_seq, "verification":verification, "proposal":summary, "worktree":worktree,
         }).to_string())
     }
 
@@ -909,6 +912,12 @@ impl RunContext {
                     if !review_verification.checks.is_empty() {
                         executor.track_workspace().await?;
                     }
+                    let reviewed_tree = self.active_worktree.as_ref()
+                        .filter(|_| is_root && answer_status.is_none());
+                    let approval = if let Some(wt) = reviewed_tree {
+                        Some(crate::worktree::WorktreeApproval::capture(wt).await
+                            .map_err(|error| OrchestratorError::Blocked(error.to_string()))?)
+                    } else { None };
                     let evidence = executor.workspace_evidence().await?;
                     let mut fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                     let artifacts = if let Some(files) = executor.delivery_files() {
@@ -966,7 +975,9 @@ impl RunContext {
                         fingerprint = delivery_fingerprint(fingerprint, &artifacts);
                         let workspace_fingerprint = evidence.as_ref().map(|e| e.fingerprint);
                         control.review.retain_current_checks(&mut executor, workspace_fingerprint, user_seq);
-                        let signature = ReviewProgress::review_signature(fingerprint, user_seq, &review_verification, &summary);
+                        let signature = ReviewProgress::review_signature(
+                            fingerprint, user_seq, &review_verification, &summary, approval.as_ref(),
+                        );
                         // Recovery can add an obligation even if the file bytes
                         // and proposal still match a local read-back verdict.
                         if control.review.reviewed_signature.as_ref() != Some(&signature)
@@ -1380,119 +1391,100 @@ impl RunContext {
                             .map(|p| p.message_id)
                             .collect();
                         let mut integrated_worktree: Option<crate::worktree::IntegrationOutcome> = None;
-                        if node.parent_id.is_none() && answer_status.is_none() {
-                            if let Some(wt) = self.active_worktree.as_ref() {
-                                let subject = title
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|t| !t.is_empty())
-                                    .unwrap_or(&self.goal.text);
-                                match crate::worktree::integrate_task_worktree_deferred(
-                                    &self.runner.store,
-                                    wt,
-                                    subject,
-                                )
-                                .await
-                                {
-                                    Ok(
-                                        outcome @ (crate::worktree::IntegrationOutcome::NoChanges
-                                        | crate::worktree::IntegrationOutcome::AlreadyApplied
-                                        | crate::worktree::IntegrationOutcome::Integrated { .. }),
-                                    ) => {
-                                        integrated_worktree = Some(outcome);
+                        if let (Some(wt), Some(mut revision)) = (reviewed_tree, approval) {
+                            let subject = title
+                                .as_deref()
+                                .map(str::trim)
+                                .filter(|t| !t.is_empty())
+                                .unwrap_or(&self.goal.text);
+                            match crate::worktree::integrate_reviewed_worktree(
+                                &self.runner.store,
+                                wt,
+                                subject,
+                                &mut revision,
+                            )
+                            .await
+                            {
+                                outcome @ (crate::worktree::IntegrationOutcome::NoChanges
+                                | crate::worktree::IntegrationOutcome::AlreadyApplied
+                                | crate::worktree::IntegrationOutcome::Integrated { .. }) => {
+                                    integrated_worktree = Some(outcome);
+                                }
+                                crate::worktree::IntegrationOutcome::RebaseConflict {
+                                    target_branch,
+                                    main_head,
+                                    conflicting_files,
+                                    detail,
+                                } => {
+                                    let branch_desc = target_branch
+                                        .as_deref()
+                                        .unwrap_or("HEAD");
+                                    let files_desc = conflicting_files.join(", ");
+                                    let reason = format!(
+                                        "自动线性合入主线失败（rebase 冲突）：主分支 `{branch_desc}` 已推进至 {}，冲突文件：{files_desc}。已自动中止 rebase，主工作区未被修改，你的临时工作区保持完整。请在当前 worktree 中基于最新主线（`git rebase {}`）解决冲突、重新验证后再提交完成。\n详情：{detail}",
+                                        &main_head[..main_head.len().min(7)],
+                                        &main_head[..main_head.len().min(7)],
+                                    );
+                                    if let Some(published) = control.review.published_reply.as_ref() {
+                                        let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
                                     }
-                                    Ok(crate::worktree::IntegrationOutcome::RebaseConflict {
-                                        target_branch,
-                                        main_head,
-                                        conflicting_files,
-                                        detail,
-                                    }) => {
-                                        let branch_desc = target_branch
-                                            .as_deref()
-                                            .unwrap_or("HEAD");
-                                        let files_desc = if conflicting_files.is_empty() {
-                                            "(未解析出具体文件列表)".to_owned()
-                                        } else {
-                                            conflicting_files.join(", ")
-                                        };
-                                        let reason = format!(
-                                            "自动线性合入主线失败（rebase 冲突）：主分支 `{branch_desc}` 已推进至 {}，冲突文件：{files_desc}。已自动中止 rebase，主工作区未被修改，你的临时工作区保持完整。请在当前 worktree 中基于最新主线（`git rebase {}`）解决冲突、重新验证后再提交完成。\n详情：{detail}",
-                                            &main_head[..main_head.len().min(7)],
-                                            &main_head[..main_head.len().min(7)],
-                                        );
-                                        if let Some(published) = control.review.published_reply.as_ref() {
-                                            let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
-                                        }
-                                        executor.clear_preview();
-                                        control.review.clear_proposal();
-                                        executor.inject_intervention(reason);
-                                        executor.checkpoint(Some(&control), None).await?;
-                                        if node.status == AgentStatus::Waiting {
-                                            node.clear_waiting(AgentStatus::Running);
-                                            self.save_node(node).await?;
-                                        }
-                                        continue;
+                                    executor.clear_preview();
+                                    control.review.clear_proposal();
+                                    executor.inject_intervention(reason);
+                                    executor.checkpoint(Some(&control), None).await?;
+                                    if node.status == AgentStatus::Waiting {
+                                        node.clear_waiting(AgentStatus::Running);
+                                        self.save_node(node).await?;
                                     }
-                                    Ok(crate::worktree::IntegrationOutcome::CheckoutBlocked {
+                                    continue;
+                                }
+                                crate::worktree::IntegrationOutcome::CheckoutBlocked {
+                                    files,
+                                    detail,
+                                    retry,
+                                    ..
+                                } => {
+                                    self.runner.store.store_artifact_blobs(&artifacts).await?;
+                                    let pending = crate::worktree::PendingWorktreeIntegration {
+                                        approval: revision,
+                                        subject: subject.to_owned(),
+                                        requires_user: retry == crate::worktree::IntegrationRetry::UserRequested,
                                         files,
-                                        detail,
-                                        ..
-                                    }) => {
-                                        self.runner.store.store_artifact_blobs(&artifacts).await?;
-                                        let pending = crate::worktree::PendingWorktreeIntegration {
-                                            subject: subject.to_owned(),
-                                            files,
-                                            detail: detail.clone(),
-                                            user_seq,
-                                            role_id: node.id,
-                                            summary: summary.clone(),
-                                            artifacts: artifacts
-                                                .iter()
-                                                .map(|a| a.reference.clone())
-                                                .collect(),
-                                            published_message,
-                                            supersede_ids: supersede_ids.clone(),
-                                            queued_at: chrono::Utc::now(),
-                                        };
-                                        if let Some(published) = control.review.published_reply.as_ref() {
-                                            let _ = self
-                                                .runner
-                                                .store
-                                                .set_message_review_status(
-                                                    self.task,
-                                                    &[published.message_id],
-                                                    None,
-                                                )
-                                                .await;
-                                        }
-                                        self.runner
+                                        detail: detail.clone(),
+                                        user_seq,
+                                        role_id: node.id,
+                                        summary: summary.clone(),
+                                        artifacts: artifacts
+                                            .iter()
+                                            .map(|a| a.reference.clone())
+                                            .collect(),
+                                        published_message,
+                                        supersede_ids: supersede_ids.clone(),
+                                        queued_at: chrono::Utc::now(),
+                                    };
+                                    if let Some(published) = control.review.published_reply.as_ref() {
+                                        let _ = self
+                                            .runner
                                             .store
-                                            .mark_worktree_pending_integration(self.task, &pending)
-                                            .await?;
-                                        executor.clear_preview();
-                                        control.review.clear_proposal();
-                                        executor.checkpoint(Some(&control), None).await?;
-                                        return Err(OrchestratorError::AwaitingWorktreeIntegration(
-                                            detail,
-                                        ));
+                                            .set_message_review_status(
+                                                self.task,
+                                                &[published.message_id],
+                                                None,
+                                            )
+                                            .await;
                                     }
-                                    Err(error) => {
-                                        let reason = format!(
-                                            "临时工作区自动线性合入主线失败：{error}。主工作区未被破坏，临时工作区已保留，请检查仓库状态后重试完成。"
-                                        );
-                                        if let Some(published) = control.review.published_reply.as_ref() {
-                                            let _ = self.runner.store.set_message_review_status(self.task, &[published.message_id], None).await;
-                                        }
-                                        executor.clear_preview();
-                                        control.review.clear_proposal();
-                                        executor.inject_intervention(reason);
-                                        executor.checkpoint(Some(&control), None).await?;
-                                        if node.status == AgentStatus::Waiting {
-                                            node.clear_waiting(AgentStatus::Running);
-                                            self.save_node(node).await?;
-                                        }
-                                        continue;
-                                    }
+                                    self.runner
+                                        .store
+                                        .mark_worktree_pending_integration(self.task, &pending)
+                                        .await?;
+                                    executor.clear_preview();
+                                    control.review.clear_proposal();
+                                    executor.checkpoint(Some(&control), None).await?;
+                                    return Err(if pending.requires_user {
+                                        OrchestratorError::Blocked(detail)
+                                    } else {
+                                        OrchestratorError::AwaitingWorktreeIntegration(detail)
+                                    });
                                 }
                             }
                         }

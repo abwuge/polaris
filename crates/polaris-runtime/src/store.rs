@@ -304,6 +304,39 @@ impl Store {
         let _ = self.updates.send(TaskUpdate::Status(task, status));
     }
 
+    /// A crash can occur after saving an approved delivery but before the
+    /// orchestrator marks its task halted. Only resume the Git wait for the
+    /// same root request. A conflict notice belongs to the next model turn.
+    async fn restore_integration_wait(&self, task: TaskId, nodes: &mut [AgentNode]) -> Result<bool> {
+        let Some((_, pending)) = self.pending_worktree_integration(task).await? else {
+            return Ok(false);
+        };
+        let conflict: bool = sqlx::query_scalar(
+            "SELECT pending_conflict_notice IS NOT NULL FROM task_worktrees WHERE task_id=?",
+        )
+        .bind(task.to_string())
+        .fetch_one(&self.pool)
+        .await?;
+        let root = nodes.iter_mut().find(|node| {
+            node.parent_id.is_none() && node.role == AgentRole::Assistant && node.id == pending.role_id
+        });
+        if let Some(root) = root {
+            let round = self.task_round(task).await?;
+            if !conflict
+                && round.is_some_and(|round| round.started_at.is_none_or(|start| start <= pending.queued_at))
+                && self.latest_root_request(task, root.id).await? == pending.user_seq
+            {
+                root.clear_waiting(AgentStatus::Failed);
+                root.result = pending.wait_reason();
+                self.put_agent(root).await?;
+                return Ok(true);
+            }
+        }
+        // Never queue an obsolete delivery or discard the worktree/notice.
+        self.clear_worktree_pending_integration(task).await?;
+        Ok(false)
+    }
+
     /// Leave interrupted work available for explicit continuation in its original task.
     pub async fn reconcile_orphaned_tasks(&self) -> Result<usize> {
         let orphaned: Vec<String> = sqlx::query_scalar("SELECT id FROM tasks WHERE status = 'running'")
@@ -311,16 +344,24 @@ impl Store {
         let count = orphaned.len();
         for id in orphaned {
             let task_id = TaskId(parse_uuid(&id)?);
-            self.finish_task_and_pending_chat(task_id, TaskStatus::Aborted).await?;
-            for mut node in self.agents(task_id).await? {
+            let mut nodes = self.agents(task_id).await?;
+            let status = if self.restore_integration_wait(task_id, &mut nodes).await? {
+                TaskStatus::Halted
+            } else {
+                TaskStatus::Aborted
+            };
+            for mut node in nodes {
                 if matches!(node.status, AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Pending) {
-                    node.status = AgentStatus::Cancelled;
+                    node.clear_waiting(AgentStatus::Cancelled);
                     if node.result.is_empty() {
                         node.result = "服务重启，任务已中断；可以继续任务。".into();
                     }
                     self.put_agent(&node).await?;
                 }
             }
+            // Write the terminal status last so another restart can finish
+            // repairing the role snapshots if recovery itself is interrupted.
+            self.finish_task_and_pending_chat(task_id, status).await?;
         }
         Ok(count)
     }
@@ -921,17 +962,52 @@ impl Store {
 
     /// Record a resume request and reopen its existing task in one transaction.
     pub async fn resume_submitted_task(&self, request: TaskId, signature: &str, task: TaskId) -> Result<bool> {
+        self.submit_recovery(request, signature, task, false).await
+    }
+
+    /// Retain the validated delivery. The coordinator owns the Git retry,
+    /// so no model or provider credentials are needed to continue here.
+    pub async fn retry_submitted_integration(&self, request: TaskId, signature: &str, task: TaskId) -> Result<bool> {
+        self.submit_recovery(request, signature, task, true).await
+    }
+
+    async fn submit_recovery(&self, request: TaskId, signature: &str, task: TaskId, integration: bool) -> Result<bool> {
         let digest = format!("{:x}", Sha256::digest(signature.as_bytes()));
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if Self::lookup_submission(&mut *tx, request, &digest).await?.is_some() {
             tx.commit().await?;
             return Ok(false);
         }
-        let updated = sqlx::query("UPDATE tasks SET status = 'running', updated_at = ? WHERE id = ? AND status IN ('failed', 'aborted', 'halted')")
-            .bind(Utc::now().to_rfc3339())
-            .bind(task.to_string())
-            .execute(&mut *tx)
-            .await?;
+        let now = Utc::now().to_rfc3339();
+        let updated = if integration {
+            // Never acknowledge a Git-only retry without a complete review
+            // record. Re-deriving approval from today's files is unsafe.
+            let raw: Option<String> = sqlx::query_scalar(
+                "SELECT pending_integration_json FROM task_worktrees
+                 WHERE task_id=? AND status='active' AND pending_integration_json IS NOT NULL
+                   AND EXISTS(SELECT 1 FROM tasks WHERE id=task_worktrees.task_id AND status='halted')",
+            ).bind(task.to_string()).fetch_optional(&mut *tx).await?;
+            let mut pending: crate::worktree::PendingWorktreeIntegration = raw.as_deref()
+                .and_then(|json| serde_json::from_str(json).ok())
+                .ok_or_else(|| StoreError::Invalid(
+                    "无法核对合入所需的验收记录。改动已保留，请发送消息要求重新验收。".into()
+                ))?;
+            pending.requires_user = false;
+            pending.detail.clear();
+            pending.files.clear();
+            sqlx::query("UPDATE task_worktrees SET updated_at=?, pending_integration_json=? WHERE task_id=?")
+                .bind(now)
+                .bind(serde_json::to_string(&pending)?)
+                .bind(task.to_string())
+                .execute(&mut *tx)
+                .await?
+        } else {
+            sqlx::query("UPDATE tasks SET status='running', updated_at=? WHERE id=? AND status IN ('failed','aborted','halted')")
+                .bind(now)
+                .bind(task.to_string())
+                .execute(&mut *tx)
+                .await?
+        };
         if updated.rows_affected() != 1 {
             return Err(StoreError::Invalid("只能继续已暂停、停止或失败的任务".into()));
         }

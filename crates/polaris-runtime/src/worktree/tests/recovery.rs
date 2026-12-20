@@ -1,5 +1,180 @@
 use super::*;
 
+mod orphaned;
+
+#[test]
+fn only_the_rebase_for_the_requested_tips_can_be_aborted() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    std::fs::write(root.join("MERGE_HEAD"), "one").unwrap();
+    assert!(!owns_rebase(root, "one", "two"));
+    let state = root.join("rebase-merge");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::write(state.join("orig-head"), "one\n").unwrap();
+    assert!(!owns_rebase(root, "one", "two"));
+    std::fs::write(state.join("onto"), "two\n").unwrap();
+    assert!(!owns_rebase(root, "three", "two"));
+    assert!(!owns_rebase(root, "one", "four"));
+    assert!(owns_rebase(root, "one", "two"));
+}
+
+fn require_unavailable_signer(repo: &Path) {
+    git(repo, &["config", "gpg.format", "openpgp"]);
+    git(repo, &["config", "gpg.openpgp.program", "polaris-missing-gpg-for-test"]);
+    git(repo, &["config", "user.signingkey", "fixture@example.invalid"]);
+    git(repo, &["config", "commit.gpgsign", "true"]);
+}
+
+#[tokio::test]
+async fn declined_signing_keeps_approved_changes_and_never_writes_an_unsigned_commit() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+    let task = create_task(&store, &repo, TaskStatus::Running, "Feature").await;
+    let wt = prepare_task_workspace(&store, task, &repo).await.unwrap().unwrap();
+    std::fs::write(wt.worktree_root.join("feature.txt"), "feature\n").unwrap();
+    require_unavailable_signer(&repo);
+
+    let outcome = integrate_task_worktree_deferred(&store, &wt, "feat: add feature").await;
+    assert!(matches!(
+        outcome,
+        IntegrationOutcome::CheckoutBlocked {
+            retry: IntegrationRetry::UserRequested, ref detail, ..
+        } if detail.contains("签名") && detail.contains("继续")
+    ), "{outcome:?}");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), wt.base_commit);
+    assert_eq!(git(&wt.worktree_root, &["rev-parse", "HEAD"]), wt.base_commit);
+    assert_eq!(git(&wt.worktree_root, &["show", ":feature.txt"]), "feature");
+    assert_eq!(git(&repo, &["config", "commit.gpgsign"]), "true");
+}
+
+#[tokio::test]
+async fn failed_rebase_signature_is_not_a_content_conflict() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+    let task = create_task(&store, &repo, TaskStatus::Running, "Feature").await;
+    let wt = prepare_task_workspace(&store, task, &repo).await.unwrap().unwrap();
+    std::fs::write(wt.worktree_root.join("feature.txt"), "feature\n").unwrap();
+    git(&wt.worktree_root, &["add", "feature.txt"]);
+    git(&wt.worktree_root, &["commit", "-m", "feature"]);
+    let task_head = git(&wt.worktree_root, &["rev-parse", "HEAD"]);
+    std::fs::write(repo.join("base.txt"), "peer\n").unwrap();
+    git(&repo, &["commit", "-am", "peer"]);
+    let main_head = git(&repo, &["rev-parse", "HEAD"]);
+    require_unavailable_signer(&repo);
+
+    let result = integrate_task_worktree_deferred(&store, &wt, "feat: add feature").await;
+    assert!(matches!(
+        result,
+        IntegrationOutcome::CheckoutBlocked { retry: IntegrationRetry::UserRequested, .. }
+    ), "{result:?}");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), main_head);
+    assert_eq!(git(&wt.worktree_root, &["rev-parse", "HEAD"]), task_head);
+    assert!(!git_in_progress(&wt.worktree_root).await.unwrap());
+}
+
+#[tokio::test]
+async fn fast_forward_keeps_ignored_files_and_waits_for_explicit_resume() {
+    for (path, directory, expected) in [
+        ("配置 local.env", false, IntegrationRetry::UserRequested),
+        ("secrets", true, IntegrationRetry::UserRequested),
+        ("notes.txt", false, IntegrationRetry::CheckoutChanged),
+    ] {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        std::fs::write(repo.join(".gitignore"), "*.env\nsecrets/\n").unwrap();
+        git(&repo, &["add", ".gitignore"]);
+        git(&repo, &["commit", "-m", "ignore local files"]);
+        let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+        let task = create_task(&store, &repo, TaskStatus::Running, "Feature").await;
+        let wt = prepare_task_workspace(&store, task, &repo).await.unwrap().unwrap();
+        std::fs::write(repo.join("unrelated.env"), "unrelated").unwrap();
+        let local = if directory {
+            std::fs::create_dir(repo.join(path)).unwrap();
+            repo.join(path).join("local")
+        } else {
+            repo.join(path)
+        };
+        std::fs::write(&local, "original").unwrap();
+        std::fs::write(wt.worktree_root.join(path), "delivery").unwrap();
+        git(&wt.worktree_root, &["add", "-f", "--", path]);
+        let mut approval = WorktreeApproval::capture(&wt).await.unwrap();
+        let result = integrate_reviewed_worktree(&store, &wt, "deliver", &mut approval).await;
+        assert_eq!(std::fs::read_to_string(&local).unwrap(), "original");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), wt.base_commit);
+        let IntegrationOutcome::CheckoutBlocked { retry, files, detail, .. } = result else {
+            panic!("expected a blocked checkout for {path}: {result:?}");
+        };
+        assert_eq!(retry, expected, "{detail}");
+        assert!(files.iter().any(|file| file == path), "{files:?}");
+        if expected == IntegrationRetry::UserRequested {
+            assert!(detail.contains("移开") && detail.contains("继续"), "{detail}");
+        }
+        let committed = git(&wt.worktree_root, &["rev-parse", "HEAD"]);
+        std::fs::rename(repo.join(path), temp.path().join("saved")).unwrap();
+        let result = integrate_reviewed_worktree(&store, &wt, "resume", &mut approval).await;
+        assert!(matches!(result, IntegrationOutcome::Integrated { .. }), "{result:?}");
+        assert_eq!(git(&repo, &["rev-parse", "HEAD"]), committed);
+        assert_eq!(std::fs::read_to_string(repo.join(path)).unwrap(), "delivery");
+        assert_eq!(std::fs::read_to_string(repo.join("unrelated.env")).unwrap(), "unrelated");
+    }
+}
+
+#[tokio::test]
+async fn fast_forward_never_auto_stashes_the_users_changes() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    git(&repo, &["config", "merge.autoStash", "true"]);
+    let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+    let task = create_task(&store, &repo, TaskStatus::Running, "Feature").await;
+    let wt = prepare_task_workspace(&store, task, &repo).await.unwrap().unwrap();
+    std::fs::write(repo.join("base.txt"), "user edit").unwrap();
+    std::fs::write(wt.worktree_root.join("base.txt"), "task edit").unwrap();
+    let result = integrate_task_worktree_deferred(&store, &wt, "deliver").await;
+    assert!(matches!(result, IntegrationOutcome::CheckoutBlocked {
+        retry: IntegrationRetry::CheckoutChanged, ..
+    }), "{result:?}");
+    assert_eq!(git(&repo, &["rev-parse", "HEAD"]), wt.base_commit);
+    assert_eq!(std::fs::read_to_string(repo.join("base.txt")).unwrap(), "user edit");
+    assert!(git(&repo, &["stash", "list"]).is_empty());
+}
+
+#[tokio::test]
+async fn existing_git_operation_is_left_untouched_in_both_checkouts() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+    let task = create_task(&store, &repo, TaskStatus::Running, "Feature").await;
+    let wt = prepare_task_workspace(&store, task, &repo).await.unwrap().unwrap();
+    std::fs::write(wt.worktree_root.join("feature.txt"), "feature\n").unwrap();
+
+    for (root, expected) in [
+        (&repo, IntegrationRetry::CheckoutChanged),
+        (&wt.worktree_root, IntegrationRetry::WorktreeAvailable),
+    ] {
+        let dir = PathBuf::from(git(root, &["rev-parse", "--absolute-git-dir"]));
+        for name in ["index.lock", "CHERRY_PICK_HEAD", "MERGE_HEAD"] {
+            let marker = dir.join(name);
+            std::fs::write(&marker, &wt.base_commit).unwrap();
+            assert!(matches!(
+                integrate_task_worktree_deferred(&store, &wt, "feat: add feature").await,
+                IntegrationOutcome::CheckoutBlocked { retry, .. } if retry == expected
+            ));
+            assert_eq!(std::fs::read_to_string(&marker).unwrap(), wt.base_commit);
+            assert_eq!(git(&wt.worktree_root, &["rev-parse", "HEAD"]), wt.base_commit);
+            std::fs::remove_file(marker).unwrap();
+        }
+    }
+    assert!(matches!(integrate_task_worktree_deferred(&store, &wt, "feat: add feature").await,
+        IntegrationOutcome::Integrated { .. }));
+}
+
 #[tokio::test]
 async fn branch_switch_at_same_commit_waits_for_the_original_checkout() {
     let temp = tempfile::tempdir().unwrap();
@@ -35,7 +210,7 @@ async fn branch_switch_at_same_commit_waits_for_the_original_checkout() {
     assert_ne!(repo_conflict_fingerprint(&repo).await.unwrap(), before);
     assert!(matches!(
         outcome,
-        IntegrationOutcome::CheckoutBlocked { target_branch, files, detail }
+        IntegrationOutcome::CheckoutBlocked { target_branch, files, detail, .. }
             if target_branch.as_deref() == Some("main") && files.is_empty()
                 && detail.contains("main") && detail.contains("topic")
     ));
@@ -67,15 +242,14 @@ async fn missing_worktree_does_not_report_delivery_or_discard_saved_state() {
         .unwrap()
         .unwrap();
     std::fs::write(wt.worktree_root.join("feature.txt"), "feature\n").unwrap();
+    let mut approval = WorktreeApproval::capture(&wt).await.unwrap();
     let moved = temp.path().join("moved");
     std::fs::rename(&wt.worktree_root, &moved).unwrap();
     assert!(matches!(
-        integrate_task_worktree_deferred(&store, &wt, "feat: add feature")
-            .await
-            .unwrap(),
+        integrate_task_worktree_deferred(&store, &wt, "feat: add feature").await,
         IntegrationOutcome::CheckoutBlocked { .. }
     ));
-    let error = integrate_pending_worktree(&store, &wt, "feat: add feature")
+    let error = integrate_pending_worktree(&store, &wt, "feat: add feature", &mut approval)
         .await
         .unwrap_err();
     assert_eq!(error.kind(), io::ErrorKind::NotFound);
@@ -94,7 +268,7 @@ async fn missing_worktree_does_not_report_delivery_or_discard_saved_state() {
     cleanup_if_unchanged(&store, &other).await;
     assert!(!other.worktree_root.exists());
     std::fs::rename(&moved, &wt.worktree_root).unwrap();
-    let outcome = integrate_pending_worktree(&store, &wt, "feat: add feature")
+    let outcome = integrate_pending_worktree(&store, &wt, "feat: add feature", &mut approval)
         .await
         .unwrap();
     assert!(matches!(outcome, IntegrationOutcome::Integrated { .. }));
@@ -200,7 +374,8 @@ async fn automatic_cleanup_preserves_edits_made_after_the_commit_lands() {
         .unwrap()
         .unwrap();
     std::fs::write(wt.worktree_root.join("feature.txt"), "verified\n").unwrap();
-    let outcome = integrate_pending_worktree(&store, &wt, "feat: add feature")
+    let mut approval = WorktreeApproval::capture(&wt).await.unwrap();
+    let outcome = integrate_pending_worktree(&store, &wt, "feat: add feature", &mut approval)
         .await
         .unwrap();
     std::fs::write(wt.worktree_root.join("feature.txt"), "new edits\n").unwrap();
@@ -237,11 +412,12 @@ async fn replacement_repository_is_never_used_as_the_task_worktree() {
         .await
         .unwrap()
         .unwrap();
+    let mut approval = WorktreeApproval::capture(&wt).await.unwrap();
     std::fs::rename(&wt.worktree_root, temp.path().join("moved")).unwrap();
     init_repo(&wt.worktree_root);
     std::fs::write(wt.worktree_root.join("other.txt"), "unrelated\n").unwrap();
     assert!(prepare_task_workspace(&store, task, &repo).await.is_err());
-    assert!(integrate_pending_worktree(&store, &wt, "feat: add feature")
+    assert!(integrate_pending_worktree(&store, &wt, "feat: add feature", &mut approval)
         .await
         .is_err());
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), wt.base_commit);

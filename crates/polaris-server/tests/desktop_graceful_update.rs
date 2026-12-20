@@ -90,6 +90,41 @@ fn probe_info(port: u16) -> Result<Value> {
     Ok(serde_json::from_str(body)?)
 }
 
+struct TestServer<'a> {
+    home: &'a Path,
+    _initial: ChildGuard,
+}
+
+impl<'a> TestServer<'a> {
+    fn start(bin: &Path, home: &'a Path) -> Result<Self> {
+        std::fs::create_dir_all(home.join("logs"))?;
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(home.join("logs/server.log"))?;
+        let child = Command::new(bin)
+            .args(["--bind", "127.0.0.1:0", "--data-dir"])
+            .arg(home)
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env("no_proxy", "127.0.0.1,localhost")
+            // These tests assert the handoff log as well as the resulting process.
+            .env("RUST_LOG", "info")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::from(log))
+            .spawn()?;
+        Ok(Self { home, _initial: ChildGuard::new(child) })
+    }
+}
+
+impl Drop for TestServer<'_> {
+    fn drop(&mut self) {
+        // The replacement is detached from _initial. Stop it on assertion
+        // failures too, before the temporary home and its descriptor vanish.
+        stop_server_in(self.home);
+    }
+}
+
 fn stop_server_in(home: &Path) {
     let _ = Command::new(server_bin())
         .arg("--data-dir")
@@ -137,22 +172,7 @@ exec "$SRV" --bind "$BIND" --data-dir "$POLARIS_HOME" --wait-for-server-lock >>"
     std::fs::set_permissions(&ui_script, std::fs::Permissions::from_mode(0o755))?;
 
     // Start initial polaris-server.
-    let _initial = ChildGuard::new(
-        Command::new(&bin)
-            .args(["--bind", "127.0.0.1:0", "--data-dir"])
-            .arg(&home)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(std::fs::OpenOptions::new().create(true).append(true).open(
-                {
-                    std::fs::create_dir_all(home.join("logs"))?;
-                    home.join("logs/server.log")
-                },
-            )?))
-            .spawn()?,
-    );
+    let _server = TestServer::start(&bin, &home)?;
 
     let first = wait_for_server_json(&home, Duration::from_secs(10), |info| {
         info["port"].as_u64().is_some() && info["pid"].as_u64().is_some()
@@ -261,7 +281,6 @@ exec "$SRV" --bind "$BIND" --data-dir "$POLARIS_HOME" --wait-for-server-lock >>"
         "graceful restart must not leave orphaned running tasks, got:\n{log}"
     );
 
-    stop_server_in(&home);
     Ok(())
 }
 
@@ -270,24 +289,8 @@ fn server_only_update_flag_skips_desktop_restart() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let home = dir.path().canonicalize()?;
     let bin = server_bin();
-    std::fs::create_dir_all(home.join("logs"))?;
 
-    let _initial = ChildGuard::new(
-        Command::new(&bin)
-            .args(["--bind", "127.0.0.1:0", "--data-dir"])
-            .arg(&home)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(home.join("logs/server.log"))?,
-            ))
-            .spawn()?,
-    );
+    let _server = TestServer::start(&bin, &home)?;
 
     let first = wait_for_server_json(&home, Duration::from_secs(10), |info| {
         info["port"].as_u64().is_some()
@@ -336,7 +339,6 @@ fn server_only_update_flag_skips_desktop_restart() -> Result<()> {
         "--server-only must not contact desktop UI control endpoint"
     );
 
-    stop_server_in(&home);
     Ok(())
 }
 
@@ -349,7 +351,6 @@ fn graceful_update_resumes_in_flight_task_on_replacement_server() -> Result<()> 
     let home = dir.path().canonicalize()?;
     let workspace = home.join("workspace");
     std::fs::create_dir_all(&workspace)?;
-    std::fs::create_dir_all(home.join("logs"))?;
     let bin = server_bin();
 
     // Local mock Ollama NDJSON server: holds request #1 in flight until the test
@@ -488,22 +489,7 @@ fn graceful_update_resumes_in_flight_task_on_replacement_server() -> Result<()> 
         anyhow::Ok(task_id)
     })?;
 
-    let _initial = ChildGuard::new(
-        Command::new(&bin)
-            .args(["--bind", "127.0.0.1:0", "--data-dir"])
-            .arg(&home)
-            .env("NO_PROXY", "127.0.0.1,localhost")
-            .env("no_proxy", "127.0.0.1,localhost")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(
-                std::fs::OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .open(home.join("logs/server.log"))?,
-            ))
-            .spawn()?,
-    );
+    let _server = TestServer::start(&bin, &home)?;
 
     let first = wait_for_server_json(&home, Duration::from_secs(10), |info| {
         info["port"].as_u64().is_some() && info["pid"].as_u64().is_some()
@@ -579,7 +565,6 @@ fn graceful_update_resumes_in_flight_task_on_replacement_server() -> Result<()> 
     stop_llm.store(true, Ordering::Release);
     let _ = llm_thread.join();
     let log = std::fs::read_to_string(home.join("logs/server.log")).unwrap_or_default();
-    stop_server_in(&home);
 
     assert_eq!(
         final_status,
