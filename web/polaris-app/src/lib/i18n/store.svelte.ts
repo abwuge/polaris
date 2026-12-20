@@ -33,6 +33,7 @@ export interface ServerPluginLike {
     browser_extension: boolean;
   };
   enabled: boolean;
+  incompatible?: boolean;
 }
 
 function escapeRegExp(text: string): string {
@@ -305,7 +306,7 @@ class I18nStore {
     const generation = ++this.#syncGeneration;
     const enabled = new Map(
       serverPlugins
-        .filter((p) => p.manifest.kind === "locale" && p.manifest.browser_extension && p.enabled)
+        .filter((p) => !p.incompatible && p.manifest.kind === "locale" && p.manifest.browser_extension && p.enabled)
         .map((p) => [p.manifest.id, p.web_sha256] as const),
     );
     const knownServerIds = new Set(

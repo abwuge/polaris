@@ -117,6 +117,7 @@ export function createMockState(previewPluginSource?: string): MockState {
             browser_extension: true,
           },
           enabled: true,
+          incompatible: false,
           config: {
             "default-mode": "panel",
             "inline-max-kib": "512",
@@ -711,12 +712,22 @@ export function createMockResponder(state: MockState) {
         return { type: "plugin_web", source: state.pluginSources[command.id] ?? "" };
       case "set_plugin_enabled": {
         const plugin = state.plugins.find((p) => p.manifest.id === command.id);
+        if (plugin?.incompatible) {
+          return { type: "err", correlation: seq, message: "Incompatible plugin cannot be enabled" };
+        }
         if (plugin) plugin.enabled = command.enabled;
         return { type: "ok", correlation: seq };
       }
       case "set_plugin_config": {
         const plugin = state.plugins.find((p) => p.manifest.id === command.id);
+        if (plugin?.incompatible) {
+          return { type: "err", correlation: seq, message: "Incompatible plugin cannot be configured" };
+        }
         if (plugin) plugin.config = command.config;
+        return { type: "ok", correlation: seq };
+      }
+      case "remove_plugin": {
+        state.plugins = state.plugins.filter((p) => p.manifest.id !== command.id);
         return { type: "ok", correlation: seq };
       }
       case "list_project_todos":

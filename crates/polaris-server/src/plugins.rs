@@ -93,11 +93,19 @@ impl PackageUpload {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncompatiblePlugin {
+    pub id: String,
+    pub name: String,
+    pub reason: String,
+}
+
 #[derive(Clone)]
 struct Entry {
     manifest: PluginManifest,
     web_sha256: Option<String>,
     settings: Settings,
+    incompatible: bool,
     worker: Option<Arc<Worker>>,
     tools: Vec<ToolSpec>,
     error: Option<String>,
@@ -203,7 +211,12 @@ impl Plugins {
                         entries.insert(name, entry);
                     }
                     Err(error) => {
-                        tracing::warn!(plugin = name, %error, "invalid installed package")
+                        tracing::warn!(
+                            plugin = %name,
+                            %error,
+                            "installed plugin is incompatible with current Polaris; kept visible for replacement while preserving plugin-data"
+                        );
+                        entries.insert(name.clone(), incompatible_entry(&dir.path(), &name, &error));
                     }
                 }
             }
@@ -226,18 +239,16 @@ impl Plugins {
     }
 
     async fn read_installed(&self, path: &Path, name: &str) -> Result<Entry> {
-        let manifest = read_manifest(path)?;
-        anyhow::ensure!(manifest.id == name, "Plugin directory does not match manifest ID");
-        let settings: Settings = serde_json::from_slice(&fs::read(self.data_path(name).join(SETTINGS))?)?;
-        validate_config(&manifest, &settings.config)?;
-        // Same package ID and schema version can carry new translations.
-        // Compute once on activation, never on each list or reconnect.
-        let web_sha256 = if manifest.browser_extension {
-            Some(polaris_runtime::util::hash(&read_web_source(path)?))
-        } else {
-            None
+        let validated = validate_installed_package(&self.home, path, name)?;
+        let mut entry = Entry {
+            manifest: validated.manifest,
+            web_sha256: validated.web_sha256,
+            settings: validated.settings,
+            incompatible: false,
+            worker: None,
+            tools: Vec::new(),
+            error: None,
         };
-        let mut entry = Entry { manifest, web_sha256, settings, worker: None, tools: Vec::new(), error: None };
         if entry.settings.enabled && entry.manifest.kind.has_worker() {
             match self.start(path, &entry.manifest, &entry.settings.config).await {
                 Ok((worker, tools)) => {
@@ -252,6 +263,16 @@ impl Plugins {
 
     pub async fn list(&self) -> Vec<PluginInfo> {
         self.entries.lock().await.values().map(|entry| {
+            if entry.incompatible {
+                return PluginInfo {
+                    manifest: entry.manifest.clone(),
+                    web_sha256: None,
+                    enabled: false,
+                    incompatible: true,
+                    config: BTreeMap::new(),
+                    error: entry.error.clone(),
+                };
+            }
             let has_worker = entry.manifest.kind.has_worker();
             let enabled = if has_worker {
                 entry.worker.as_ref().is_some_and(|worker| worker.is_alive())
@@ -266,6 +287,7 @@ impl Plugins {
                 manifest: entry.manifest.clone(),
                 web_sha256: entry.web_sha256.clone(),
                 enabled,
+                incompatible: false,
                 config: entry.settings.config.clone(),
                 error,
             }
@@ -282,7 +304,7 @@ impl Plugins {
             }
         };
         for entry in entries.values() {
-            if entry.manifest.kind != PluginKind::Preview || !entry.settings.enabled {
+            if entry.incompatible || entry.manifest.kind != PluginKind::Preview || !entry.settings.enabled {
                 continue;
             }
             let Some(preview) = &entry.manifest.preview else { continue };
@@ -310,28 +332,46 @@ impl Plugins {
         let id = &manifest.id;
         let _operation = self.operation(id).await;
         let data = self.data_path(id);
-        let config = match fs::read(data.join(SETTINGS)) {
-            Ok(raw) => serde_json::from_slice::<Settings>(&raw)?.config,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => default_config(&manifest),
-            Err(error) => return Err(error.into()),
-        };
-        validate_config(&manifest, &config)?;
+        let config = load_merged_config(&data, &manifest)?;
         let settings = Settings { enabled: true, config };
         let installed = self.root.join(id);
+        let mut backup: Option<tempfile::TempDir> = None;
+        let mut previous_entry: Option<Entry> = None;
         {
             let mut entries = self.entries.lock().await;
-            anyhow::ensure!(!entries.contains_key(id) && !installed.exists(), "此插件已经安装");
+            if let Some(existing) = entries.get(id) {
+                anyhow::ensure!(existing.incompatible, "此插件已经安装");
+                previous_entry = Some(existing.clone());
+            }
             if let Some(protocol) = manifest.provider_protocol() {
                 anyhow::ensure!(
                     self.models.provider(protocol).is_err() &&
-                    !entries.values().any(|e| e.manifest.provider_protocol() == Some(protocol)),
+                    !entries.values().any(|e| {
+                        !e.incompatible && e.manifest.provider_protocol() == Some(protocol)
+                    }),
                     "此账号接入协议已被使用",
                 );
             }
+            // Atomically move any existing incompatible or leftover directory aside before swap.
+            if installed.exists() {
+                let holder = tempfile::Builder::new().prefix(".replace-").tempdir_in(&self.root)?;
+                fs::rename(&installed, holder.path().join("package"))
+                    .context("无法暂存旧插件目录")?;
+                backup = Some(holder);
+            }
             // Reserve identity and capability, then release the shared map before any RPC.
-            fs::rename(staged.path(), &installed)?;
+            if let Err(error) = fs::rename(staged.path(), &installed) {
+                if let Some(holder) = backup.take() {
+                    let _ = fs::rename(holder.path().join("package"), &installed);
+                }
+                return Err(error.into());
+            }
             entries.insert(id.clone(), Entry {
-                manifest: manifest.clone(), web_sha256: web_sha256.clone(), settings: settings.clone(), worker: None,
+                manifest: manifest.clone(),
+                web_sha256: web_sha256.clone(),
+                settings: settings.clone(),
+                incompatible: false,
+                worker: None,
                 tools: Vec::new(),
                 error: Some("安装中".into()),
             });
@@ -352,14 +392,32 @@ impl Plugins {
         let result = match result {
             Ok((worker, tools)) => {
                 let mut entries = self.entries.lock().await;
-                entries.insert(id.clone(), Entry { manifest: manifest.clone(), web_sha256, settings, worker, tools, error: None });
+                entries.insert(id.clone(), Entry {
+                    manifest: manifest.clone(),
+                    web_sha256,
+                    settings,
+                    incompatible: false,
+                    worker,
+                    tools,
+                    error: None,
+                });
                 self.publish(&entries);
+                drop(entries);
+                drop(backup);
                 Ok((manifest, source))
             }
             Err(error) => {
                 let mut entries = self.entries.lock().await;
-                entries.remove(id);
                 fs::rename(&installed, staged.path()).context("无法撤销失败的插件安装")?;
+                if let Some(holder) = backup.take() {
+                    fs::rename(holder.path().join("package"), &installed)
+                        .context("无法恢复旧插件目录")?;
+                }
+                if let Some(prev) = previous_entry {
+                    entries.insert(id.clone(), prev);
+                } else {
+                    entries.remove(id);
+                }
                 Err(error)
             }
         };
@@ -372,6 +430,7 @@ impl Plugins {
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
         let _operation = self.operation(id).await;
         let entry = self.entries.lock().await.get(id).cloned().context("Plugin not found")?;
+        anyhow::ensure!(!entry.incompatible, "此插件与当前版本不兼容，无法启用，请使用新版 ZIP 替换更新或卸载");
         if entry.manifest.kind.has_worker() {
             if enabled && entry.worker.as_ref().is_some_and(|w| w.is_alive()) {
                 return Ok(());
@@ -390,7 +449,15 @@ impl Plugins {
         }
         {
             let mut entries = self.entries.lock().await;
-            entries.insert(id.to_owned(), Entry { manifest: entry.manifest, web_sha256: entry.web_sha256, settings, worker, tools, error: None });
+            entries.insert(id.to_owned(), Entry {
+                manifest: entry.manifest,
+                web_sha256: entry.web_sha256,
+                settings,
+                incompatible: false,
+                worker,
+                tools,
+                error: None,
+            });
             self.publish(&entries);
         }
         self.clear_agent_usage_cache().await;
@@ -401,6 +468,7 @@ impl Plugins {
     pub async fn configure_settings(&self, id: &str, config: BTreeMap<String, String>) -> Result<()> {
         let _operation = self.operation(id).await;
         let entry = self.entries.lock().await.get(id).cloned().context("找不到此插件")?;
+        anyhow::ensure!(!entry.incompatible, "此插件与当前版本不兼容，无法修改配置，请使用新版 ZIP 替换更新或卸载");
         validate_config(&entry.manifest, &config)?;
         if entry.settings.config == config { return Ok(()); }
         let settings = Settings { enabled: entry.settings.enabled, config };
@@ -437,8 +505,11 @@ impl Plugins {
         let installed = self.root.join(id);
         let staged = tempfile::Builder::new().prefix(".remove-").tempdir_in(&self.root)?;
         let mut entries = self.entries.lock().await;
-        anyhow::ensure!(entries.contains_key(id) && installed.is_dir(), "找不到此插件");
-        fs::rename(&installed, staged.path().join("package"))?;
+        let existing = entries.get(id).context("找不到此插件")?;
+        anyhow::ensure!(existing.incompatible || installed.is_dir(), "找不到此插件");
+        if installed.exists() {
+            fs::rename(&installed, staged.path().join("package"))?;
+        }
         let entry = entries.remove(id).unwrap();
         self.publish(&entries);
         drop(entries);
@@ -452,6 +523,7 @@ impl Plugins {
         let _operation = self.operation(id).await;
         let entries = self.entries.lock().await;
         let entry = entries.get(id).context("找不到此插件")?;
+        anyhow::ensure!(!entry.incompatible, "此插件与当前版本不兼容，请先替换更新或卸载");
         anyhow::ensure!(entry.manifest.browser_extension, "此插件没有浏览器组件");
         read_web_source(&self.root.join(id))
     }
@@ -461,7 +533,8 @@ impl Plugins {
         let entry = entries
             .values()
             .find(|entry| {
-                entry.manifest.kind == PluginKind::Agent
+                !entry.incompatible
+                    && entry.manifest.kind == PluginKind::Agent
                     && entry.manifest.provider_protocol() == Some(protocol)
             })
             .context("此连接未启用代理插件")?;
@@ -644,7 +717,7 @@ impl Plugins {
             .lock()
             .await
             .values()
-            .filter(|entry| entry.manifest.kind == PluginKind::Agent)
+            .filter(|entry| !entry.incompatible && entry.manifest.kind == PluginKind::Agent)
             .filter_map(|entry| entry.worker.clone())
             .collect();
         for worker in workers {
@@ -729,6 +802,9 @@ impl Plugins {
         let mut embeddings = BTreeMap::new();
         let mut tools = BTreeMap::new();
         for entry in entries.values() {
+            if entry.incompatible {
+                continue;
+            }
             let Some(worker) = &entry.worker else { continue; };
             if let Some(agent_meta) = &entry.manifest.agent {
                 let capabilities = polaris_plugin_sdk::agent::AgentCapabilities {
@@ -801,8 +877,232 @@ fn embedding_space(manifest: &PluginManifest, config: &BTreeMap<String, String>)
     Some(format!("{space}:{}", polaris_runtime::util::hash(&signed)))
 }
 
+struct ValidatedInstalled {
+    manifest: PluginManifest,
+    settings: Settings,
+    web_sha256: Option<String>,
+}
+
+fn validate_installed_package(home: &Path, path: &Path, name: &str) -> Result<ValidatedInstalled> {
+    let manifest = read_manifest(path)?;
+    anyhow::ensure!(
+        manifest.id == name,
+        "插件目录名（{name}）与清单 ID（{}）不一致",
+        manifest.id
+    );
+    if manifest.kind.has_worker() {
+        let worker = worker_name();
+        anyhow::ensure!(
+            path.join(worker).is_file(),
+            "缺少当前平台的插件可执行文件 {worker}"
+        );
+    }
+    let settings_path = home.join("plugin-data").join(name).join(SETTINGS);
+    let raw_settings = fs::read(&settings_path)
+        .with_context(|| format!("缺少插件配置文件 {SETTINGS}"))?;
+    let settings: Settings = serde_json::from_slice(&raw_settings)
+        .with_context(|| format!("插件配置文件 {SETTINGS} 格式无效"))?;
+    validate_config(&manifest, &settings.config).context("插件配置与当前清单不兼容")?;
+    // Same package ID and schema version can carry new translations.
+    // Compute once on activation, never on each list or reconnect.
+    let web_sha256 = if manifest.browser_extension {
+        Some(polaris_runtime::util::hash(&read_web_source(path)?))
+    } else {
+        None
+    };
+    Ok(ValidatedInstalled {
+        manifest,
+        settings,
+        web_sha256,
+    })
+}
+
+fn fallback_manifest(path: &Path, dir_id: &str) -> PluginManifest {
+    let parsed = fs::metadata(path.join(MANIFEST))
+        .ok()
+        .filter(|meta| meta.len() <= MAX_MANIFEST_BYTES as u64)
+        .and_then(|_| fs::read(path.join(MANIFEST)).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok());
+
+    let version = parsed
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_u64())
+        .and_then(|v| u32::try_from(v).ok())
+        .unwrap_or(0);
+    let name = parsed
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 128 && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .unwrap_or_else(|| dir_id.to_owned());
+    let description = parsed
+        .as_ref()
+        .and_then(|v| v.get("description"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.chars().count() <= 512 && !s.chars().any(char::is_control))
+        .map(str::to_owned)
+        .unwrap_or_default();
+    let kind = parsed
+        .as_ref()
+        .and_then(|v| v.get("kind"))
+        .cloned()
+        .and_then(|v| serde_json::from_value::<PluginKind>(v).ok())
+        .unwrap_or(PluginKind::Tool);
+
+    // Keep all capability fields inert so an incompatible entry can never activate.
+    PluginManifest {
+        version,
+        id: dir_id.to_owned(),
+        name,
+        description,
+        kind,
+        agent: None,
+        account: None,
+        embedding_space: None,
+        space_settings: None,
+        preview: None,
+        locale: None,
+        tool: None,
+        settings: Vec::new(),
+        browser_extension: false,
+    }
+}
+
+fn incompatible_entry(path: &Path, dir_id: &str, error: &anyhow::Error) -> Entry {
+    Entry {
+        manifest: fallback_manifest(path, dir_id),
+        web_sha256: None,
+        settings: Settings {
+            enabled: false,
+            config: BTreeMap::new(),
+        },
+        incompatible: true,
+        worker: None,
+        tools: Vec::new(),
+        error: Some(format!("{error:#}")),
+    }
+}
+
+/// Inspect installed plugins under `<home>/plugins` using this binary's current
+/// manifest and settings schema without starting any worker processes.
+pub fn check_installed_plugin_compatibility(home: &Path) -> Result<Vec<IncompatiblePlugin>> {
+    let root = home.join("plugins");
+    if !root.is_dir() {
+        return Ok(Vec::new());
+    }
+    let mut dirs = Vec::new();
+    for dir in fs::read_dir(&root)? {
+        let dir = dir?;
+        let Some(name) = dir.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !dir.file_type()?.is_dir() || !valid_id(&name) {
+            continue;
+        }
+        dirs.push((name, dir.path()));
+    }
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut incompatible = Vec::new();
+    for (id, path) in dirs {
+        if let Err(error) = validate_installed_package(home, &path, &id) {
+            let fallback = fallback_manifest(&path, &id);
+            incompatible.push(IncompatiblePlugin {
+                id,
+                name: fallback.name,
+                reason: format!("{error:#}"),
+            });
+        }
+    }
+    Ok(incompatible)
+}
+
+pub fn format_incompatible_plugins_warning(incompatible: &[IncompatiblePlugin]) -> Option<String> {
+    if incompatible.is_empty() {
+        return None;
+    }
+    let mut message = format!(
+        "polaris-server: 检测到 {} 个与当前版本不兼容的已安装插件（升级后不会自动加载）：\n",
+        incompatible.len()
+    );
+    for plugin in incompatible {
+        message.push_str(&format!(
+            "  - {} ({}): {}\n",
+            plugin.name, plugin.id, plugin.reason
+        ));
+    }
+    message.push_str(
+        "提示：更新将继续执行。重启完成后可在「设置 → 插件」中点击「替换更新」上传新版 ZIP 替换上述插件，原有配置、账号与 plugin-data 数据目录将完整保留。",
+    );
+    Some(message)
+}
+
 fn default_config(manifest: &PluginManifest) -> BTreeMap<String, String> {
     manifest.settings.iter().map(|field| (field.id.clone(), field.default.clone())).collect()
+}
+
+fn is_valid_field_value(field: &polaris_protocol::PluginSetting, raw: &str) -> bool {
+    if raw.len() > 4096 {
+        return false;
+    }
+    if let Some([min, max]) = field.range {
+        return raw
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|number| !raw.starts_with('+') && (min..=max).contains(&number));
+    }
+    true
+}
+
+fn merge_existing_config(
+    manifest: &PluginManifest,
+    existing: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    manifest
+        .settings
+        .iter()
+        .map(|field| {
+            let value = existing
+                .get(&field.id)
+                .filter(|raw| is_valid_field_value(field, raw))
+                .cloned()
+                .unwrap_or_else(|| field.default.clone());
+            (field.id.clone(), value)
+        })
+        .collect()
+}
+
+fn load_merged_config(data: &Path, manifest: &PluginManifest) -> Result<BTreeMap<String, String>> {
+    let existing = match fs::read(data.join(SETTINGS)) {
+        Ok(raw) => match serde_json::from_slice::<serde_json::Value>(&raw) {
+            Ok(value) => value
+                .get("config")
+                .and_then(|v| v.as_object())
+                .map(|obj| {
+                    obj.iter()
+                        .filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_owned())))
+                        .collect::<BTreeMap<String, String>>()
+                })
+                .unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %manifest.id,
+                    %error,
+                    "ignoring unreadable settings.json while installing plugin; using manifest defaults"
+                );
+                BTreeMap::new()
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+        Err(error) => return Err(error.into()),
+    };
+    let merged = merge_existing_config(manifest, &existing);
+    validate_config(manifest, &merged)?;
+    Ok(merged)
 }
 
 fn validate_config(manifest: &PluginManifest, config: &BTreeMap<String, String>) -> Result<()> {
@@ -878,8 +1178,9 @@ fn valid_locale_tag(tag: &str) -> bool {
 
 fn read_web_source(path: &Path) -> Result<String> {
     let file = path.join(WEB);
-    anyhow::ensure!(fs::metadata(&file)?.len() <= MAX_WEB_BYTES as u64, "浏览器组件过大");
-    Ok(fs::read_to_string(file)?)
+    let meta = fs::metadata(&file).with_context(|| format!("缺少浏览器组件文件 {WEB}"))?;
+    anyhow::ensure!(meta.len() <= MAX_WEB_BYTES as u64, "浏览器组件过大");
+    fs::read_to_string(file).with_context(|| format!("无法读取浏览器组件文件 {WEB}"))
 }
 
 fn read_manifest(path: &Path) -> Result<PluginManifest> {
@@ -888,9 +1189,15 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
     )
     .context("插件清单格式无效")?;
     anyhow::ensure!(
-        manifest.version == VERSION && valid_id(&manifest.id),
-        "不支持此插件清单"
+        manifest.version == VERSION,
+        "插件清单版本（v{}）与当前 Polaris（v{}）不兼容",
+        manifest.version,
+        VERSION
     );
+    anyhow::ensure!(valid_id(&manifest.id), "插件 ID 无效");
+    if manifest.kind == PluginKind::Agent && manifest.agent.is_none() {
+        anyhow::bail!("插件清单与声明类型不匹配：agent 插件缺少 agent 声明");
+    }
     anyhow::ensure!(
         manifest.agent.is_some() == (manifest.kind == PluginKind::Agent)
             && match manifest.kind {
@@ -903,7 +1210,7 @@ fn read_manifest(path: &Path) -> Result<PluginManifest> {
             && manifest.locale.is_some() == (manifest.kind == PluginKind::Locale)
             && manifest.tool.is_some() == (manifest.kind == PluginKind::Tool)
             && manifest.browser_extension == manifest.kind.is_browser_extension(),
-        "Plugin manifest does not match its declared kind"
+        "插件清单与声明类型不匹配"
     );
     if let Some(tool) = &manifest.tool {
         anyhow::ensure!(
@@ -1704,5 +2011,419 @@ for line in sys.stdin:
         // Removing unpublishes from ToolRegistry.
         plugins.remove("demo-tool").await.unwrap();
         assert!(tools.resolve("demo_desk_ping").is_none());
+    }
+
+    fn build_custom_zip(manifest: &serde_json::Value, worker_script: Option<&str>) -> fs::File {
+        let file = tempfile::tempfile().unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file(MANIFEST, options).unwrap();
+        zip.write_all(&serde_json::to_vec(manifest).unwrap()).unwrap();
+        if let Some(script) = worker_script {
+            #[cfg(unix)]
+            let exec_opts = options.unix_permissions(0o755);
+            #[cfg(not(unix))]
+            let exec_opts = options;
+            zip.start_file(worker_name(), exec_opts).unwrap();
+            zip.write_all(script.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap()
+    }
+
+    fn write_legacy_antigravity_install(home: &Path) {
+        let plugin_dir = home.join("plugins").join("antigravity-agent");
+        let data_dir = home.join("plugin-data").join("antigravity-agent");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // Legacy Antigravity manifest: kind="agent" but missing required `agent` block.
+        let legacy_manifest = json!({
+            "version": VERSION,
+            "id": "antigravity-agent",
+            "name": "Antigravity",
+            "description": "Legacy Antigravity agent plugin",
+            "kind": "agent",
+            "account": {
+                "protocol": "antigravity",
+                "name": "Antigravity",
+                "login": "Connect Antigravity",
+                "pending": "Connecting...",
+                "usage_url": null,
+                "cost_description": "Antigravity quota"
+            },
+            "settings": [
+                {"id": "cli-status-seconds", "label": "Status (s)", "placeholder": "", "default": "15", "range": [1, 86400]},
+                {"id": "deprecated-flag", "label": "Legacy", "placeholder": "", "default": "old"}
+            ],
+            "browser_extension": false
+        });
+        fs::write(
+            plugin_dir.join(MANIFEST),
+            serde_json::to_vec_pretty(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+        fs::write(plugin_dir.join(worker_name()), b"#!/usr/bin/env python3\nimport sys; sys.exit(1)\n")
+            .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                plugin_dir.join(worker_name()),
+                fs::Permissions::from_mode(0o700),
+            )
+            .unwrap();
+        }
+
+        // Existing settings.json with customized kept setting, deprecated setting, and out-of-range setting.
+        let existing_settings = json!({
+            "enabled": true,
+            "config": {
+                "cli-status-seconds": "42",
+                "deprecated-flag": "should-be-dropped",
+                "acp-open-seconds": "9999999"
+            }
+        });
+        fs::write(
+            data_dir.join(SETTINGS),
+            serde_json::to_vec_pretty(&existing_settings).unwrap(),
+        )
+        .unwrap();
+
+        // Existing persisted account data inside plugin-data/<id>.
+        fs::write(
+            data_dir.join("account.json"),
+            serde_json::to_vec_pretty(&json!({
+                "email": "user@example.com",
+                "client_id": "saved-client-01",
+                "signed_in": true,
+                "authorized": true
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn compatible_antigravity_manifest() -> serde_json::Value {
+        json!({
+            "version": VERSION,
+            "id": "antigravity-agent",
+            "name": "Antigravity",
+            "description": "Updated Antigravity agent plugin",
+            "kind": "agent",
+            "agent": {
+                "protocol": "antigravity",
+                "name": "Antigravity",
+                "cost_description": "Antigravity quota",
+                "native_resume": true,
+                "native_fork": true,
+                "local_memory_isolated": true
+            },
+            "account": {
+                "protocol": "antigravity",
+                "name": "Antigravity",
+                "login": "Connect Antigravity",
+                "pending": "Connecting...",
+                "usage_url": null,
+                "cost_description": "Antigravity quota"
+            },
+            "settings": [
+                {"id": "cli-status-seconds", "label": "Status (s)", "placeholder": "", "default": "15", "range": [1, 86400]},
+                {"id": "acp-open-seconds", "label": "ACP Open (s)", "placeholder": "", "default": "60", "range": [1, 86400]},
+                {"id": "new-setting", "label": "New Setting", "placeholder": "", "default": "default-val"}
+            ],
+            "browser_extension": false
+        })
+    }
+
+    #[tokio::test]
+    async fn incompatible_legacy_agent_is_visible_isolated_and_upgradeable_preserving_account_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_legacy_antigravity_install(tmp.path());
+
+        // Also place a corrupt plugin directory whose plugin.json cannot be parsed.
+        let corrupt_dir = tmp.path().join("plugins").join("broken-pkg");
+        fs::create_dir_all(&corrupt_dir).unwrap();
+        fs::write(corrupt_dir.join(MANIFEST), b"{not valid json").unwrap();
+
+        let (plugins, embeddings, models, tools) = setup_with_tools(tmp.path()).await;
+        let list = plugins.list().await;
+
+        // 1. Both incompatible plugins are visible rather than silently dropped.
+        let legacy = list
+            .iter()
+            .find(|p| p.manifest.id == "antigravity-agent")
+            .expect("legacy antigravity plugin should remain visible");
+        assert!(legacy.incompatible);
+        assert!(!legacy.enabled);
+        assert_eq!(legacy.manifest.name, "Antigravity");
+        assert_eq!(legacy.manifest.description, "Legacy Antigravity agent plugin");
+        assert_eq!(legacy.manifest.kind, PluginKind::Agent);
+        assert!(legacy.manifest.agent.is_none());
+        assert!(legacy.manifest.account.is_none());
+        assert!(legacy.manifest.settings.is_empty());
+        assert!(legacy.error.as_deref().unwrap_or("").contains("agent"));
+
+        let broken = list
+            .iter()
+            .find(|p| p.manifest.id == "broken-pkg")
+            .expect("corrupt plugin should remain visible with directory id fallback");
+        assert!(broken.incompatible);
+        assert!(!broken.enabled);
+        assert_eq!(broken.manifest.name, "broken-pkg");
+        assert_eq!(broken.manifest.kind, PluginKind::Tool);
+        assert!(broken.error.is_some());
+
+        // 2. Strictly isolated from runtime capabilities and control mutations.
+        let profile = ProviderProfile {
+            id: "ag-profile".into(),
+            name: "Antigravity".into(),
+            protocol: "antigravity".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "gemini-3".into(),
+        };
+        assert!(models.provider("antigravity").is_err());
+        assert!(!embeddings.available(&EmbeddingSettings {
+            provider: Some("antigravity-agent".into()),
+            ..Default::default()
+        }));
+        assert!(tools.specs_for_role(polaris_core::AgentRole::Assistant).is_empty());
+        assert!(plugins.preview_formats().await.is_empty());
+        assert!(plugins.web_source("antigravity-agent").await.is_err());
+        assert!(plugins.agent_usage(&profile).await.is_err());
+        assert!(plugins.set_enabled("antigravity-agent", true).await.is_err());
+        assert!(plugins
+            .configure_settings("antigravity-agent", BTreeMap::new())
+            .await
+            .is_err());
+
+        // 3. Upgrade via install() with a compatible package that reads the preserved account.json.
+        let worker_script = format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+data_dir = os.environ["POLARIS_PLUGIN_DATA"]
+configured = {{}}
+for line in sys.stdin:
+    msg = json.loads(line)
+    if "Cancel" in msg:
+        continue
+    req = msg["Request"]
+    m = req["method"]
+    if m == "describe":
+        res = {{"Ok": [{VERSION}, "antigravity-agent"]}}
+    elif m == "configure":
+        configured = req["data"]["settings"]
+        res = {{"Ok": None}}
+    elif m == "account":
+        with open(os.path.join(data_dir, "account.json"), "r") as f:
+            res = {{"Ok": json.load(f)}}
+    elif m == "models":
+        res = {{"Ok": [{{
+            "id": "gemini-3-pro",
+            "name": "Gemini 3 Pro",
+            "capabilities": "reasoning",
+            "cost_hint": None,
+            "reasoning_efforts": ["low", "high"],
+            "default_reasoning_effort": "high"
+        }}]}}
+    else:
+        res = {{"Err": "unexpected " + m}}
+    print(json.dumps({{"id": req["id"], "result": res}}), flush=True)
+"#
+        );
+        let upgrade_zip = build_custom_zip(&compatible_antigravity_manifest(), Some(&worker_script));
+        let (installed_manifest, _) = plugins.install(upgrade_zip).await.unwrap();
+        assert_eq!(installed_manifest.id, "antigravity-agent");
+
+        // Verify state transitioned to compatible, enabled, with merged settings.
+        let updated = plugins
+            .list()
+            .await
+            .into_iter()
+            .find(|p| p.manifest.id == "antigravity-agent")
+            .unwrap();
+        assert!(!updated.incompatible);
+        assert!(updated.enabled);
+        assert!(updated.error.is_none());
+        assert_eq!(updated.config.get("cli-status-seconds").map(String::as_str), Some("42"));
+        assert_eq!(updated.config.get("acp-open-seconds").map(String::as_str), Some("60"));
+        assert_eq!(updated.config.get("new-setting").map(String::as_str), Some("default-val"));
+        assert!(!updated.config.contains_key("deprecated-flag"));
+
+        // Verify persisted account.json is still intact and provider serves account + models.
+        assert!(tmp.path().join("plugin-data/antigravity-agent/account.json").is_file());
+        let provider = models.provider("antigravity").unwrap();
+        let account = provider.account("ag-profile").await.unwrap().unwrap();
+        assert_eq!(account.email, "user@example.com");
+        assert_eq!(account.client_id, "saved-client-01");
+        assert!(account.signed_in && account.authorized);
+        let listed_models = provider.models(&profile).await.unwrap();
+        assert_eq!(listed_models.len(), 1);
+        assert_eq!(listed_models[0].id, "gemini-3-pro");
+
+        // Duplicate install of a now-compatible plugin must still be rejected.
+        let dup_zip = build_custom_zip(&compatible_antigravity_manifest(), Some(&worker_script));
+        assert!(plugins.install(dup_zip).await.is_err());
+
+        // Cleanup running worker.
+        plugins.remove("antigravity-agent").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn failed_replacement_rolls_back_directory_memory_entry_and_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_legacy_antigravity_install(tmp.path());
+        let original_manifest_bytes =
+            fs::read(tmp.path().join("plugins/antigravity-agent").join(MANIFEST)).unwrap();
+        let original_settings_bytes =
+            fs::read(tmp.path().join("plugin-data/antigravity-agent").join(SETTINGS)).unwrap();
+        let original_account_bytes =
+            fs::read(tmp.path().join("plugin-data/antigravity-agent/account.json")).unwrap();
+
+        let (plugins, _, models) = setup(tmp.path()).await;
+        let before = plugins
+            .list()
+            .await
+            .into_iter()
+            .find(|p| p.manifest.id == "antigravity-agent")
+            .unwrap();
+        assert!(before.incompatible);
+
+        // Replacement ZIP has valid manifest, but its worker crashes immediately before describe.
+        let failing_worker = "#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n";
+        let bad_zip = build_custom_zip(&compatible_antigravity_manifest(), Some(failing_worker));
+        assert!(plugins.install(bad_zip).await.is_err());
+
+        // Old package directory, settings.json, account.json, and in-memory incompatible entry are restored.
+        assert_eq!(
+            fs::read(tmp.path().join("plugins/antigravity-agent").join(MANIFEST)).unwrap(),
+            original_manifest_bytes
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("plugin-data/antigravity-agent").join(SETTINGS)).unwrap(),
+            original_settings_bytes
+        );
+        assert_eq!(
+            fs::read(tmp.path().join("plugin-data/antigravity-agent/account.json")).unwrap(),
+            original_account_bytes
+        );
+        let after = plugins
+            .list()
+            .await
+            .into_iter()
+            .find(|p| p.manifest.id == "antigravity-agent")
+            .unwrap();
+        assert!(after.incompatible);
+        assert!(!after.enabled);
+        assert_eq!(after.error, before.error);
+        assert!(models.provider("antigravity").is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_incompatible_plugin_deletes_package_and_preserves_plugin_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_legacy_antigravity_install(tmp.path());
+        let (plugins, _, _) = setup(tmp.path()).await;
+        assert!(plugins
+            .list()
+            .await
+            .iter()
+            .any(|p| p.manifest.id == "antigravity-agent" && p.incompatible));
+
+        plugins.remove("antigravity-agent").await.unwrap();
+        assert!(!tmp.path().join("plugins/antigravity-agent").exists());
+        assert!(tmp.path().join("plugin-data/antigravity-agent/settings.json").is_file());
+        assert!(tmp.path().join("plugin-data/antigravity-agent/account.json").is_file());
+        assert!(plugins.list().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn check_installed_plugin_compatibility_detects_only_incompatible_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+
+        // Install a valid compatible preview plugin.
+        let preview_zip = {
+            let file = tempfile::tempfile().unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            let manifest = json!({
+                "version": VERSION,
+                "id": "good-preview",
+                "name": "Good Preview",
+                "description": "Valid preview plugin",
+                "kind": "preview",
+                "preview": { "mimes": ["text/html"], "extensions": ["html"] },
+                "settings": [],
+                "browser_extension": true
+            });
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            zip.start_file(WEB, options).unwrap();
+            zip.write_all(b"export default { id: 'good-preview', packageId: 'good-preview', label: 'Good', canPreview: () => true, mount: () => () => {} };").unwrap();
+            zip.finish().unwrap()
+        };
+        plugins.install(preview_zip).await.unwrap();
+
+        // Add an incompatible legacy agent plugin + an ignored temp staging dir.
+        write_legacy_antigravity_install(tmp.path());
+        fs::create_dir_all(tmp.path().join("plugins/.install-temp")).unwrap();
+
+        let incompatible = check_installed_plugin_compatibility(tmp.path()).unwrap();
+        assert_eq!(incompatible.len(), 1);
+        assert_eq!(incompatible[0].id, "antigravity-agent");
+        assert_eq!(incompatible[0].name, "Antigravity");
+        assert!(incompatible[0].reason.contains("agent"));
+
+        let warning = format_incompatible_plugins_warning(&incompatible)
+            .expect("warning text should be generated");
+        assert!(warning.contains("Antigravity"));
+        assert!(warning.contains("antigravity-agent"));
+        assert!(warning.contains("替换更新"));
+        assert!(warning.contains("plugin-data"));
+
+        // After removing the incompatible plugin, warning is None.
+        fs::remove_dir_all(tmp.path().join("plugins/antigravity-agent")).unwrap();
+        let after = check_installed_plugin_compatibility(tmp.path()).unwrap();
+        assert!(after.is_empty());
+        assert!(format_incompatible_plugins_warning(&after).is_none());
+    }
+
+    #[tokio::test]
+    async fn install_can_replace_leftover_unloaded_directory_on_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+
+        // Simulate a leftover unloaded directory created on disk after startup.
+        let leftover = tmp.path().join("plugins").join("leftover-preview");
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("stale.txt"), b"leftover").unwrap();
+
+        let preview_zip = {
+            let file = tempfile::tempfile().unwrap();
+            let mut zip = zip::ZipWriter::new(file);
+            let options = zip::write::SimpleFileOptions::default();
+            let manifest = json!({
+                "version": VERSION,
+                "id": "leftover-preview",
+                "name": "Leftover Preview",
+                "description": "Replaces stale dir",
+                "kind": "preview",
+                "preview": { "mimes": ["text/html"], "extensions": ["html"] },
+                "settings": [],
+                "browser_extension": true
+            });
+            zip.start_file(MANIFEST, options).unwrap();
+            zip.write_all(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+            zip.start_file(WEB, options).unwrap();
+            zip.write_all(b"export default { id: 'leftover-preview', packageId: 'leftover-preview', label: 'Leftover', canPreview: () => true, mount: () => () => {} };").unwrap();
+            zip.finish().unwrap()
+        };
+
+        let (installed, _) = plugins.install(preview_zip).await.unwrap();
+        assert_eq!(installed.id, "leftover-preview");
+        assert!(!leftover.join("stale.txt").exists());
+        assert!(leftover.join(MANIFEST).is_file());
+        plugins.remove("leftover-preview").await.unwrap();
     }
 }

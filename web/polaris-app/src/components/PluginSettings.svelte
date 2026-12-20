@@ -32,6 +32,7 @@
   let localPlugins = $state(installedTransports());
   let busy = $state(false);
   let packageFile: HTMLInputElement;
+  let replaceTarget = $state<string | null>(null);
   let transfer = $state<number | null>(null);
   const localOnlyTransports = $derived(localPlugins.filter((local) =>
     !session.plugins.some((installed) => installed.manifest.id === local.packageId),
@@ -39,6 +40,11 @@
   const localOnlyLocales = $derived(i18n.localOnlyPackages().filter((local) =>
     !session.plugins.some((installed) => installed.manifest.id === local.id),
   ));
+
+  function openPackagePicker(targetId: string | null = null): void {
+    replaceTarget = targetId;
+    packageFile.click();
+  }
 
   async function apply(action: () => Promise<void>, notice: string | (() => string)): Promise<boolean> {
     busy = true;
@@ -66,12 +72,16 @@
   }
 
   async function install(file: File): Promise<void> {
+    const replacingId = replaceTarget;
+    replaceTarget = null;
+    let installedId: string | null = null;
     try {
       await apply(async () => {
         checkPackage(file);
         const client = session.client;
         if (!client) {
           const { id, kind, source } = await readLocalInterface(file);
+          installedId = id;
           if (kind === "locale") {
             await installLocalePlugin(source, id, { serverManaged: false, activate: true });
           } else {
@@ -81,6 +91,7 @@
         }
         transfer = 0;
         const { manifest, source } = await uploadPackage(client, file, (sent) => { transfer = sent; });
+        installedId = manifest.id;
         if (source !== null) {
           try {
             if (manifest.kind === "transport") {
@@ -97,13 +108,16 @@
           }
         }
         await client.request({ type: "list_plugins" });
-      }, () => t("plugins.notice.installed"));
+      }, () => (replacingId && installedId === replacingId
+        ? t("plugins.notice.replaced")
+        : t("plugins.notice.installed")));
     } finally {
       transfer = null;
     }
   }
 
   function active(plugin: PluginInfo): boolean {
+    if (plugin.incompatible) return false;
     if (plugin.manifest.kind === "transport") {
       return plugin.enabled && localPlugins.some((local) => local.packageId === plugin.manifest.id);
     }
@@ -114,6 +128,7 @@
   }
 
   async function toggle(plugin: PluginInfo): Promise<void> {
+    if (plugin.incompatible) return;
     const { id, kind, browser_extension } = plugin.manifest;
     const enabled = !active(plugin);
     await apply(async () => {
@@ -162,7 +177,7 @@
 <section class="surface-card plugin-section">
   <div class="row-between">
     <h2>{t("plugins.title")}</h2>
-    <button class="primary sm" type="button" disabled={busy} onclick={() => packageFile.click()}>
+    <button class="primary sm" type="button" disabled={busy} onclick={() => openPackagePicker(null)}>
       {transfer !== null && transfer < 1
         ? t("plugins.uploading", { pct: Math.floor(transfer * 100) })
         : busy
@@ -174,15 +189,18 @@
   {#if session.plugins.length || localOnlyTransports.length || localOnlyLocales.length}
     <div class="plugin-list">
       {#each session.plugins as plugin (plugin.manifest.id)}
-        {@const { manifest, config, error } = plugin}
+        {@const { manifest, config, error, incompatible } = plugin}
         {@const isActive = active(plugin)}
         {@const pluginName = tDynamic(manifest.name)}
         {@const pluginDesc = manifest.description ? tDynamic(manifest.description) : ""}
-        <div class="plugin-row">
+        <div class="plugin-row" class:incompatible>
           <div class="row-between plugin-head">
             <div class="plugin-info">
               <div class="plugin-title">
                 <strong>{pluginName}</strong>
+                {#if incompatible}
+                  <span class="plugin-badge incompatible">{t("plugins.incompatibleBadge")}</span>
+                {/if}
                 {#if pluginDesc && pluginDesc.length > 28}
                   <InfoHint text={pluginDesc} label={t("common.helpFor", { label: pluginName })} />
                 {/if}
@@ -192,12 +210,31 @@
               {/if}
             </div>
             <div class="plugin-actions">
-              <label class="switch-row" title={isActive ? t("common.disable") : t("common.enable")}>
+              {#if incompatible}
+                <button
+                  type="button"
+                  class="sm plugin-replace-btn"
+                  disabled={busy}
+                  title={t("plugins.replaceHint")}
+                  aria-label={t("plugins.replaceLabel", { name: pluginName })}
+                  onclick={() => openPackagePicker(manifest.id)}
+                >
+                  {t("plugins.replaceZip")}
+                </button>
+              {/if}
+              <label
+                class="switch-row"
+                title={incompatible
+                  ? t("plugins.incompatibleToggleHint")
+                  : isActive
+                    ? t("common.disable")
+                    : t("common.enable")}
+              >
                 <input
                   type="checkbox"
                   role="switch"
                   checked={isActive}
-                  disabled={busy}
+                  disabled={busy || incompatible}
                   aria-label={t("plugins.toggleLabel", {
                     action: isActive ? t("common.disable") : t("common.enable"),
                     name: pluginName,
@@ -220,8 +257,10 @@
               </button>
             </div>
           </div>
-          {#if error}<p class="plugin-error">{tDynamic(error)}</p>{/if}
-          {#if manifest.settings.length}
+          {#if error || incompatible}
+            <p class="plugin-error">{error ? tDynamic(error) : t("plugins.incompatibleFallback")}</p>
+          {/if}
+          {#if !incompatible && manifest.settings.length}
             {@const fields = manifest.settings}
             {@const open = expanded[manifest.id] ?? fields.length === 1}
             {@const values = Object.fromEntries(fields.map((field) =>
@@ -360,7 +399,24 @@
   .plugin-row.row-between { flex-direction: row; align-items: center; }
   .plugin-head { align-items: center; gap: 12px; }
   .plugin-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  .plugin-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+  .plugin-row.incompatible {
+    background: color-mix(in srgb, var(--status-danger-soft) 35%, transparent);
+  }
+  .plugin-title { display: inline-flex; align-items: center; gap: 6px; min-width: 0; flex-wrap: wrap; }
+  .plugin-badge.incompatible {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    color: var(--status-danger);
+    background: var(--status-danger-soft);
+    border: 1px solid color-mix(in srgb, var(--status-danger) 30%, transparent);
+    flex-shrink: 0;
+  }
+  .plugin-replace-btn { white-space: nowrap; }
   .plugin-desc { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .plugin-actions { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; }
   .icon-btn.danger {

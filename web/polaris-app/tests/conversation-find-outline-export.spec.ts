@@ -214,7 +214,7 @@ async function openRichConversation(page: Page, chinese = false) {
   await openFixtureApp(page, {
     command(command, _, __, seq) {
       if (locale && command.type === 'list_plugins') {
-        return { type: 'plugin_list', plugins: [{ manifest: locale.manifest, enabled: true, config: {}, error: null }] };
+        return { type: 'plugin_list', plugins: [{ manifest: locale.manifest, enabled: true, incompatible: false, config: {}, error: null }] };
       }
       if (locale && command.type === 'get_plugin_web' && command.id === locale.manifest.id) {
         return { type: 'plugin_web', source: locale.source };

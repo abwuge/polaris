@@ -1969,7 +1969,8 @@ fn prewarm_agent_usage_after_task(state: &AppState) {
             .await
             .into_iter()
             .filter(|info| {
-                info.enabled
+                !info.incompatible
+                    && info.enabled
                     && info.manifest.kind == polaris_protocol::PluginKind::Agent
                     && info.manifest.account.is_some()
             })

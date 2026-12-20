@@ -39,8 +39,8 @@ export interface ProviderPlugin {
 
 export function providerPlugins(installed: PluginInfo[]): ProviderPlugin[] {
   const providers: ProviderPlugin[] = [api];
-  for (const { enabled, manifest } of installed) {
-    if (!enabled) continue;
+  for (const { enabled, incompatible, manifest } of installed) {
+    if (!enabled || incompatible) continue;
     const ui = manifest.account;
     if (ui) {
       providers.push({

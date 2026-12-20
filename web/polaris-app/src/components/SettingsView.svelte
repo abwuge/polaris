@@ -686,7 +686,7 @@
                 agentConflict={session.reflectionBudgetConflict(draft.memory)}
                 providers={session.providers}
                 embeddingPlugins={session.plugins
-                  .filter((plugin) => plugin.enabled && plugin.manifest.kind === "embedding")
+                  .filter((plugin) => !plugin.incompatible && plugin.enabled && plugin.manifest.kind === "embedding")
                   .map((plugin) => plugin.manifest)}
               />
             {/if}

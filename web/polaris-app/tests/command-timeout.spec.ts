@@ -74,7 +74,7 @@ async function openCommands(page: Page, messages: ChatMessage[], running = false
   await openFixtureApp(page, {
     command(command, _attempt, _socket, seq) {
       if (locale && command.type === 'list_plugins') {
-        return { type: 'plugin_list', plugins: [{ manifest: locale.manifest, enabled: true, config: {}, error: null }] };
+        return { type: 'plugin_list', plugins: [{ manifest: locale.manifest, enabled: true, incompatible: false, config: {}, error: null }] };
       }
       if (locale && command.type === 'get_plugin_web' && command.id === locale.manifest.id) {
         return { type: 'plugin_web', source: locale.source };

@@ -52,6 +52,7 @@ test('built Chinese locale plugin translates UI, persists language switching, an
   const makePlugin = (): PluginInfo => ({
     manifest,
     enabled,
+    incompatible: false,
     config: {},
     error: null,
   });
@@ -148,7 +149,7 @@ test('same-ID locale updates replace stale translations without refetching uncha
       if (command.type === 'list_plugins') {
         lists++;
         const web_sha256 = createHash('sha256').update(active).digest('hex');
-        const info = { manifest, enabled: true, config: {}, error: null, web_sha256 };
+        const info = { manifest, enabled: true, incompatible: false, config: {}, error: null, web_sha256 };
         return { type: 'plugin_list', plugins: [info] };
       }
       if (command.type === 'get_plugin_web' && command.id === manifest.id) {
@@ -281,7 +282,7 @@ test('structured agent wait_reason and wait_target render cleanly in English and
       if (command.type === 'list_plugins') {
         return {
           type: 'plugin_list',
-          plugins: zhEnabled ? [{ manifest, enabled: true, config: {}, error: null }] : [],
+          plugins: zhEnabled ? [{ manifest, enabled: true, incompatible: false, config: {}, error: null }] : [],
         };
       }
       if (command.type === 'get_plugin_web' && command.id === manifest.id) {

@@ -82,7 +82,11 @@ export function clearPreviewPlugins(): void {
 export async function syncPreviewPlugins(session: Session): Promise<void> {
   const generation = syncGeneration;
   const active = session.plugins.filter(
-    (plugin) => plugin.enabled && plugin.manifest.kind === "preview" && plugin.manifest.browser_extension,
+    (plugin) =>
+      !plugin.incompatible &&
+      plugin.enabled &&
+      plugin.manifest.kind === "preview" &&
+      plugin.manifest.browser_extension,
   );
   const activeIds = new Set(active.map((plugin) => plugin.manifest.id));
   for (const id of [...loaded.keys()]) {
@@ -116,7 +120,7 @@ export function findPreviewPlugin(
   plugins: PluginInfo[],
 ): { plugin: ArtifactPreviewPlugin; info: PluginInfo } | null {
   for (const info of plugins) {
-    if (!info.enabled || info.manifest.kind !== "preview") continue;
+    if (info.incompatible || !info.enabled || info.manifest.kind !== "preview") continue;
     const plugin = loaded.get(info.manifest.id);
     if (!plugin) continue;
     try {

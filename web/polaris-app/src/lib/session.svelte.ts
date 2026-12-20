@@ -855,12 +855,12 @@ export class Session {
       : this.providers.find((p) => p.ready && p.profile.default_model);
   }
   isAgent(protocol: string): boolean {
-    return this.plugins.some(({ enabled, manifest }) =>
-      enabled && manifest.kind === "agent" && (manifest.agent?.protocol ?? manifest.account?.protocol) === protocol);
+    return this.plugins.some(({ enabled, incompatible, manifest }) =>
+      !incompatible && enabled && manifest.kind === "agent" && (manifest.agent?.protocol ?? manifest.account?.protocol) === protocol);
   }
   supportsAgentUsage(protocol: string): boolean {
-    return this.plugins.some(({ enabled, manifest }) =>
-      enabled && manifest.kind === "agent" && manifest.account !== null
+    return this.plugins.some(({ enabled, incompatible, manifest }) =>
+      !incompatible && enabled && manifest.kind === "agent" && manifest.account !== null
       && (manifest.agent?.protocol ?? manifest.account.protocol) === protocol);
   }
   get primaryIsAgent(): boolean {

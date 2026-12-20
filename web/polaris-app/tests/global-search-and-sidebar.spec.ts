@@ -218,7 +218,7 @@ async function mountSearchApp(page: Page, options?: { chinese?: boolean; forceTo
       if (command.type === 'list_plugins' && chinesePlugin) {
         return {
           type: 'plugin_list',
-          plugins: [{ manifest: chinesePlugin.manifest, enabled: true, config: {}, error: null }],
+          plugins: [{ manifest: chinesePlugin.manifest, enabled: true, incompatible: false, config: {}, error: null }],
         };
       }
       if (command.type === 'get_plugin_web' && chinesePlugin && command.id === chinesePlugin.manifest.id) {

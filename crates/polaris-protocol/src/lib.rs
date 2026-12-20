@@ -500,6 +500,7 @@ pub struct PluginInfo {
     #[ts(optional)]
     pub web_sha256: Option<String>,
     pub enabled: bool,
+    pub incompatible: bool,
     pub config: BTreeMap<String, String>,
     pub error: Option<String>,
 }

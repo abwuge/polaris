@@ -3,7 +3,7 @@ import type { ModelOption, PluginInfo, ProviderListItem } from '../src/lib/proto
 
 export const providerId = 'layout-provider';
 export const plugin: PluginInfo = {
-  enabled: true, config: {}, error: null,
+  enabled: true, incompatible: false, config: {}, error: null,
   manifest: {
     id: 'team', name: 'Team', description: 'Agent fixture', version: 3, kind: 'agent',
     agent: {

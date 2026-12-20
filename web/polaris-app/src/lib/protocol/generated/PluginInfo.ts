@@ -5,4 +5,4 @@ export type PluginInfo = { manifest: PluginManifest,
 /**
  * Cache identity of the installed browser module, not the manifest schema version.
  */
-web_sha256?: string, enabled: boolean, config: { [key in string]: string }, error: string | null, };
+web_sha256?: string, enabled: boolean, incompatible: boolean, config: { [key in string]: string }, error: string | null, };

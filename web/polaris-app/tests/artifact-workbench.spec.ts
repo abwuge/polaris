@@ -40,6 +40,7 @@ function makePluginInfo(manifest: PluginManifest, configOverrides: Record<string
   return {
     manifest,
     enabled: true,
+    incompatible: false,
     config: { ...config, ...configOverrides },
     error: null,
   };

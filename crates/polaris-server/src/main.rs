@@ -72,6 +72,9 @@ enum ServerCommand {
         #[arg(long, default_value_t = false)]
         server_only: bool,
     },
+    /// Inspect installed plugins for compatibility with this binary.
+    #[command(hide = true)]
+    CheckPlugins,
 }
 
 #[derive(Deserialize)]
@@ -179,6 +182,7 @@ fn main() -> Result<()> {
                 .build()?
                 .block_on(update_command(&home, binary.as_deref(), !*server_only));
         }
+        Some(ServerCommand::CheckPlugins) => return check_plugins_command(&home),
         None => {}
     }
 
@@ -645,8 +649,64 @@ async fn request_update(
     Ok(StatusCode::ACCEPTED)
 }
 
+fn check_plugins_command(home: &Path) -> Result<()> {
+    let incompatible = polaris_server::plugins::check_installed_plugin_compatibility(home)?;
+    if let Some(warning) =
+        polaris_server::plugins::format_incompatible_plugins_warning(&incompatible)
+    {
+        eprintln!("{warning}");
+    }
+    Ok(())
+}
+
+fn check_plugins_for_update(home: &Path, binary: Option<&Path>) -> Option<String> {
+    let current = std::env::current_exe()
+        .ok()
+        .and_then(|path| canonical_executable(&path).ok());
+    let target = match binary {
+        Some(path) => canonical_executable(path).ok(),
+        None => current.clone(),
+    };
+    let same_binary = match (&target, &current) {
+        (Some(target), Some(current)) => target == current,
+        (None, _) => true,
+        _ => false,
+    };
+    if same_binary {
+        match polaris_server::plugins::check_installed_plugin_compatibility(home) {
+            Ok(incompatible) => {
+                polaris_server::plugins::format_incompatible_plugins_warning(&incompatible)
+            }
+            Err(error) => {
+                Some(format!(
+                    "polaris-server: warning: failed to check installed plugin compatibility: {error:#}"
+                ))
+            }
+        }
+    } else if let Some(target_binary) = target {
+        match ProcessCommand::new(&target_binary)
+            .arg("--data-dir")
+            .arg(home)
+            .arg("check-plugins")
+            .stdin(Stdio::null())
+            .output()
+        {
+            Ok(output) if output.status.success() => {
+                let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+                (!stderr.is_empty()).then_some(stderr)
+            }
+            Ok(_) | Err(_) => None,
+        }
+    } else {
+        None
+    }
+}
+
 async fn update_command(home: &Path, binary: Option<&Path>, restart_ui: bool) -> Result<()> {
     let info = read_server_json(home)?.context("polaris-server is not running")?;
+    if let Some(warning) = check_plugins_for_update(home, binary) {
+        eprintln!("{warning}");
+    }
     request_replacement(info, binary, restart_ui).await
 }
 
@@ -1566,6 +1626,35 @@ mod tests {
         std::fs::write(paths::device_token_path(&home), "not-a-token")?;
 
         assert!(load_or_create_device_token(&home).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn update_compatibility_check_reports_incompatible_plugins() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        assert!(check_plugins_for_update(home, None).is_none());
+
+        let legacy_dir = home.join("plugins").join("antigravity-agent");
+        std::fs::create_dir_all(&legacy_dir)?;
+        std::fs::write(
+            legacy_dir.join("plugin.json"),
+            serde_json::to_vec(&json!({
+                "version": 3,
+                "id": "antigravity-agent",
+                "name": "Antigravity",
+                "description": "Legacy agent",
+                "kind": "agent",
+                "settings": [],
+                "browser_extension": false
+            }))?,
+        )?;
+
+        let warning = check_plugins_for_update(home, None)
+            .expect("should emit compatibility warning for legacy agent plugin");
+        assert!(warning.contains("Antigravity"));
+        assert!(warning.contains("antigravity-agent"));
+        assert!(warning.contains("替换更新"));
         Ok(())
     }
 }
