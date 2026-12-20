@@ -1,3 +1,4 @@
+import { clearProfileDrafts } from "./draft-storage";
 import { transportFor } from "./protocol/wire";
 import { t } from "./i18n";
 
@@ -69,6 +70,7 @@ export function upsertProfile(profile: ConnectionProfile): void {
 
 export function removeProfile(id: string): void {
   writeProfiles(readProfiles().filter((item) => item.id !== id));
+  clearProfileDrafts(id);
 }
 
 export function createProfile(

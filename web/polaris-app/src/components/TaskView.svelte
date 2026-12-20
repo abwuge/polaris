@@ -154,11 +154,7 @@
       }
     });
     if (ok) {
-      submitted.goal = "";
-      submitted.clipboard.clear();
-      submitted.useMemory = true;
-      submitted.temporary = false;
-      submitted.allRoles = false;
+      submitted.clear();
       if (
         startedTaskId &&
         session.navigationRevision === nav &&

@@ -330,6 +330,10 @@ test('chat drafts survive navigation, archiving and reconnects, and clear on del
 });
 
 test('late responses never clear another draft or newer typing on the same draft, and failed retries preserve request UUIDs', async ({ page }) => {
+  const stale: string[] = [];
+  page.on('console', (message) => {
+    if (message.text().includes('derived_inert')) stale.push(message.text());
+  });
   const taskA = makeTask('race-task-a', 'Race Task', '2026-12-14T12:00:00Z');
   const agents = team(taskA.id);
   const messages: ChatMessage[] = [];
@@ -362,7 +366,7 @@ test('late responses never clear another draft or newer typing on the same draft
           failFirstRetryChat = false;
           return { type: 'err', correlation: seq, message: 'Temporary chat failure' };
         }
-        if (['Chat A before switch', 'Chat A first send', 'Same text, new recipients'].includes(command.content)) {
+        if (['Chat A before switch', 'Chat A first send', 'Same text, new recipients', 'Leaving chat'].includes(command.content)) {
           pendingChatReplies.push(() => {
             messages.push({
               id: command.message_id,
@@ -470,8 +474,16 @@ test('late responses never clear another draft or newer typing on the same draft
   expect(retries[0]).toMatchObject({ images: [pngImage], quote: { source: { type: 'goal' } } });
   expect(retries[1]).toEqual(retries[0]);
 
-  // Todo late response: switching to workspace B does not clear B's draft.
+  // A late acknowledgement can retire the correct draft after the composer unmounts.
+  await chatInput.fill('Leaving chat');
+  await sendBtn.click();
+  await expect.poll(() => pendingChatReplies.length).toBe(1);
   await nav.getByRole('button', { name: 'Todos', exact: true }).click();
+  pendingChatReplies.shift()!();
+  await expect.poll(() => page.evaluate(() =>
+    localStorage.getItem('polaris.draft.chat.v1/layout/race-task-a/assistant'))).toBeNull();
+
+  // Todo late response: switching to workspace B does not clear B's draft.
   const titleInput = page.getByRole('textbox', { name: 'Title' });
   const addTodoBtn = page.getByRole('button', { name: 'Add todo', exact: true });
 
@@ -517,6 +529,7 @@ test('late responses never clear another draft or newer typing on the same draft
   const retryTodoIds = todoCreates.filter((c) => c.todo.title === 'Retry todo').map((c) => c.todo.id);
   expect(retryTodoIds).toHaveLength(2);
   expect(retryTodoIds[1]).toBe(retryTodoIds[0]);
+  expect(stale).toEqual([]);
 });
 
 test('reopened workspaces ignore late lists and preserve edits made while closing a todo', async ({ page }) => {
@@ -575,4 +588,485 @@ test('reopened workspaces ignore late lists and preserve edits made while closin
   await expect(title).toHaveValue('Edited while closing');
   await page.getByRole('button', { name: 'Save changes' }).click();
   await expect.poll(() => updates[1]).toMatchObject({ id: todo.id, closed: true, title: 'Edited while closing' });
+});
+
+test('task goal and multi-channel chat drafts survive full page reload as plain text and clear on send or blanking', async ({ page }) => {
+  const taskA = makeTask('reload-task-a', 'Reload Alpha', '2026-12-14T12:00:00Z');
+  const tasks: TaskRow[] = [taskA];
+  const agentsA = team(taskA.id);
+  const messagesA: ChatMessage[] = [
+    {
+      id: 'reload-subchannel-handoff',
+      task_id: taskA.id,
+      seq: 1,
+      timestamp: '2026-12-14T12:00:01Z',
+      sender: { type: 'role', role: 'assistant' },
+      recipients: ['worker'],
+      kind: 'handoff',
+      content: 'Handoff to executor',
+      private: false,
+      reply_to: null,
+      quote: null,
+      images: [],
+      deliveries: [],
+    },
+  ];
+
+  await openFixtureApp(page, {
+    command(command, _, __, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [...tasks] };
+      if (command.type === 'list_project_todos') return { type: 'project_todos', todos: [] };
+      if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages: messagesA };
+      if (command.type === 'subscribe_task') {
+        const snapshot = respond(command, seq);
+        if (snapshot.type === 'task_snapshot') {
+          if (command.task_id === taskA.id) {
+            return { ...snapshot, title: taskA.title, goal_text: taskA.goal_text, agents: agentsA, messages: messagesA };
+          }
+          const found = tasks.find((item) => item.id === command.task_id);
+          return { ...snapshot, title: found?.title ?? command.task_id, goal_text: found?.goal_text ?? '', agents: [], messages: [] };
+        }
+      }
+      if (command.type === 'start_task') {
+        const created = makeTask('started-reload-task', command.goal, '2026-12-14T12:05:00Z');
+        tasks.unshift(created);
+        return { type: 'task_started', task_id: created.id };
+      }
+      if (command.type === 'send_message') {
+        messagesA.push({
+          id: command.message_id,
+          task_id: command.task_id,
+          seq: messagesA.length + 1,
+          timestamp: '2026-12-14T12:02:00Z',
+          sender: { type: 'user' },
+          recipients: command.recipients,
+          kind: 'message',
+          content: command.content,
+          private: command.private ?? false,
+          reply_to: null,
+          quote: command.quote ?? null,
+          images: command.images ?? [],
+          deliveries: [],
+        });
+        return { type: 'ok', correlation: seq };
+      }
+    },
+  });
+
+  const goalInput = page.getByRole('textbox', { name: 'Task goal' });
+  const chatInput = page.getByRole('textbox', { name: 'Chat message' });
+  const channelTabs = page.getByRole('tablist', { name: 'Switch channel' });
+
+  await goalInput.fill('Unsent launch prompt across reload');
+  await pastePng(goalInput);
+  await expect(page.getByLabel('Images to send').getByRole('img')).toHaveCount(1);
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Reload Alpha' }).click();
+  await chatInput.fill('Reload assistant draft');
+  await pastePng(chatInput);
+  await expect(page.getByLabel('Images to send').getByRole('img')).toHaveCount(1);
+
+  await channelTabs.getByRole('tab', { name: /Group/ }).click();
+  await chatInput.fill('Reload group draft');
+
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
+  await page.locator('.subchannel-btn').first().click();
+  await chatInput.fill('Reload subchannel draft');
+
+  await page.getByRole('button', { name: /^Test Executor/ }).click();
+  await chatInput.fill('Reload dm draft');
+
+  const storedBeforeReload = await page.evaluate(() =>
+    Object.entries(localStorage).filter(([key]) => key.startsWith('polaris.draft.')),
+  );
+  expect(storedBeforeReload.length).toBe(5);
+  expect(JSON.stringify(storedBeforeReload)).not.toContain(pngImage.data);
+
+  await page.getByRole('button', { name: 'New Task', exact: true }).click();
+  await page.reload();
+
+  await expect(goalInput).toHaveValue('Unsent launch prompt across reload');
+  await expect(page.getByLabel('Images to send')).toHaveCount(0);
+
+  await page.getByRole('button', { name: 'Start Task', exact: true }).click();
+  await expect(page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Unsent launch prompt across reload' })).toBeVisible();
+  const taskDraftKeysAfterStart = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.startsWith('polaris.draft.task.')),
+  );
+  expect(taskDraftKeysAfterStart).toEqual([]);
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Reload Alpha' }).click();
+  await expect(chatInput).toHaveValue('Reload assistant draft');
+  await expect(page.getByLabel('Images to send')).toHaveCount(0);
+
+  await channelTabs.getByRole('tab', { name: /Group/ }).click();
+  await expect(chatInput).toHaveValue('Reload group draft');
+
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
+  await page.locator('.subchannel-btn').first().click();
+  await expect(chatInput).toHaveValue('Reload subchannel draft');
+
+  await page.getByRole('button', { name: /^Test Executor/ }).click();
+  await expect(chatInput).toHaveValue('Reload dm draft');
+  // Blanking to whitespace immediately removes the persisted DM draft.
+  await chatInput.fill('   \n  ');
+
+  await channelTabs.getByRole('tab', { name: 'Assistant' }).click();
+  await expect(chatInput).toHaveValue('Reload assistant draft');
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  await expect(chatInput).toHaveValue('');
+
+  const remainingChatKeys = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.startsWith('polaris.draft.chat.')),
+  );
+  expect(remainingChatKeys).toHaveLength(2);
+
+  await page.reload();
+  await page.getByRole('button', { name: 'New Task', exact: true }).click();
+  await expect(goalInput).toHaveValue('');
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Reload Alpha' }).click();
+  await expect(chatInput).toHaveValue('');
+
+  await channelTabs.getByRole('tab', { name: /Group/ }).click();
+  await expect(chatInput).toHaveValue('Reload group draft');
+
+  await page.getByRole('button', { name: 'Members', exact: true }).click();
+  await page.locator('.subchannel-btn').first().click();
+  await expect(chatInput).toHaveValue('Reload subchannel draft');
+
+  await page.getByRole('button', { name: /^Test Executor/ }).click();
+  await expect(chatInput).toHaveValue('');
+});
+
+test('persisted drafts stay strictly isolated across connection profiles after reload', async ({ page }) => {
+  const sharedTask = makeTask('shared-profile-task', 'Shared Task', '2026-12-14T12:00:00Z');
+
+  await bootstrapProfile(page);
+  await openFixtureApp(page, {
+    command(command, _, __, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [sharedTask] };
+      if (command.type === 'list_project_todos') return { type: 'project_todos', todos: [] };
+      if (command.type === 'subscribe_task') {
+        const snapshot = respond(command, seq);
+        if (snapshot.type === 'task_snapshot') {
+          return { ...snapshot, title: sharedTask.title, goal_text: sharedTask.goal_text, agents: [], messages: [] };
+        }
+      }
+    },
+  });
+
+  const goalInput = page.getByRole('textbox', { name: 'Task goal' });
+  const chatInput = page.getByRole('textbox', { name: 'Chat message' });
+
+  // Draft on bootstrap profile (`other-profile`).
+  await goalInput.fill('Other profile task goal');
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Shared Task' }).click();
+  await chatInput.fill('Other profile chat draft');
+
+  // Switch to `layout` profile: drafts must not bleed across profiles.
+  await page.locator('.connection-chip').click();
+  await page.getByTitle('Connect to Layout fixture').click();
+  await expect(page.locator('.env-row.connected')).toContainText('Layout fixture');
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(goalInput).toHaveValue('');
+  await goalInput.fill('Layout profile task goal');
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Shared Task' }).click();
+  await expect(chatInput).toHaveValue('');
+  await chatInput.fill('Layout profile chat draft');
+
+  // Reload lands back on bootstrap profile (`other-profile`) with only its own drafts.
+  await page.reload();
+  await expect(goalInput).toHaveValue('Other profile task goal');
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Shared Task' }).click();
+  await expect(chatInput).toHaveValue('Other profile chat draft');
+
+  // Switching to `layout` after reload restores only `layout`'s persisted drafts.
+  await page.locator('.connection-chip').click();
+  await page.getByTitle('Connect to Layout fixture').click();
+  await expect(page.locator('.env-row.connected')).toContainText('Layout fixture');
+  await page.getByRole('button', { name: 'Back', exact: true }).click();
+  await expect(goalInput).toHaveValue('Layout profile task goal');
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Shared Task' }).click();
+  await expect(chatInput).toHaveValue('Layout profile chat draft');
+});
+
+test('deleting a task clears persisted chat drafts so reload or reusing the same ID never restores them', async ({ page }) => {
+  const taskA = makeTask('delete-draft-a', 'Delete Alpha', '2026-12-14T12:00:00Z');
+  const taskB = makeTask('delete-draft-b', 'Keep Beta', '2026-12-14T11:55:00Z');
+  let serverTasks: TaskRow[] = [taskA, taskB];
+  let socket: WebSocketRoute | undefined;
+
+  await openFixtureApp(page, {
+    connect(ws) {
+      socket = ws;
+    },
+    command(command, _, __, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [...serverTasks] };
+      if (command.type === 'list_project_todos') return { type: 'project_todos', todos: [] };
+      if (command.type === 'subscribe_task') {
+        const snapshot = respond(command, seq);
+        if (snapshot.type === 'task_snapshot') {
+          const found = serverTasks.find((item) => item.id === command.task_id);
+          return {
+            ...snapshot,
+            title: found?.title ?? command.task_id,
+            goal_text: found?.goal_text ?? '',
+            agents: command.task_id === taskA.id ? team(taskA.id) : [],
+            messages: [],
+          };
+        }
+      }
+    },
+  });
+
+  const chatInput = page.getByRole('textbox', { name: 'Chat message' });
+  const channelTabs = page.getByRole('tablist', { name: 'Switch channel' });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Delete Alpha' }).click();
+  await chatInput.fill('Alpha assistant draft');
+  await channelTabs.getByRole('tab', { name: /Group/ }).click();
+  await chatInput.fill('Alpha group draft');
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Keep Beta' }).click();
+  await chatInput.fill('Beta surviving draft');
+
+  const keysBeforeDelete = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.startsWith('polaris.draft.chat.')),
+  );
+  expect(keysBeforeDelete.filter((key) => key.includes('delete-draft-a'))).toHaveLength(2);
+
+  // Full task_list without taskA confirms deletion and prunes localStorage immediately.
+  serverTasks = [taskB];
+  pushEvent(socket!, 950, { type: 'task_list', tasks: [...serverTasks] });
+  await expect(page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Delete Alpha' })).toHaveCount(0);
+
+  const keysAfterDelete = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.startsWith('polaris.draft.chat.')),
+  );
+  expect(keysAfterDelete.filter((key) => key.includes('delete-draft-a'))).toEqual([]);
+  expect(keysAfterDelete.filter((key) => key.includes('delete-draft-b'))).toHaveLength(1);
+
+  // Even if the same task ID reappears and the page reloads, deleted drafts stay gone.
+  serverTasks = [taskA, taskB];
+  pushEvent(socket!, 951, { type: 'task_list', tasks: [...serverTasks] });
+  await page.reload();
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Delete Alpha' }).click();
+  await expect(chatInput).toHaveValue('');
+  await channelTabs.getByRole('tab', { name: /Group/ }).click();
+  await expect(chatInput).toHaveValue('');
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Keep Beta' }).click();
+  await expect(chatInput).toHaveValue('Beta surviving draft');
+});
+
+test('temporary mode never persists launch or channel drafts and clears existing keys when enabled', async ({ page }) => {
+  const normalTask = makeTask('normal-task-1', 'Normal Task', '2026-12-14T12:00:00Z');
+  const tempTask: TaskRow = {
+    ...makeTask('temp-task-1', 'Temporary Task', '2026-12-14T11:55:00Z'),
+    temporary: true,
+  };
+
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    if (!sessionStorage.getItem('seeded-temp-residual')) {
+      sessionStorage.setItem('seeded-temp-residual', '1');
+      localStorage.setItem(
+        'polaris.draft.chat.v1/layout/temp-task-1/assistant',
+        JSON.stringify({ text: 'Residual temporary draft', updatedAt: Date.now() }),
+      );
+    }
+  });
+
+  await openFixtureApp(page, {
+    command(command, _, __, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks: [normalTask, tempTask] };
+      if (command.type === 'list_project_todos') return { type: 'project_todos', todos: [] };
+      if (command.type === 'subscribe_task') {
+        const snapshot = respond(command, seq);
+        if (snapshot.type === 'task_snapshot') {
+          const found = command.task_id === tempTask.id ? tempTask : normalTask;
+          return { ...snapshot, title: found.title, goal_text: found.goal_text, agents: [], messages: [] };
+        }
+      }
+    },
+  });
+
+  const goalInput = page.getByRole('textbox', { name: 'Task goal' });
+  const tempToggle = page.getByRole('button', { name: 'Temporary task', exact: true });
+  const chatInput = page.getByRole('textbox', { name: 'Chat message' });
+
+  // Residual key for the temporary task is pruned on task_list reconciliation.
+  await expect.poll(() =>
+    page.evaluate(() => localStorage.getItem('polaris.draft.chat.v1/layout/temp-task-1/assistant')),
+  ).toBeNull();
+
+  // Typing in normal launch mode persists, then enabling temporary immediately clears localStorage.
+  await goalInput.fill('Draft before enabling temporary');
+  await expect.poll(() =>
+    page.evaluate(() => localStorage.getItem('polaris.draft.task.v1/layout')),
+  ).toBe('Draft before enabling temporary');
+
+  await tempToggle.click();
+  await expect(tempToggle).toHaveAttribute('aria-pressed', 'true');
+  expect(await page.evaluate(() => localStorage.getItem('polaris.draft.task.v1/layout'))).toBeNull();
+
+  await goalInput.fill('Sensitive temporary launch goal');
+  expect(await page.evaluate(() => localStorage.getItem('polaris.draft.task.v1/layout'))).toBeNull();
+
+  // Typing in a temporary task stays in memory only and never writes to localStorage.
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Temporary Task' }).click();
+  await expect(chatInput).toHaveValue('');
+  await chatInput.fill('Sensitive temporary chat draft');
+  const tempKeys = await page.evaluate(() =>
+    Object.keys(localStorage).filter((key) => key.includes('temp-task-1')),
+  );
+  expect(tempKeys).toEqual([]);
+
+  // Normal task still persists cleanly across reload.
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Normal Task' }).click();
+  await chatInput.fill('Normal persisted draft');
+
+  await page.reload();
+  await page.getByRole('button', { name: 'New Task', exact: true }).click();
+  await expect(goalInput).toHaveValue('');
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Temporary Task' }).click();
+  await expect(chatInput).toHaveValue('');
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'Normal Task' }).click();
+  await expect(chatInput).toHaveValue('Normal persisted draft');
+});
+
+for (const temporary of [true, false]) {
+  test(`deep link waits for the parent lifetime before persisting a ${temporary ? 'temporary' : 'normal'} child draft`, async ({ page }) => {
+    const parent = { ...makeTask('parent', 'Parent', '2026-12-14T12:00:00Z'), temporary };
+    const child = {
+      ...makeTask('550e8400-e29b-41d4-a716-446655440001', 'Child', '2026-12-14T12:00:00Z'),
+      owner: { task_id: parent.id, agent_id: 'assistant' },
+    };
+    const key = `polaris.draft.chat.v1/layout/${child.id}/assistant`;
+    await page.addInitScript(({ id, key }) => {
+      if (window !== window.top) return;
+      history.replaceState(null, '', '/#conversation/' + id);
+      localStorage.setItem(key, JSON.stringify({ text: 'Earlier text', updatedAt: 1 }));
+    }, { id: child.id, key });
+    let sendList: (() => void) | undefined;
+    await openFixtureApp(page, {
+      command(command, _, socket, seq) {
+        if (command.type === 'list_tasks') {
+          sendList = () => socket.send(JSON.stringify({
+            seq, correlation: seq, payload: { type: 'task_list', tasks: [child, parent] },
+          }));
+          return false;
+        }
+        if (command.type === 'subscribe_task') {
+          const snapshot = respond(command, seq);
+          if (snapshot.type === 'task_snapshot') return { ...snapshot, title: child.title, messages: [], agents: [] };
+        }
+      },
+    });
+    const input = page.getByRole('textbox', { name: 'Chat message' });
+    const saved = () => page.evaluate((key) => JSON.parse(localStorage.getItem(key) ?? 'null')?.text ?? null, key);
+    await expect(input).toHaveValue('');
+    await input.fill('Typed before metadata');
+    expect(await saved()).toBe('Earlier text');
+    expect(sendList).toBeDefined();
+    sendList!();
+    await expect.poll(saved).toBe(temporary ? null : 'Typed before metadata');
+    await expect(input).toHaveValue('Typed before metadata');
+    await input.fill('Updated after metadata');
+    expect(await saved()).toBe(temporary ? null : 'Updated after metadata');
+  });
+}
+
+test('chat draft storage enforces 40-entry LRU cap, 32 KiB size limit, and degrades cleanly when storage throws', async ({ page }) => {
+  const tasks: TaskRow[] = Array.from({ length: 41 }, (_, i) =>
+    makeTask(`lru-task-${i}`, `LRU Task ${i}`, new Date(Date.UTC(2026, 11, 14, 12, 0, i)).toISOString()),
+  );
+
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    if (!sessionStorage.getItem('seeded-lru-drafts')) {
+      sessionStorage.setItem('seeded-lru-drafts', '1');
+      for (let i = 0; i < 40; i++) {
+        localStorage.setItem(
+          `polaris.draft.chat.v1/layout/lru-task-${i}/assistant`,
+          JSON.stringify({ text: `Seeded draft ${i}`, updatedAt: 1000 + i }),
+        );
+      }
+    }
+  });
+
+  await openFixtureApp(page, {
+    command(command, _, __, seq) {
+      if (command.type === 'list_tasks') return { type: 'task_list', tasks };
+      if (command.type === 'list_project_todos') return { type: 'project_todos', todos: [] };
+      if (command.type === 'subscribe_task') {
+        const snapshot = respond(command, seq);
+        if (snapshot.type === 'task_snapshot') {
+          const found = tasks.find((item) => item.id === command.task_id);
+          return { ...snapshot, title: found?.title ?? command.task_id, goal_text: found?.goal_text ?? '', agents: [], messages: [] };
+        }
+      }
+    },
+  });
+
+  const chatInput = page.getByRole('textbox', { name: 'Chat message' });
+  const oversized = 'x'.repeat(36 * 1024);
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: 'LRU Task 40' }).click();
+  await chatInput.fill(oversized);
+
+  const storageState = await page.evaluate(() => {
+    const keys = Object.keys(localStorage).filter((key) => key.startsWith('polaris.draft.chat.v1/layout/'));
+    const newestRaw = localStorage.getItem('polaris.draft.chat.v1/layout/lru-task-40/assistant');
+    const newest = newestRaw ? (JSON.parse(newestRaw) as { text: string }) : null;
+    return {
+      count: keys.length,
+      hasOldest: keys.includes('polaris.draft.chat.v1/layout/lru-task-0/assistant'),
+      hasSecondOldest: keys.includes('polaris.draft.chat.v1/layout/lru-task-1/assistant'),
+      newestBytes: newest ? new TextEncoder().encode(newest.text).length : 0,
+    };
+  });
+  expect(storageState.count).toBe(40);
+  expect(storageState.hasOldest).toBe(false);
+  expect(storageState.hasSecondOldest).toBe(true);
+  expect(storageState.newestBytes).toBe(32 * 1024);
+
+  // Updating an existing key cannot put the profile over the entry limit.
+  await page.evaluate(() => {
+    const key = Storage.prototype.key;
+    let calls = 0;
+    Storage.prototype.key = function (index) {
+      if (this === localStorage) calls++;
+      return key.call(this, index);
+    };
+    Object.assign(window, { draftScans: () => calls });
+  });
+  await chatInput.fill('Later typing');
+  await chatInput.pressSequentially(' in the same draft');
+  const scans = await page.evaluate(() =>
+    (window as Window & { draftScans?: () => number }).draftScans?.());
+
+  // Storage failures degrade gracefully to in-memory drafts without throwing.
+  const pageErrors: string[] = [];
+  page.on('pageerror', (error) => pageErrors.push(error.message));
+  await page.evaluate(() => {
+    Storage.prototype.setItem = () => {
+      throw new DOMException('Quota exceeded', 'QuotaExceededError');
+    };
+  });
+  await chatInput.fill('In-memory fallback chat draft');
+  await expect(chatInput).toHaveValue('In-memory fallback chat draft');
+  await page.getByRole('button', { name: 'New Task', exact: true }).click();
+  const goalInput = page.getByRole('textbox', { name: 'Task goal' });
+  await goalInput.fill('In-memory fallback goal');
+  await expect(goalInput).toHaveValue('In-memory fallback goal');
+  expect(pageErrors).toEqual([]);
+  const remaining = await page.evaluate(() => Object.keys(localStorage)
+    .filter((key) => key.startsWith('polaris.draft.chat.v1/layout/')).length);
+  expect.soft(remaining, 'a failed write must not evict other drafts').toBe(40);
+  expect(scans, 'typing in an existing draft must not enumerate storage').toBe(0);
 });

@@ -6,6 +6,17 @@ import {
   isAgentUsageStale,
 } from "./agent-usage";
 import { rootAssistant } from "./chat";
+import {
+  clearChatDraft,
+  clearTaskChatDrafts,
+  clearTaskDraft,
+  pruneChatDrafts,
+  readChatDraft,
+  readTaskDraft,
+  temporaryTaskIds,
+  writeChatDraft,
+  writeTaskDraft,
+} from "./draft-storage";
 import { formatDuration } from "./format";
 import { ClipboardImages } from "./clipboard-images.svelte";
 import { DEFAULT_SETTINGS, type ImageAttachment } from "./protocol/generated";
@@ -145,8 +156,51 @@ function isModelCatalogStale(
   return nowMs - lastCheck >= ttlMs;
 }
 
-function newTaskDraft() {
-  return { goal: "", clipboard: new ClipboardImages(), useMemory: true, temporary: false, allRoles: false, busy: false };
+export class TaskDraft {
+  #goal = $state("");
+  readonly clipboard = new ClipboardImages();
+  useMemory = $state(true);
+  #temporary = $state(false);
+  allRoles = $state(false);
+  busy = $state(false);
+  readonly #onPersist: (goal: string, temporary: boolean) => void;
+
+  constructor(
+    initialGoal = "",
+    onPersist: (goal: string, temporary: boolean) => void = () => {},
+  ) {
+    this.#goal = initialGoal;
+    this.#onPersist = onPersist;
+  }
+
+  get goal(): string {
+    return this.#goal;
+  }
+
+  set goal(value: string) {
+    if (this.#goal === value) return;
+    this.#goal = value;
+    this.#onPersist(value, this.#temporary);
+  }
+
+  get temporary(): boolean {
+    return this.#temporary;
+  }
+
+  set temporary(value: boolean) {
+    if (this.#temporary === value) return;
+    this.#temporary = value;
+    this.#onPersist(this.#goal, value);
+  }
+
+  clear(): void {
+    this.#goal = "";
+    this.clipboard.clear();
+    this.useMemory = true;
+    this.#temporary = false;
+    this.allRoles = false;
+    this.#onPersist("", false);
+  }
 }
 
 export type View = "tasks" | "todos" | "memory" | "settings";
@@ -176,7 +230,7 @@ export class MiniChatState {
 }
 
 export class ChatDraft {
-  text = $state("");
+  #text = $state("");
   readonly clipboard = new ClipboardImages();
   quote = $state.raw<ChatQuote | null>(null);
   recipients = $state.raw<AgentId[]>([]);
@@ -184,15 +238,42 @@ export class ChatDraft {
   busy = $state(false);
   error = $state("");
   failed = $state.raw<Extract<Command, { type: "send_message" }> | null>(null);
+  readonly #onPersist: (text: string) => void;
+
+  constructor(
+    initialText = "",
+    onPersist: (text: string) => void = () => {},
+  ) {
+    this.#text = initialText;
+    this.#onPersist = onPersist;
+  }
+
+  get text(): string {
+    return this.#text;
+  }
+
+  set text(value: string) {
+    if (this.#text === value) return;
+    this.#text = value;
+    this.#onPersist(value);
+  }
+
+  // A deep link can open before the first task list establishes its
+  // lifetime. Keep anything typed in the meantime.
+  attachStorage(saved: string): void {
+    if (this.#text) this.#onPersist(this.#text);
+    else this.#text = saved;
+  }
 
   clear(): void {
-    this.text = "";
+    this.#text = "";
     this.clipboard.clear();
     this.quote = null;
     this.recipients = [];
     this.broadcast = false;
     this.error = "";
     this.failed = null;
+    this.#onPersist("");
   }
 }
 
@@ -600,13 +681,26 @@ export class Session {
   autonomousUnreadCount = $derived(this.autonomousUnreadItems.length);
   miniChat = $state<MiniChatState | null>(null);
   pendingLogin = $state<PendingAccountLogin | null>(null);
-  // Keep the launch draft through a trip to settings, never across servers.
-  taskDraft = $state(newTaskDraft());
+  // Keep the launch draft through a trip to settings and reloads, never across servers.
+  taskDraft = $state(new TaskDraft());
   readonly #taskViews = new Map<string, {
     tools: Map<string, ToolGroupState>;
     drafts: Map<string, ChatDraft>;
   }>();
   #todoDrafts = $state.raw(new Map<string, TodoDraft>());
+
+  #createTaskDraft(profileId: string): TaskDraft {
+    return new TaskDraft(readTaskDraft(profileId), (goal, temporary) => {
+      if (temporary || !goal.trim()) {
+        clearTaskDraft(profileId);
+      } else {
+        writeTaskDraft(profileId, goal);
+      }
+    });
+  }
+
+  #knownTaskIds = new Set<string>();
+  #temporaryTaskIds = new Set<string>();
 
   #taskView(taskId: string) {
     let view = this.#taskViews.get(taskId);
@@ -649,7 +743,18 @@ export class Session {
     const { drafts } = this.#taskView(taskId);
     let draft = drafts.get(channel);
     if (!draft) {
-      draft = new ChatDraft();
+      const profileId = this.connectionProfileId;
+      const persistable = () => this.#knownTaskIds.has(taskId) && !this.#temporaryTaskIds.has(taskId);
+      const saved = persistable() ? readChatDraft(profileId, taskId, channel) : "";
+      draft = new ChatDraft(saved, (text) => {
+        if (!text.trim()) {
+          clearChatDraft(profileId, taskId, channel);
+          return;
+        }
+        if (this.connectionProfileId === profileId && persistable()) {
+          writeChatDraft(profileId, taskId, channel, text);
+        }
+      });
       drafts.set(channel, draft);
     }
     return draft;
@@ -850,9 +955,11 @@ export class Session {
     this.updating = false;
     this.connectionName = profile.label;
     if (!sameProfile) {
-      this.taskDraft = newTaskDraft();
+      this.taskDraft = this.#createTaskDraft(profile.id);
       this.focusTaskGoal = false;
       this.#taskViews.clear();
+      this.#knownTaskIds.clear();
+      this.#temporaryTaskIds.clear();
       this.#todoDrafts = new Map();
       this.#clearGitCommitCache();
       this.archiveOpen = false;
@@ -1017,6 +1124,10 @@ export class Session {
     if (client !== this.client) return result;
     if (command.type === "set_api_key") {
       delete this.modelCatalogs[command.provider_id];
+    } else if (command.type === "delete_task" && result.type === "ok") {
+      this.#taskViews.delete(command.task_id);
+      this.#knownTaskIds.delete(command.task_id);
+      clearTaskChatDrafts(this.connectionProfileId, command.task_id);
     } else if (command.type === "set_primary_model" && result.type === "ok" && this.settings) {
       // A fast submit can precede the settings and providers broadcasts.
       const chosen = this.providers.find((item) => item.profile.id === command.provider_id);
@@ -2151,9 +2262,23 @@ export class Session {
         // Only a complete server list can confirm deletion. A reconnect can
         // temporarily empty #rows, and archived conversations still exist.
         const ids = new Set(event.tasks.map((task) => task.id));
-        if (!previous.length || previous.some((row) => !ids.has(row.id))) this.#pruneStoredTools(ids);
-        for (const id of this.#taskViews.keys()) {
-          if (!ids.has(id)) this.#taskViews.delete(id);
+        const pruned = !previous.length || previous.some((row) => !ids.has(row.id));
+        if (pruned) this.#pruneStoredTools(ids);
+        const previousIds = this.#knownTaskIds;
+        const temporary = temporaryTaskIds(event.tasks);
+        if (pruned || [...temporary].some((id) => !this.#temporaryTaskIds.has(id))) {
+          pruneChatDrafts(this.connectionProfileId, ids, temporary);
+        }
+        this.#knownTaskIds = ids;
+        this.#temporaryTaskIds = temporary;
+        for (const [id, view] of this.#taskViews) {
+          if (!ids.has(id)) {
+            this.#taskViews.delete(id);
+          } else if (!previousIds.has(id) && !temporary.has(id)) {
+            for (const [channel, draft] of view.drafts) {
+              draft.attachStorage(readChatDraft(this.connectionProfileId, id, channel));
+            }
+          }
         }
         if (this.selected && !ids.has(this.selected)) {
           this.send({ type: "unsubscribe_task", task_id: this.selected });
