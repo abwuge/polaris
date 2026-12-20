@@ -29,6 +29,7 @@ If you want to build or run it yourself, point your AI at this repository, [`AGE
 - [Sign in with ChatGPT](docs/chatgpt-sign-in.md)
 - [Remote Access (WebRTC P2P)](docs/p2p-tunnel.md)
 - [Cloudflare Pages Deployment](docs/cloudflare-pages.md)
+- [Evaluating Models on Project Work](docs/model-evaluation.md)
 - [Parallel Task Auditing](docs/audit-tasks.md)
 - [Initial Design Draft (Archived)](docs/supervisor-agent-design.md)
 
