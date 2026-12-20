@@ -13,7 +13,8 @@
   } from "../lib/protocol/generated";
   import { memberLabel } from "../lib/chat";
   import { interventionLabel, deviationLabel, t } from "../lib/i18n";
-  import { formatTime, formatTokens } from "../lib/format";
+  import { formatTime } from "../lib/format";
+  import { formatCommandTimeoutSummary } from "../lib/tool-steps";
 
   let {
     nodes,
@@ -38,14 +39,6 @@
     return recent;
   });
 
-  const modelUsage = $derived(
-    events.flatMap(({ kind, seq, timestamp }) =>
-      kind.type === "role_activity" && (kind.input_tokens > 0 || kind.output_tokens > 0)
-        ? [{ ...kind, seq, timestamp }]
-        : []
-    ).reverse(),
-  );
-
   const orderedDecisions = $derived([...decisions].reverse());
 
   function levelTone(level: string): string {
@@ -57,26 +50,6 @@
 </script>
 
 <div class="activity-feed">
-  {#if modelUsage.length}
-    <details class="usage-details">
-      <summary>{t("activity.modelUsage")}</summary>
-      {#each modelUsage as usage (usage.seq)}
-        <div class="usage-row">
-          <strong>{usage.model}</strong>
-          <time class="muted tabular" datetime={usage.timestamp}>{formatTime(usage.timestamp)}</time>
-          <span class="muted tabular">
-            {t("activity.usageLine", { input: formatTokens(usage.input_tokens), output: formatTokens(usage.output_tokens) })}
-            {#if usage.cached_input_tokens !== null}
-              {t("activity.cacheHit", { cached: formatTokens(usage.cached_input_tokens) })}
-            {:else}
-              {t("activity.cacheUnknown")}
-            {/if}
-          </span>
-        </div>
-      {/each}
-    </details>
-  {/if}
-
   {#if orderedDecisions.length > 0}
     <section class="feed-block">
       <div class="feed-head">
@@ -156,7 +129,13 @@
                     · {ev.kind.file}
                   {/if}
                 </div>
-                {#if ev.kind.error}
+                {#if ev.kind.timeout}
+                  <div class="event-error">{formatCommandTimeoutSummary(ev.kind.timeout)}</div>
+                  <div class="event-text">{t("tool.timeoutSideEffectsHint")}</div>
+                  {#if ev.kind.error}
+                    <div class="event-text mono">{ev.kind.error}</div>
+                  {/if}
+                {:else if ev.kind.error}
                   <div class="event-error">{ev.kind.error}</div>
                 {:else if ev.kind.exit_code !== null && ev.kind.exit_code !== 0}
                   <div class="event-error">{t("activity.exitCode", { code: ev.kind.exit_code })}</div>
@@ -184,28 +163,6 @@
 </div>
 
 <style>
-  .usage-details {
-    font-size: 12px;
-  }
-
-  .usage-details summary {
-    cursor: pointer;
-    padding: 8px 2px;
-  }
-
-  .usage-row {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
-    gap: 3px 8px;
-    padding: 8px 2px;
-    border-top: 1px solid var(--border-subtle);
-    overflow-wrap: anywhere;
-  }
-
-  .usage-row span {
-    grid-column: 1 / -1;
-  }
-
   .activity-feed {
     display: flex;
     flex-direction: column;

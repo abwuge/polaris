@@ -29,6 +29,7 @@
   } from "../lib/chat";
   import RoleTree from "./RoleTree.svelte";
   import ActivityFeed from "./ActivityFeed.svelte";
+  import ModelUsage from "./ModelUsage.svelte";
   import ChatThread from "./ChatThread.svelte";
   import TaskAssignments from "./TaskAssignments.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
@@ -88,6 +89,11 @@
   let stopRequestedFor = $state<AgentId | null>(null);
 
   const assistant = $derived(rootAssistant(session.agents));
+  const pauseReason = $derived.by(() => {
+    if (session.status !== "halted" || assistant?.status !== "failed") return null;
+    const [reason, ...details] = assistant.result.trim().split(/\r?\n/);
+    return reason ? { reason: tDynamic(reason), details: details.join("\n").trim() } : null;
+  });
   const hasTeam = $derived(session.agents.length > 1 || ownedTasks.length > 0);
   const result = $derived(assistant?.status === "succeeded" ? assistant.result : "");
   const deliveredMessage = $derived(
@@ -510,10 +516,23 @@
       {/if}
     </div>
 
-    {#if (session.status === "aborted" || session.status === "halted") && retryError}
-      <p class="ws-retry-error" role="alert">{t("ws.resumeError", { error: retryError })}</p>
-    {/if}
   </header>
+  {#if (session.status === "aborted" || session.status === "halted") && retryError}
+    <p class="ws-notice ws-retry-error" role="alert">{t("ws.resumeError", { error: retryError })}</p>
+  {:else if pauseReason}
+    {#key pauseReason.reason}
+      <aside class="ws-notice ws-pause-reason" role="status">
+        {#if pauseReason.details}
+          <details>
+            <summary>{pauseReason.reason}</summary>
+            <pre>{pauseReason.details}</pre>
+          </details>
+        {:else}
+          {pauseReason.reason}
+        {/if}
+      </aside>
+    {/key}
+  {/if}
 
   <div class="ws-split" class:with-panel={panel !== null}>
     <section class="ws-stage">
@@ -547,8 +566,8 @@
       </div>
     </section>
 
-    {#if panel}
-      <aside class="ws-inspector" aria-label={panel === "team" ? t("ws.teamMembers") : t("ws.runDetails")}>
+    {#if session.selected}
+      <aside class="ws-inspector" hidden={!panel} aria-label={panel === "team" ? t("ws.teamMembers") : t("ws.runDetails")}>
         <div class="inspector-head">
           <div class="segmented" role="tablist" aria-label={t("ws.sidebarView")}>
             <button
@@ -612,7 +631,7 @@
                 </div>
               </div>
             {/if}
-          {:else}
+          {:else if panel === "activity"}
             <div class="kpi-panel" role="group" aria-label={t("ws.kpi.label")} onpointerleave={() => (usageHovered = false)}>
               <div class="kpi-bar">
                 <span class="kpi-item" title={t("ws.kpi.steps")}>
@@ -689,7 +708,11 @@
             {/if}
 
             <TaskAssignments {session} />
+          {/if}
 
+          <ModelUsage {session} active={panel === "activity"} />
+
+          {#if panel === "activity"}
             <ActivityFeed
               limit={(session.settings ?? DEFAULT_SETTINGS).tuning.activity_events_limit}
               nodes={session.agents}
@@ -827,9 +850,33 @@
     color: var(--text-primary) !important;
   }
 
-  .ws-retry-error {
-    width: 100%;
+  .ws-notice {
+    margin: 0;
+    padding: 7px 14px;
+    flex: none;
+    max-height: min(25vh, 160px);
+    overflow: auto;
+    overflow-wrap: anywhere;
+    border-bottom: 1px solid var(--border-subtle);
     font-size: 12px;
+    line-height: 1.5;
+  }
+
+  .ws-pause-reason {
+    background: var(--status-warn-soft);
+    color: var(--text-primary);
+  }
+
+  .ws-pause-reason summary {
+    cursor: pointer;
+  }
+
+  .ws-pause-reason pre {
+    margin: 5px 0 0;
+    white-space: pre-wrap;
+  }
+
+  .ws-retry-error {
     color: var(--status-danger);
   }
 
@@ -859,6 +906,8 @@
     min-height: 0;
     overflow: hidden;
   }
+
+  .ws-inspector[hidden] { display: none; }
 
   .ws-inspector {
     display: flex;

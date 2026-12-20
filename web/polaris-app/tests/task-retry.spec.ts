@@ -25,6 +25,42 @@ for (const canResume of [true, false]) {
   });
 }
 
+test('a paused delivery shows the next action and keeps diagnostics out of the toolbar', async ({ page }) => {
+  let socket: WebSocketRoute | undefined;
+  const reason = 'Approve Git signing and choose Resume Task.';
+  const diagnostic = 'git: ' + 'details'.repeat(100);
+  await openFixtureApp(page, { command(command, _attempt, ws, frameSeq) {
+    if (command.type === 'subscribe_task') {
+      socket = ws;
+      const task = respond(command, frameSeq);
+      if (task.type === 'task_snapshot') return {
+        ...task,
+        status: 'halted',
+        agents: [{
+          id: 'root', task_id: command.task_id, role: 'assistant', parent_id: null, title: 'Assistant',
+          model_binding: null, instruction: '', status: 'failed', verification: null,
+          result: reason + '\n' + diagnostic,
+        }],
+      };
+    }
+  } });
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  const banner = page.locator('.ws-pause-reason');
+  await expect(banner.locator('summary')).toHaveText(reason);
+  await expect(banner.locator('pre')).not.toBeVisible();
+  await banner.locator('summary').focus();
+  await page.keyboard.press('Enter');
+  await expect(banner.locator('pre')).toBeVisible();
+  await page.setViewportSize({ width: 375, height: 720 });
+  await expect(banner).toBeVisible();
+  await expect.poll(() => banner.evaluate(el => el.scrollWidth <= el.clientWidth)).toBe(true);
+  await expect(page.getByRole('button', { name: 'Resume Task' })).toBeVisible();
+  socket?.send(JSON.stringify({ seq: 1000, correlation: null, payload: {
+    type: 'task_status_changed', task_id: 'layout-task-0', status: 'succeeded',
+  } }));
+  await expect(banner).toHaveCount(0);
+});
+
 test('paused work retains interrupted messages, lifetime metering and same-task continuation', async ({ page }) => {
   const sent: Command[] = [];
   let ws: WebSocketRoute | undefined;
