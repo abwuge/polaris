@@ -812,7 +812,7 @@ impl Store {
                         coalesce(nullif(t.title,''),{PUBLIC_GOAL_SQL}) AS title
                  FROM tasks t JOIN goals g ON g.id=t.goal_id
                  WHERE t.id!=?1 AND (
-                     t.rowid IN (SELECT rowid FROM tasks_fts WHERE tasks_fts MATCH ?4)
+                     t.id IN (SELECT task_id FROM tasks_fts WHERE tasks_fts MATCH ?4)
                      OR EXISTS (SELECT 1 FROM chat_messages_fts f
                                 JOIN chat_messages m ON m.seq=f.rowid
                                 WHERE f.chat_messages_fts MATCH ?4 AND m.task_id=t.id

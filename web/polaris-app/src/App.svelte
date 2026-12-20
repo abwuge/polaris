@@ -82,6 +82,7 @@
   let routedConversation = false;
   let taskQuery = $state("");
   let paletteOpen = $state(false);
+  let paletteRef = $state<CommandPalette>();
   let sidebarSearchInput = $state<HTMLInputElement>();
   let sidebarSearchIndex = $state(-1);
   let isMobileViewport = $state(
@@ -578,7 +579,12 @@
         if (document.querySelector("dialog[open]")) return;
         e.preventDefault();
         closeTaskMenu();
-        paletteOpen = !paletteOpen;
+        if (paletteOpen) {
+          if (paletteRef) paletteRef.close(true);
+          else paletteOpen = false;
+        } else {
+          paletteOpen = true;
+        }
         return;
       }
       if (
@@ -598,7 +604,8 @@
       }
       if (e.key === "Escape" && paletteOpen) {
         e.preventDefault();
-        paletteOpen = false;
+        if (paletteRef) paletteRef.close(true);
+        else paletteOpen = false;
         return;
       }
       if (e.key === "Escape" && isFullStage && !e.defaultPrevented) {
@@ -617,14 +624,22 @@
       ) {
         if (document.querySelector("dialog[open]")) return;
         e.preventDefault();
-        paletteOpen = false;
+        if (paletteOpen) {
+          if (paletteRef) paletteRef.close(false);
+          else paletteOpen = false;
+        }
         openNewTask();
       }
     };
     const onDesktopCommandPalette = () => {
       if (document.querySelector("dialog[open]")) return;
       closeTaskMenu();
-      paletteOpen = !paletteOpen;
+      if (paletteOpen) {
+        if (paletteRef) paletteRef.close(true);
+        else paletteOpen = false;
+      } else {
+        paletteOpen = true;
+      }
     };
     const onDesktopToggleSidebar = () => {
       if (document.querySelector("dialog[open]") || isFullStage) return;
@@ -1207,6 +1222,7 @@
 </div>
 
 <CommandPalette
+  bind:this={paletteRef}
   open={paletteOpen}
   {session}
   {shortcutMod}

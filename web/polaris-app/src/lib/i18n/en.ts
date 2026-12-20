@@ -1718,6 +1718,7 @@ export const enMessages = {
   "palette.allWorkspaces": "All projects",
   "palette.statusLabel": "Filter by status",
   "palette.allStatuses": "All statuses",
+  "palette.resetFilters": "Reset filters",
   "palette.sectionActions": "Quick actions",
   "palette.sectionRecent": "Recent conversations",
   "palette.sectionResults": "Conversations",

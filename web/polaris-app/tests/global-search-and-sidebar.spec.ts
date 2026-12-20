@@ -288,19 +288,43 @@ async function mountSearchApp(page: Page, options?: { chinese?: boolean; forceTo
           if (command.archived === false && task.archived_at) continue;
 
           const msgs = messagesByTask[task.id] ?? [];
+          const title = task.title ?? task.goal_text;
+          const metaText = `${title}\n${task.goal_text}\n${task.workspace}`.toLowerCase();
+          const allTermsMatched =
+            terms.length === 0 ||
+            terms.every(
+              (term) =>
+                metaText.includes(term) ||
+                msgs.some((m) => m.content.toLowerCase().includes(term)),
+            );
+          if (!allTermsMatched) continue;
+
           const matchedMsgs = terms.length
             ? msgs.filter((m) =>
-                terms.every((term) => m.content.toLowerCase().includes(term)),
+                terms.some((term) => m.content.toLowerCase().includes(term)),
               )
             : [];
-          const title = task.title ?? task.goal_text;
           const titleHit = terms.length > 0 && terms.every((t) => title.toLowerCase().includes(t));
           const goalHit = terms.length > 0 && terms.every((t) => task.goal_text.toLowerCase().includes(t));
-          if (terms.length > 0 && !titleHit && !goalHit && matchedMsgs.length === 0) continue;
 
-          const rep =
-            [...matchedMsgs].reverse().find((m) => m.kind !== 'tool') ??
-            matchedMsgs.at(-1);
+          const rep = matchedMsgs.reduce<ChatMessage | undefined>((best, candidate) => {
+            const candidateScore = terms.filter((t) =>
+              candidate.content.toLowerCase().includes(t),
+            ).length;
+            if (!best) return candidate;
+            const bestScore = terms.filter((t) =>
+              best.content.toLowerCase().includes(t),
+            ).length;
+            if (candidateScore !== bestScore) {
+              return candidateScore > bestScore ? candidate : best;
+            }
+            const candidateNonTool = candidate.kind !== 'tool';
+            const bestNonTool = best.kind !== 'tool';
+            if (candidateNonTool !== bestNonTool) {
+              return candidateNonTool ? candidate : best;
+            }
+            return candidate.seq > best.seq ? candidate : best;
+          }, undefined);
           hits.push({
             task_id: task.id,
             title,
@@ -308,7 +332,7 @@ async function mountSearchApp(page: Page, options?: { chinese?: boolean; forceTo
             status: task.status,
             archived: Boolean(task.archived_at),
             updated_at: task.updated_at,
-            match_kind: titleHit ? 'title' : goalHit ? 'goal' : 'message',
+            match_kind: titleHit ? 'title' : goalHit ? 'goal' : matchedMsgs.length > 0 ? 'message' : 'workspace',
             ...(rep
               ? {
                   message_id: rep.id,
@@ -495,6 +519,9 @@ test('Chinese locale localizes command palette and desktop menu title bridges', 
   await expect(palette.getByRole('button', { name: '全部', exact: true })).toBeVisible();
   await expect(palette.getByRole('button', { name: '归档', exact: true })).toBeVisible();
   await expect(palette).toContainText('快捷操作');
+
+  await palette.getByRole('button', { name: '归档', exact: true }).click();
+  await expect(palette.locator('[data-palette-reset-filters]')).toHaveText('重置筛选');
 });
 
 test('jumping from ⌘K to a collapsed tool-step message expands the tool group and reveals it', async ({ page }) => {
@@ -509,4 +536,144 @@ test('jumping from ⌘K to a collapsed tool-step message expands the tool group 
   await searchInput.press('Enter');
   await expect(palette).toBeHidden();
   await expect(page.locator('#chat-message-msg-tool-hidden')).toBeVisible();
+});
+
+test('⌘K dialog preserves native filter keyboard controls, combobox ARIA, and non-nested option buttons', async ({ page }) => {
+  await mountSearchApp(page);
+
+  await page.keyboard.press('ControlOrMeta+k');
+  const palette = page.locator('[data-command-palette]');
+  await expect(palette).toBeVisible();
+
+  // Combobox ARIA attributes and active descendant tracking.
+  const combobox = palette.locator('input[role="combobox"]');
+  await expect(combobox).toHaveAttribute('aria-expanded', 'true');
+  await expect(combobox).toHaveAttribute('aria-controls', 'command-palette-listbox');
+  await expect(combobox).toHaveAttribute('aria-activedescendant', 'command-palette-option-0');
+
+  await combobox.press('ArrowDown');
+  await expect(combobox).toHaveAttribute('aria-activedescendant', 'command-palette-option-1');
+
+  // Focusing a scope filter button and pressing Enter activates the filter without
+  // closing the palette or activating the highlighted list item.
+  const archivedBtn = palette.getByRole('button', { name: 'Archived', exact: true });
+  await archivedBtn.focus();
+  await archivedBtn.press('Enter');
+  await expect(palette).toBeVisible();
+  await expect(archivedBtn).toHaveAttribute('aria-pressed', 'true');
+  await expect(palette.locator(`[data-palette-hit="${taskArchived}"]`)).toBeVisible();
+
+  // ArrowDown/ArrowUp/Enter while focused on native <select> must not hijack or close palette.
+  const statusSelect = palette.getByLabel('Filter by status');
+  await statusSelect.focus();
+  await statusSelect.press('ArrowDown');
+  await statusSelect.press('ArrowUp');
+  await statusSelect.press('Enter');
+  await expect(palette).toBeVisible();
+
+  // Search so hit rows render the "open and find" button, and verify no <button>
+  // is nested inside role="option".
+  await combobox.fill('pgrep');
+  await expect(palette.locator(`[data-palette-hit="${taskArchived}"]`)).toBeVisible();
+  await expect(palette.locator('[data-palette-hit] .palette-find-in-chat-btn')).toHaveCount(1);
+  await expect(palette.locator('[role="option"] button')).toHaveCount(0);
+});
+
+test('⌘K traps Tab/Shift+Tab focus and restores previousFocus on both local and global Escape', async ({ page }) => {
+  await mountSearchApp(page);
+
+  // Focus sidebar filter input before opening palette.
+  const triggerInput = page.getByLabel('Filter tasks');
+  await triggerInput.focus();
+  await expect(triggerInput).toBeFocused();
+
+  await page.keyboard.press('ControlOrMeta+k');
+  const palette = page.locator('[data-command-palette]');
+  const combobox = palette.locator('.palette-input');
+  await expect(palette).toBeVisible();
+  await expect(combobox).toBeFocused();
+
+  // Shift+Tab from the first focusable wraps to the last focusable inside the modal.
+  await page.keyboard.press('Shift+Tab');
+  const wrappedInsideAfterShiftTab = await page.evaluate(() => {
+    const dialog = document.querySelector('[data-command-palette]');
+    const active = document.activeElement;
+    return Boolean(dialog && active && dialog.contains(active) && active !== dialog.querySelector('.palette-input'));
+  });
+  expect(wrappedInsideAfterShiftTab).toBe(true);
+
+  // Tab from the last focusable wraps back to the first focusable (combobox input).
+  await page.keyboard.press('Tab');
+  await expect(combobox).toBeFocused();
+
+  // Local Escape inside palette closes and restores previousFocus.
+  await page.keyboard.press('Escape');
+  await expect(palette).toBeHidden();
+  await expect(triggerInput).toBeFocused();
+
+  // Reopen palette, move focus outside dialog, and trigger global window Escape (App.svelte path).
+  await page.keyboard.press('ControlOrMeta+k');
+  await expect(palette).toBeVisible();
+  await page.evaluate(() => {
+    (document.activeElement as HTMLElement | null)?.blur();
+    window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+  });
+  await expect(palette).toBeHidden();
+  await expect(triggerInput).toBeFocused();
+});
+
+test('⌘K provides one-click filter reset in both filter bar and empty state', async ({ page }) => {
+  await mountSearchApp(page);
+
+  await page.keyboard.press('ControlOrMeta+k');
+  const palette = page.locator('[data-command-palette]');
+  const combobox = palette.locator('.palette-input');
+
+  // Reset button is hidden in default unfiltered state.
+  await expect(palette.locator('[data-palette-reset-filters]')).toHaveCount(0);
+
+  // Combine filters that produce 0 results (Archived + other workspace).
+  await palette.getByRole('button', { name: 'Archived', exact: true }).click();
+  await palette.getByLabel('Filter by workspace').selectOption('/projects/mcp-target-ops');
+  await expect(palette.locator('[data-palette-hit]')).toHaveCount(0);
+  await expect(palette.locator('[data-palette-reset-filters]')).toBeVisible();
+  await expect(palette.locator('[data-palette-empty-reset]')).toBeVisible();
+
+  // Clicking empty-state reset restores default unfiltered state and returns focus to input.
+  await palette.locator('[data-palette-empty-reset]').click();
+  await expect(palette.getByRole('button', { name: 'All', exact: true })).toHaveAttribute('aria-pressed', 'true');
+  await expect(palette.getByLabel('Filter by workspace')).toHaveValue('');
+  await expect(palette.getByLabel('Filter by status')).toHaveValue('');
+  await expect(palette.locator('[data-palette-reset-filters]')).toHaveCount(0);
+  await expect(combobox).toBeFocused();
+  await expect(palette.locator('[data-palette-hit]').first()).toBeVisible();
+});
+
+test('cross-conversation multi-term Shift+Enter falls back to best matching term and lands on target message', async ({ page }) => {
+  await mountSearchApp(page);
+
+  await page.keyboard.press('ControlOrMeta+k');
+  const palette = page.locator('[data-command-palette]');
+  const searchInput = palette.locator('.palette-input');
+
+  // "polaris" matches workspace "/projects/polaris"; "open_evidence" matches messages in taskActive,
+  // with representative message "msg-reply-target" (last of multiple matches).
+  await searchInput.fill('polaris open_evidence');
+  await expect(palette.locator(`[data-palette-hit="${taskActive}"]`)).toBeVisible();
+
+  await searchInput.press('Shift+Enter');
+  await expect(palette).toBeHidden();
+
+  const findBar = page.locator('.find-bar');
+  await expect(findBar).toBeVisible();
+  // Exact phrase "polaris open_evidence" has 0 contiguous matches in messages, so
+  // TaskWorkspace falls back cleanly to "open_evidence".
+  await expect(findBar.locator('.find-input')).toHaveValue('open_evidence');
+  await expect(findBar.locator('.find-counter')).toContainText('/');
+
+  // Must land on the target representative message (msg-reply-target), not drift to match #1.
+  await expect(page.locator('#chat-message-msg-reply-target')).toHaveAttribute(
+    'data-search-current',
+    'true',
+  );
 });

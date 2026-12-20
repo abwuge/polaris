@@ -803,25 +803,88 @@
     taskMessages, session.agents, assistant?.id, deliveredMessage?.id,
   ));
   const visibleMessages = $derived(taskMessages.filter(m => channels.has(m.id)));
+  function buildConversationSearchInput(
+    query: string,
+    scope: ConversationSearchScope,
+  ) {
+    return {
+      query,
+      scope: hasMultipleChannels ? scope : ("current" as ConversationSearchScope),
+      includeTools: findIncludeTools,
+      activeChannel,
+      activeMessages: activeMessages.filter((m) => m.task_id === session.selected),
+      allMessages: visibleMessages,
+      channels,
+      agents: session.agents,
+      assistantId: assistant?.id,
+      deliveredMessageId: deliveredMessage?.id,
+      initialMessage: session.goal,
+      showInitialGoal,
+      fallbackResult: taskFallback,
+      groupSeconds: session.settings?.tuning.chat_group_secs,
+      channelLabel: displayChannelLabel,
+    };
+  }
+
+  function resolvePendingFindQuery(
+    rawQuery: string,
+    preferredMessageId: string | null,
+    scope: ConversationSearchScope,
+  ): string {
+    const exact = searchConversation(buildConversationSearchInput(rawQuery, scope));
+    if (exact.total > 0) {
+      return rawQuery;
+    }
+
+    const terms: string[] = [];
+    const seen = new Set<string>();
+    for (const part of rawQuery.trim().split(/\s+/)) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const lower = cleaned.toLowerCase();
+      if (!seen.has(lower)) {
+        seen.add(lower);
+        terms.push(cleaned);
+      }
+    }
+    if (terms.length <= 1) {
+      return rawQuery;
+    }
+
+    const preferredDomId = preferredMessageId
+      ? `chat-message-${preferredMessageId}`
+      : null;
+    let bestTerm: string | null = null;
+    let bestPreferredHits = -1;
+    let bestTotalHits = -1;
+    let bestTermLength = -1;
+
+    for (const term of terms) {
+      const result = searchConversation(buildConversationSearchInput(term, scope));
+      if (result.total === 0) continue;
+      const preferredHits = preferredDomId
+        ? result.occurrences.filter((occ) => occ.domId === preferredDomId).length
+        : 0;
+      const better =
+        preferredHits > bestPreferredHits ||
+        (preferredHits === bestPreferredHits && result.total > bestTotalHits) ||
+        (preferredHits === bestPreferredHits &&
+          result.total === bestTotalHits &&
+          term.length > bestTermLength);
+      if (better) {
+        bestTerm = term;
+        bestPreferredHits = preferredHits;
+        bestTotalHits = result.total;
+        bestTermLength = term.length;
+      }
+    }
+
+    return bestTerm ?? rawQuery;
+  }
+
   const searchResult = $derived(
     findOpen && findQuery.trim()
-      ? searchConversation({
-          query: findQuery,
-          scope: hasMultipleChannels ? findScope : "current",
-          includeTools: findIncludeTools,
-          activeChannel,
-          activeMessages: activeMessages.filter(m => m.task_id === session.selected),
-          allMessages: visibleMessages,
-          channels,
-          agents: session.agents,
-          assistantId: assistant?.id,
-          deliveredMessageId: deliveredMessage?.id,
-          initialMessage: session.goal,
-          showInitialGoal,
-          fallbackResult: taskFallback,
-          groupSeconds: session.settings?.tuning.chat_group_secs,
-          channelLabel: displayChannelLabel,
-        })
+      ? searchConversation(buildConversationSearchInput(findQuery, findScope))
       : { query: "", hits: [], occurrences: [], total: 0, channelCount: 0 },
   );
 
@@ -877,16 +940,26 @@
     // Wait until the task snapshot has loaded before activating search matches.
     if (session.taskMemory === null && session.messages.length === 0) return;
     untrack(() => {
+      // Capture sourceMessage synchronously before tick() so ChatThread clearing
+      // session.sourceMessage = null cannot race with target-match selection.
+      const preferred = session.sourceMessage;
+      const targetScope: ConversationSearchScope = hasMultipleChannels
+        ? "all"
+        : findScope;
+      const resolvedQuery = resolvePendingFindQuery(
+        pending,
+        preferred,
+        targetScope,
+      );
       session.pendingFindQuery = null;
       exportOpen = false;
       findOpen = true;
-      findQuery = pending;
+      findQuery = resolvedQuery;
       if (hasMultipleChannels) {
         findScope = "all";
       }
       void tick().then(() => {
         findBarRef?.focusInput(false);
-        const preferred = session.sourceMessage;
         if (preferred && searchResult.occurrences.length > 0) {
           const idx = searchResult.occurrences.findIndex(
             (occ) => occ.domId === `chat-message-${preferred}`,

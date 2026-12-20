@@ -1718,6 +1718,7 @@ const messages: Record<string, string> = {
   "palette.allWorkspaces": "全部项目",
   "palette.statusLabel": "按状态筛选",
   "palette.allStatuses": "全部状态",
+  "palette.resetFilters": "重置筛选",
   "palette.sectionActions": "快捷操作",
   "palette.sectionRecent": "最近对话",
   "palette.sectionResults": "匹配对话",

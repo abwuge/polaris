@@ -90,10 +90,18 @@
   let elapsedMs = $state<number | null>(null);
   let searchError = $state("");
 
+  let dialogEl = $state<HTMLDivElement>();
   let inputEl = $state<HTMLInputElement>();
   let listEl = $state<HTMLDivElement>();
   let previousFocus: HTMLElement | null = null;
+  let wasOpen = false;
+  let skipRestoreFocusOnClose = false;
   let requestSeq = 0;
+
+  const listboxId = "command-palette-listbox";
+  function optionId(index: number): string {
+    return `command-palette-option-${index}`;
+  }
 
   const isMac = $derived(shortcutMod === "⌘");
 
@@ -289,21 +297,44 @@
     ...displayedHits.map((hit): HitItem => ({ kind: "hit", hit })),
   ]);
 
+  const activeOptionId = $derived(
+    entries.length > 0 && activeIndex >= 0 && activeIndex < entries.length
+      ? optionId(activeIndex)
+      : undefined,
+  );
+
   $effect(() => {
     if (open) {
-      previousFocus =
-        document.activeElement instanceof HTMLElement
-          ? document.activeElement
-          : null;
-      activeIndex = 0;
-      searchError = "";
-      void tick().then(() => {
-        inputEl?.focus();
-        inputEl?.select();
-      });
+      if (!wasOpen) {
+        wasOpen = true;
+        skipRestoreFocusOnClose = false;
+        previousFocus =
+          document.activeElement instanceof HTMLElement
+            ? document.activeElement
+            : null;
+        activeIndex = 0;
+        searchError = "";
+        void tick().then(() => {
+          inputEl?.focus();
+          inputEl?.select();
+        });
+      }
     } else {
       requestSeq++;
       loading = false;
+      if (wasOpen) {
+        wasOpen = false;
+        const target = !skipRestoreFocusOnClose ? previousFocus : null;
+        previousFocus = null;
+        skipRestoreFocusOnClose = false;
+        if (target?.isConnected) {
+          void tick().then(() => {
+            if (!open && target.isConnected && !document.querySelector("dialog[open]")) {
+              target.focus();
+            }
+          });
+        }
+      }
     }
   });
 
@@ -383,14 +414,15 @@
   });
 
   function closePalette(restoreFocus = true): void {
-    onClose();
-    if (restoreFocus && previousFocus?.isConnected) {
-      const target = previousFocus;
-      previousFocus = null;
-      void tick().then(() => target.focus());
-    } else {
+    skipRestoreFocusOnClose = !restoreFocus;
+    if (!restoreFocus) {
       previousFocus = null;
     }
+    onClose();
+  }
+
+  export function close(restoreFocus = true): void {
+    closePalette(restoreFocus);
   }
 
   function openHit(hit: ConversationSearchHit, openInSessionFind: boolean): void {
@@ -415,6 +447,18 @@
     });
   }
 
+  function getFocusableElements(): HTMLElement[] {
+    if (!dialogEl) return [];
+    const selector =
+      'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+    return Array.from(dialogEl.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+      if (el.tabIndex < 0) return false;
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden") return false;
+      return el.getClientRects().length > 0;
+    });
+  }
+
   function handleKeydown(event: KeyboardEvent): void {
     if (event.isComposing) return;
     if (event.key === "Escape") {
@@ -423,6 +467,38 @@
       closePalette(true);
       return;
     }
+    if (event.key === "Tab") {
+      const focusables = getFocusableElements();
+      if (focusables.length === 0) {
+        event.preventDefault();
+        dialogEl?.focus();
+        return;
+      }
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const active =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      if (event.shiftKey) {
+        if (!active || active === first || !dialogEl?.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (!active || active === last || !dialogEl?.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+      return;
+    }
+
+    const target = event.target instanceof HTMLElement ? event.target : null;
+    const isNativeControl =
+      target instanceof HTMLSelectElement ||
+      target instanceof HTMLButtonElement ||
+      Boolean(target?.closest("button, select, a[href], textarea"));
+    if (isNativeControl) {
+      return;
+    }
+
     if (event.key === "ArrowDown") {
       event.preventDefault();
       if (entries.length === 0) return;
@@ -481,6 +557,13 @@
     query = "";
     inputEl?.focus();
   }
+
+  function resetFilters(): void {
+    scope = "all";
+    workspaceFilter = "";
+    statusFilter = "";
+    inputEl?.focus();
+  }
 </script>
 
 {#if open}
@@ -493,6 +576,7 @@
     }}
   >
     <div
+      bind:this={dialogEl}
       class="palette-dialog"
       role="dialog"
       tabindex="-1"
@@ -510,6 +594,10 @@
           bind:value={query}
           type="text"
           class="palette-input"
+          role="combobox"
+          aria-expanded={open}
+          aria-controls={listboxId}
+          aria-activedescendant={activeOptionId}
           placeholder={t("palette.placeholder")}
           aria-label={t("palette.inputLabel")}
           aria-autocomplete="list"
@@ -592,6 +680,17 @@
           {/each}
         </select>
 
+        {#if hasActiveFilter}
+          <button
+            type="button"
+            class="palette-reset-filters-btn"
+            data-palette-reset-filters
+            onclick={resetFilters}
+          >
+            {t("palette.resetFilters")}
+          </button>
+        {/if}
+
         <span class="palette-meta tabular" aria-live="polite">
           {#if loading}
             {t("palette.searching")}
@@ -608,6 +707,7 @@
       </div>
 
       <div
+        id={listboxId}
         class="palette-list"
         bind:this={listEl}
         role="listbox"
@@ -622,12 +722,14 @@
           {#each visibleActions as action, idx (action.id)}
             <button
               type="button"
+              id={optionId(idx)}
               role="option"
               aria-selected={activeIndex === idx}
               class="palette-row palette-action-row"
               class:active={activeIndex === idx}
               data-palette-index={idx}
               onmouseenter={() => (activeIndex = idx)}
+              onfocus={() => (activeIndex = idx)}
               onclick={() => activateEntry(action)}
             >
               <span class="palette-action-left">
@@ -671,89 +773,107 @@
             {@const flatIndex = visibleActions.length + hIdx}
             {@const titleText = hitDisplayTitle(hit)}
             <div
-              role="option"
-              tabindex="-1"
-              aria-selected={activeIndex === flatIndex}
-              class="palette-row palette-hit-row"
+              class="palette-hit-item"
               class:active={activeIndex === flatIndex}
               data-palette-index={flatIndex}
               data-palette-hit={hit.task_id}
               onmouseenter={() => (activeIndex = flatIndex)}
-              onclick={() => openHit(hit, false)}
-              onkeydown={(event) => {
-                if (event.key === "Enter") {
-                  event.preventDefault();
-                  openHit(hit, event.shiftKey);
-                }
-              }}
             >
-              <div class="palette-hit-top">
-                <div class="palette-hit-title-wrap">
-                  <span
-                    class="status-dot"
-                    class:running={isRunningStatus(hit.status)}
-                    class:succeeded={hit.status === "succeeded"}
-                    class:failed={hit.status === "failed"}
-                    class:halted={hit.status === "halted"}
-                    aria-hidden="true"
-                  ></span>
-                  <span class="palette-hit-title">
-                    {#each highlightSegments(titleText) as seg, sIdx (sIdx)}
+              <div
+                id={optionId(flatIndex)}
+                role="option"
+                tabindex="-1"
+                aria-selected={activeIndex === flatIndex}
+                class="palette-row palette-hit-row"
+                onclick={() => openHit(hit, false)}
+                onkeydown={(event) => {
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    openHit(hit, event.shiftKey);
+                  }
+                }}
+              >
+                <div class="palette-hit-top">
+                  <div class="palette-hit-title-wrap">
+                    <span
+                      class="status-dot"
+                      class:running={isRunningStatus(hit.status)}
+                      class:succeeded={hit.status === "succeeded"}
+                      class:failed={hit.status === "failed"}
+                      class:halted={hit.status === "halted"}
+                      aria-hidden="true"
+                    ></span>
+                    <span class="palette-hit-title">
+                      {#each highlightSegments(titleText) as seg, sIdx (sIdx)}
+                        {#if seg.hit}<mark class="palette-mark">{seg.text}</mark>{:else}{seg.text}{/if}
+                      {/each}
+                    </span>
+                    {#if hit.archived}
+                      <span
+                        class="palette-archived-icon"
+                        title={t("app.nav.archive")}
+                        aria-label={t("app.nav.archive")}
+                      >
+                        <Archive size={12} />
+                      </span>
+                    {/if}
+                  </div>
+
+                  <div class="palette-hit-right">
+                    {#if hit.message_match_count > 1}
+                      <span class="palette-hit-count tabular">
+                        {t("palette.matchCount", { count: hit.message_match_count })}
+                      </span>
+                    {/if}
+                    <span class="palette-hit-ws" title={hit.workspace}>
+                      <Folder size={11} />
+                      <span>{workspaceShortName(hit.workspace)}</span>
+                    </span>
+                    <span class="palette-hit-time tabular">
+                      {formatRelativeTime(hit.updated_at)}
+                    </span>
+                  </div>
+                </div>
+
+                {#if hit.excerpt}
+                  <div class="palette-hit-excerpt">
+                    {#each highlightSegments(hit.excerpt) as seg, sIdx (sIdx)}
                       {#if seg.hit}<mark class="palette-mark">{seg.text}</mark>{:else}{seg.text}{/if}
                     {/each}
-                  </span>
-                  {#if hit.archived}
-                    <span
-                      class="palette-archived-icon"
-                      title={t("app.nav.archive")}
-                      aria-label={t("app.nav.archive")}
-                    >
-                      <Archive size={12} />
-                    </span>
-                  {/if}
-                </div>
-
-                <div class="palette-hit-right">
-                  {#if hit.message_match_count > 1}
-                    <span class="palette-hit-count tabular">
-                      {t("palette.matchCount", { count: hit.message_match_count })}
-                    </span>
-                  {/if}
-                  {#if trimmedQuery}
-                    <button
-                      type="button"
-                      class="icon-btn palette-find-in-chat-btn"
-                      aria-label={t("palette.openAndFind")}
-                      title={t("palette.openAndFind")}
-                      onclick={(event) => {
-                        event.stopPropagation();
-                        openHit(hit, true);
-                      }}
-                    >
-                      <Search size={12} />
-                    </button>
-                  {/if}
-                  <span class="palette-hit-ws" title={hit.workspace}>
-                    <Folder size={11} />
-                    <span>{workspaceShortName(hit.workspace)}</span>
-                  </span>
-                  <span class="palette-hit-time tabular">
-                    {formatRelativeTime(hit.updated_at)}
-                  </span>
-                </div>
+                  </div>
+                {/if}
               </div>
 
-              {#if hit.excerpt}
-                <div class="palette-hit-excerpt">
-                  {#each highlightSegments(hit.excerpt) as seg, sIdx (sIdx)}
-                    {#if seg.hit}<mark class="palette-mark">{seg.text}</mark>{:else}{seg.text}{/if}
-                  {/each}
-                </div>
+              {#if trimmedQuery}
+                <button
+                  type="button"
+                  class="icon-btn palette-find-in-chat-btn"
+                  aria-label={t("palette.openAndFind")}
+                  title={t("palette.openAndFind")}
+                  onclick={(event) => {
+                    event.stopPropagation();
+                    openHit(hit, true);
+                  }}
+                >
+                  <Search size={12} />
+                </button>
               {/if}
             </div>
           {/each}
         {:else if !loading && visibleActions.length === 0}
-          <div class="palette-empty">{t("palette.empty")}</div>
+          <div class="palette-empty">
+            <span>{t("palette.empty")}</span>
+            {#if hasActiveFilter}
+              <button
+                type="button"
+                class="palette-empty-reset-btn"
+                data-palette-empty-reset
+                onclick={resetFilters}
+              >
+                {t("palette.resetFilters")}
+              </button>
+            {/if}
+          </div>
         {/if}
       </div>
 
@@ -875,6 +995,25 @@
     height: 26px;
   }
 
+  .palette-reset-filters-btn {
+    font-size: 11.5px;
+    padding: 3px 8px;
+    height: 26px;
+    border-radius: 7px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    cursor: pointer;
+    white-space: nowrap;
+  }
+
+  .palette-reset-filters-btn:hover,
+  .palette-reset-filters-btn:focus-visible {
+    color: var(--text-primary);
+    border-color: var(--border);
+    background: var(--bg-surface-2);
+  }
+
   .palette-meta {
     margin-left: auto;
     font-size: 11px;
@@ -943,10 +1082,28 @@
     font-weight: 500;
   }
 
+  .palette-hit-item {
+    display: flex;
+    align-items: flex-start;
+    gap: 2px;
+    border: 1px solid transparent;
+    border-radius: 9px;
+    transition: background 0.1s ease, border-color 0.1s ease;
+  }
+
+  .palette-hit-item.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+
   .palette-hit-row {
     display: flex;
     flex-direction: column;
     gap: 4px;
+    flex: 1;
+    min-width: 0;
+    border: 0;
+    background: transparent;
   }
 
   .palette-hit-top {
@@ -998,13 +1155,15 @@
   }
 
   .palette-find-in-chat-btn {
+    margin: 7px 6px 0 0;
     padding: 2px 4px;
+    flex-shrink: 0;
     opacity: 0;
     transition: opacity 0.12s ease;
   }
 
-  .palette-hit-row:hover .palette-find-in-chat-btn,
-  .palette-hit-row.active .palette-find-in-chat-btn,
+  .palette-hit-item:hover .palette-find-in-chat-btn,
+  .palette-hit-item.active .palette-find-in-chat-btn,
   .palette-find-in-chat-btn:focus-visible {
     opacity: 1;
   }
@@ -1058,6 +1217,29 @@
     text-align: center;
     font-size: 12.5px;
     color: var(--text-muted);
+  }
+
+  .palette-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .palette-empty-reset-btn {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+    cursor: pointer;
+  }
+
+  .palette-empty-reset-btn:hover,
+  .palette-empty-reset-btn:focus-visible {
+    border-color: var(--accent-border);
+    background: var(--accent-soft);
   }
 
   .palette-footer {
