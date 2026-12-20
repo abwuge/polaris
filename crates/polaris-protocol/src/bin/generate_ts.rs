@@ -2,9 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AgentWaitReason, AppSettings, AutonomousDecisionSummary, AutonomousFeedbackKind,
-    AutonomousItem, AutonomousItemKind, AutonomousItemStatus, AutonomousLaunchpadStyle,
-    AutonomousSettings, AutonomousSnapshot, BillingKind, Budget, BudgetUsage, ChatReviewStatus,
+    AgentRole, AgentWaitReason, AppSettings, AutonomousCollaborationMode,
+    AutonomousDecisionSummary, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
+    AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings, AutonomousSnapshot,
+    BillingKind, Budget, BudgetUsage, ChatReviewStatus,
     Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, FileSettings, Goal, GoalId,
     HostTelemetrySample, InterventionLevel, LongTermTaskMeta, ModelSwitchTiming,
     PendingModelSwitch, ProviderProfile, ProviderUsageFact, RoleSettings, RoleStatus, TaskId,
@@ -29,6 +30,7 @@ fn main() -> anyhow::Result<()> {
 
     export::<AppSettings>(&cfg)?;
     export::<AutonomousSettings>(&cfg)?;
+    export::<AutonomousCollaborationMode>(&cfg)?;
     export::<AutonomousLaunchpadStyle>(&cfg)?;
     export::<AutonomousItem>(&cfg)?;
     export::<AutonomousItemKind>(&cfg)?;

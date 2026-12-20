@@ -8,6 +8,7 @@ Configure autonomous assistance under **Settings → Autonomous**. Both autonomo
 
 - `enabled`: `false` — no background cycles run until enabled.
 - `host_telemetry_enabled`: `false` — host usage/battery telemetry is never collected unless explicitly opted in.
+- `collaboration_mode`: `auto` (selectable between `auto`, `balanced`, and `preview`). Defaults to `auto`: Polaris executes and verifies safe, reversible improvements directly (in isolated Git worktrees) and reports via a concise `done` card (with one-click safe Git revert), escalating with `ask` or `preview` only when a decision genuinely requires the user.
 - `launchpad_style`: `orbit` (selectable between `orbit` floating bubbles, `dock` centered bar, and `tray` corner drawer).
 - `daily_token_budget`: optional daily token soft ceiling (`None` uses adaptive pacing only).
 

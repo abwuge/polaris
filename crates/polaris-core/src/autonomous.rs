@@ -21,6 +21,20 @@ pub enum AutonomousLaunchpadStyle {
     Tray,
 }
 
+/// How autonomously Polaris should execute improvements vs ask the user before acting.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum AutonomousCollaborationMode {
+    /// Execute and verify safe, reversible improvements directly and notify via `done`;
+    /// escalate with `ask`/`preview` only when a decision genuinely requires the user.
+    #[default]
+    Auto,
+    /// Land clear fixes and focused optimizations directly; preview major or multi-option changes.
+    Balanced,
+    /// Prepare previews or ask before modifying project code/files.
+    Preview,
+}
+
 /// Autonomous assistance settings. Both autonomous execution and host telemetry
 /// default to OFF for privacy and pay-as-you-go safety; the AI initiates a natural
 /// onboarding conversation to learn each user's preferences and boundaries.
@@ -33,6 +47,8 @@ pub struct AutonomousSettings {
     pub host_telemetry_enabled: bool,
     #[serde(default)]
     pub onboarding_dismissed: bool,
+    #[serde(default)]
+    pub collaboration_mode: AutonomousCollaborationMode,
     #[serde(default)]
     pub launchpad_style: AutonomousLaunchpadStyle,
     /// Optional user-selected daily token soft ceiling. None means adaptive pacing only.
@@ -54,6 +70,7 @@ impl Default for AutonomousSettings {
             enabled: false,
             host_telemetry_enabled: false,
             onboarding_dismissed: false,
+            collaboration_mode: AutonomousCollaborationMode::Auto,
             launchpad_style: AutonomousLaunchpadStyle::Orbit,
             daily_token_budget: None,
             notification_webhook_url: None,
@@ -256,10 +273,15 @@ mod tests {
         assert!(!settings.enabled);
         assert!(!settings.host_telemetry_enabled);
         assert!(!settings.onboarding_dismissed);
+        assert_eq!(settings.collaboration_mode, AutonomousCollaborationMode::Auto);
         assert_eq!(settings.launchpad_style, AutonomousLaunchpadStyle::Orbit);
         assert_eq!(settings.daily_token_budget, None);
         assert_eq!(settings.notification_webhook_url, None);
         assert!(!settings.task_completion_webhook);
+
+        // Existing saved settings without collaboration_mode deserialize to Auto.
+        let decoded: AutonomousSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(decoded.collaboration_mode, AutonomousCollaborationMode::Auto);
     }
 
     #[test]

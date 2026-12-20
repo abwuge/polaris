@@ -112,6 +112,8 @@ pub enum ConversationAction {
         #[serde(default)]
         onboarding_dismissed: Option<bool>,
         #[serde(default)]
+        collaboration_mode: Option<polaris_core::AutonomousCollaborationMode>,
+        #[serde(default)]
         launchpad_style: Option<polaris_core::AutonomousLaunchpadStyle>,
         #[serde(default, deserialize_with = "deserialize_optional_nullable_u64")]
         daily_token_budget: Option<Option<u64>>,
@@ -403,6 +405,7 @@ impl ConversationAccess<'_> {
                 enabled,
                 host_telemetry_enabled,
                 onboarding_dismissed,
+                collaboration_mode,
                 launchpad_style,
                 daily_token_budget,
             } => {
@@ -412,6 +415,7 @@ impl ConversationAccess<'_> {
                         enabled: *enabled,
                         host_telemetry_enabled: *host_telemetry_enabled,
                         onboarding_dismissed: *onboarding_dismissed,
+                        collaboration_mode: *collaboration_mode,
                         launchpad_style: *launchpad_style,
                         daily_token_budget: *daily_token_budget,
                     })
@@ -1544,6 +1548,7 @@ mod offset_wire_tests {
                 enabled: Some(true),
                 host_telemetry_enabled: Some(false),
                 onboarding_dismissed: Some(true),
+                collaboration_mode: Some(polaris_core::AutonomousCollaborationMode::Preview),
                 launchpad_style: Some(polaris_core::AutonomousLaunchpadStyle::Tray),
                 daily_token_budget: Some(Some(25_000)),
             })
@@ -1551,6 +1556,7 @@ mod offset_wire_tests {
             .unwrap();
         assert_eq!(res["verified"], true);
         assert_eq!(res["settings"]["enabled"], true);
+        assert_eq!(res["settings"]["collaboration_mode"], "preview");
         assert_eq!(res["settings"]["launchpad_style"], "tray");
         assert_eq!(res["settings"]["daily_token_budget"], 25_000);
         assert!(rx.has_changed().unwrap());
@@ -1562,6 +1568,7 @@ mod offset_wire_tests {
                 enabled: None,
                 host_telemetry_enabled: None,
                 onboarding_dismissed: None,
+                collaboration_mode: None,
                 launchpad_style: None,
                 daily_token_budget: Some(None),
             })
@@ -1569,6 +1576,7 @@ mod offset_wire_tests {
             .unwrap();
         assert_eq!(cleared["verified"], true);
         assert!(cleared["settings"]["daily_token_budget"].is_null());
+        assert_eq!(cleared["settings"]["collaboration_mode"], "preview");
 
         // Publish item via native tool.
         let mut proposal = ConversationAction::AutonomousPublishItem {

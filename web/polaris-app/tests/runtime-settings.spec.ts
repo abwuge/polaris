@@ -189,3 +189,34 @@ test('runtime reconnects retain the last settings through failed handshakes', as
   await page.clock.fastForward(30_000);
   await expect.poll(() => attempts, { timeout: 2_500 }).toBe(4);
 });
+
+test('autonomous collaboration style defaults to auto and persists selection', async ({ page }) => {
+  const saved: AppSettings[] = [];
+  let settings = fixtureSettings();
+  await openFixtureApp(page, {
+    command(command, _attempt, _socket, seq) {
+      if (command.type === 'get_settings') return { type: 'settings', settings };
+      if (command.type === 'save_settings') {
+        const { type, ...next } = command;
+        saved.push(next);
+        settings = next;
+        return { type: 'ok', correlation: seq };
+      }
+    },
+  });
+  await page.locator('.footer-settings-btn').click();
+  await page.locator('[data-settings-tab="autonomous"]').click();
+
+  const group = page.getByRole('radiogroup', { name: 'Collaboration style' });
+  await expect(group.getByRole('radio', { name: 'Auto' })).toHaveAttribute('aria-checked', 'true');
+  await expect(group.getByRole('radio', { name: 'Balanced' })).toHaveAttribute('aria-checked', 'false');
+  await expect(group.getByRole('radio', { name: 'Preview' })).toHaveAttribute('aria-checked', 'false');
+
+  await group.getByRole('radio', { name: 'Balanced' }).click();
+  await expect(group.getByRole('radio', { name: 'Balanced' })).toHaveAttribute('aria-checked', 'true');
+
+  await page.getByRole('button', { name: 'Save Settings' }).click();
+  await expect.poll(() => saved.length).toBe(1);
+  expect(saved[0].autonomous.collaboration_mode).toBe('balanced');
+});
+

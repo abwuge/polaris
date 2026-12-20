@@ -213,6 +213,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "enabled": false,
     "host_telemetry_enabled": false,
     "onboarding_dismissed": false,
+    "collaboration_mode": "auto",
     "launchpad_style": "orbit",
     "daily_token_budget": null,
     "notification_webhook_url": null,

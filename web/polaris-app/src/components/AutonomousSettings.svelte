@@ -1,6 +1,7 @@
 <script lang="ts">
-  import { Bell, Layers, Orbit, PanelBottom, Webhook } from "@lucide/svelte";
+  import { Bell, Eye, Layers, Orbit, PanelBottom, SlidersHorizontal, Sparkles, Webhook } from "@lucide/svelte";
   import type {
+    AutonomousCollaborationMode,
     AutonomousLaunchpadStyle,
     AutonomousSettings,
     AutonomousSnapshot,
@@ -51,6 +52,12 @@
       requestingPermission = false;
     }
   }
+
+  const modeOptions = $derived<Array<{ value: AutonomousCollaborationMode; label: string }>>([
+    { value: "auto", label: t("autonomous.settings.mode.auto") },
+    { value: "balanced", label: t("autonomous.settings.mode.balanced") },
+    { value: "preview", label: t("autonomous.settings.mode.preview") },
+  ]);
 
   const styleOptions = $derived<Array<{ value: AutonomousLaunchpadStyle; label: string }>>([
     { value: "orbit", label: t("autonomous.layout.orbit") },
@@ -161,6 +168,41 @@
         <input type="checkbox" role="switch" bind:checked={config.host_telemetry_enabled} />
       </span>
     </label>
+  </div>
+
+  <div class="field">
+    <span class="field-label field-label-inline">
+      <span>{t("autonomous.settings.collaborationMode")}</span>
+      <InfoHint
+        text={t("autonomous.settings.collaborationModeHint")}
+        label={t("common.helpFor", { label: t("autonomous.settings.collaborationMode") })}
+      />
+    </span>
+    <div
+      class="style-segmented"
+      role="radiogroup"
+      aria-label={t("autonomous.settings.collaborationMode")}
+    >
+      {#each modeOptions as opt (opt.value)}
+        <button
+          type="button"
+          role="radio"
+          aria-checked={config.collaboration_mode === opt.value}
+          class="segment-btn"
+          class:active={config.collaboration_mode === opt.value}
+          onclick={() => (config.collaboration_mode = opt.value)}
+        >
+          {#if opt.value === "auto"}
+            <Sparkles size={14} />
+          {:else if opt.value === "balanced"}
+            <SlidersHorizontal size={14} />
+          {:else}
+            <Eye size={14} />
+          {/if}
+          <span>{opt.label}</span>
+        </button>
+      {/each}
+    </div>
   </div>
 
   <div class="field">
@@ -336,6 +378,12 @@
   .setting-info strong {
     font-size: 13px;
     font-weight: 600;
+  }
+
+  .field-label-inline {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
   }
 
   .style-segmented {

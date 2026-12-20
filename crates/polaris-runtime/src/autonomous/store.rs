@@ -9,9 +9,9 @@ use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Duration, Utc};
 use polaris_core::{
-    AppSettings, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind, AutonomousItemStatus,
-    AutonomousLaunchpadStyle, AutonomousSettings, HostTelemetrySample, ProjectTodo, TaskId,
-    TaskStatus,
+    AppSettings, AutonomousCollaborationMode, AutonomousFeedbackKind, AutonomousItem,
+    AutonomousItemKind, AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings,
+    HostTelemetrySample, ProjectTodo, TaskId, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, SqliteConnection};
@@ -201,6 +201,7 @@ pub struct AutonomousSettingsPatch {
     pub enabled: Option<bool>,
     pub host_telemetry_enabled: Option<bool>,
     pub onboarding_dismissed: Option<bool>,
+    pub collaboration_mode: Option<AutonomousCollaborationMode>,
     pub launchpad_style: Option<AutonomousLaunchpadStyle>,
     /// `None` = leave unchanged; `Some(None)` = clear to unlimited; `Some(Some(n))` = set cap.
     pub daily_token_budget: Option<Option<u64>>,
@@ -663,6 +664,9 @@ impl Store {
         }
         if let Some(onboarding_dismissed) = patch.onboarding_dismissed {
             settings.autonomous.onboarding_dismissed = onboarding_dismissed;
+        }
+        if let Some(collaboration_mode) = patch.collaboration_mode {
+            settings.autonomous.collaboration_mode = collaboration_mode;
         }
         if let Some(launchpad_style) = patch.launchpad_style {
             settings.autonomous.launchpad_style = launchpad_style;
@@ -1953,6 +1957,7 @@ mod tests {
             .update_autonomous_settings(AutonomousSettingsPatch {
                 enabled: Some(true),
                 host_telemetry_enabled: Some(true),
+                collaboration_mode: Some(AutonomousCollaborationMode::Balanced),
                 launchpad_style: Some(AutonomousLaunchpadStyle::Dock),
                 daily_token_budget: Some(Some(50_000)),
                 ..Default::default()
@@ -1961,6 +1966,7 @@ mod tests {
             .unwrap();
         assert!(updated.enabled);
         assert!(updated.host_telemetry_enabled);
+        assert_eq!(updated.collaboration_mode, AutonomousCollaborationMode::Balanced);
         assert_eq!(updated.launchpad_style, AutonomousLaunchpadStyle::Dock);
         assert_eq!(updated.daily_token_budget, Some(50_000));
         assert!(rx.has_changed().unwrap());
@@ -1975,7 +1981,7 @@ mod tests {
             .await
             .is_err());
 
-        // Clear daily budget back to None.
+        // Clear daily budget back to None without resetting collaboration_mode.
         let cleared = store
             .update_autonomous_settings(AutonomousSettingsPatch {
                 daily_token_budget: Some(None),
@@ -1984,6 +1990,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(cleared.daily_token_budget, None);
+        assert_eq!(cleared.collaboration_mode, AutonomousCollaborationMode::Balanced);
 
         // Task autonomous flag + today autonomous tokens.
         let t1 = store.queue_task("auto task".into(), &workspace, true).await.unwrap();

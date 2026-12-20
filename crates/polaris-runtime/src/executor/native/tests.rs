@@ -93,6 +93,7 @@ fn advertised_calls_match_executor_operations() {
             json!({
                 "enabled":true,
                 "host_telemetry_enabled":false,
+                "collaboration_mode":"auto",
                 "launchpad_style":"orbit",
                 "daily_token_budget":50000
             }),

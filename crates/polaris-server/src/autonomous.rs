@@ -9,9 +9,10 @@ use std::time::Duration;
 use anyhow::{bail, ensure, Context, Result};
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    AutonomousDecisionSummary, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
-    AutonomousItemStatus, AutonomousSettings, AutonomousSnapshot, BillingKind,
-    HostTelemetrySample, ProviderProfile, ProviderUsageFact, TaskId,
+    AutonomousCollaborationMode, AutonomousDecisionSummary, AutonomousFeedbackKind,
+    AutonomousItem, AutonomousItemKind, AutonomousItemStatus, AutonomousSettings,
+    AutonomousSnapshot, BillingKind, HostTelemetrySample, ProviderProfile, ProviderUsageFact,
+    TaskId,
 };
 use polaris_protocol::{AlertKind, PluginKind, ServerEvent};
 use polaris_runtime::autonomous::{
@@ -327,7 +328,7 @@ pub async fn start_autonomous_onboarding(
         ),
         None => "Open with a concise, friendly first message tailored to the user's real provider setup above. \
              Ask naturally (never a wall of checkboxes!) how they'd like Polaris to collaborate proactively: \
-             (1) autonomy comfort & whether to preview vs land verified work directly, \
+             (1) collaboration mode (`auto` default: land safe verified improvements directly and report via `done`, asking only for genuine decisions; `balanced`: land clear fixes directly and preview major changes; `preview`: preview/ask before editing code), \
              (2) billing comfort / optional daily token budget based on their actual providers, \
              (3) whether they want to opt into local host telemetry (`host_telemetry_enabled`, currently OFF) so scheduling can learn their device patterns, and \
              (4) Launchpad bubble style (`orbit`, `dock`, or `tray`). \
@@ -343,7 +344,7 @@ pub async fn start_autonomous_onboarding(
          Current autonomous settings:\n\
          {settings_json}\n\n\
          Available native tools:\n\
-         - `autonomous_update_settings`: persist any confirmed subset of (`enabled`, `host_telemetry_enabled`, `onboarding_dismissed`, `launchpad_style`, `daily_token_budget`).\n\
+         - `autonomous_update_settings`: persist any confirmed subset of (`enabled`, `host_telemetry_enabled`, `onboarding_dismissed`, `collaboration_mode`, `launchpad_style`, `daily_token_budget`).\n\
          - `autonomous_publish_item`: optionally publish a Launchpad card (`ask`, `preview`, `topic`, `done`).\n\n\
          Principles:\n\
          - Respect privacy and pay-as-you-go safety: never enable `enabled` or `host_telemetry_enabled` without the user's clear agreement.\n\
@@ -557,6 +558,7 @@ fn compact_snippet(raw: &str, max_chars: usize) -> String {
 
 struct AutonomousDossierInput<'a> {
     now: DateTime<Utc>,
+    collaboration_mode: AutonomousCollaborationMode,
     known_workspaces: &'a [KnownWorkspace],
     workspace_policies: &'a [AutonomousWorkspacePolicy],
     active_workspaces: &'a HashSet<String>,
@@ -589,6 +591,7 @@ struct PatrolDossier {
 fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier {
     let AutonomousDossierInput {
         now,
+        collaboration_mode,
         known_workspaces,
         workspace_policies,
         active_workspaces,
@@ -931,9 +934,39 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
             .join("\n")
     };
 
+    let pending_decision_cards = active_items
+        .iter()
+        .filter(|item| {
+            matches!(
+                item.kind,
+                AutonomousItemKind::Ask | AutonomousItemKind::Preview | AutonomousItemKind::Topic
+            )
+        })
+        .count();
+    let mode_summary = match collaboration_mode {
+        AutonomousCollaborationMode::Auto => {
+            "auto (low-interruption default: implement & verify safe reversible improvements directly, notify via `done` with commit_sha; escalate `ask`/`preview` ONLY when a decision genuinely requires the user)"
+        }
+        AutonomousCollaborationMode::Balanced => {
+            "balanced (land clear fixes and focused optimizations directly via `done`; preview only large or genuinely multi-direction changes)"
+        }
+        AutonomousCollaborationMode::Preview => {
+            "preview (prepare focused `preview` or `ask` before mutating project code/files; keep background actions mostly read-only)"
+        }
+    };
+    let collaboration_block = if pending_decision_cards > 0 {
+        format!(
+            "{mode_summary}\nPending unresolved decision cards (ask/preview/topic) already on Launchpad: {pending_decision_cards} (avoid adding more unless urgent/blocking)."
+        )
+    } else {
+        mode_summary.to_owned()
+    };
+
     let guidance = include_str!("../../../prompts/autonomous.md");
     let goal = format!(
         "[AUTONOMOUS_CYCLE]\n{guidance}\n\
+         Collaboration mode:\n\
+         {collaboration_block}\n\n\
          Known active workspaces (global overview):\n\
          {workspaces_block}\n\n\
          Workspaces marked ignored by prior patrol/user policy:\n\
@@ -1163,6 +1196,7 @@ impl AutonomousService {
                 };
                 let dossier = build_autonomous_dossier(AutonomousDossierInput {
                     now,
+                    collaboration_mode: settings.collaboration_mode,
                     known_workspaces: &known_workspaces,
                     workspace_policies: &workspace_policies,
                     active_workspaces: &active_workspaces,
@@ -1634,6 +1668,7 @@ mod tests {
 
         let dossier = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
+            collaboration_mode: AutonomousCollaborationMode::Auto,
             known_workspaces: &known_workspaces,
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
@@ -1650,6 +1685,8 @@ mod tests {
         let dossier = dossier.goal;
         assert!(dossier.starts_with("[AUTONOMOUS_CYCLE]"));
         assert!(dossier.contains(include_str!("../../../prompts/autonomous.md")));
+        assert!(dossier.contains("Collaboration mode:\nauto (low-interruption default"));
+        assert!(dossier.contains("Pending unresolved decision cards (ask/preview/topic) already on Launchpad: 2"));
         assert!(dossier.contains("conflicting memories"));
         assert!(dossier.contains("reproduce a concrete interaction problem"));
         assert!(dossier.contains(&format!("key=open_todo:{todo_id}")));
@@ -1704,6 +1741,7 @@ mod tests {
         let runs2 = vec![checked_run.clone(), checked_run, fresh_run];
         let dossier2 = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
+            collaboration_mode: AutonomousCollaborationMode::Preview,
             known_workspaces: &known_workspaces,
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
@@ -1717,6 +1755,7 @@ mod tests {
             recent_runs: &runs2,
         });
         let dossier2 = dossier2.goal;
+        assert!(dossier2.contains("Collaboration mode:\npreview (prepare focused"));
         let line_of = |needle: &str| {
             dossier2.lines().find(|l| l.contains(needle)).unwrap().to_owned()
         };

@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use polaris_core::{
-    AutonomousFeedbackKind, AutonomousSettings, BillingKind, HostTelemetrySample,
-    ProviderUsageFact, TaskId, TaskStatus,
+    AutonomousCollaborationMode, AutonomousFeedbackKind, AutonomousItemKind, AutonomousSettings,
+    BillingKind, HostTelemetrySample, ProviderUsageFact, TaskId, TaskStatus,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -656,6 +656,33 @@ fn score_candidate(
         cost += opp_repeat_extra.min(repeat_cap);
     }
 
+    // Gentle anti-interruption backpressure when multiple unresolved decision cards
+    // (`ask` / `preview` / `topic`) are already waiting on the user. Completed `done`
+    // cards never count as pending decisions, and due `LongTermTask` follow-ups stay exempt.
+    if !matches!(candidate.kind, OpportunityKind::LongTermTask { .. }) {
+        let pending_decisions = input
+            .active_items
+            .iter()
+            .filter(|item| {
+                matches!(
+                    item.kind,
+                    AutonomousItemKind::Ask
+                        | AutonomousItemKind::Preview
+                        | AutonomousItemKind::Topic
+                )
+            })
+            .count();
+        if pending_decisions >= 2 {
+            let extra = (pending_decisions - 1) as f64;
+            let (per_card, cap) = match input.settings.collaboration_mode {
+                AutonomousCollaborationMode::Auto => (0.15, 0.45),
+                AutonomousCollaborationMode::Balanced => (0.30, 1.00),
+                AutonomousCollaborationMode::Preview => (0.45, 1.60),
+            };
+            cost += (extra * per_card).min(cap);
+        }
+    }
+
     // Mild objective host resource pressure (only if telemetry is enabled & present; never requires AC power!).
     if let Some(host) = &input.host {
         if let Some(load) = host.cpu_load_1m {
@@ -870,6 +897,7 @@ mod tests {
                 enabled: true,
                 host_telemetry_enabled: true,
                 onboarding_dismissed: true,
+                collaboration_mode: Default::default(),
                 launchpad_style: Default::default(),
                 daily_token_budget: None,
                 notification_webhook_url: None,
@@ -1748,5 +1776,68 @@ mod tests {
             .map(CandidateOpportunity::opportunity_key)
             .collect();
         assert_eq!(lt_keys, vec![format!("long_term_task:{done_lt}")]);
+    }
+
+    #[test]
+    fn pending_decision_backlog_scales_by_mode_and_ignores_done_cards() {
+        let now = 1_700_000_000;
+        let scout = CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout {
+                last_activity_days: 10,
+            },
+            category: "dormant_scout".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now - 3600,
+            summary: "Routine scout".into(),
+            is_dormant: false,
+        };
+
+        let make_card = |kind: AutonomousItemKind, idx: usize| ActiveAutonomousItemRecord {
+            item_id: Uuid::new_v4(),
+            kind,
+            workspace: Some("/repo/polaris".into()),
+            task_id: None,
+            opportunity_key: Some(format!("open_todo:other-{idx}")),
+            title: format!("Card {idx}"),
+            summary: "Summary".into(),
+            created_at: now - 300,
+        };
+
+        let mut baseline = base_input(now);
+        baseline.candidates = vec![scout.clone()];
+        let base_decision = evaluate(&baseline);
+
+        // Multiple completed `done` cards must not add decision-backlog cost.
+        let mut with_done = baseline.clone();
+        with_done.active_items = (0..4)
+            .map(|i| make_card(AutonomousItemKind::Done, i))
+            .collect();
+        let done_decision = evaluate(&with_done);
+        assert!((done_decision.cost - base_decision.cost).abs() < 1e-9);
+
+        // Multiple unresolved decision cards add stronger cost in Preview than Auto.
+        let pending_cards: Vec<_> = vec![
+            make_card(AutonomousItemKind::Preview, 1),
+            make_card(AutonomousItemKind::Ask, 2),
+            make_card(AutonomousItemKind::Topic, 3),
+        ];
+        let mut auto_backlog = baseline.clone();
+        auto_backlog.settings.collaboration_mode = AutonomousCollaborationMode::Auto;
+        auto_backlog.active_items = pending_cards.clone();
+        let auto_decision = evaluate(&auto_backlog);
+
+        let mut balanced_backlog = baseline.clone();
+        balanced_backlog.settings.collaboration_mode = AutonomousCollaborationMode::Balanced;
+        balanced_backlog.active_items = pending_cards.clone();
+        let balanced_decision = evaluate(&balanced_backlog);
+
+        let mut preview_backlog = baseline;
+        preview_backlog.settings.collaboration_mode = AutonomousCollaborationMode::Preview;
+        preview_backlog.active_items = pending_cards;
+        let preview_decision = evaluate(&preview_backlog);
+
+        assert!(auto_decision.cost > base_decision.cost);
+        assert!(balanced_decision.cost > auto_decision.cost);
+        assert!(preview_decision.cost > balanced_decision.cost);
     }
 }

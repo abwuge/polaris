@@ -299,7 +299,7 @@ fn catalog(
         if root {
             add(
                 "autonomous_publish_item",
-                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task. Reserve `done` strictly for silent background autonomous completions the user has not interacted with yet (already-promoted or regular sidebar tasks notify via normal completion without Launchpad done cards). When offering multiple plans or choices on preview/topic/ask cards, populate quick_replies with concise option labels and annotate interactive preview_html options with data-polaris-choice=\"...\" or window.polarisPreview?.select(choice, detail) so Launchpad forwards the user's exact selection.",
+                "Publish an autonomous assistance launchpad card (ask, preview, topic, or done) linked to the current task. Reserve `done` strictly for silent background autonomous completions the user has not interacted with yet (already-promoted or regular sidebar tasks notify via normal completion without Launchpad done cards). Prefer completing safe, reversible improvements directly and publishing `done` (with commit_sha if committed); use `ask`, `preview`, or `topic` only when user input or approval is genuinely needed. When offering multiple plans or choices on preview/topic/ask cards, populate quick_replies with concise option labels and annotate interactive preview_html options with data-polaris-choice=\"...\" or window.polarisPreview?.select(choice, detail) so Launchpad forwards the user's exact selection.",
                 json!({
                     "kind":{"type":"string","enum":["ask","preview","topic","done"]},
                     "title":string(),
@@ -321,6 +321,7 @@ fn catalog(
                     "enabled":boolean(),
                     "host_telemetry_enabled":boolean(),
                     "onboarding_dismissed":boolean(),
+                    "collaboration_mode":{"type":"string","enum":["auto","balanced","preview"]},
                     "launchpad_style":{"type":"string","enum":["orbit","dock","tray"]},
                     "daily_token_budget":{"type":["integer","null"],"minimum":0}
                 }),
