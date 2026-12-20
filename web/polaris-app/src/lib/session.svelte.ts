@@ -238,6 +238,8 @@ export class ChatDraft {
   busy = $state(false);
   error = $state("");
   failed = $state.raw<Extract<Command, { type: "send_message" }> | null>(null);
+  failedRecipients = $state.raw<AgentId[]>([]);
+  editingFailed: Extract<Command, { type: "send_message" }> | null = null;
   readonly #onPersist: (text: string) => void;
 
   constructor(
@@ -265,15 +267,25 @@ export class ChatDraft {
     else this.#text = saved;
   }
 
-  clear(): void {
+  clearComposer(): void {
     this.#text = "";
     this.clipboard.clear();
     this.quote = null;
     this.recipients = [];
     this.broadcast = false;
+    this.#onPersist("");
+  }
+
+  clearFailed(): void {
     this.error = "";
     this.failed = null;
-    this.#onPersist("");
+    this.failedRecipients = [];
+  }
+
+  clear(): void {
+    this.clearComposer();
+    this.clearFailed();
+    this.editingFailed = null;
   }
 }
 

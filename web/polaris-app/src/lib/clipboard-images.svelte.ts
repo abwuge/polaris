@@ -195,6 +195,11 @@ export class ClipboardImages {
     this.error = "";
   }
 
+  replace(images: ImageAttachment[]): void {
+    this.images = [...images];
+    this.error = "";
+  }
+
   clear(): void {
     this.images = [];
     this.error = "";

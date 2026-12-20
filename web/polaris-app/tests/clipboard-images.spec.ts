@@ -67,11 +67,14 @@ test('clipboard images preview, remove and send without text in either composer'
   await expect(preview.getByRole('img')).toBeVisible();
   const send = page.getByRole('button', { name: 'Send', exact: true });
   await send.click();
-  await expect(page.getByText(/Send failed.*Try again/)).toBeVisible();
-  await send.click();
+  const failedRow = page.locator('.failed-row');
+  await expect(failedRow).toContainText(/Send failed.*Try again/);
+  await expect(preview).toHaveCount(0);
+  await failedRow.getByRole('button', { name: 'Retry', exact: true }).click();
   await expect.poll(() => attempts.length).toBe(2);
   expect(attempts[1]).toEqual(attempts[0]);
   expect(attempts[1]).toMatchObject({ content: '', images: [image] });
+  await expect(failedRow).toHaveCount(0);
   await expect(page.getByLabel('Attached images').getByRole('img')).toHaveCount(2);
   await expect(preview).toHaveCount(0);
 });

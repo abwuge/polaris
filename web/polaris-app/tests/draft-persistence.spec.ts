@@ -455,19 +455,23 @@ test('late responses never clear another draft or newer typing on the same draft
   await expect(page.getByText('Chat A first send', { exact: true })).toBeVisible();
   await expect(chatInput).toHaveValue('Chat A newer typing');
 
-  // Chat failed retry preserves original message UUID across navigation.
+  // Chat failed retry preserves original message UUID across navigation without duplicating composer draft.
   await page.locator('#chat-message-goal').click({ button: 'right' });
   await page.getByRole('menuitem', { name: 'Quote reply' }).click();
   await pastePng(chatInput);
   await expect(page.getByLabel('Images to send').getByRole('img')).toBeVisible();
   await chatInput.fill('Retry chat');
   await sendBtn.click();
-  await expect(page.getByText(/Send failed.*Temporary chat failure/)).toBeVisible();
+  const failedRow = page.locator('.failed-row');
+  await expect(failedRow).toContainText(/Send failed.*Temporary chat failure/);
+  await expect(chatInput).toHaveValue('');
+  await expect(page.getByLabel('Images to send')).toHaveCount(0);
   await nav.getByRole('button', { name: 'Todos', exact: true }).click();
   await nav.getByRole('button', { name: 'Tasks', exact: true }).click();
-  await expect(chatInput).toHaveValue('Retry chat');
-  await expect(page.getByText(/Send failed.*Temporary chat failure/)).toBeVisible();
-  await sendBtn.click();
+  await expect(chatInput).toHaveValue('');
+  await expect(failedRow).toContainText(/Send failed.*Temporary chat failure/);
+  await failedRow.getByRole('button', { name: 'Retry', exact: true }).click();
+  await expect(failedRow).toHaveCount(0);
   await expect(chatInput).toHaveValue('');
   const retries = chatRequests.filter((c) => c.content === 'Retry chat');
   expect(retries).toHaveLength(2);

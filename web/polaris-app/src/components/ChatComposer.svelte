@@ -3,6 +3,7 @@
   import { tick } from "svelte";
   import {
     Send,
+    Square,
     X,
     AtSign,
     Megaphone,
@@ -47,6 +48,9 @@
     failedTask = false,
     busy = false,
     resending = "",
+    canStop = false,
+    stopping = false,
+    onStop,
     draft = $bindable(""),
     draftQuote = $bindable<ChatQuote | null>(null),
     quoteSender = "",
@@ -62,6 +66,9 @@
     failedTask?: boolean;
     busy?: boolean;
     resending?: string;
+    canStop?: boolean;
+    stopping?: boolean;
+    onStop?: () => Promise<void> | void;
     draft: string;
     draftQuote: ChatQuote | null;
     quoteSender?: string;
@@ -278,13 +285,28 @@
     return failedTask ? t("composer.placeholder.assistantFailed") : t("composer.placeholder.assistant");
   });
 
+  const hasDraftContent = $derived(
+    Boolean(draft.trim() || clipboard.images.length),
+  );
+
   const canSend = $derived(
     session.connected &&
       !session.updating &&
-      Boolean(draft.trim() || clipboard.images.length) &&
+      hasDraftContent &&
       !clipboard.reading &&
       !busy &&
       !resending,
+  );
+
+  const showStop = $derived(
+    Boolean(
+      canStop &&
+        onStop &&
+        !hasDraftContent &&
+        !busy &&
+        !resending &&
+        !clipboard.reading,
+    ),
   );
 
   const draftLinks = $derived(
@@ -468,15 +490,29 @@
           {/if}
         </div>
 
-        <button
-          class="primary send-btn"
-          disabled={!canSend}
-          type="submit"
-          aria-label={busy ? t("composer.sending") : t("composer.send")}
-          title={t("composer.sendTitle")}
-        >
-          <Send size={14} />
-        </button>
+        {#if showStop}
+          <button
+            class="danger stop-btn"
+            class:is-stopping={stopping}
+            disabled={!session.connected || stopping}
+            type="button"
+            aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+            title={stopping ? t("composer.stopping") : t("composer.stopTitle")}
+            onclick={() => void onStop?.()}
+          >
+            <Square size={12} fill="currentColor" />
+          </button>
+        {:else}
+          <button
+            class="primary send-btn"
+            disabled={!canSend}
+            type="submit"
+            aria-label={busy ? t("composer.sending") : t("composer.send")}
+            title={t("composer.sendTitle")}
+          >
+            <Send size={14} />
+          </button>
+        {/if}
       </div>
     </div>
   </div>
@@ -830,12 +866,33 @@
     white-space: nowrap;
   }
 
-  .send-btn {
+  .send-btn,
+  .stop-btn {
     width: 30px;
     height: 30px;
     padding: 0;
     border-radius: var(--radius-sm);
     flex-shrink: 0;
+  }
+
+  .stop-btn.is-stopping {
+    animation: stop-pulse 1.2s ease-in-out infinite;
+  }
+
+  @keyframes stop-pulse {
+    0%,
+    100% {
+      opacity: 0.72;
+    }
+    50% {
+      opacity: 0.42;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .stop-btn.is-stopping {
+      animation: none;
+    }
   }
 
   @media (max-width: 720px) {

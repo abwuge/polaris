@@ -6,11 +6,13 @@
     CheckCircle2,
     Info,
     Copy,
+    Pencil,
     Quote,
     Reply,
     RotateCcw,
     Compass,
     Square,
+    Trash2,
     User,
     MessageSquare,
   } from "@lucide/svelte";
@@ -19,6 +21,7 @@
     AgentNode,
     ChatMessage,
     ChatQuoteSource,
+    Command,
     ImageAttachment,
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
@@ -59,6 +62,9 @@
     retryError,
     onretry,
     onIgnore,
+    canStopTask = false,
+    stoppingTask = false,
+    onStopTask,
     canStopMember = false,
     stoppingMember = false,
     onStopMember,
@@ -80,6 +86,9 @@
     retryError: string;
     onretry: () => Promise<void>;
     onIgnore?: () => void;
+    canStopTask?: boolean;
+    stoppingTask?: boolean;
+    onStopTask?: () => Promise<void> | void;
     canStopMember?: boolean;
     stoppingMember?: boolean;
     onStopMember?: () => Promise<void> | void;
@@ -93,12 +102,18 @@
   );
   const taskRoles = $derived(session.agents.map((n) => n.id));
   const timeline = $derived(buildTimeline(messages, session.settings?.tuning.chat_group_secs));
+  const isTaskActive = $derived(
+    session.status === "running" || session.status === "pending",
+  );
   const generation = $derived(
     mode !== "group" && agentNode ? session.generations.get(agentNode.id) : undefined,
   );
   const liveAgentSummary = $derived.by(() => {
     if (generation || !agentNode || agentNode.status !== "running" || session.status !== "running") {
       return null;
+    }
+    if ((mode === "assistant" && stoppingTask) || (mode === "dm" && stoppingMember)) {
+      return t("chat.stoppingPlaceholder");
     }
     for (let i = session.events.length - 1; i >= 0; i--) {
       const event = session.events[i];
@@ -107,6 +122,48 @@
           ? (event.kind.summary ? tDynamic(event.kind.summary) : t("chat.nextStep"))
           : null;
       }
+    }
+    return null;
+  });
+  const trailingLiveToolGroup = $derived.by(() => {
+    const last = timeline.at(-1);
+    return Boolean(
+      last &&
+        last.type === "tool_group" &&
+        liveAgentSummary &&
+        last.sender.type === "role" &&
+        last.sender.role === agentNode?.id,
+    );
+  });
+  const thinkingPlaceholder = $derived.by((): string | null => {
+    if (
+      mode === "group" ||
+      generation ||
+      !session.connected ||
+      !isTaskActive ||
+      trailingLiveToolGroup
+    ) {
+      return null;
+    }
+    if (mode === "dm") {
+      if (!agentNode) return null;
+      if (stoppingMember) return t("chat.stoppingPlaceholder");
+      if (agentNode.status === "running" || agentNode.status === "pending") {
+        return liveAgentSummary || t("chat.thinkingPlaceholder");
+      }
+      return null;
+    }
+    if (stoppingTask) return t("chat.stoppingPlaceholder");
+    if (session.status === "pending") return t("chat.startingTask");
+    if (!agentNode || agentNode.status === "running" || agentNode.status === "pending") {
+      return liveAgentSummary || t("chat.thinkingPlaceholder");
+    }
+    if (agentNode.status === "waiting") {
+      return agentStatusDetail(
+        agentNode.status,
+        agentNode.wait_reason,
+        agentNode.wait_target,
+      );
     }
     return null;
   });
@@ -255,6 +312,8 @@
     generation?.status;
     generation?.text;
     generation?.detail;
+    thinkingPlaceholder;
+    draft.failed;
     result;
     failedTask;
     failure;
@@ -318,20 +377,32 @@
     const images = target.clipboard.images;
     const content = text.trim();
     const isBroadcast = mode === "group" && broadcast;
-    const retry = failed &&
-      failed.content === content && failed.broadcast === isBroadcast &&
-      failed.recipients.length === targets.length &&
-      failed.recipients.every((id, i) => id === targets[i]) &&
-      (failed.images?.length ?? 0) === images.length &&
-      images.every(({ mime, data }, i) => {
-        const sent = failed.images?.[i];
-        return sent?.mime === mime && sent.data === data;
-      }) &&
-      ((failed.quote ?? null) === quote || JSON.stringify(failed.quote) === JSON.stringify(quote));
+    const samePayload = (
+      candidate: Extract<Command, { type: "send_message" }> | null,
+    ): candidate is Extract<Command, { type: "send_message" }> =>
+      Boolean(
+        candidate &&
+          candidate.content === content &&
+          candidate.broadcast === isBroadcast &&
+          candidate.recipients.length === targets.length &&
+          candidate.recipients.every((id, i) => id === targets[i]) &&
+          (candidate.images?.length ?? 0) === images.length &&
+          images.every(({ mime, data }, i) => {
+            const sent = candidate.images?.[i];
+            return sent?.mime === mime && sent.data === data;
+          }) &&
+          ((candidate.quote ?? null) === quote ||
+            JSON.stringify(candidate.quote) === JSON.stringify(quote)),
+      );
+    const retry = samePayload(failed)
+      ? failed
+      : samePayload(target.editingFailed)
+        ? target.editingFailed
+        : null;
     const message = {
       type: "send_message" as const,
       task_id: taskId,
-      message_id: retry ? failed.message_id : crypto.randomUUID(),
+      message_id: retry ? retry.message_id : crypto.randomUUID(),
       content,
       recipients: targets,
       broadcast: isBroadcast,
@@ -340,15 +411,20 @@
       ...(quote ? { quote } : {}),
       ...(images.length ? { images } : {}),
     };
+    const matchesSubmittedDraft = () =>
+      target.text === text &&
+      target.broadcast === broadcast &&
+      target.recipients === recipients &&
+      target.quote === quote &&
+      target.clipboard.images === images;
     target.busy = true;
     target.error = "";
     try {
       await session.request(message);
-      target.failed = null;
-      if (target.text === text && target.broadcast === broadcast &&
-          target.recipients === recipients && target.quote === quote &&
-          target.clipboard.images === images) {
-        target.clear();
+      target.clearFailed();
+      target.editingFailed = null;
+      if (matchesSubmittedDraft()) {
+        target.clearComposer();
       }
       if (session.selected === message.task_id) {
         if (viewport?.isConnected && draft === target) {
@@ -362,9 +438,90 @@
     } catch (e) {
       target.error = e instanceof Error ? e.message : String(e);
       target.failed = message;
+      target.failedRecipients = [...recipients];
+      target.editingFailed = null;
+      if (matchesSubmittedDraft()) {
+        target.clearComposer();
+      }
+      if (
+        session.selected === message.task_id &&
+        viewport?.isConnected &&
+        draft === target
+      ) {
+        follow = true;
+        stickToBottom();
+      }
     } finally {
       target.busy = false;
     }
+  }
+
+  async function retryFailed(): Promise<void> {
+    const target = draft;
+    const failed = target.failed;
+    if (
+      !failed ||
+      !session.connected ||
+      session.updating ||
+      target.busy ||
+      resending
+    ) {
+      return;
+    }
+    target.busy = true;
+    target.error = "";
+    try {
+      await session.request(failed);
+      if (target.failed === failed) {
+        target.clearFailed();
+      }
+      if (session.selected === failed.task_id) {
+        if (viewport?.isConnected && draft === target) {
+          follow = true;
+          stickToBottom();
+        }
+        if (!session.messages.some((m) => m.id === failed.message_id)) {
+          void session.refreshTaskChat(failed.task_id);
+        }
+      }
+    } catch (e) {
+      if (target.failed === failed) {
+        target.error = e instanceof Error ? e.message : String(e);
+      }
+    } finally {
+      target.busy = false;
+    }
+  }
+
+  function editFailed(): void {
+    const target = draft;
+    const failed = target.failed;
+    if (!failed || target.busy || resending) return;
+    const existing = target.text.trim();
+    target.text =
+      existing && failed.content
+        ? `${failed.content}\n${existing}`
+        : failed.content || target.text;
+    if (failed.quote && !target.quote) {
+      target.quote = failed.quote;
+    }
+    if (failed.images?.length && !target.clipboard.images.length) {
+      target.clipboard.replace(failed.images);
+    }
+    if (mode === "group") {
+      target.broadcast = failed.broadcast;
+      target.recipients = failed.broadcast ? [] : [...target.failedRecipients];
+    }
+    target.editingFailed = failed;
+    target.clearFailed();
+    void tick().then(() => composerRef?.focus());
+  }
+
+  function discardFailed(): void {
+    const target = draft;
+    if (!target.failed || target.busy) return;
+    target.clearFailed();
+    target.editingFailed = null;
   }
 
   async function resend(message: ChatMessage, recipient: AgentId): Promise<void> {
@@ -913,6 +1070,22 @@
             <pre class="generation-detail" bind:this={detailViewport}>{generation.detail}</pre>
           {/if}
         </div>
+      {:else if thinkingPlaceholder}
+        <div class="thinking-placeholder" aria-live="polite">
+          <span
+            class="status-dot"
+            class:running={!(
+              (mode === "assistant" && stoppingTask) ||
+              (mode === "dm" && stoppingMember)
+            )}
+            class:connecting={Boolean(
+              (mode === "assistant" && stoppingTask) ||
+                (mode === "dm" && stoppingMember),
+            )}
+            aria-hidden="true"
+          ></span>
+          <span class="thinking-placeholder-text">{thinkingPlaceholder}</span>
+        </div>
       {/if}
 
       {#if result}
@@ -1011,9 +1184,44 @@
               {#if draft.failed.content}<p class="msg-text">{draft.failed.content}</p>{/if}
               <ImagePreviews images={draft.failed.images ?? []} />
             </div>
-            <div class="failed-hint">
-              <AlertCircle size={11} />
-              <span>{t("chat.sendFailed", { error: tDynamic(draft.error) })}</span>
+            <div class="failed-footer">
+              <div class="failed-hint" role="alert">
+                <AlertCircle size={12} />
+                <span>
+                  {draft.busy
+                    ? t("common.retrying")
+                    : t("chat.sendFailed", { error: tDynamic(draft.error) })}
+                </span>
+              </div>
+              <div class="failed-actions">
+                <button
+                  type="button"
+                  class="sm primary failed-action-btn"
+                  disabled={!session.connected || session.updating || draft.busy || Boolean(resending)}
+                  onclick={() => void retryFailed()}
+                >
+                  <RotateCcw size={12} />
+                  <span>{draft.busy ? t("common.retrying") : t("common.retry")}</span>
+                </button>
+                <button
+                  type="button"
+                  class="sm ghost failed-action-btn"
+                  disabled={draft.busy || Boolean(resending)}
+                  onclick={editFailed}
+                >
+                  <Pencil size={12} />
+                  <span>{t("common.edit")}</span>
+                </button>
+                <button
+                  type="button"
+                  class="sm ghost failed-action-btn"
+                  disabled={draft.busy}
+                  onclick={discardFailed}
+                >
+                  <Trash2 size={12} />
+                  <span>{t("chat.discardFailed")}</span>
+                </button>
+              </div>
             </div>
           </div>
         </article>
@@ -1085,6 +1293,9 @@
     {failedTask}
     busy={draft.busy}
     {resending}
+    canStop={mode !== "dm" && canStopTask}
+    stopping={stoppingTask}
+    onStop={onStopTask}
     bind:draft={draft.text}
     bind:draftQuote={draft.quote}
     quoteSender={draft.quote ? resolveQuoteSender(draft.quote.source) : ""}
@@ -1363,6 +1574,36 @@
     overflow-wrap: anywhere;
   }
 
+  .thinking-placeholder {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 10px 24px 8px 70px;
+    color: var(--text-secondary);
+    font-size: 12.5px;
+    line-height: 1.45;
+  }
+
+  .thinking-placeholder-text {
+    animation: thinking-breathe 2.2s ease-in-out infinite;
+  }
+
+  @keyframes thinking-breathe {
+    0%,
+    100% {
+      opacity: 0.95;
+    }
+    50% {
+      opacity: 0.56;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .thinking-placeholder-text {
+      animation: none;
+    }
+  }
+
   .generation-status {
     display: flex;
     align-items: center;
@@ -1629,13 +1870,35 @@
     color: var(--text-muted);
   }
 
+  .failed-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 3px;
+  }
+
   .failed-hint {
     display: inline-flex;
     align-items: center;
     gap: 5px;
     font-size: 11.5px;
     color: var(--status-danger);
-    margin-top: 2px;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .failed-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+
+  .failed-action-btn {
+    padding: 3px 9px;
+    font-size: 11.5px;
   }
 
   /* Task Failure Recovery Block */
@@ -1696,6 +1959,11 @@
     }
     .failure-wrap {
       padding: 8px 12px;
+    }
+    .thinking-placeholder,
+    .generation {
+      padding-left: 49px;
+      padding-right: 12px;
     }
     .date-divider {
       padding: 8px 12px 4px;

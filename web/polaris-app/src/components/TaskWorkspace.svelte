@@ -53,8 +53,11 @@
   const hasCacheBreakdown = $derived(
     displayedUsage.cached_input_tokens > 0 || uncachedInputTokens > 0,
   );
+  const isTaskActive = $derived(
+    session.status === "running" || session.status === "pending",
+  );
   // An agent may finish many tools before its first turn reports usage.
-  const missingUsage = $derived(session.status === "running" ? t("ws.usagePending") : t("ws.usageUnrecorded"));
+  const missingUsage = $derived(isTaskActive ? t("ws.usagePending") : t("ws.usageUnrecorded"));
   const isAbnormalTaskStatus = $derived(
     session.status === "failed" ||
       session.status === "halted" ||
@@ -86,6 +89,7 @@
   let panel = $state<"team" | "activity" | null>(null);
   let retrying = $state(false);
   let retryError = $state("");
+  let stopTaskRequestedFor = $state<string | null>(null);
   let stopRequestedFor = $state<AgentId | null>(null);
 
   const assistant = $derived(rootAssistant(session.agents));
@@ -134,6 +138,38 @@
         (node.status === "running" || node.status === "waiting"),
     ),
   );
+
+  $effect(() => {
+    if (
+      stopTaskRequestedFor &&
+      (session.selected !== stopTaskRequestedFor || !isTaskActive)
+    ) {
+      stopTaskRequestedFor = null;
+    }
+  });
+
+  const stoppingTask = $derived(
+    Boolean(
+      session.selected &&
+        stopTaskRequestedFor === session.selected &&
+        isTaskActive,
+    ),
+  );
+
+  async function stopCurrentTask(): Promise<void> {
+    const taskId = session.selected;
+    if (!taskId || !isTaskActive || !session.connected || stopTaskRequestedFor === taskId) {
+      return;
+    }
+    stopTaskRequestedFor = taskId;
+    const requested = await session.perform(
+      () => session.request({ type: "stop_task", task_id: taskId }),
+      t("app.notice.stopRequested"),
+    );
+    if (!requested && stopTaskRequestedFor === taskId) {
+      stopTaskRequestedFor = null;
+    }
+  }
 
   $effect(() => {
     if (
@@ -386,7 +422,7 @@
         {:else}
           <span
             class="status-dot ws-status-dot"
-            class:running={session.status === "running"}
+            class:running={isTaskActive}
             class:succeeded={session.status === "succeeded"}
             role="img"
             title={taskStatusLabel(session.status)}
@@ -499,15 +535,15 @@
         />
       {/if}
 
-      {#if session.status === "running"}
+      {#if isTaskActive}
         <button
           type="button"
           class="danger sm"
-          onclick={() =>
-            session.send({ type: "stop_task", task_id: session.selected! })}
+          disabled={!session.connected || stoppingTask}
+          onclick={stopCurrentTask}
         >
           <Square size={12} />
-          <span>{t("ws.stopTask")}</span>
+          <span>{stoppingTask ? t("chat.stopping") : t("ws.stopTask")}</span>
         </button>
       {:else if (session.status === "aborted" || session.status === "halted") && session.ready}
         <button type="button" class="sm primary" disabled={retrying} onclick={recoverTask}>
@@ -556,7 +592,10 @@
             onIgnore={session.canIgnore(session.status) && ownTask
               ? () => ownTask && session.ignoreTask(ownTask.id)
               : undefined}
-            canStopMember={session.status === "running" && Boolean(selectedChild)}
+            canStopTask={isTaskActive}
+            {stoppingTask}
+            onStopTask={stopCurrentTask}
+            canStopMember={isTaskActive && Boolean(selectedChild)}
             stoppingMember={Boolean(selectedChild && stopRequestedFor === selectedChild.id)}
             onStopMember={stopSelectedChild}
             onselectAgent={selectAgent}
