@@ -765,17 +765,58 @@ impl Executor {
 
     fn finish_inference(
         &mut self,
-        (response, compaction, compacted): Completion,
-        mut context: crate::llm::capacity::ObservedContext,
+        (response, extra_usage, compacted): Completion,
+        context: crate::llm::capacity::ObservedContext,
     ) -> std::result::Result<LlmResponse, LlmError> {
-        self.pending_usage.add(compaction);
+        self.pending_usage.add(extra_usage);
         self.context_changed |= compacted;
-        if let Ok(response) = &response {
-            context.input_tokens = response.usage.input_tokens;
-            context.output_tokens = response.usage.output_tokens;
-            self.state.observed_context = Some(context);
+        let response = response?;
+        self.observe_response(&response, context);
+        Ok(response)
+    }
+
+    fn observe_response(&mut self, response: &LlmResponse, mut context: crate::llm::capacity::ObservedContext) {
+        context.input_tokens = response.usage.input_tokens;
+        context.output_tokens = response.usage.output_tokens;
+        self.state.observed_context = Some(context);
+    }
+
+    pub(super) fn collect_stream_charge(&mut self) {
+        if let Some(charge) = self.stream_charge.take() {
+            if let Some(usage) = charge.get() {
+                self.pending_usage.add(*usage);
+            }
         }
-        response
+    }
+
+    /// Only early dispatch can leave both the previous input and a new call
+    /// pending. After interruption the provider's durable receipt determines
+    /// which ID (if any) actually needs a function_call_output.
+    pub(super) async fn reconcile_streamed_call(&mut self) -> Result<()> {
+        let Some(batch) = self.state.inflight.as_ref().filter(|_| self.state.pending_call.is_some()) else {
+            return Ok(());
+        };
+        let receipt = match &self.durable {
+            Some((store, task, agent)) => crate::llm::durable::receipt(
+                store, *task, *agent, &self.prompt_cache_key, batch.id,
+            ).await?,
+            None => None,
+        };
+        const NOTICE: &str = "An operation may have started before its response was confirmed. Check its actual effect before continuing. Do not repeat an action already applied.";
+        self.state.pending_call = None;
+        if let Some(receipt) = receipt {
+            self.state.inflight = None;
+            if let Some(call) = receipt.tool_calls.into_iter().next() {
+                self.state.pending_call = Some(PendingCall {
+                    id: call.call_id, observation: self.history.len(), feedback: Some(NOTICE.into()),
+                });
+                return Ok(());
+            }
+        }
+        // No call was committed. Preserve the preceding tool's output and
+        // any original messages without manufacturing a new callback.
+        self.append_context(NOTICE.into());
+        Ok(())
     }
 
     pub(super) async fn run_operation(
@@ -787,15 +828,32 @@ impl Executor {
             return self.apply_step(step, conversations).await;
         };
         let future = pending.future.into_inner().expect("unshared stream");
-        let (result, end) = tokio::join!(self.apply_step(step, conversations), future);
-        let response = self.finish_inference(end, pending.context)?;
-        self.pending_usage.add(response.usage);
+        // The model may settle while the tool is still running. Publish the
+        // charge immediately so cancelling the join cannot throw it away.
+        let charge = Arc::new(std::sync::OnceLock::new());
+        self.stream_charge = Some(charge.clone());
+        let settle = async move {
+            let (response, mut usage, compacted) = future.await;
+            let billed = match &response {
+                Ok(response) => Some(response.usage),
+                Err(error) => error.reported_usage(),
+            };
+            if let Some(billed) = billed { usage.add(billed); }
+            let _ = charge.set(usage);
+            (response, compacted)
+        };
+        let (result, (response, compacted)) = tokio::join!(self.apply_step(step, conversations), settle);
+        self.collect_stream_charge();
+        self.context_changed |= compacted;
+        let response = response?;
+        self.observe_response(&response, pending.context);
         if response.tool_calls.as_slice() != [pending.call] {
             return Err(LlmError::Provider(
                 "工具调用在执行后发生变化，已停止，未重新执行。".into(),
             )
             .into());
         }
+        self.state.inflight = None;
         result
     }
 }

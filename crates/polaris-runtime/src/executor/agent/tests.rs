@@ -87,6 +87,34 @@ async fn role_scope_and_schema_rejections_never_reach_the_workspace() {
 }
 
 #[tokio::test]
+async fn one_agent_read_returns_independent_utf8_windows_in_a_single_callback() {
+    let (work, script, mut executor) = setup(vec![
+        tool("windows", "read", json!({
+            "file":"a", "offset":3, "max_bytes":4, "intent":"compare",
+            "also":[{"file":"b","offset":4,"max_bytes":4}]
+        })),
+        AgentEvent::Text("compared".into()), finish(),
+    ]);
+    std::fs::write(work.path().join("a"), "开甲!末").unwrap();
+    std::fs::write(work.path().join("b"), "head乙!尾").unwrap();
+    let (plan, _) = executor.decide_step(None).await.unwrap();
+    assert_eq!(plan.steps.len(), 2);
+    for step in plan.steps {
+        let event = executor.execute_step(step, None).await.unwrap();
+        assert!(matches!(&event.kind, EventKind::ToolCall(t) if t.tool == "read" && t.error.is_none()));
+    }
+    let last = executor.step().await.unwrap();
+    assert!(matches!(last.kind, EventKind::ExecutorExited { .. }));
+    let replies = script.replies.lock().unwrap();
+    assert!(matches!(replies.as_slice(),
+        [AgentInput::ToolResult { call_id, content, is_error: false }]
+        if call_id == "windows" && content.matches("甲!").count() == 1
+            && content.matches("乙!").count() == 1 && content.contains("next_offset=7")
+            && content.contains("next_offset=8") && !content.contains("末") && !content.contains("尾")
+    ));
+}
+
+#[tokio::test]
 async fn duplicate_tool_identifiers_cannot_repeat_effects() {
     let (work, _, mut executor) = setup(vec![
         tool(
@@ -293,9 +321,51 @@ async fn missing_agent_cursor_opens_an_isolated_session_with_only_frozen_input()
 }
 
 #[tokio::test]
+async fn empty_turn_continues_in_the_same_session_without_replaying_a_callback() {
+    let (work, script, mut executor) = setup(vec![
+        finish(),
+        tool("read-once", "read", json!({"file":"receipt","intent":"inspect"})),
+        AgentEvent::Text("  ".into()),
+        finish(),
+        AgentEvent::Text("read".into()),
+        finish(),
+    ]);
+    std::fs::write(work.path().join("receipt"), "original result").unwrap();
+    executor.append_context("original instruction".into());
+    assert!(matches!(executor.step().await.unwrap().kind, EventKind::ToolCall(_)));
+    assert!(matches!(executor.step().await.unwrap().kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(executor.take_usage().total(), 3 * 43);
+    assert_eq!(executor.take_usage().total(), 0);
+    let assignments = script.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 1);
+    assert!(assignments[0].goal.contains("original instruction"));
+    assert_eq!(executor.state.agent_session, assignments[0].session_key);
+    let replies = script.replies.lock().unwrap();
+    assert_eq!(replies.len(), 3);
+    for i in [0,2] {
+        assert!(matches!(&replies[i], AgentInput::Message { text, images }
+            if !text.trim().is_empty() && !text.contains("original instruction")
+                && !text.contains("original result") && images.is_empty()));
+    }
+    assert!(matches!(&replies[1], AgentInput::ToolResult { call_id, content, is_error: false }
+        if call_id == "read-once" && content.contains("original result")));
+}
+
+#[tokio::test]
+async fn empty_turn_stops_at_the_repair_limit_and_keeps_usage() {
+    let (_work, script, mut executor) = setup(vec![finish(), finish(), finish()]);
+    assert!(matches!(executor.step().await,
+        Err(ExecutorError::Llm(LlmError::Incomplete { .. }))));
+    assert!(executor.terminal_summary().is_none());
+    assert_eq!(executor.take_usage().total(), 3 * 43);
+    assert_eq!(script.replies.lock().unwrap().len(), 2);
+    assert!(executor.state.inflight.is_none());
+}
+
+#[tokio::test]
 async fn an_empty_end_turn_or_a_provider_failure_cannot_submit_the_task() {
     for events in [
-        vec![finish()],
+        vec![AgentEvent::Finished { usage: None }, AgentEvent::Failed("denied".into())],
         vec![
             AgentEvent::Text("draft".into()),
             AgentEvent::Failed("denied".into()),
@@ -476,6 +546,68 @@ impl AgentSession for ExpiringSession {
             .pop_front()
             .expect("unexpected poll");
         Ok(vec![event])
+    }
+}
+
+#[tokio::test]
+async fn expired_terminal_ack_preserves_submission_without_replaying_it() {
+    let work = tempfile::tempdir().unwrap();
+    let client = ExpiringClient::new(vec![(
+        vec![tool("submit", "done", json!({"summary":"ready"}))],
+        HashSet::from(["submit".to_owned()]),
+    )]);
+    let mut executor = Executor::new(
+        client.clone(),
+        ModelId::new("agent"),
+        work.path().into(),
+        "finish task".into(),
+        vec![],
+    );
+
+    let event = executor.step().await.unwrap();
+    assert!(matches!(event.kind, EventKind::ExecutorExited { .. }));
+    assert_eq!(executor.terminal_summary().as_deref(), Some("ready"));
+    assert_eq!(executor.take_usage().total(), 0);
+    assert!(executor.assignment.is_none());
+    assert!(executor.state.pending_call.is_none());
+    let assignments = client.assignments.lock().unwrap();
+    assert_eq!(assignments.len(), 1);
+    assert!(assignments[0].session_key.is_some());
+    assert_eq!(executor.state.agent_session, assignments[0].session_key);
+    assert!(client.replies.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn terminal_ack_expiry_does_not_mask_failures_or_release_other_requests() {
+    let expired = TOOL_CALLBACK_EXPIRED;
+    for (name, input_error, failure) in [
+        ("done", Some(expired), Some("permission denied")),
+        ("done", None, Some(expired)),
+        ("done", Some("session closed"), None),
+        ("done", Some("cancelled"), None),
+        ("delegate", Some(expired), None),
+        ("conversation_await_task", Some(expired), None),
+    ] {
+        let mut assignment = Assignment {
+            session: Box::new(TransientSession {
+                events: Default::default(),
+                fail_input: std::sync::Mutex::new(input_error.map(str::to_owned)),
+            }),
+            session_key: "existing".into(),
+            queued: failure
+                .map(|reason| AgentEvent::Failed(reason.into()))
+                .into_iter()
+                .collect(),
+            seen: HashSet::new(),
+            failed: false,
+            turn_active: true,
+        };
+        let AgentEvent::Tool(call) = tool("request", name, json!({})) else {
+            unreachable!()
+        };
+        let error = assignment.acknowledge_boundary(&call).await.unwrap_err();
+        assert!(matches!(error, LlmError::Provider(ref reason)
+            if reason == failure.or(input_error).unwrap()), "{name}: {error}");
     }
 }
 

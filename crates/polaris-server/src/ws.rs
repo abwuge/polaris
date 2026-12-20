@@ -685,6 +685,14 @@ pub async fn handle_text_connection(
                     Err(e) => reply.error(e),
                 }
             }
+            Command::GetTaskUsage { task_id, before } => {
+                match state.store.model_usage_page(task_id, before).await {
+                    Ok((receipts, next_before)) => {
+                        reply.send(ServerEvent::TaskUsage { task_id, receipts, next_before });
+                    }
+                    Err(e) => reply.error(e),
+                }
+            }
             Command::GetTaskChat {
                 task_id,
                 after_seq,
@@ -2135,7 +2143,12 @@ async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<(
                 Ok((_, tokens)) => {
                     // A closed member chat is separate from the last execution
                     // budget, but belongs to the lifetime usage ledger.
-                    state.store.append_closed_chat_usage(task, &node, &selected.model.id, tokens).await?;
+                    let binding = RoleSettings {
+                        profile_id: assignment.profile_id.clone(),
+                        model_override: selected.model.id.clone(),
+                        reasoning_effort: Some(selected.model.effort.clone()),
+                    };
+                    state.store.append_closed_chat_usage(task, &node, binding, tokens).await?;
                 }
                 Err(error) => {
                     let error = error.to_string();
@@ -4563,9 +4576,67 @@ mod memory_protocol_tests {
         (tx, rx, handle)
     }
 
-    async fn receive(rx: &mut mpsc::Receiver<String>) -> Frame<ServerEvent> {
-        let text = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap();
-        serde_json::from_str(&text).unwrap()
+    #[tokio::test]
+    async fn model_usage_pages_are_task_scoped_stable_and_content_free() {
+        use polaris_core::{AgentRole, Event, EventKind, EventSeq, RoleSettings, RoleStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let task_id = store.queue_task("metered".into(), "/test", false).await.unwrap();
+        let other = store.queue_task("other".into(), "/test", false).await.unwrap();
+        let (tx, mut rx, connection) = connect_test_client(state).await;
+        let first = store.last_event_seq(task_id).await.unwrap().0 + 1;
+        let event = |task_id, i| Event {
+            task_id, seq: EventSeq(first + i), timestamp: chrono::Utc::now(), agent_id: None,
+            executor_intent: Some("private-intent".into()),
+            kind: EventKind::RoleActivity {
+                role: if i == 1 { AgentRole::QualityGate } else { AgentRole::Assistant },
+                status: RoleStatus::Completed,
+                model: "actual".into(),
+                model_binding: (i > 0).then(|| RoleSettings {
+                    profile_id: "selected".into(), model_override: "actual".into(),
+                    ..Default::default()
+                }),
+                summary: "private-summary".into(),
+                input_tokens: if i > 0 && i < 129 { 10 } else { 0 },
+                output_tokens: u32::from(i == 0),
+                cached_input_tokens: (i > 0).then_some(6),
+            },
+        };
+        for i in 0..=129 {
+            store.append_event(&event(task_id, i)).await.unwrap();
+        }
+        store.append_event(&event(other, 0)).await.unwrap();
+        let page = |before| Command::GetTaskUsage { task_id, before };
+        let response = roundtrip(&tx, &mut rx, 2, page(None)).await;
+        assert!(!serde_json::to_string(&response).unwrap().contains("private-"));
+        let ServerEvent::TaskUsage { task_id: actual, receipts, next_before } = response else {
+            panic!("expected metered page");
+        };
+        assert_eq!(actual, task_id);
+        assert_eq!(receipts.len(), 128);
+        assert_eq!(receipts[0].seq, EventSeq(first + 128));
+        assert_eq!(receipts[0].model_binding.as_ref().unwrap().profile_id, "selected");
+        assert_eq!(receipts[0].cached_input_tokens, Some(6));
+        assert_eq!(receipts[127].role, AgentRole::QualityGate);
+        assert_eq!(next_before, Some(EventSeq(first + 1)));
+
+        let mut fresh = event(task_id, 0);
+        fresh.seq = EventSeq(first + 130);
+        store.append_event(&fresh).await.unwrap();
+        let ServerEvent::TaskUsage { receipts, next_before: None, .. } =
+            roundtrip(&tx, &mut rx, 3, page(next_before)).await
+        else { panic!("expected final page"); };
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0].seq, EventSeq(first));
+        assert_eq!(receipts[0].output_tokens, 1);
+        assert_eq!(receipts[0].cached_input_tokens, None);
+        assert!(receipts[0].model_binding.is_none());
+        assert!(matches!(roundtrip(&tx, &mut rx, 4, page(Some(EventSeq::ZERO))).await,
+            ServerEvent::TaskUsage { receipts, next_before: None, .. } if receipts.is_empty()));
+        drop(tx);
+        connection.await.unwrap();
     }
 
     #[tokio::test]

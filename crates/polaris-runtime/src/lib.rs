@@ -16,6 +16,7 @@ pub mod settings;
 pub mod store;
 pub mod telemetry;
 mod workspace;
+mod text_page;
 
 pub use executor::{Executor, ExecutorStep};
 pub use orchestrator::{

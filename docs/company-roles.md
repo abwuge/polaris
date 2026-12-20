@@ -16,7 +16,9 @@ Every runtime member has its own UUID, parent link, instructions, and status. Mu
 - A parent role can read, edit, run commands, report progress, delegate, or submit completion. Deterministic sequential operations may be batched in one decision (up to 8 actions); each runs in order with its own receipt, stopping on failure or a new user message.
 - Each delegated child runs in an isolated copy of the workspace with branch-local criteria and checks runnable on its work alone.
 - Verified child changes merge serially into the parent workspace. Cross-child checks (`integration_checks`) run on the parent after merging. On conflict or failure, modified child copies are retained and their paths are reported for recovery.
-- The root assistant operates directly on the selected workspace without switching Git branches, initializing a repo, or staging files.
+- Starting a root task preserves the selected branch and its index. Polaris uses a detached worktree for a clean Git checkout or concurrent Git work. A lone task in a dirty checkout can work in place with the user's edits.
+- Approved changes from an isolated task land on the original branch in completion order. A branch switch, temporary lock or ongoing Git operation defers integration until the checkout is ready. Polaris keeps local edits in place and refuses to overwrite ignored files. A content conflict triggers a new review after resolution.
+- Polaris uses the configured Git identity and signing policy. If signing fails, restore access and select **Resume Task**. Polaris can retry Git without another model call, even after a restart. It checks the task checkout's HEAD, changed files and index against the approved revision. If they changed, restore the reviewed version or send a message requesting a new review.
 - Multiple top-level tasks can run in parallel in the same directory. Active peer snapshots surface other running or queued tasks so sessions can coordinate ownership and handoff timing before modifying shared files.
 
 ### Shared Exploration Before Forking

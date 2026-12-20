@@ -161,6 +161,99 @@ fn advertised_calls_match_executor_operations() {
 }
 
 #[test]
+fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
+    let tools = tools(AgentRole::Assistant, false, false, false, false);
+    let mut request = json!({
+        "file":"a", "offset":3, "max_bytes":10, "intent":"compare sections", "task_title":"Compare",
+        "phase":"Read", "review_criteria":["different regions"],
+        "also":[{"file":"b","max_bytes":19000},{"file":"c","offset":40},{"file":"d"}]
+    });
+    let args = decision(&call("read", request.clone()), &tools).unwrap();
+    let reads = args["steps"].as_array().unwrap();
+    assert_eq!(reads.len(), 4);
+    assert_eq!(reads[0]["max_bytes"], 10);
+    assert_eq!(reads[0]["offset"], 3);
+    assert_eq!(reads[1]["max_bytes"], 2048);
+    assert_eq!(reads[2]["offset"], 40);
+    assert_eq!(reads[3]["max_bytes"], 2048);
+    for read in reads {
+        assert_eq!(read["step"], "read");
+        assert_eq!(read["intent"], "compare sections");
+        assert!(read.get("task_title").is_none());
+    }
+    assert_eq!(args["task_title"], "Compare");
+    assert_eq!(args["phase"], "Read");
+    assert_eq!(args["review_criteria"], json!(["different regions"]));
+    assert!(args.get("step").is_none());
+    assert!(args.get("file").is_none());
+    request["also"].as_array_mut().unwrap().push(json!({"file":"e"}));
+    assert!(decision(&call("read", request.clone()), &tools).is_err());
+    for extra in [
+        json!({"file":"a","step":"run","command":"test"}),
+        json!({"file":"a","task_title":"spoof"}),
+        json!({"file":"a","offset":-1}),
+        json!({"file":""}),
+    ] {
+        request["also"] = json!([extra]);
+        assert!(decision(&call("read", request.clone()), &tools).is_err());
+    }
+    let shared = discovery_tools();
+    assert_eq!(shared.len(), 2);
+    let read = call("read", json!({"file":"a","intent":"compare","also":[{"file":"b"}]}));
+    assert!(decision(&read, &shared).is_err());
+}
+
+#[test]
+fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
+    let all = tools(AgentRole::Assistant, true, false, false, false);
+    let inspect = call("inspect", json!({
+        "path":".","pattern":"first","intent":"compare","phase":"Search",
+        "also":[{"path":"src","pattern":"next","offset":12,"max_bytes":7}]
+    }));
+    let plan = decision(&inspect, &all).unwrap();
+    assert_eq!(plan["phase"], "Search");
+    assert_eq!(plan["steps"][0]["step"], "inspect");
+    assert_eq!(plan["steps"][0]["pattern"], "first");
+    assert_eq!(plan["steps"][0]["max_bytes"], 4096);
+    assert_eq!(plan["steps"][1]["offset"], 12);
+    assert_eq!(plan["steps"][1]["max_bytes"], 7);
+    assert!(decision(&inspect, &discovery_tools()).is_err());
+    let probe = "autonomous_probe_workspace";
+    let mut args = json!({
+        "workspace":"/project","mode":"list","path":".","intent":"compare",
+        "also":[{"mode":"search","pattern":"next"},{"mode":"read","path":"src/lib.rs"}]
+    });
+    let plan = decision(&call(probe, args.clone()), &all).unwrap();
+    assert!(!plan.as_object().unwrap().contains_key("workspace"));
+    assert_eq!(plan["steps"][0]["mode"], "list");
+    assert!(plan["steps"][1].get("path").is_none());
+    assert_eq!(plan["steps"][2]["path"], "src/lib.rs");
+    for step in plan["steps"].as_array().unwrap() {
+        assert_eq!(step["intent"], "compare");
+        assert_eq!(step["max_bytes"], 8192 / 3);
+        assert_eq!(step["step"], "conversation");
+        assert_eq!(step["action"], probe);
+        assert_eq!(step["workspace"], "/project");
+        serde_json::from_value::<ExecutorStep>(step.clone()).unwrap();
+    }
+    let worker = tools(AgentRole::Executor, true, false, false, false);
+    assert!(decision(&call(probe, args.clone()), &worker).is_err());
+    for extra in [
+        json!({"mode":"list","workspace":"/other"}),
+        json!({"mode":"list","action":"autonomous_publish_item"}),
+        json!({"mode":"overview"}), json!({}),
+        json!({"mode":"read","path":"   "}), json!({"mode":"search","pattern":" "}),
+        json!({"mode":"list","also":[{"mode":"list"}]}),
+    ] {
+        args["also"] = json!([extra]);
+        assert!(decision(&call(probe, args.clone()), &all).is_err());
+    }
+    args["also"] = json!([{"mode":"list"}]);
+    args["mode"] = "overview".into();
+    assert!(decision(&call(probe, args), &all).is_err());
+}
+
+#[test]
 fn native_tools_are_scoped_to_available_capabilities() {
     let limited = tools(AgentRole::Executor, false, false, false, false);
     let names: Vec<_> = limited

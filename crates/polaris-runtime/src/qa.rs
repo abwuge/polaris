@@ -1,6 +1,8 @@
 //! Independent review. Only a fresh, explicit decision can request a workspace check.
 
 mod agent;
+mod output;
+use output::{open_output, Sources};
 
 #[cfg(test)]
 mod api_tests;
@@ -83,6 +85,8 @@ pub struct QualityGate {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ReviewHistory {
     last_turn: Option<(String,uuid::Uuid)>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage_returned_for: Option<uuid::Uuid>,
     #[serde(default)]
     accepted_boundary: Option<uuid::Uuid>,
     #[serde(default)]
@@ -157,6 +161,40 @@ impl QualityGate {
     pub(crate) fn with_context(mut self, context: polaris_core::ContextSettings) -> Self {
         self.context = Some(context);
         self
+    }
+
+    async fn review_error(
+        &self,
+        task: TaskId,
+        stream: &str,
+        consumed: Option<uuid::Uuid>,
+        attempted: uuid::Uuid,
+        error: LlmError,
+        spent: TokenUsage,
+    ) -> RoleError {
+        // The previous decision may still be needed to reopen its evidence.
+        // A wrapper can also fail after committing a newer receipt. Only mark
+        // the actual stored turn if this error returns its usage to the caller.
+        let reported = error.reported_usage().map(|_| attempted.to_string());
+        if consumed.is_some() || reported.is_some() {
+            let result = sqlx::query(
+                "UPDATE context_state
+                 SET body=json_set(body,'$.usage_returned_for',json_extract(body,'$.last_turn[1]'))
+                 WHERE task_id=? AND agent_id=? AND stream=?
+                   AND json_extract(body,'$.last_turn[1]') IN (?,?)",
+            )
+            .bind(task.to_string())
+            .bind(self.quality.to_string())
+            .bind(stream)
+            .bind(consumed.map(|id| id.to_string()))
+            .bind(reported)
+            .execute(&self.store.pool)
+            .await;
+            if let Err(storage) = result {
+                tracing::warn!(%storage, "could not mark returned review usage");
+            }
+        }
+        RoleError::from_model(error, spent)
     }
 
     pub async fn evaluate(
@@ -243,6 +281,7 @@ impl QualityGate {
             if signature==&evidence_signature {
                 crate::llm::durable::receipt(&self.store,task_id,self.quality,&cache_key,*id)
                     .await.map_err(|e|RoleError::new(e.to_string()))?
+                    .map(|response| (*id, response))
             } else {None}
         } else {None};
         let raw_checks: Vec<_> = check_results
@@ -254,6 +293,7 @@ impl QualityGate {
             })
             .collect();
         let mut spent = TokenUsage::default();
+        let mut consumed_turn = None;
         // References may be chosen for new evidence before its first send.
         // An earlier review request and reply are never replaced by a new one.
         let tuning = self.store.tuning();
@@ -324,6 +364,7 @@ impl QualityGate {
         let mut opened = HashSet::new();
         let mut requested: Option<Vec<serde_json::Value>> = None;
         let mut repair: Option<String> = None;
+        let mut continue_incomplete = false;
         let mut continuations: u32 = 0;
         let mut unconfirmed = false;
         let parsed = loop {
@@ -334,7 +375,12 @@ impl QualityGate {
                             text.starts_with("Runtime-validated attachment bytes for this delivery:")
                         })));
             let from_history = recovered.is_some();
-            let parsed_step = if let Some(response) = recovered.take() {
+            let parsed_step = if let Some((id, mut response)) = recovered.take() {
+                if history.usage_returned_for == Some(id) {
+                    response.usage = TokenUsage::default();
+                } else {
+                    consumed_turn = Some(id);
+                }
                 parse_response::<ReviewDecision>(response)
             } else if let Some(reviewer) = reviewer {
                 Ok(agent::review(
@@ -413,10 +459,20 @@ impl QualityGate {
                         history.submission(&evidence, &checks, &missing_checks, &new_outputs, accepted, options)
                     }
                 };
-                let request=message_request(model,PROMPT,Some(cache_key.clone()),vec![submission]);
+                let mut request = message_request(model, PROMPT, Some(cache_key.clone()), vec![submission]);
+                if continue_incomplete {
+                    // Unlike a malformed but committed reply, an incomplete
+                    // turn did not commit its submission or requested evidence.
+                    request.messages.push(Message {
+                        role: Role::User,
+                        images: vec![],
+                        content: empty_response_repair_prompt(execution.is_some(), preferred_language),
+                    });
+                }
                 let turn_id=uuid::Uuid::new_v4();
                 let mut next=history.clone();
                 next.last_turn=Some((evidence_signature.clone(),turn_id));
+                next.usage_returned_for = None;
                 if repair.is_some() {
                 } else if requested.is_some() {
                     next.evidence_ids.extend(opened.iter().cloned());
@@ -431,16 +487,36 @@ impl QualityGate {
                     }
                     self.client.complete(request).await
                 });
-                let (result, compact_usage,_) = if let Some(context) = &execution {
+                let (result, extra_usage,_) = if let Some(context) = &execution {
                     crate::acquisition::FRAME.scope(context.frame(dod, spent),call).await
                 } else {call.await};
-                spent.add(compact_usage);
+                spent.add(extra_usage);
+                let failure = |error, usage| {
+                    self.review_error(task_id, &stream, consumed_turn, turn_id, error, usage)
+                };
                 match result {
                     Ok(response) => {
                         history=next;
+                        consumed_turn = Some(turn_id);
                         requested = None;
                         repair = None;
+                        continue_incomplete = false;
                         parse_response::<ReviewDecision>(response)
+                    }
+                    Err(error @ LlmError::Incomplete { usage }) if continuations < tuning.format_repairs => {
+                        // A wrapper can fail after the transport committed a
+                        // decision. Leave recovery to the recorded turn in
+                        // that case, without asking for a second check.
+                        let receipt = crate::llm::durable::receipt(
+                            &self.store, task_id, self.quality, &cache_key, turn_id,
+                        ).await;
+                        if !matches!(receipt, Ok(None)) {
+                            return Err(failure(error, spent).await);
+                        }
+                        if let Some(billed) = usage { spent.add(billed); }
+                        continuations += 1;
+                        continue_incomplete = true;
+                        continue;
                     }
                     // Only the as-yet unsent submission may be reduced to source
                     // references. Never throw away the accepted review timeline.
@@ -450,14 +526,15 @@ impl QualityGate {
                             by_reference = true;
                             force_reference = true;
                             continue;
-                        } else { return Err(RoleError::from_model(error, spent)); }
+                        }
+                        return Err(failure(error, spent).await);
                     }
                     Err(LlmError::ContextLength) if requested.is_none() && repair.is_none() && can_reduce_to_reference => {
                         by_reference = true;
                         force_reference = true;
                         continue;
                     },
-                    Err(error) => return Err(RoleError::from_model(error, spent)),
+                    Err(error) => return Err(failure(error, spent).await),
                 }
             };
             let (decision, usage) = match parsed_step {
@@ -618,7 +695,7 @@ struct Receipts<'a> {
 impl Receipts<'_> {
     fn original(&self, id: &str) -> Option<serde_json::Value> {
         self.outputs.iter().find(|(known, _)| known == id)
-            .map(|(_, text)| serde_json::json!({"evidence_id":id, "excerpt":text}))
+            .map(|(_, text)| open_output(id, text))
             .or_else(|| self.checks.iter().find(|(known, _)| known == id).map(|(_, value)| value.clone()))
     }
 }
@@ -653,6 +730,9 @@ fn compact_review_event(event: &polaris_core::Event) -> serde_json::Value {
             }
             if let Some(code) = call.exit_code {
                 obj.insert("exit_code".into(), code.into());
+            }
+            if let Some(timeout) = &call.timeout {
+                obj.insert("timeout".into(), serde_json::json!(timeout));
             }
             if let Some(error) = &call.error {
                 obj.insert("error".into(), error.clone().into());
@@ -791,6 +871,7 @@ impl ReviewHistory {
             }
             receipt
         };
+        let mut sources = Sources::default();
         let encode_output = |(id, text): &(String, &str)| {
             if self.evidence_ids.contains(id) {
                 return serde_json::json!({"evidence_id": id});
@@ -798,29 +879,9 @@ impl ReviewHistory {
             let inline_attachment_manifest = !options.force_reference
                 && text.starts_with("Runtime-validated attachment bytes for this delivery:");
             if !by_reference || inline_attachment_manifest {
-                return serde_json::json!({"evidence_id": id, "excerpt": text});
+                return open_output(id, text);
             }
-            let original = serde_json::from_str::<serde_json::Value>(text).ok();
-            let operation = original
-                .as_ref()
-                .and_then(|v| v["observation"].as_str())
-                .unwrap_or(text)
-                .lines()
-                .next()
-                .unwrap_or_default();
-            let mut reference = serde_json::json!({
-                "evidence_id": id,
-                "source_bytes": text.len(),
-                "operation": crate::executor::truncate(operation, options.tuning.review_operation_bytes as usize),
-            });
-            if let Some(source) = original {
-                for field in ["source_message_id", "seq", "task_id", "agent_id", "event_seq"] {
-                    if let Some(v) = source.get(field) {
-                        reference[field] = v.clone();
-                    }
-                }
-            }
-            reference
+            sources.reference(id, text, options.tuning.review_operation_bytes as usize)
         };
         let mut update = serde_json::json!({
             "review_subject": evidence.subject,
@@ -831,6 +892,7 @@ impl ReviewHistory {
             "checks_without_current_receipt": missing_checks,
             "check_results": checks.iter().map(encode_check).collect::<Vec<_>>(),
         });
+        sources.attach(&mut update);
         if !options.review_reasons.is_empty() {
             update["review_reasons"] = serde_json::json!(options.review_reasons);
         }
@@ -1554,7 +1616,8 @@ mod tests {
         #[async_trait::async_trait]
         impl LlmClient for Scripted {
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-                self.1.lock().unwrap().push(request);
+                let mut requests = self.1.lock().unwrap();
+                requests.push(request);
                 let text = self.0.lock().unwrap().pop_front().expect("scripted reply");
                 Ok(LlmResponse {
                     tool_calls: vec![],
@@ -1563,6 +1626,7 @@ mod tests {
                     usage: TokenUsage {
                         input_tokens: 10,
                         output_tokens: 5,
+                        cached_input_tokens: (requests.len() != 2).then_some(4),
                         ..Default::default()
                     },
                 })
@@ -1600,6 +1664,9 @@ mod tests {
         assert!(outcome.passed);
         assert_eq!(outcome.reason, "已核对实际修改与测试输出");
         assert_eq!(usage.total(), 45);
+        // The middle repair had no cache breakdown. Its input cannot be
+        // counted as uncached when this review settles as a single event.
+        assert_eq!(usage.cached_input_tokens, None);
         let requests = client.1.lock().unwrap();
         assert_eq!(requests.len(), 3);
         assert!(requests[1]

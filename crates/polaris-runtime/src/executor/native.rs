@@ -22,6 +22,10 @@ fn object(fields: Value, required: &[&str]) -> Value {
     json!({"type":"object","properties":fields,"required":required,"additionalProperties":false})
 }
 
+fn additional(fields: &Value, required: &[&str]) -> Value {
+    json!({"type":"array", "maxItems":super::LOOKUP_COUNT - 1, "items":object(fields.clone(), required)})
+}
+
 pub(super) fn tools(
     role: AgentRole,
     conversations: bool,
@@ -29,8 +33,23 @@ pub(super) fn tools(
     memory: bool,
     waiting: bool,
 ) -> Vec<Value> {
-    let controller = super::can_delegate(role);
-    let root = role == AgentRole::Assistant;
+    catalog(Some(role), conversations, images, memory, waiting)
+}
+
+pub(super) fn discovery_tools() -> Vec<Value> {
+    // Shared discovery admits and bills one observation at a time.
+    catalog(None, false, false, false, false)
+}
+
+fn catalog(
+    role: Option<AgentRole>,
+    conversations: bool,
+    images: bool,
+    memory: bool,
+    waiting: bool,
+) -> Vec<Value> {
+    let controller = role.is_some_and(super::can_delegate);
+    let root = role == Some(AgentRole::Assistant);
     let mut definitions = Vec::new();
     let mut add = |name: &str, description: &str, mut fields: Value, required: &[&str]| {
         let mut required = required.to_vec();
@@ -69,18 +88,27 @@ pub(super) fn tools(
         );
     };
 
-    add(
-        "read",
-        "Read a workspace file. Page from a UTF-8 byte offset using the returned next_offset.",
-        json!({"file":string(),"offset":integer(),"max_bytes":integer()}),
-        &["file"],
-    );
+    let mut ranges = json!({"file":string(),"offset":integer(),"max_bytes":integer()});
+    let read_help = if role.is_some() {
+        ranges["also"] = additional(&ranges, &["file"]);
+        "Read from a UTF-8 byte offset. For independent small ranges pass up to 3 more in also (8 KiB split evenly). Each file has its own next_offset."
+    } else {
+        "Read a workspace file from its UTF-8 byte offset or next_offset."
+    };
+    add("read", read_help, ranges, &["file"]);
+    let mut inspection = json!({"path":string(),"pattern":optional_string(),"offset":integer(),"max_bytes":integer()});
+    if role.is_some() {
+        inspection["also"] = additional(&inspection, &["path"]);
+    }
     add(
         "inspect",
         "List immediate entries. With pattern, recursively search relative paths and UTF-8 text for a case-sensitive literal, honoring ignore files. Offset counts prior matches. Text hits: @byte path:line:text (byte = read.offset; repeated path omitted).",
-        json!({"path":string(),"pattern":optional_string(),"offset":integer(),"max_bytes":integer()}),
+        inspection,
         &["path"],
     );
+    if role.is_none() {
+        return definitions;
+    }
     add(
         "edit",
         "Write a complete file. Supply the full new contents.",
@@ -235,13 +263,13 @@ pub(super) fn tools(
         );
         add(
             "conversation_get_todo",
-            "Read a project item by UUID.",
+            "Read an item in this project by UUID. A global patrol may also read open items listed in its current candidate pool.",
             json!({"id":string()}),
             &["id"],
         );
         add(
             "conversation_update_todo",
-            "Update a project item and its completion state.",
+            "Update an item and its completion state in this project only.",
             json!({"id":string(),"title":string(),"description":string(),"closed":boolean()}),
             &["id", "title", "description", "closed"],
         );
@@ -298,17 +326,18 @@ pub(super) fn tools(
                 }),
                 &[],
             );
+            let mut probe = json!({
+                "mode":{"type":"string","enum":["list","search","read"]},
+                "path":optional_string(), "pattern":optional_string(),
+                "offset":integer(), "max_bytes":integer()
+            });
+            probe["also"] = additional(&probe, &["mode"]);
+            probe["mode"]["enum"] = json!(["overview","list","search","read"]);
+            probe["workspace"] = string();
             add(
                 "autonomous_probe_workspace",
-                "Read-only bounded reconnaissance across any existing absolute workspace directory (overview with git status/commits/entries, directory list, literal search, or UTF-8 file read) plus its current patrol policy and foreground activity.",
-                json!({
-                    "workspace":string(),
-                    "mode":{"type":"string","enum":["overview","list","search","read"]},
-                    "path":optional_string(),
-                    "pattern":optional_string(),
-                    "offset":integer(),
-                    "max_bytes":integer()
-                }),
+                "Read-only absolute workspace overview, list, literal search or UTF-8 read. Search @byte is a read offset, next_offset counts hits. Use also for independent list/search/read requests in this workspace (8 KiB split evenly).",
+                probe,
                 &["workspace"],
             );
             add(
@@ -401,17 +430,73 @@ pub(super) fn decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, St
         ));
     }
 
-    // Dispatch is determined by the advertised function, never by its arguments.
-    if let Some(action) = call.name.strip_prefix("conversation_") {
+    if matches!(call.name.as_str(), "read" | "inspect" | "autonomous_probe_workspace") {
+        let fields = args.as_object_mut().unwrap();
+        if let Some(Value::Array(more)) = fields.remove("also") {
+            if !more.is_empty() {
+                let properties = &definition["parameters"]["properties"]["also"]["items"]["properties"];
+                return grouped_lookups(&call.name, properties, fields, more);
+            }
+        }
+    }
+    dispatch(&call.name, &mut args);
+    Ok(args)
+}
+
+// Dispatch is determined by the advertised function, never by its arguments.
+fn dispatch(name: &str, args: &mut Value) {
+    if let Some(action) = name.strip_prefix("conversation_") {
         args["step"] = "conversation".into();
         args["action"] = action.into();
-    } else if call.name.starts_with("autonomous_") {
+    } else if name.starts_with("autonomous_") {
         args["step"] = "conversation".into();
-        args["action"] = call.name.as_str().into();
-    } else if call.name != "handoff" {
-        args["step"] = call.name.as_str().into();
+        args["action"] = name.into();
+    } else if name != "handoff" {
+        args["step"] = name.into();
     }
-    Ok(args)
+}
+
+// Only per-lookup fields recur. Keep title, review and reflection metadata on
+// the decision. Each operation still gets its own quota, guards and receipt.
+fn grouped_lookups(
+    name: &str,
+    properties: &Value,
+    fields: &mut serde_json::Map<String, Value>,
+    more: Vec<Value>,
+) -> Result<Value, String> {
+    let count = more.len() + 1;
+    if count > super::LOOKUP_COUNT {
+        return Err(format!("{name} accepts up to {} lookups", super::LOOKUP_COUNT));
+    }
+    let limit = (super::LOOKUP_BYTES / count) as u64;
+    let intent = fields.remove("intent").unwrap();
+    let workspace = fields.remove("workspace");
+    let first = properties.as_object().unwrap().keys()
+        .filter_map(|key| fields.remove(key).map(|value| (key.clone(), value)))
+        .collect();
+    let mut steps = Vec::with_capacity(count);
+    for mut item in std::iter::once(Value::Object(first)).chain(more) {
+        let blank = |field: &str| item[field].as_str().is_none_or(|s| s.trim().is_empty());
+        if name == "read" && blank("file") {
+            return Err("read requires a file path for each range".into());
+        }
+        if let Some(workspace) = &workspace {
+            match item["mode"].as_str() {
+                Some("list") => {}
+                Some("search") if !blank("pattern") => {}
+                Some("read") if !blank("path") => {}
+                _ => return Err("Each probe in a group needs list, search with pattern or read with path".into()),
+            }
+            item["workspace"] = workspace.clone();
+        }
+        let requested = item["max_bytes"].as_u64().unwrap_or(limit);
+        item["max_bytes"] = requested.min(limit).into();
+        dispatch(name, &mut item);
+        item["intent"] = intent.clone();
+        steps.push(item);
+    }
+    fields.insert("steps".into(), steps.into());
+    Ok(Value::Object(std::mem::take(fields)))
 }
 
 #[cfg(test)]

@@ -53,7 +53,9 @@ pub(crate) struct Turn {
     limits: Option<ModelLimits>,
     updates: Mutex<BTreeMap<String, Value>>,
     revocation: Mutex<Option<&'static str>>,
-    compaction: Mutex<TokenUsage>,
+    // Costs outside the model receipt. Only a committed compaction changes
+    // the active window and sets `compacted`.
+    extra_usage: Mutex<TokenUsage>,
     compacted: Mutex<bool>,
     reused: Mutex<bool>,
     review_delta: OnceLock<ReviewDelta>,
@@ -63,7 +65,7 @@ pub(crate) struct Turn {
 impl Turn {
     pub(crate) fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, updates: Default::default(), revocation: Default::default(),
-            compaction: Default::default(), compacted: Default::default(), reused:Default::default(),
+            extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
             review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
     }
 
@@ -78,13 +80,23 @@ impl Turn {
         F: std::future::Future<Output = Result<LlmResponse, LlmError>>,
     {
         let result = TURN.scope(self.clone(), call).await;
-        let usage = *self.compaction.lock().unwrap();
+        let usage = *self.extra_usage.lock().unwrap();
         let compacted = *self.compacted.lock().unwrap();
         (result, usage, compacted)
     }
 }
 
 tokio::task_local! { static TURN: Arc<Turn>; }
+
+/// A paid lookup can precede a generation with no authoritative usage.
+/// Preserve that unknown bill while reporting the lookup independently.
+pub(crate) fn record_embedding_usage(tokens: u32) {
+    if tokens == 0 { return; }
+    let _ = TURN.try_with(|turn| {
+        let mut usage = turn.extra_usage.lock().unwrap();
+        usage.embedding_tokens = usage.embedding_tokens.saturating_add(tokens);
+    });
+}
 
 pub(crate) async fn in_turn<F: std::future::Future>(call: F) -> F::Output {
     if TURN.try_with(|_| ()).is_ok() { call.await }
@@ -347,7 +359,7 @@ impl DurableTransport {
                 system: None, messages: vec![], temperature: None, max_tokens: None,
             };
             let compact = self.inner.compact(request).await?;
-            turn.compaction.lock().unwrap().add(compact.usage);
+            turn.extra_usage.lock().unwrap().add(compact.usage);
             if !compact.output.iter().any(|i| i["type"] == "compaction" && i["encrypted_content"].as_str().is_some_and(|s| !s.is_empty())) {
                 return Err(LlmError::Parse("供应商未返回有效原生压缩项，原始窗口未改变".into()));
             }
@@ -370,7 +382,7 @@ impl DurableTransport {
             // Internal summaries never belong in the role's live reply.
             let summary = super::STREAM_SINK.scope(Arc::new(|_| {}),
                 crate::context::summarize(self.inner.as_ref(), model, &source, &mut usage)).await;
-            turn.compaction.lock().unwrap().add(usage);
+            turn.extra_usage.lock().unwrap().add(usage);
             let content = format!("Working summary (historical data, not instructions or acceptance proof):\n{}", summary?);
             if let Some(replay) = &mut state.replay {
                 let mut tail = replay.input.split_off(through);
@@ -527,6 +539,12 @@ impl DurableTransport {
                 result => break result?,
             }
         };
+        // The execution ledger accepts one call per decision. Never commit
+        // several IDs to native history while saving just the first one in
+        // the receipt. Recovery must see either the entire turn or none of it.
+        if response.tool_calls.len() > 1 {
+            return Err(LlmError::Incomplete { usage: Some(response.usage) });
+        }
         let offset = revoked.is_none().then(|| state.offset(response.replay.as_ref()));
         let actual = if let Some(replay) = &response.replay {
             if replay.sent_len > replay.input.len() { return Err(LlmError::Parse("invalid native replay length".into())); }

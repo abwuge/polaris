@@ -10,6 +10,7 @@ const VERDICT: &str = r#"{"passed":true,"reason":"Checked the actual results"}"#
 struct Provider {
     replies: Mutex<VecDeque<Result<&'static str, LlmError>>>,
     requests: Mutex<Vec<LlmRequest>>,
+    bills: Mutex<VecDeque<TokenUsage>>,
 }
 
 impl Provider {
@@ -17,6 +18,7 @@ impl Provider {
         Arc::new(Self {
             replies: Mutex::new(replies.into_iter().map(Ok).collect()),
             requests: Mutex::default(),
+            bills: Mutex::default(),
         })
     }
 }
@@ -35,7 +37,7 @@ impl LlmClient for Provider {
             text: text.into(),
             replay: None,
             tool_calls: vec![],
-            usage: TokenUsage::default(),
+            usage: self.bills.lock().unwrap().pop_front().unwrap_or_default(),
         })
     }
 }
@@ -239,6 +241,122 @@ async fn orchestrator_submits_a_real_check_receipt_to_the_same_api_review() {
 }
 
 #[tokio::test]
+async fn review_opens_only_authorized_public_change_previews_on_request() {
+    use polaris_core::ChatKind;
+
+    let client = Provider::new([r#"{"open_evidence":["O1"]}"#, VERDICT]);
+    let (dir, gate, task) = tests::gate(client.clone(), "review").await;
+    let store = &gate.store;
+    let root = store.agents(task).await.unwrap().remove(0).id;
+    let patch = "@@ -1 +1 @@\n-before\n+新内容\n... (其余 2 行变更已省略)";
+    let mut parent = store.role_draft(task,root,vec![],ChatKind::Reply,"private parent".into(),None).await;
+    parent.private = true;
+    let private = store.append_chat(parent).await.unwrap();
+    for (diff, hidden, reply_to, role) in [
+        ("private body", true, None, root),
+        ("private reply", false, Some(private.id), root),
+        ("unrelated write", false, None, AgentId::new()),
+        (patch, false, None, root),
+    ] {
+        let mut msg = store.role_draft(task,role,vec![],ChatKind::Tool,"Modified panel\nwrote 5 bytes".into(),reply_to).await;
+        msg.private = hidden;
+        let step = serde_json::from_value(json!({
+            "kind":"replace","intent":"fix panel","target":"panel","diff":diff
+        })).unwrap();
+        store.attach_tool_step(&mut msg,step).await;
+        store.append_chat(msg).await.unwrap();
+    }
+    let mut delivery = Delivery::new();
+    delivery.subject = root;
+    delivery.outputs = store.recent_tool_output(task, root, 0).await.unwrap();
+    assert_eq!(delivery.outputs.len(),1);
+    let verdict = delivery.evaluate(&gate,task,dir.path()).await;
+    assert!(matches!(verdict,ReviewStep::Verdict(outcome) if outcome.passed));
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(),2);
+    let first = update(&requests[0]);
+    let head = &first["new_tool_output_excerpts"][0];
+    assert_eq!(head["operation"],"Modified panel");
+    assert_eq!(head["change_preview_bytes"],patch.len());
+    assert!(!first.to_string().contains("新内容"));
+    let opened = update(&requests[1]);
+    let receipt = &opened["opened_evidence"][0];
+    assert_eq!(receipt["evidence_id"],"O1");
+    assert_eq!(receipt["change_preview"],patch);
+    assert_eq!(receipt["excerpt"],"Modified panel\nwrote 5 bytes");
+    for marker in ["unrelated write", "private reply", "private body"] {
+        assert!(!opened.to_string().contains(marker));
+    }
+}
+
+#[tokio::test]
+async fn nested_review_indexes_sources_once_and_reopens_the_original_child_records() {
+    let client = Provider::new([r#"{"open_evidence":["O1","O2","O4"]}"#, VERDICT]);
+    let (dir, gate, task) = tests::gate(client.clone(), "review").await;
+    let mut delivery = Delivery::new();
+    let child = TaskId::new();
+    let sibling = TaskId::new();
+    let role = AgentId::new();
+    let another = AgentId::new();
+    let message = uuid::Uuid::new_v4();
+    let patch = "@@ -1 +1 @@\n-before\n+after";
+    let command = format!("verify {}", "分支".repeat(120));
+    let timestamp = "2026-12-19T17:09:23.026Z";
+    let receipt = |task_id: TaskId, agent_id: AgentId, seq: u64| {
+        json!({
+            "source_message_id":message, "seq":seq, "task_id":task_id, "agent_id":agent_id,
+            "observation":"Modified child panel\napplied", "change_preview":patch
+        }).to_string()
+    };
+    let event = |agent_id: AgentId, seq: u64| {
+        json!({
+            "task_id":child, "event_seq":seq, "agent_id":agent_id, "timestamp":timestamp,
+            "event":{"type":"tool_call","tool":"run","command":command,"exit_code":-2,
+                     "timeout":{"seconds":60,"shell_exit":null},"error":"timeout","required":true}
+        }).to_string()
+    };
+    delivery.outputs = vec![
+        receipt(child, role, 100), event(role, 21),
+        event(another, 22), receipt(sibling, role, 107),
+    ];
+    assert!(matches!(delivery.evaluate(&gate,task,dir.path()).await, ReviewStep::Verdict(r) if r.passed));
+    let requests = client.requests.lock().unwrap();
+    let first = update(&requests[0]);
+    let rows = &first["new_tool_output_excerpts"];
+    let origins = first["evidence_sources"].as_object().unwrap();
+    assert_eq!(origins.len(), 3);
+    assert_eq!(rows[0]["source"], rows[1]["source"]);
+    assert_ne!(rows[0]["source"], rows[2]["source"]);
+    assert_ne!(rows[0]["source"], rows[3]["source"]);
+    let origin = &origins[rows[0]["source"].as_str().unwrap()];
+    assert_eq!(*origin, json!({"task_id":child,"agent_id":role}));
+    assert_eq!(rows[0]["operation"], "Modified child panel");
+    assert_eq!(rows[0]["change_preview_bytes"], patch.len());
+    assert_eq!(rows[0]["seq"], 100);
+    let check = &rows[1];
+    assert_eq!(check["event_seq"], 21);
+    assert_eq!(check["timestamp"], timestamp);
+    assert_eq!(check["tool"], "run");
+    assert_eq!(check["exit_code"], -2);
+    assert_eq!(check["timeout"]["seconds"], 60);
+    assert_eq!(check["required"], true);
+    assert_eq!(check["error"], "timeout");
+    assert_eq!(check["truncated"], true);
+    assert!(command.starts_with(check["command"].as_str().unwrap()));
+    for hidden in [child.to_string(), role.to_string(), message.to_string(), command.clone(), patch.into()] {
+        assert!(!rows.to_string().contains(&hidden));
+    }
+    let opened = &update(&requests[1])["opened_evidence"];
+    assert_eq!(opened[0]["source_message_id"], message.to_string());
+    assert_eq!(opened[0]["change_preview"], patch);
+    assert_eq!(opened[0]["excerpt"], "Modified child panel\napplied");
+    assert_eq!(opened[1]["evidence_id"], "O2");
+    assert_eq!(opened[1]["task_id"], child.to_string());
+    assert_eq!(opened[1]["event"]["command"], command);
+    assert_eq!(opened[2]["task_id"], sibling.to_string());
+}
+
+#[tokio::test]
 async fn api_checks_append_only_new_evidence_and_keep_original_receipts_available() {
     let client = Provider::new([FIRST, SECOND, r#"{"open_evidence":["C1"]}"#, VERDICT]);
     let (dir, gate, task) = tests::gate(client.clone(), "review").await;
@@ -376,6 +494,132 @@ async fn responses_api_replays_unchanged_history_and_rebuilds_after_native_compa
         "compaction"
     );
     delivery.assert_rebuilt(&requests[2]);
+}
+
+#[tokio::test]
+async fn incomplete_review_keeps_the_unsent_check_delta_and_accounts_for_both_attempts() {
+    let client = Provider::new([FIRST, VERDICT]);
+    client.replies.lock().unwrap().insert(
+        1,
+        Err(LlmError::Incomplete {
+            usage: Some(TokenUsage {
+                input_tokens: 28,
+                output_tokens: 9,
+                ..Default::default()
+            }),
+        }),
+    );
+    let (dir, gate, task) = tests::gate(client.clone(), "review").await;
+    let mut delivery = Delivery::new();
+    delivery.check(&gate, task, dir.path()).await;
+    let (step, billed) = delivery
+        .try_evaluate(&gate, task, dir.path())
+        .await
+        .unwrap();
+    assert!(matches!(step, ReviewStep::Verdict(outcome) if outcome.passed));
+    assert_eq!(billed.total(), 37);
+    let requests = client.requests.lock().unwrap();
+    assert_eq!(requests.len(), 3);
+    assert_eq!(update(&requests[1])["check_results"][0]["command"], "first");
+    assert!(requests[2]
+        .response_input()
+        .starts_with(&requests[1].response_input()));
+    assert_eq!(requests[2].messages.len(), requests[1].messages.len() + 1);
+    assert!(requests[2]
+        .messages
+        .last()
+        .unwrap()
+        .content
+        .contains("review decision"));
+    assert_eq!(delivery.checks.len(), 1);
+}
+
+#[tokio::test]
+async fn incomplete_api_review_has_one_repair_budget_and_refusals_are_terminal() {
+    for refused in [false, true] {
+        let client = Provider::new([]);
+        let attempts = if refused { 1 } else { 3 };
+        for _ in 0..attempts {
+            let usage = Some(TokenUsage {
+                input_tokens: 17,
+                output_tokens: 4,
+                ..Default::default()
+            });
+            client.replies.lock().unwrap().push_back(Err(if refused {
+                LlmError::Refused { usage }
+            } else {
+                LlmError::Incomplete { usage }
+            }));
+        }
+        let (dir, gate, task) = tests::gate(client.clone(), "review").await;
+        let mut delivery = Delivery::new();
+        let Err(error) = delivery.try_evaluate(&gate, task, dir.path()).await else {
+            panic!("no review decision was returned");
+        };
+        assert_eq!(error.usage.total(), 21 * attempts);
+        assert!(delivery.pending.is_none());
+        assert_eq!(client.requests.lock().unwrap().len(), attempts as usize);
+    }
+}
+
+#[tokio::test]
+async fn resumed_review_reuses_evidence_or_repair_without_billing_its_decision_twice() {
+    for first in [r#"{"open_evidence":["O1"]}"#, "invalid JSON"] {
+        let client = Provider::new([first, VERDICT]);
+        let bill = |input_tokens| TokenUsage { input_tokens, ..Default::default() };
+        client.bills.lock().unwrap().extend([bill(10), bill(7)]);
+        client.replies.lock().unwrap().insert(1, Err(LlmError::Refused { usage: Some(bill(5)) }));
+        let (dir, gate, task) = tests::gate(client.clone(), "review").await;
+        let mut delivery = Delivery::new();
+        let Err(error) = delivery.try_evaluate(&gate, task, dir.path()).await else {
+            panic!("a refusal cannot complete review");
+        };
+        assert_eq!(error.usage.total(), 15);
+
+        let fresh = crate::llm::durable::scoped(client.clone(), gate.store.clone(), task, gate.quality);
+        let gate = QualityGate::new(fresh, gate.model, gate.store, gate.quality);
+        let (step, usage) = delivery.try_evaluate(&gate, task, dir.path()).await.unwrap();
+        assert!(matches!(step, ReviewStep::Verdict(outcome) if outcome.passed));
+        assert_eq!(usage.total(), 7);
+        let sent = client.requests.lock().unwrap();
+        assert_eq!(sent.len(), 3);
+        assert_eq!(sent[1].messages.last().unwrap().content, sent[2].messages.last().unwrap().content);
+    }
+}
+
+#[tokio::test]
+async fn interrupted_after_new_receipt_keeps_its_decision_and_only_unreported_usage() {
+    struct Interrupt(Arc<dyn LlmClient>, bool);
+    #[async_trait::async_trait]
+    impl LlmClient for Interrupt {
+        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+            let response = self.0.complete(request).await?;
+            if response.text == VERDICT {
+                return Err(LlmError::Incomplete {
+                    usage: self.1.then_some(response.usage),
+                });
+            }
+            Ok(response)
+        }
+    }
+    for reported in [false, true] {
+        let client = Provider::new([r#"{"open_evidence":["O1"]}"#, VERDICT]);
+        client.bills.lock().unwrap().extend([10, 7].map(|input_tokens| TokenUsage {
+            input_tokens,
+            ..Default::default()
+        }));
+        let (dir, mut gate, task) = tests::gate(client.clone(), "review").await;
+        let mut delivery = Delivery::new();
+        gate.client = Arc::new(Interrupt(gate.client.clone(), reported));
+        let Err(error) = delivery.try_evaluate(&gate, task, dir.path()).await else {
+            panic!("wrapper interrupted after committing a verdict");
+        };
+        assert_eq!(error.usage.total(), if reported { 17 } else { 10 });
+        let (step, usage) = delivery.try_evaluate(&gate, task, dir.path()).await.unwrap();
+        assert!(matches!(step, ReviewStep::Verdict(outcome) if outcome.passed));
+        assert_eq!(error.usage.total() + usage.total(), 17);
+        assert_eq!(client.requests.lock().unwrap().len(), 2);
+    }
 }
 
 #[tokio::test]

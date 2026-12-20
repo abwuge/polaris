@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 enum Answer {
     Run(&'static str),
+    InterruptedRun(&'static str),
     Tool(&'static str, &'static str),
     StreamedTool(&'static str, &'static str),
     Text(&'static str),
@@ -15,6 +16,7 @@ struct Model {
     answers: Mutex<VecDeque<Answer>>,
     requests: Mutex<Vec<LlmRequest>>,
     marker: PathBuf,
+    provider_done: tokio::sync::Notify,
 }
 
 impl Model {
@@ -23,6 +25,7 @@ impl Model {
             answers: Mutex::new(answers.into()),
             requests: Default::default(),
             marker: root.join("marker"),
+            provider_done: Default::default(),
         })
     }
 }
@@ -72,9 +75,10 @@ impl LlmClient for Model {
             },
         };
         let streamed = matches!(answer, Answer::StreamedTool(..));
+        let interrupt = matches!(answer, Answer::InterruptedRun(..));
         match answer {
             Answer::Repeat => return Err(LlmError::Repetition),
-            Answer::Run(arguments) => {
+            Answer::Run(arguments) | Answer::InterruptedRun(arguments) => {
                 let call = FunctionCall {
                     call_id: "call_one".into(),
                     name: "run".into(),
@@ -93,6 +97,10 @@ impl LlmClient for Model {
                     })
                     .await
                     .expect("operation did not start on item completion");
+                }
+                self.provider_done.notify_one();
+                if interrupt {
+                    return Err(LlmError::ToolStreamInterrupted { usage: Some(response.usage) });
                 }
                 input.push(json!({"type":"function_call","name":call.name,"arguments":call.arguments,"call_id":call.call_id}));
                 response.tool_calls.push(call);
@@ -333,6 +341,77 @@ async fn interrupted_unsent_waiting_input_preserves_the_previous_tool_receipt() 
     assert!(second.context_items[0]["output"].as_str().unwrap().contains("receipt_marker"));
     assert_eq!(second.messages.iter().filter(|m| m.content.contains("waiting_fixture")).count(), 1);
     assert!(second.messages.iter().any(|m| m.content.contains("interrupted")));
+}
+
+#[tokio::test]
+async fn early_dispatch_recovers_only_call_ids_committed_in_the_provider_window() {
+    // Simulate stopping after the operation checkpoint but before recording
+    // its result. The provider can settle on either side of that interruption.
+    for committed in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source"), "known receipt").unwrap();
+        let store = Arc::new(crate::Store::open(db.path().join("resume.db")).await.unwrap());
+        let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
+        let agent = store.agents(task).await.unwrap()[0].id;
+        let args = r#"{"command":"echo once>>marker","intent":"record one dispatch"}"#;
+        let model = Model::new(dir.path(), vec![
+            Answer::Tool("read",r#"{"file":"source","intent":"check source"}"#),
+            if committed { Answer::Run(args) } else { Answer::InterruptedRun(args) },
+            Answer::Text("verified"),
+        ]);
+        let make = || {
+            let client = crate::llm::durable::scoped(model.clone(),store.clone(),task,agent);
+            executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(),task,agent)
+        };
+        let mut first = make();
+        first.step().await.unwrap();
+        first.checkpoint(None::<&()>,None).await.unwrap();
+        assert_eq!(first.take_usage().total(),91_005);
+        let (mut plan, _) = first.decide_step(None).await.unwrap();
+        assert!(first.streaming());
+        first.checkpoint(None::<&()>,None).await.unwrap();
+        let result = first.execute_step(plan.steps.remove(0),None).await;
+        assert_eq!(result.is_ok(),committed);
+        let usage = first.take_usage();
+        drop(first);
+        let mut resumed = make();
+        assert!(resumed.restore_context().await.unwrap());
+        resumed.append_context("Verify the interrupted operation before continuing.".into());
+        resumed.step().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&model.marker).unwrap().lines().count(),1);
+        let requests = model.requests.lock().unwrap();
+        assert_eq!(requests.len(),3);
+        let last = &requests[2];
+        let mut items = last.replay.as_ref().unwrap().input.clone();
+        items.extend(last.response_input());
+        let ids = |kind: &str| items.iter().filter(|i|i["type"]==kind)
+            .map(|i|i["call_id"].as_str().unwrap()).collect::<Vec<_>>();
+        let calls = ids("function_call");
+        assert_eq!(ids("function_call_output"),calls);
+        assert_eq!(calls.contains(&"call_one"),committed);
+        assert!(items.iter().any(|item|item["output"].as_str().is_some_and(|s|s.contains("known receipt"))));
+        assert_eq!(usage.total(),91_005);
+    }
+}
+
+#[tokio::test]
+async fn early_dispatch_keeps_settled_usage_if_the_running_command_is_cancelled() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = if cfg!(windows) {
+        r#"{"command":"echo once>>marker & ping -n 11 127.0.0.1 >nul","intent":"wait"}"#
+    } else {
+        r#"{"command":"echo once>>marker; sleep 10","intent":"wait"}"#
+    };
+    let model = Model::new(dir.path(),vec![Answer::Run(args)]);
+    let mut ex = executor(model.clone(),dir.path());
+    tokio::select! {
+        _ = ex.step() => panic!("the command should still be running"),
+        ready = tokio::time::timeout(Duration::from_secs(6), model.provider_done.notified()) => ready.unwrap(),
+    }
+    assert_eq!(ex.take_usage().total(),91_005);
+    assert_eq!(ex.take_usage().total(),0);
+    assert_eq!(model.requests.lock().unwrap().len(),1);
 }
 
 #[tokio::test]

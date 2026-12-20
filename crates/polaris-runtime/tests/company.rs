@@ -18,6 +18,10 @@ mod native_discovery;
 mod delivery_feedback;
 #[path = "company/command_timeout.rs"]
 mod command_timeout;
+#[path = "company/interrupted_usage.rs"]
+mod interrupted_usage;
+#[path = "company/read_ranges.rs"]
+mod read_ranges;
 
 fn response(value: Value) -> LlmResponse {
     LlmResponse { tool_calls: vec![], replay: None,
@@ -551,8 +555,14 @@ async fn native_delegation_uses_discovered_models_per_child() {
         );
         assert!(events.iter().any(|event| event.agent_id == Some(node.id)
             && matches!(&event.kind, EventKind::RoleActivity {
-                model: actual, status: RoleStatus::Completed, ..
-            } if actual == model)));
+                model: actual, status: RoleStatus::Completed, model_binding: Some(binding), ..
+            } if actual == model && binding.profile_id == connection.unwrap_or("primary")
+                && binding.model_override == model && binding.reasoning_effort.is_some())));
+    }
+    for event in &events {
+        if let EventKind::RoleActivity { model_binding, input_tokens, output_tokens, .. } = &event.kind {
+            assert_eq!(model_binding.is_some(), *input_tokens > 0 || *output_tokens > 0);
+        }
     }
     let mut primary_models: Vec<_> = primary_workers
         .calls
@@ -639,9 +649,15 @@ impl LlmClient for EconomyClient {
 
 #[tokio::test]
 async fn planner_can_mix_economical_and_full_assignments_without_extra_inference_or_discovery() {
-    for (listed, manual, pinned, age_catalog) in [
-        (true,false,false,false),(false,false,false,false),(true,true,false,false),
-        (true,false,true,false),(true,false,false,true),
+    for (listed, manual, pinned, age_catalog, switched) in [
+        (true, false, false, false, false),
+        (false, false, false, false, false),
+        (true, true, false, false, false),
+        (true, false, true, false, false),
+        (true, false, false, true, false),
+        (true, false, false, false, true),
+        (true, true, false, false, true),
+        (true, false, true, false, true),
     ] {
         let work = tempfile::tempdir().unwrap();
         let db = tempfile::tempdir().unwrap();
@@ -684,6 +700,19 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
         plan.reasoning_effort = high.clone();
         plan.executor = locked.clone();
         if pinned { plan.pin_to_assistant(); }
+        if switched {
+            store.put_provider(&ProviderProfile {
+                id: "secondary".into(),
+                ..primary.clone()
+            }).await.unwrap();
+            plan.pending_switch = Some(PendingModelSwitch {
+                connection_id: "secondary".into(),
+                model: locked.model_override.clone(),
+                reasoning_effort: high.clone(),
+                timing: ModelSwitchTiming::NextAgentLoop,
+                armed: true,
+            });
+        }
         let assistant = models.binding_with_effort(&locked, &high).await.unwrap();
         let runner = Orchestrator::new(store.clone(), OrchestratorConfig {
             workspace: work.path().into(), budget: Budget::default(),
@@ -706,7 +735,7 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
                 && matches!(&event.kind,EventKind::RoleActivity { model, status: RoleStatus::Completed, .. } if model == expected)));
             if enabled && title == "bounded" {
                 let binding = node.model_binding.as_ref().unwrap();
-                assert_eq!(binding.profile_id,"primary");
+                assert_eq!(binding.profile_id, if switched { "secondary" } else { "primary" });
                 assert_eq!(binding.reasoning_effort,Some(high.clone()));
             }
             if title == "explicit-effort" {
@@ -716,7 +745,7 @@ async fn planner_can_mix_economical_and_full_assignments_without_extra_inference
         let calls = planner.calls.lock().unwrap();
         assert_eq!(calls.len(),2);
         assert_eq!(calls[0].system.as_deref().unwrap().contains("An economy worker is available"),enabled);
-        assert_eq!(provider.catalog_calls.load(Ordering::SeqCst), if age_catalog { 2 } else { 1 });
+        assert_eq!(provider.catalog_calls.load(Ordering::SeqCst), if age_catalog || switched { 2 } else { 1 });
     }
 }
 
@@ -2649,12 +2678,12 @@ async fn continuation_without_state_uses_only_visible_role_history_and_shell_eve
     }).await.unwrap();
     let shell = |command: &str, exit_code| EventKind::ToolCall(ToolCall {
         tool: "run".into(), command: Some(command.into()), file: None, lines_changed: None,
-        exit_code, error: None, required: None,
+        exit_code, timeout: None, error: None, required: None,
     });
     for (seq, agent, kind) in [
         (64, root, shell("detached-restart-fixture", Some(0))),
         (65, root, EventKind::RoleActivity { role: AgentRole::Assistant, status: RoleStatus::Running,
-            model: "fixture".into(), summary: "Next step".into(), input_tokens: 0,
+            model: "fixture".into(), model_binding: None, summary: "Next step".into(), input_tokens: 0,
             output_tokens: 0, cached_input_tokens: None }),
         (66, other, shell("unrelated-private-command", None)),
     ] {
@@ -3415,6 +3444,84 @@ async fn delivery_recovery_restores_the_original_check_without_repeating_command
     assert_eq!(quality.calls.lock().unwrap().len(), 1);
     assert_eq!(root.calls.lock().unwrap().len(), 2);
     assert_eq!(std::fs::read_to_string(work.path().join("count.txt")).unwrap().trim(), "x");
+}
+
+#[tokio::test]
+async fn retry_after_qa_disconnect_restores_only_the_current_preview_and_completed_check() {
+    struct DisconnectedQa;
+    #[async_trait]
+    impl LlmClient for DisconnectedQa {
+        async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+            Err(LlmError::Provider("QA connection lost".into()))
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let command = if cfg!(windows) {
+        "echo x>>count.txt && echo verified-once"
+    } else {
+        "printf x >> count.txt && echo verified-once"
+    };
+    let summary = "Measured result attached.";
+    let root = Script::new(vec![
+        edit("report.txt", "measurement = 42 ms\n"),
+        verify(command),
+        json!({"step":"deliver","summary":summary,"files":["report.txt"]}),
+    ]);
+    let (runner, store) = setup(
+        &work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]),
+        Arc::new(DisconnectedQa),
+    ).await;
+    let task = runner.prepare("Verify and deliver report.txt".into()).await.unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
+    let older = store.role_message(task, assistant, vec![], ChatKind::Reply, summary.into(), None)
+        .await.unwrap();
+    let error = runner.run_prepared(task).await.unwrap_err();
+    assert!(error.to_string().contains("QA connection lost"), "{error}");
+    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Failed);
+    let failed = store.chat_messages(task).await.unwrap();
+    let preview = failed.iter().find(|m| !m.artifacts.is_empty()).unwrap();
+    assert_eq!(preview.kind, ChatKind::Reply);
+    assert_eq!(preview.review_status, None);
+    assert_eq!(root.calls.lock().unwrap().len(), 3);
+    drop(runner);
+    drop(store);
+
+    // Reopen the persisted round, including its original check and attachment.
+    let quality = Arc::new(BlockingQuality::default());
+    let (runner, store) = setup(
+        &work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone(),
+    ).await;
+    assert!(store.resume_submitted_task(TaskId::new(), "retry QA", task).await.unwrap());
+    let retry = tokio::spawn(async move { runner.run_retry(task).await });
+    tokio::time::timeout(Duration::from_secs(5), quality.entered.notified()).await.unwrap();
+    let during = store.chat_messages(task).await.unwrap();
+    let reviewing: Vec<_> = during.iter()
+        .filter(|m| m.review_status == Some(ChatReviewStatus::Reviewing)).collect();
+    assert_eq!(reviewing.len(), 1);
+    assert_eq!(reviewing[0].id, preview.id);
+    assert_eq!(reviewing[0].kind, ChatKind::Reply);
+    assert_eq!(reviewing[0].artifacts[0].id, preview.artifacts[0].id);
+    assert!(during.iter().any(|m| m.id == older.id && m.review_status.is_none()));
+    assert!(!during.iter().any(|m| m.kind == ChatKind::Delivery));
+    quality.release.notify_one();
+    let report = retry.await.unwrap().unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let verification = report.verification.unwrap();
+    assert!(verification.independent_reviewed && verification.passed);
+    assert_eq!(verification.check_results.len(), 1);
+    assert_eq!(verification.check_results[0].stdout.trim(), "verified-once");
+    assert_eq!(std::fs::read_to_string(work.path().join("count.txt")).unwrap().trim(), "x");
+    assert_eq!(root.calls.lock().unwrap().len(), 3);
+    assert_eq!(quality.calls.load(Ordering::SeqCst), 1);
+    let after = store.chat_messages(task).await.unwrap();
+    let delivery: Vec<_> = after.iter().filter(|m| m.content == summary && m.id != older.id).collect();
+    assert_eq!(delivery.len(), 1);
+    assert_eq!(delivery[0].kind, ChatKind::Delivery);
+    assert_eq!(delivery[0].review_status, None);
+    assert_eq!(delivery[0].id, preview.id);
+    assert_eq!(delivery[0].artifacts[0].id, preview.artifacts[0].id);
 }
 
 #[tokio::test]

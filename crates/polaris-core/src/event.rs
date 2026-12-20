@@ -71,6 +71,22 @@ impl RecordedUsage {
     }
 }
 
+/// Task-local usage history. Excludes the activity summary, executor intent
+/// and all other conversation content.
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ModelUsageReceipt {
+    pub seq: EventSeq,
+    pub timestamp: DateTime<Utc>,
+    pub role: AgentRole,
+    pub model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model_binding: Option<super::RoleSettings>,
+    pub input_tokens: u32,
+    pub output_tokens: u32,
+    pub cached_input_tokens: Option<u32>,
+}
+
 /// A single structured telemetry event.
 ///
 /// Telemetry never summarises or reasons. It only extracts facts from
@@ -100,6 +116,11 @@ pub enum EventKind {
         role: AgentRole,
         status: RoleStatus,
         model: String,
+        /// The actual connection and effort selected for this usage, when
+        /// known. A role's next request can use a different assignment.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        model_binding: Option<super::RoleSettings>,
         summary: String,
         input_tokens: u32,
         output_tokens: u32,
@@ -138,6 +159,9 @@ pub struct ToolCall {
     pub command: Option<String>,
     pub lines_changed: Option<u32>,
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeout: Option<crate::CommandTimeout>,
     pub error: Option<String>,
     /// Actual executed run's required-check flag; absent for other/old calls.
     #[serde(default)]
@@ -153,7 +177,7 @@ mod usage_tests {
         for (input, output, cached) in [(0,0,None), (u32::MAX,7,Some(100)), (u32::MAX,11,None), (10,0,Some(20))] {
             usage.observe(&EventKind::RoleActivity {
                 role: AgentRole::Assistant, status: RoleStatus::Completed,
-                model: "test".into(), summary: String::new(),
+                model: "test".into(), model_binding: None, summary: String::new(),
                 input_tokens: input, output_tokens: output, cached_input_tokens: cached,
             });
         }

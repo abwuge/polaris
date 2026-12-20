@@ -83,6 +83,98 @@ async fn agent_recall_is_scoped_and_revocation_stops_the_existing_session() {
 }
 
 #[tokio::test]
+async fn tool_feedback_does_not_block_on_catalog_refresh() {
+    use crate::llm::models::{ModelProvider, Models};
+    use crate::llm::pipeline::TurnPipeline;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Catalog(AtomicUsize);
+
+    #[async_trait::async_trait]
+    impl ModelProvider for Catalog {
+        fn protocols(&self) -> Vec<&str> { vec!["test"] }
+        async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+            unreachable!()
+        }
+        async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![serde_json::from_value(json!({"id":"test","name":"fixture"}))?])
+        }
+    }
+
+    let (dir, service, _) = setup().await;
+    let store = service.store.clone();
+    let catalog = Arc::new(Catalog(AtomicUsize::new(0)));
+    let models = Arc::new(Models::new(store.clone(), vec![catalog.clone()]));
+    let service = service.with_models(models.clone());
+    store.put_provider(&ProviderProfile {
+        id: "selected".into(), protocol: "test".into(), name: "Connection".into(),
+        default_model: "test".into(), endpoint: String::new(), model_catalog_url: None,
+    }).await.unwrap();
+    let mut app = store.load_app_settings().await.unwrap();
+    app.primary_provider = "selected".into();
+    app.tuning.catalog_ttl_secs = 0;
+    store.save_app_settings(&app).await.unwrap();
+    let task = store.queue_task("native".into(), dir.path().to_str().unwrap(), true).await.unwrap();
+    let root = store.agents(task).await.unwrap().remove(0);
+
+    // Binding has already attempted discovery. Missing advertised limits
+    // are a valid result, not an instruction to retry before every callback.
+    assert!(models.limits_for_profile("selected", "test").await.is_none());
+    assert_eq!(catalog.0.load(Ordering::SeqCst), 1);
+    let script = Script::new(vec![vec![]]);
+    let client = TurnPipeline::role(
+        script.clone(), store, task, root.role, root.id, Some(service), None, None,
+    );
+    let session = REQUESTED_MEMORY.scope(None, client.agent().unwrap().start(assignment())).await.unwrap();
+    for n in 0..6 {
+        let receipt = AgentInput::ToolResult {
+            call_id: format!("r{n}"), content: "next result".into(), is_error: false,
+        };
+        REQUESTED_MEMORY.scope(None, session.input(receipt)).await.unwrap();
+    }
+    assert_eq!(script.replies.lock().unwrap().len(), 6);
+    assert_eq!(catalog.0.load(Ordering::SeqCst), 1);
+    // A new binding still sees the configured TTL.
+    models.limits_for_profile("selected", "test").await;
+    assert_eq!(catalog.0.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn role_and_chat_recall_use_the_selected_profiles_limits() {
+    use crate::llm::pipeline::TurnPipeline;
+    let (dir, service, prior) = setup().await;
+    let workspace = dir.path().to_str().unwrap();
+    let store = &service.store;
+    let source = store.memory_evidence(prior, "user_statement", "fixture").await.unwrap();
+    store.memory_commit(record(workspace, source.id), 0, "user", "fixture").await.unwrap();
+
+    for chat in [false, true] {
+        let task = store.queue_task("rust memory recall".into(), workspace, true).await.unwrap();
+        let root = store.agents(task).await.unwrap().remove(0);
+        let capture = Arc::new(Capture(Mutex::new(vec![])));
+        for input in [1, 64_000] {
+            // The same model ID can be rebound to a different connection.
+            let limits = Some(ModelLimits { input: Some(input), ..Default::default() });
+            let client = if chat {
+                service.enrich(capture.clone(), task, root.role, root.id, limits)
+            } else {
+                TurnPipeline::role(
+                    capture.clone(), store.clone(), task, root.role, root.id,
+                    Some(service.clone()), None, limits,
+                )
+            };
+            client.complete(request()).await.unwrap();
+        }
+        let calls = capture.0.lock().unwrap();
+        let sent = calls.iter().map(|request| {
+            request.messages.iter().any(|message| message.content.contains("cargo check"))
+        }).collect::<Vec<_>>();
+        assert_eq!(sent, [false, true], "chat={chat}");
+    }
+}
+
+#[tokio::test]
 async fn native_resume_keeps_the_same_guidance_and_recall_cursors() {
     use crate::llm::pipeline::{agent::AGENT_CURSORS_MISSING, TurnPipeline};
 

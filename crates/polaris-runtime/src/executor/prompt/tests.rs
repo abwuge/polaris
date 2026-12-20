@@ -33,6 +33,30 @@ fn selection_uses_family_boundaries_and_vendor_protocols_for_aliases() {
 }
 
 #[test]
+fn exact_variants_change_only_the_hint_and_respect_profile_overrides() {
+    for (name, profile, signal) in [
+        ("vendor/GPT-6.2-SOL", Gpt, "active checkout"),
+        ("vendor/GEMINI-4-HYDROGEN", Gemini, "this checkout"),
+        ("claude-sonnet-5-5", Claude, "trigger or plan"),
+        ("vendor/claude-opus-5-5", Claude, "distinctive nearby line"),
+    ] {
+        let hint = guidance(profile, model_name(name));
+        assert!(hint.contains(signal));
+        assert_ne!(hint, guidance(profile, &format!("{}-preview", model_name(name))));
+        for format in [Format::Json, Format::Functions, Format::Agent] {
+            let render = |profile| Policy { profile, ..Default::default() }
+                .render(name, format, AgentRole::Assistant, true, true, None);
+            let prompt = render(profile);
+            assert_eq!(prompt.matches(hint).count(), 1);
+            assert_eq!(prompt.replace(hint, ""), render(Generic));
+            let other = if profile == Gpt { Gemini } else { Gpt };
+            assert!(!render(other).contains(signal));
+            assert_eq!(prompt.contains("read.also"), format != Format::Json);
+        }
+    }
+}
+
+#[test]
 fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
     for profile in [Generic, Gpt, Gemini, Claude, Deepseek, Grok, Local] {
         let policy = Policy {
@@ -41,9 +65,9 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
         };
         let advertised = format!("{} UTF-8 bytes", policy.replace_bytes);
         for format in [Format::Json, Format::Functions, Format::Agent] {
-            let controller = policy.render("model", format, AgentRole::Assistant, true, true);
-            let technical = policy.render("model", format, AgentRole::TechDirector, true, true);
-            let worker = policy.render("model", format, AgentRole::Executor, false, false);
+            let controller = policy.render("model", format, AgentRole::Assistant, true, true, None);
+            let technical = policy.render("model", format, AgentRole::TechDirector, true, true, None);
+            let worker = policy.render("model", format, AgentRole::Executor, false, false, None);
             assert!(controller.contains("integration_checks"));
             assert!(controller.contains("memory_reflection"));
             assert!(!worker.contains("memory_reflection"));
@@ -88,6 +112,46 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn selected_guidance_tracks_executed_operations_across_settings_and_restores() {
+    let build = || Executor::new(
+        Script::new(vec![]),
+        "google/gemini-4-neon".into(),
+        ".".into(), "task".into(), vec![],
+    );
+    async fn act(executor: &mut Executor) {
+        let selected = executor.decision_profile();
+        executor.execute_step(super::super::ExecutorStep::Done { summary: "OK".into() }, None).await.unwrap();
+        executor.record_decision(selected, None);
+    }
+    let mut settings = AppSettings::default();
+    let mut first = build();
+    first.configure_prompt(&settings);
+    let selected = first.decision_profile();
+    assert_eq!(selected.preset, Gemini);
+    assert_eq!(selected.guidance, Guidance::Model);
+    assert_eq!(selected.revision.unwrap(), crate::util::hash(guidance(Gemini,"gemini-4-neon"))[..16]);
+    act(&mut first).await;
+    let state = serde_json::to_string(&first.save_state()).unwrap();
+    assert!(!state.contains("short unique anchor"));
+    let mut resumed = build();
+    resumed.restore_state(serde_json::from_str(&state).unwrap());
+    act(&mut resumed).await;
+    resumed.model = "google/gemini-next".into();
+    resumed.configure_prompt(&settings);
+    assert_eq!(resumed.decision_profile().guidance, Guidance::Family);
+    act(&mut resumed).await;
+    settings.tuning.prompt_profile = Generic;
+    resumed.configure_prompt(&settings);
+    let generic = resumed.decision_profile();
+    assert_eq!(generic.guidance, Guidance::Shared);
+    assert!(generic.revision.is_none());
+    act(&mut resumed).await;
+    let selected = resumed.history.iter().map(|row| row.decision_profile.as_ref().map(|p| p.guidance)).collect::<Vec<_>>();
+    assert_eq!(selected, [Some(Guidance::Model),None,Some(Guidance::Family),Some(Guidance::Shared)]);
+    assert!(!serde_json::to_string(&resumed.pending_messages()).unwrap().contains("decision_profile"));
 }
 
 #[test]
@@ -140,6 +204,36 @@ fn exact_override_and_limit_are_stable_across_checkpoint_restore() {
 }
 
 #[test]
+fn restored_prompt_advertises_only_the_live_economy_binding() {
+    let build = |enabled: bool| {
+        let mut executor = Executor::new(
+            Script::new(vec![]),
+            "gemini-4-neon".into(),
+            ".".into(),
+            "task".into(),
+            vec![],
+        )
+        .with_role(AgentRole::Assistant);
+        executor.set_economy_worker(enabled.then(|| polaris_core::RoleSettings {
+            profile_id: "selected".into(),
+            model_override: "gemini-4-hydrogen".into(),
+            ..Default::default()
+        }));
+        executor
+    };
+    for enabled in [true, false] {
+        let previous = build(!enabled);
+        let mut restored = build(enabled);
+        restored.restore_state(previous.save_state());
+        let prompt = restored.instructions();
+        assert_eq!(prompt.contains("An economy worker is available"), enabled);
+        assert_eq!(prompt.contains("gemini-4-hydrogen"), enabled);
+        assert_eq!(prompt.contains("omit model and reasoning_effort"), enabled);
+        assert_eq!(prompt, build(enabled).instructions());
+    }
+}
+
+#[test]
 fn restored_context_cannot_grant_root_authority_to_a_technical_child() {
     let build = |role| {
         Executor::new(
@@ -166,9 +260,9 @@ fn restored_context_cannot_grant_root_authority_to_a_technical_child() {
 #[test]
 fn prompts_require_user_language_for_inter_role_communication_without_leaking_tools() {
     let policy = Policy::default();
-    let root = policy.render("model", Format::Functions, AgentRole::Assistant, true, true);
-    let tech = policy.render("model", Format::Functions, AgentRole::TechDirector, true, true);
-    let worker = policy.render("model", Format::Functions, AgentRole::Executor, false, false);
+    let root = policy.render("model", Format::Functions, AgentRole::Assistant, true, true, None);
+    let tech = policy.render("model", Format::Functions, AgentRole::TechDirector, true, true, None);
+    let worker = policy.render("model", Format::Functions, AgentRole::Executor, false, false, None);
 
     for prompt in [&root, &tech, &worker] {
         assert!(prompt.contains("Prefer the user's language for all natural-language communication across roles and tools"));
@@ -187,8 +281,8 @@ fn prompts_require_user_language_for_inter_role_communication_without_leaking_to
 #[test]
 fn prompts_forbid_raw_hashes_and_machine_ids_in_human_facing_prose() {
     let policy = Policy::default();
-    let root = policy.render("model", Format::Functions, AgentRole::Assistant, true, true);
-    let worker = policy.render("model", Format::Functions, AgentRole::Executor, false, false);
+    let root = policy.render("model", Format::Functions, AgentRole::Assistant, true, true, None);
+    let worker = policy.render("model", Format::Functions, AgentRole::Executor, false, false, None);
 
     assert!(root.contains("never wrapped in backticks"));
     assert!(root.contains("Never put raw machine IDs or hashes"));

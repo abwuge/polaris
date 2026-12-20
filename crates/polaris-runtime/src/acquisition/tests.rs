@@ -519,7 +519,7 @@ async fn delivered_shared_evidence_survives_query_change_restart_and_native_comp
     let provider = Arc::new(NativeFixture::default());
     let service = MemoryService::new(store.clone(), dir.path().into());
     let client = service.enrich(durable::scoped(provider.clone(), store.clone(), task, agent),
-        task, AgentRole::Executor, agent);
+        task, AgentRole::Executor, agent, None);
     let mut req = crate::roles::message_request(&ModelId::from("gpt-test"), "fixed system",
         Some("shared-prefix".into()), vec![Message {role:Role::User, images:vec![],content:"use evidence".into()}]);
     FRAME.scope(Frame { workspace:dir.path().into(), need:"use shared evidence".into(),
@@ -535,7 +535,7 @@ async fn delivered_shared_evidence_survives_query_change_restart_and_native_comp
     store.save_app_settings(&settings).await.unwrap();
     let service = MemoryService::new(store.clone(), dir.path().into());
     let client = service.enrich(durable::scoped(provider.clone(), store.clone(), task, agent),
-        task, AgentRole::Executor, agent);
+        task, AgentRole::Executor, agent, None);
     let frame = Frame { workspace:dir.path().into(), need:"different question".into(), ..Default::default() };
     req.messages=vec![Message {role:Role::User,images:vec![],content:"different question".into()}];
     FRAME.scope(frame.clone(),client.complete(req.clone())).await.unwrap();

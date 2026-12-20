@@ -191,18 +191,25 @@ impl MemoryService {
         role: AgentRole,
         agent: AgentId,
     ) -> Arc<dyn LlmClient> {
-        crate::llm::pipeline::TurnPipeline::memory_only(client, self.clone(), task_id, role, agent)
+        let enricher = MemoryEnricher::new(self.clone(), task_id, role, agent);
+        crate::llm::pipeline::TurnPipeline::memory_only(client, self.store.clone(), task_id, agent, enricher)
     }
 
-    pub(crate) fn enrich(self: &Arc<Self>, client: Arc<dyn LlmClient>, task_id: TaskId,
-        role: AgentRole, agent: AgentId) -> Arc<dyn LlmClient> {
+    pub(crate) fn enrich(
+        self: &Arc<Self>,
+        client: Arc<dyn LlmClient>,
+        task_id: TaskId,
+        role: AgentRole,
+        agent: AgentId,
+        limits: Option<ModelLimits>,
+    ) -> Arc<dyn LlmClient> {
+        let enricher = MemoryEnricher::new(self.clone(), task_id, role, agent).with_limits(limits);
         if client.agent().is_some() {
-            return self.client(client, task_id, role, agent);
+            return crate::llm::pipeline::TurnPipeline::memory_only(
+                client, self.store.clone(), task_id, agent, enricher,
+            );
         }
-        Arc::new(MemoryClient {
-            enricher: MemoryEnricher::new(self.clone(), task_id, role, agent),
-            inner: client,
-        })
+        Arc::new(MemoryClient { enricher, inner: client })
     }
     pub async fn enabled_for(&self, task: TaskId) -> bool {
         self.store
@@ -1177,7 +1184,15 @@ fn lexical_score(words: &[String], text: &str) -> f32 {
     words.iter().filter(|w| text.contains(w.as_str())).count() as f32 / words.len() as f32
 }
 
+// A role's binding owns its capacity, including the case where the provider
+// advertises no limits. Only standalone clients may vary the model per request.
+enum ModelCapacity {
+    Unbound,
+    Bound(Option<ModelLimits>),
+}
+
 pub(crate) struct MemoryEnricher {
+    capacity: ModelCapacity,
     demand_cache: crate::acquisition::DemandCache,
     service: Arc<MemoryService>,
     task_id: TaskId,
@@ -1193,6 +1208,7 @@ impl MemoryEnricher {
         agent: AgentId,
     ) -> Self {
         Self {
+            capacity: ModelCapacity::Unbound,
             demand_cache: Default::default(),
             service,
             task_id,
@@ -1201,6 +1217,10 @@ impl MemoryEnricher {
         }
     }
 
+    pub(crate) fn with_limits(mut self, limits: Option<ModelLimits>) -> Self {
+        self.capacity = ModelCapacity::Bound(limits);
+        self
+    }
 }
 
 struct MemoryClient {
@@ -1524,7 +1544,10 @@ impl MemoryEnricher {
             );
         }
         let fallback = request.messages.iter().find(|m| m.role == Role::User).map(|m| m.content.clone()).unwrap_or_default();
-        let mut limits = self.service.models.limits_for(self.task_id, self.role, &request.model.id).await;
+        let mut limits = match self.capacity {
+            ModelCapacity::Bound(limits) => limits,
+            ModelCapacity::Unbound => self.service.models.limits_for(self.task_id, self.role, &request.model.id).await,
+        };
         let frame_tokens_left = crate::acquisition::FRAME.try_with(|f| f.task_tokens_left).ok().flatten();
         if let Some(tokens) = frame_tokens_left {
             let budget = u32::try_from(tokens).unwrap_or(u32::MAX);
@@ -1727,7 +1750,22 @@ impl MemoryEnricher {
             Err(LlmError::ContextLength) if optional => {
                 return Err(AttemptError::TooLarge { optional:new_optional,total,embedding_tokens });
             }
-            result => result?,
+            Err(mut error) => {
+                // The transport already settled the model reservation. Count
+                // this lookup once at the same outer boundary as a success.
+                if let LlmError::Incomplete { usage }
+                | LlmError::Refused { usage }
+                | LlmError::ToolStreamInterrupted { usage } = &mut error
+                {
+                    if let Some(bill) = usage {
+                        bill.embedding_tokens = bill.embedding_tokens.saturating_add(spent);
+                    } else {
+                        crate::llm::durable::record_embedding_usage(spent);
+                    }
+                }
+                return Err(error.into());
+            }
+            Ok(result) => result,
         };
         if reused {
             crate::acquisition::accept_files(&[]);

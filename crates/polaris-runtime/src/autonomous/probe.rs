@@ -1,6 +1,5 @@
 //! Read-only, bounded multi-workspace reconnaissance for the global autonomous patrol brain.
 
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -54,7 +53,10 @@ pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<
     let limit = req
         .max_bytes
         .unwrap_or(DEFAULT_MAX_BYTES)
-        .clamp(256, HARD_MAX_BYTES);
+        .min(HARD_MAX_BYTES);
+    if matches!(req.mode, WorkspaceProbeMode::List | WorkspaceProbeMode::Search) && limit < 2 {
+        return Err("max_bytes 至少需要 2 字节才能返回列表".into());
+    }
 
     match req.mode {
         WorkspaceProbeMode::Overview => probe_overview(canonical_ws).await,
@@ -233,6 +235,35 @@ fn list_dir_entries(dir: &Path) -> std::result::Result<(Vec<String>, usize), Str
     Ok((entries, total))
 }
 
+// Page budgets apply to the encoded entries/matches array. Include UTF-8,
+// JSON escaping, both quotes and the separators, even for the first row.
+fn string_bytes(text: &str) -> usize {
+    serde_json::to_string(text).expect("serialize string").len()
+}
+
+fn push_row(
+    rows: &mut Vec<String>,
+    used: &mut usize,
+    limit: usize,
+    row: String,
+) -> Result<bool, String> {
+    let next = *used + usize::from(!rows.is_empty()) + string_bytes(&row);
+    if next > limit {
+        if !rows.is_empty() {
+            return Ok(false);
+        }
+        // A retry must start at the same hit. Never echo the path or the query.
+        return Err(if next > HARD_MAX_BYTES {
+            format!("单条结果超过 {HARD_MAX_BYTES} 字节上限，请缩短搜索词或缩小搜索范围")
+        } else {
+            format!("单条结果至少需要 {next} 字节，请增大 max_bytes 并使用原 offset 重试")
+        });
+    }
+    *used = next;
+    rows.push(row);
+    Ok(true)
+}
+
 fn probe_list(
     canonical_ws: &Path,
     target: &Path,
@@ -241,15 +272,12 @@ fn probe_list(
 ) -> std::result::Result<Value, String> {
     let (all_entries, total) = list_dir_entries(target)?;
     let mut entries = Vec::new();
-    let mut used = 0usize;
+    let mut used = "[]".len();
     let mut next_offset = offset;
-    for entry in all_entries.iter().skip(offset) {
-        let add_len = entry.len() + 2;
-        if !entries.is_empty() && used + add_len > limit {
+    for entry in all_entries.into_iter().skip(offset) {
+        if !push_row(&mut entries, &mut used, limit, entry)? {
             break;
         }
-        used += add_len;
-        entries.push(entry.clone());
         next_offset += 1;
     }
     let rel = target
@@ -268,6 +296,40 @@ fn probe_list(
     }))
 }
 
+// Long lines often contain a useful match beyond the leading snippet.
+fn search_snippet(line: &str, hit: usize, pattern: &str, budget: usize) -> String {
+    let mut limit = budget.min(480);
+    loop {
+        // Clip context, never the literal match. If even the match cannot
+        // fit, push_row reports the actual minimum for this locator.
+        let room = if line.len() <= limit {
+            limit
+        } else {
+            limit.saturating_sub("……".len())
+        };
+        if room < pattern.len() {
+            return pattern.to_owned();
+        }
+        let mut from = if hit + pattern.len() <= room {
+            0
+        } else {
+            hit.saturating_sub((room - pattern.len()) / 3)
+        };
+        while !line.is_char_boundary(from) {
+            from += 1;
+        }
+        let part = crate::executor::truncate(&line[from..], room);
+        let prefix = if from > 0 { "…" } else { "" };
+        let suffix = if from + part.len() < line.len() { "…" } else { "" };
+        let snippet = format!("{prefix}{part}{suffix}");
+        if string_bytes(&snippet) - 2 <= budget {
+            return snippet;
+        }
+        // Quotes, backslashes and controls can expand on the wire.
+        limit /= 2;
+    }
+}
+
 fn probe_search(
     canonical_ws: &Path,
     target: &Path,
@@ -277,7 +339,7 @@ fn probe_search(
 ) -> std::result::Result<Value, String> {
     let mut matches = Vec::new();
     let mut matched_total = 0usize;
-    let mut used = 0usize;
+    let mut used = "[]".len();
     let mut truncated = false;
 
     let mut builder = WalkBuilder::new(target);
@@ -286,11 +348,13 @@ fn probe_search(
         .git_ignore(true)
         .git_global(true)
         .git_exclude(true)
+        .sort_by_file_path(|a, b| a.cmp(b))
         .filter_entry(|entry| entry.file_name() != ".git");
 
     for entry in builder.build().flatten() {
         let path = entry.path();
-        if path == target {
+        let explicit = path == target;
+        if explicit && !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let rel = path
@@ -299,15 +363,12 @@ fn probe_search(
             .to_string_lossy()
             .replace('\\', "/");
 
-        if rel.contains(pattern) {
-            if matched_total >= offset {
-                let line = format!("path:{rel}");
-                if !matches.is_empty() && used + line.len() + 1 > limit {
-                    truncated = true;
-                    break;
-                }
-                used += line.len() + 1;
-                matches.push(line);
+        if !explicit && rel.contains(pattern) {
+            if matched_total >= offset
+                && !push_row(&mut matches, &mut used, limit, format!("path:{rel}"))?
+            {
+                truncated = true;
+                break;
             }
             matched_total += 1;
         }
@@ -315,38 +376,44 @@ fn probe_search(
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
-        if entry
-            .metadata()
-            .map(|m| m.len() > MAX_SEARCH_FILE_BYTES)
-            .unwrap_or(true)
-        {
-            continue;
-        }
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        if bytes.contains(&0) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(&bytes) else {
-            continue;
-        };
-        for (idx, raw_line) in text.lines().enumerate() {
-            if !raw_line.contains(pattern) {
-                continue;
+        if entry.metadata().map_or(true, |m| m.len() > MAX_SEARCH_FILE_BYTES) {
+            if explicit {
+                return Err("文件超过 512 KiB 搜索上限或无法读取元信息，请使用 read 分段读取".into());
             }
+            continue;
+        }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if explicit => return Err(format!("读取文件失败: {err}")),
+            Err(_) => continue,
+        };
+        let Some(text) = std::str::from_utf8(&bytes).ok().filter(|_| !bytes.contains(&0)) else {
+            if explicit {
+                return Err("目标文件不是有效的 UTF-8 文本".into());
+            }
+            continue;
+        };
+        if !text.contains(pattern) {
+            continue;
+        }
+        let mut byte = 0;
+        let mut label = rel.as_str();
+        for (idx, raw) in text.split_inclusive('\n').enumerate() {
+            let start = byte;
+            byte += raw.len();
+            let line = raw.trim_end_matches(['\r', '\n']);
+            let Some(hit) = line.find(pattern) else { continue };
             if matched_total >= offset {
-                let mut snippet: String = raw_line.chars().take(240).collect();
-                if raw_line.chars().count() > 240 {
-                    snippet.push('…');
-                }
-                let formatted = format!("{rel}:{}:{snippet}", idx + 1);
-                if !matches.is_empty() && used + formatted.len() + 1 > limit {
+                // Match inspect's line-start byte addresses. A new page always
+                // names the file even when it starts in the middle of a file.
+                let locator = format!("@{start} {label}:{}:", idx + 1);
+                let room = limit.saturating_sub("[]".len() + string_bytes(&locator));
+                let snippet = search_snippet(line, hit, pattern, room);
+                if !push_row(&mut matches, &mut used, limit, format!("{locator}{snippet}"))? {
                     truncated = true;
                     break;
                 }
-                used += formatted.len() + 1;
-                matches.push(formatted);
+                label = "";
             }
             matched_total += 1;
         }
@@ -371,37 +438,11 @@ fn probe_read(
     offset: usize,
     limit: usize,
 ) -> std::result::Result<Value, String> {
-    let mut file = std::fs::File::open(target).map_err(|e| format!("打开文件失败: {e}"))?;
-    let meta = file.metadata().map_err(|e| format!("读取文件元信息失败: {e}"))?;
-    if !meta.is_file() {
-        return Err("目标路径不是普通文件".into());
-    }
-    let total = usize::try_from(meta.len()).map_err(|e| format!("文件过大: {e}"))?;
-    if offset > total {
-        return Err(format!("offset ({offset}) 超出文件大小 ({total})"));
-    }
-    let remaining = total - offset;
-    let count = limit.min(remaining);
-    file.seek(SeekFrom::Start(offset as u64))
-        .map_err(|e| format!("定位文件失败: {e}"))?;
-    let mut buf = Vec::with_capacity(count);
-    (&mut file)
-        .take(count as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("读取文件失败: {e}"))?;
-    if offset > 0 && buf.first().is_some_and(|b| b & 0xc0 == 0x80) {
-        return Err("offset 落在 UTF-8 多字节字符中间，请使用返回的 next_offset".into());
-    }
-    let text = match String::from_utf8(buf) {
-        Ok(s) => s,
-        Err(err) if count < remaining && err.utf8_error().error_len().is_none() => {
-            let valid = err.utf8_error().valid_up_to();
-            let mut bytes = err.into_bytes();
-            bytes.truncate(valid);
-            String::from_utf8(bytes).expect("validated UTF-8 prefix")
-        }
-        Err(_) => return Err("文件不是有效的 UTF-8 文本".into()),
-    };
+    let crate::text_page::TextPage { text, total, .. } = crate::text_page::read(target, offset, limit)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::InvalidData => "文件不是有效的 UTF-8 文本".to_owned(),
+            _ => format!("读取文件失败: {error}"),
+        })?;
     let next = offset + text.len();
     let rel = target
         .strip_prefix(canonical_ws)
@@ -493,6 +534,198 @@ mod tests {
         assert_eq!(fixture_view["git"]["is_repo_root"], false);
         assert_eq!(fixture_view["git"]["git_ignored"], true);
         assert_eq!(std::fs::read(index).unwrap(), original_index);
+    }
+
+    #[tokio::test]
+    async fn targeted_search_reports_exact_read_offsets_on_every_page() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_string_lossy().into_owned();
+        let path = "原文.txt";
+        let head = "汉字🙂\r\n".repeat(1000);
+        let first = format!("{}needle in a long line\r\n", "xx".repeat(220));
+        let second = format!("needle {}\n", "x".repeat(230));
+        std::fs::write(dir.path().join(path), format!("{head}{first}{second}needle last")).unwrap();
+        let mut request = WorkspaceProbeRequest {
+            workspace, mode: WorkspaceProbeMode::Search, path: Some(path.into()),
+            pattern: Some("needle".into()), offset: 0, max_bytes: Some(256),
+        };
+        let mut hits = Vec::new();
+        loop {
+            let page = probe_workspace(request.clone()).await.unwrap();
+            let lines = page["matches"].as_array().unwrap();
+            assert!(!lines.is_empty());
+            assert!(lines[0].as_str().unwrap().contains("原文.txt:"));
+            for line in lines {
+                let value = line.as_str().unwrap();
+                assert!(value.contains("needle"));
+                let offset = value.split_once(' ').unwrap().0.strip_prefix('@').unwrap().parse::<usize>().unwrap();
+                hits.push(offset);
+            }
+            let Some(next) = page["next_offset"].as_u64() else { break };
+            assert_eq!(next as usize, hits.len());
+            request.offset = hits.len();
+        }
+        assert!(request.offset > 0);
+        assert_eq!(hits, [head.len(), head.len() + first.len(), head.len() + first.len() + second.len()]);
+        request.mode = WorkspaceProbeMode::Read;
+        request.offset = hits[1];
+        let range = probe_workspace(request).await.unwrap();
+        assert!(range["text"].as_str().unwrap().starts_with(&second));
+    }
+
+    #[tokio::test]
+    async fn directory_search_retries_the_same_long_path_and_content_hits_across_files() {
+        let dir = tempfile::tempdir().unwrap();
+        // Keep individual components short enough for Windows, but the
+        // complete UTF-8 path exceeds the first page.
+        let nested = format!("m{}/{}", "文".repeat(45), "件".repeat(45));
+        let path = format!("{nested}/needle.txt");
+        std::fs::create_dir_all(dir.path().join(&nested)).unwrap();
+        for name in ["a.txt", &path, "z.txt"] {
+            std::fs::write(dir.path().join(name), "needle").unwrap();
+        }
+        let mut request = WorkspaceProbeRequest {
+            workspace: dir.path().to_string_lossy().into_owned(),
+            mode: WorkspaceProbeMode::Search,
+            path: None,
+            pattern: Some("needle".into()),
+            offset: 0,
+            max_bytes: Some(256),
+        };
+        let first = probe_workspace(request.clone()).await.unwrap();
+        assert_eq!(first["matches"], json!(["@0 a.txt:1:needle"]));
+        assert_eq!(first["next_offset"], 1);
+        for expected in [format!("path:{path}"), format!("@0 {path}:1:needle")] {
+            request.offset += 1;
+            let bytes = json!([expected]).to_string().len();
+            assert!(bytes > 256);
+            request.max_bytes = Some(bytes - 1);
+            let error = probe_workspace(request.clone()).await.unwrap_err();
+            assert!(error.contains("max_bytes") && error.contains(&bytes.to_string()));
+            assert!(!error.contains("needle") && !error.contains(&nested));
+            request.max_bytes = Some(bytes);
+            let page = probe_workspace(request.clone()).await.unwrap();
+            assert_eq!(page["matches"], json!([expected]));
+            assert_eq!(page["next_offset"], request.offset + 1);
+        }
+        request.offset += 1;
+        let last = probe_workspace(request).await.unwrap();
+        assert_eq!(last["matches"], json!(["@0 z.txt:1:needle"]));
+        assert!(last["next_offset"].is_null());
+    }
+
+    #[tokio::test]
+    async fn file_search_counts_escaped_utf8_and_preserves_the_literal_and_read_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = "样本.txt";
+        let head = "字🙂\r\n";
+        let term = "查\t\"\\\u{0001}🙂找";
+        let line = format!("{}{}{}", "\u{0001}".repeat(180), term, "字\t".repeat(90));
+        let long_term = "匹配".repeat(90);
+        std::fs::write(dir.path().join(name), format!("{head}{line}\n{long_term}")).unwrap();
+        let mut request = WorkspaceProbeRequest {
+            workspace: dir.path().to_string_lossy().into_owned(),
+            mode: WorkspaceProbeMode::Search,
+            path: Some(name.into()),
+            pattern: Some(term.into()),
+            offset: 0,
+            max_bytes: None,
+        };
+        let locator = format!("@{} {name}:2:", head.len());
+        let minimal = json!([format!("{locator}{term}")]);
+        let needed = minimal.to_string().len();
+        request.max_bytes = Some(needed - 1);
+        let error = probe_workspace(request.clone()).await.unwrap_err();
+        assert!(error.contains(&needed.to_string()) && !error.contains(name) && !error.contains(term));
+        for budget in [needed, 100, 256, 480] {
+            request.max_bytes = Some(budget);
+            let page = probe_workspace(request.clone()).await.unwrap();
+            assert!(page["matches"].to_string().len() <= budget);
+            let hit = page["matches"][0].as_str().unwrap();
+            assert!(hit.starts_with(&locator) && hit.contains(term));
+            assert!(page["next_offset"].is_null());
+        }
+        request.pattern = Some(long_term.clone());
+        request.max_bytes = Some(1024);
+        let page = probe_workspace(request.clone()).await.unwrap();
+        assert!(page["matches"][0].as_str().unwrap().ends_with(&long_term));
+
+        request.mode = WorkspaceProbeMode::Read;
+        request.max_bytes = Some(1);
+        assert!(probe_workspace(request.clone()).await.unwrap_err().contains("max_bytes"));
+        request.max_bytes = Some(3);
+        let page = probe_workspace(request).await.unwrap();
+        assert_eq!(page["text"], "字");
+        assert_eq!(page["next_offset"], 3);
+    }
+
+    #[tokio::test]
+    async fn listing_rejects_an_oversize_first_name_without_skipping_it() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["a", "字"] {
+            std::fs::write(dir.path().join(name), "").unwrap();
+        }
+        let mut request = WorkspaceProbeRequest {
+            workspace: dir.path().to_string_lossy().into_owned(),
+            mode: WorkspaceProbeMode::List,
+            path: None,
+            pattern: None,
+            offset: 0,
+            max_bytes: Some(5),
+        };
+        let first = probe_workspace(request.clone()).await.unwrap();
+        assert_eq!(first["entries"], json!(["a"]));
+        assert_eq!(first["next_offset"], 1);
+        request.offset = 1;
+        assert!(probe_workspace(request.clone()).await.unwrap_err().contains("max_bytes"));
+        request.max_bytes = Some(7);
+        let last = probe_workspace(request).await.unwrap();
+        assert_eq!(last["entries"], json!(["字"]));
+        assert!(last["next_offset"].is_null());
+    }
+
+    #[tokio::test]
+    async fn explicit_search_reports_unsupported_files_instead_of_false_no_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut request = WorkspaceProbeRequest {
+            workspace: dir.path().to_string_lossy().into_owned(), mode: WorkspaceProbeMode::Search,
+            path: Some("file".into()), pattern: Some("needle".into()), offset: 0, max_bytes: None,
+        };
+        std::fs::write(dir.path().join("file"), b"needle\0data").unwrap();
+        assert!(probe_workspace(request.clone()).await.unwrap_err().contains("UTF-8"));
+        std::fs::write(dir.path().join("file"), vec![b'x'; MAX_SEARCH_FILE_BYTES as usize + 1]).unwrap();
+        assert!(probe_workspace(request.clone()).await.unwrap_err().contains("read"));
+        request.path = None;
+        let directory = probe_workspace(request).await.unwrap();
+        assert_eq!(directory["matches"], json!([]));
+    }
+
+    #[tokio::test]
+    async fn read_recovers_a_split_byte_with_the_exact_retry_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("source"), "x\r\n界🙂end").unwrap();
+        let mut request = WorkspaceProbeRequest {
+            workspace: dir.path().to_string_lossy().into_owned(),
+            mode: WorkspaceProbeMode::Read,
+            path: Some("source".into()),
+            pattern: None,
+            offset: 0,
+            max_bytes: Some(8),
+        };
+        for (inside, start) in [(4, 3), (5, 3), (7, 6), (8, 6), (9, 6)] {
+            request.offset = inside;
+            let message = probe_workspace(request.clone()).await.unwrap_err();
+            assert!(message.contains(&format!("offset={start}")), "{message}");
+            assert!(!message.contains("界"));
+            request.offset = start;
+            let page = probe_workspace(request.clone()).await.unwrap();
+            assert_eq!(page["offset"], start);
+            assert!(page["text"].as_str().unwrap().starts_with(if start == 3 { "界" } else { "🙂" }));
+        }
+        std::fs::write(dir.path().join("source"), [0xff, 0x80, b'a']).unwrap();
+        request.offset = 1;
+        let invalid = probe_workspace(request).await.unwrap_err();
+        assert!(!invalid.contains("offset="));
     }
 
     #[tokio::test]

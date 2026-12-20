@@ -202,8 +202,7 @@ impl Reservation {
     ) -> Result<(), LlmError> {
         let usage = match result {
             Ok(response) => Some(response.usage),
-            Err(LlmError::Incomplete { usage }) => *usage,
-            Err(_) => None,
+            Err(error) => error.reported_usage(),
         };
         if let Some(usage) = usage.filter(|u| u.input_tokens > 0) {
             if let (Some((store, task)), Some(attempt)) = (&self.owner.persistent, &self.attempt) {
@@ -218,10 +217,13 @@ impl Reservation {
             self.attempt = None;
             self.settle(usage.total());
         } else if self.attempt.is_none()
-            && matches!(result, Err(LlmError::Incomplete { usage: None } | LlmError::Repetition)
-                | Ok(super::LlmResponse { usage: super::TokenUsage { input_tokens: 0, .. }, .. }))
+            && matches!(result, Ok(_) | Err(LlmError::Incomplete { .. } | LlmError::Refused { .. }
+                | LlmError::ToolStreamInterrupted { .. } | LlmError::Repetition))
         {
-            self.owner.state.lock().unwrap().billed += self.tokens;
+            // Without authoritative input metering, hold the same reservation
+            // as the persistent ledger. Output counts alone do not free it.
+            let mut state = self.owner.state.lock().unwrap();
+            state.billed = state.billed.saturating_add(self.tokens);
         }
         Ok(())
     }
@@ -349,6 +351,24 @@ mod tests {
         assert_eq!(billed, 295240 + 61916 + 132);
         assert_eq!(again.available(None), 70000 - 61916 - 132);
     }
+    #[tokio::test]
+    async fn only_authoritative_terminal_usage_releases_the_reserved_difference() {
+        let output_only = super::super::TokenUsage { output_tokens: 5, ..Default::default() };
+        let measured = super::super::TokenUsage { input_tokens: 20, ..output_only };
+        for (error, available) in [
+            (LlmError::Incomplete { usage: None }, 10),
+            (LlmError::Incomplete { usage: Some(output_only) }, 10),
+            (LlmError::Refused { usage: Some(output_only) }, 10),
+            (LlmError::Incomplete { usage: Some(measured) }, 75),
+            (LlmError::Refused { usage: Some(measured) }, 75),
+        ] {
+            let limit = TaskAllowance::new(100);
+            let reservation = limit.reserve(None, 40, 5, Some(50)).await.unwrap();
+            reservation.finish(&Err(error)).await.unwrap();
+            assert_eq!(limit.available(None), available);
+        }
+    }
+
     #[tokio::test]
     async fn siblings_wait_for_settlement_and_cancelled_requests_release_their_claim() {
         let limit = TaskAllowance::new(100);

@@ -14,7 +14,7 @@ pub struct RoleError {
 
 impl RoleError {
     pub(crate) fn from_model(error: crate::llm::LlmError, mut usage: TokenUsage) -> Self {
-        if let crate::llm::LlmError::Incomplete { usage: Some(billed) } = &error { usage.add(*billed); }
+        if let Some(billed) = error.reported_usage() { usage.add(billed); }
         Self { budget_blocked: matches!(error, crate::llm::LlmError::TaskBudget { .. }), message: error.to_string(), usage }
     }
 

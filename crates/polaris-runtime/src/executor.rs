@@ -26,11 +26,13 @@ pub(crate) trait StepExtension: Send + Sync {
 mod acquisition_support;
 
 mod agent;
+mod command_receipt;
 mod discovery;
 pub(crate) use discovery::SharedReads;
 mod files;
 mod frontier;
 mod native;
+mod probe_receipt;
 mod prompt;
 mod stream;
 pub(crate) use files::ExternalFileChange;
@@ -191,7 +193,7 @@ impl StepEvent {
         Self {
             kind: EventKind::ToolCall(ToolCall {
                 tool: tool.into(), file: file.map(str::to_owned), command: command.map(str::to_owned),
-                lines_changed, exit_code, error, required: None,
+                lines_changed, exit_code, timeout: None, error, required: None,
             }),
             intent: Some(intent.to_owned()),
         }
@@ -264,6 +266,44 @@ pub(crate) struct OperationPlan {
     pub assistant_text: Option<String>,
 }
 
+const LOOKUP_COUNT: usize = 4;
+const LOOKUP_BYTES: usize = 8 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Lookup<'a> {
+    File,
+    Inspection,
+    Probe(&'a str),
+}
+
+impl ExecutorStep {
+    fn lookup(&self) -> Option<Lookup<'_>> {
+        match self {
+            Self::Read { .. } => Some(Lookup::File),
+            Self::Inspect { .. } => Some(Lookup::Inspection),
+            Self::Conversation {
+                action: ConversationAction::AutonomousProbeWorkspace { workspace, .. }, ..
+            } => Some(Lookup::Probe(workspace)),
+            _ => None,
+        }
+    }
+}
+
+impl OperationPlan {
+    pub(crate) fn is_lookup(&self) -> bool {
+        let Some(first) = self.steps.first().and_then(ExecutorStep::lookup) else { return false };
+        self.steps.iter().skip(1).all(|step| step.lookup() == Some(first))
+    }
+}
+
+/// An executed lookup in a single decision. Preserve the requested count
+/// even when a failure or new instruction cancels the suffix.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ReadPlan {
+    pub index: usize,
+    pub requested: usize,
+}
+
 enum ModelDecision {
     Plan(OperationPlan),
     Reply(crate::chat::ChatReply),
@@ -302,6 +342,7 @@ pub struct Executor {
     assignment: Option<agent::Assignment>,
     pending_fork: Option<discovery::PendingFork>,
     pending_stream: Option<stream::Pending>,
+    stream_charge: Option<Arc<std::sync::OnceLock<TokenUsage>>>,
     preview_guard: Option<stream::PreviewGuard>,
     conversations: bool,
     memory_enabled: bool,
@@ -313,6 +354,9 @@ pub struct Executor {
     history: Vec<HistoryEntry>,
     state: ExecutorState,
     persisted_history: usize,
+    last_profile: Option<usize>,
+    // Only committed tool output can be reopened from a live receipt.
+    last_activity: Option<(uuid::Uuid, u64)>,
     evidence: acquisition_support::ObservedSources,
     file_observations: Arc<FileVersions>,
     pending_files: Vec<FileObservation>,
@@ -453,6 +497,10 @@ struct ProjectPeerContext {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct HistoryEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    decision_profile: Option<Box<prompt::DecisionProfile>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    read_plan: Option<ReadPlan>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     read_total:Option<usize>,
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -495,9 +543,29 @@ impl HistoryEntry {
             ExecutorStep::GenerateImage { filename, size, intent, .. } => {
                 serde_json::json!({"step":"generate_image", "filename":filename, "size":size, "intent":intent})
             }
+            ExecutorStep::Conversation {
+                action: ConversationAction::AutonomousPublishItem { preview_html: Some(_), .. }, intent,
+            } => serde_json::json!({"step":"conversation","action":"autonomous_publish_item","intent":intent}),
             _ => return None,
         };
         Some(action.to_string())
+    }
+
+    // A duplicate can refer to a different card, and redaction can change
+    // published HTML. Suppress only a verified byte-for-byte echo.
+    fn published_preview(&self, submitted: &str) -> Option<String> {
+        if self.truncated { return None; }
+        let mut receipt: serde_json::Value = serde_json::from_str(&self.observation).ok()?;
+        if receipt["status"] != "published" || receipt["verified"] != true {
+            return None;
+        }
+        let item = receipt.get_mut("item")?.as_object_mut()?;
+        if item.get("preview_html")?.as_str()? != submitted {
+            return None;
+        }
+        item.remove("preview_html");
+        item.insert("preview_html_bytes".into(), submitted.len().into());
+        Some(receipt.to_string())
     }
 }
 
@@ -515,6 +583,7 @@ impl Executor {
             assignment: None,
             pending_fork: None,
             pending_stream: None,
+            stream_charge: None,
             preview_guard: None,
             conversations: false,
             memory_enabled: false,
@@ -536,6 +605,8 @@ impl Executor {
             baseline: None,
             history: Vec::new(),
             persisted_history: 0,
+            last_profile: None,
+            last_activity: None,
             evidence: Default::default(),
             file_observations: Arc::default(),
             pending_files: Vec::new(),
@@ -671,9 +742,13 @@ impl Executor {
         };
         let appended = batch.is_some();
         let projection = control.map(|body| (body, self.pending_checks.as_deref()));
-        if let Err(error) = store.commit_execution(*task, *agent, &self.state, projection, batch, activity).await {
-            self.state.batches -= usize::from(appended);
-            return Err(error);
+        match store.commit_execution(*task, *agent, &self.state, projection, batch, activity).await {
+            Ok(Some(receipt)) => self.last_activity = Some(receipt),
+            Ok(None) => {}
+            Err(error) => {
+                self.state.batches -= usize::from(appended);
+                return Err(error);
+            }
         }
         self.persisted_history = self.history.len();
         self.pending_files.clear();
@@ -987,6 +1062,8 @@ impl Executor {
         std::mem::swap(&mut self.state, &mut state);
         self.baseline = None;
         self.history = history;
+        self.last_profile = self.history.iter().rposition(|entry| entry.decision_profile.is_some());
+        self.last_activity = None;
         self.evidence = Default::default();
         self.persisted_history = self.history.len();
         if self.state.workspace == state.workspace {
@@ -1112,6 +1189,19 @@ impl Executor {
         }
     }
 
+    /// Annotate only the first operation under each distinct profile.
+    /// The marker stays in local history, outside the tool result and prompt.
+    pub(crate) fn record_decision(&mut self, profile: prompt::DecisionProfile, plan: Option<ReadPlan>) {
+        let changed = self.last_profile.and_then(|i| self.history[i].decision_profile.as_deref()) != Some(&profile);
+        let entry = self.history.last_mut().expect("completed operation has an entry");
+        debug_assert!(plan.is_none() || entry.step.lookup().is_some());
+        entry.read_plan = plan;
+        if changed {
+            entry.decision_profile = Some(Box::new(profile));
+            self.last_profile = Some(self.history.len() - 1);
+        }
+    }
+
     pub(crate) fn delegation(&self) -> Option<(Delegation, Vec<String>)> {
         match &self.history.last()?.step {
             ExecutorStep::Delegate { tasks, shared_context, integration_checks, .. } => Some((
@@ -1218,6 +1308,7 @@ impl Executor {
     /// Drains accumulated token usage. Caller is expected to add this to the
     /// orchestrator-level budget on every step.
     pub fn take_usage(&mut self) -> TokenUsage {
+        self.collect_stream_charge();
         std::mem::take(&mut self.pending_usage)
     }
 
@@ -1284,6 +1375,7 @@ impl Executor {
         if let Some(checkpoint) = reflection {
             self.append_context(checkpoint.instruction());
         }
+        self.reconcile_streamed_call().await?;
         self.close_interrupted_waiting_turn().await?;
         let tuning = self.tuning();
         let mut format_repairs = 0;
@@ -1325,24 +1417,41 @@ impl Executor {
                             text: response.text, tool_calls: response.tool_calls, usage: response.usage,
                         })
                 };
-                match input {
-                    Ok(response) => {
-                        self.state.inflight=None;
-                        if let Some(active) = &self.assignment {
-                            if self.state.agent_session.as_deref() != Some(active.session_key.as_str()) {
-                                self.state.agent_session = Some(active.session_key.clone());
-                                self.accept_fork();
-                                self.checkpoint(None::<&()>, None).await?;
-                            }
-                        }
-                        let proofs=accepted.lock().map(|mut f|std::mem::take(&mut *f)).unwrap_or_default();
-                        for f in proofs.into_iter().filter(|file| file.complete) {
-                            if let Ok((path,target))=resolve_workspace_path(&self.state.workspace,&f.path) {
-                                if let Some(bytes)=crate::acquisition::file_digest(&f.digest) {self.observe_file(path,target,FileVersion::Present(bytes));}
-                            }
-                        }
-                        response
+                if let Some(billed) = input.as_ref().err().and_then(LlmError::reported_usage) {
+                    self.pending_usage.add(billed);
+                }
+                // Finished closes an agent turn even with no text. Its native
+                // session already consumed the message or tool callback. API
+                // errors have no committed turn and retain the frozen input.
+                let consumed = match &input {
+                    Ok(response) => response.tool_calls.len() <= 1,
+                    Err(LlmError::Incomplete { .. }) => self.assignment.is_some(),
+                    _ => false,
+                };
+                if consumed {
+                    // A streamed call can run before its provider history is
+                    // committed. Freeze its input through the effect checkpoint.
+                    if !self.streaming() {
+                        self.state.inflight = None;
                     }
+                    if let Some(active) = &self.assignment {
+                        if self.state.agent_session.as_deref() != Some(active.session_key.as_str()) {
+                            self.state.agent_session = Some(active.session_key.clone());
+                            self.accept_fork();
+                            self.checkpoint(None::<&()>, None).await?;
+                        }
+                    }
+                    let proofs = accepted.lock().map(|mut f| std::mem::take(&mut *f)).unwrap_or_default();
+                    for file in proofs.into_iter().filter(|file| file.complete) {
+                        if let Ok((path, target)) = resolve_workspace_path(&self.state.workspace, &file.path) {
+                            if let Some(bytes) = crate::acquisition::file_digest(&file.digest) {
+                                self.observe_file(path, target, FileVersion::Present(bytes));
+                            }
+                        }
+                    }
+                }
+                match input {
+                    Ok(response) => response,
                     Err(LlmError::Repetition) if format_repairs < tuning.format_repairs => {
                         // The failed attempt was never committed. The frozen
                         // batch still owns its input and any prior tool output.
@@ -1356,9 +1465,21 @@ impl Executor {
                         // replace already observed tool results.
                         return Err(error.into());
                     }
-                    Err(error @ LlmError::Incomplete { usage: Some(billed) }) => {
-                        self.pending_usage.add(billed);
-                        return Err(error.into());
+                    Err(error @ LlmError::Incomplete { .. }) => {
+                        self.clear_preview();
+                        if format_repairs >= tuning.format_repairs {
+                            return Err(error.into());
+                        }
+                        format_repairs += 1;
+                        let instruction = if tools.is_empty() {
+                            "Return one complete decision object matching the operation schema."
+                        } else {
+                            "Reply directly or submit exactly one complete function call."
+                        };
+                        self.append_context(format!(
+                            "The last turn ended without a usable decision. Continue from confirmed results without repeating completed operations. {instruction}"
+                        ));
+                        continue;
                     }
                     Err(LlmError::Provider(message))
                         if message == polaris_plugin_sdk::agent::TOOL_CALLBACK_EXPIRED
@@ -1507,7 +1628,7 @@ impl Executor {
                         Ok((decision,None))
                     }
                     [] => Err("No answer or complete function call".into()),
-                    _ => return Err(ExecutorError::Parse("unexpected parallel tool calls".into(),String::new())),
+                    _ => Err("Parallel calls were rejected before execution".into()),
                 }
             };
             match decision {
@@ -1636,6 +1757,8 @@ impl Executor {
         );
         let (read_total, content_digest) = self.last_read.take().unzip();
         self.push_history(HistoryEntry {
+            decision_profile: None,
+            read_plan: None,
             read_total,
             content_digest,
             recovery_hint:None,
@@ -1752,8 +1875,11 @@ impl Executor {
         match result {
             Ok((ModelDecision::Plan(plan), _)) => Ok((WaitingAction::Plan(plan), usage)),
             Ok((ModelDecision::Reply(reply), _)) => Ok((WaitingAction::Reply(reply), usage)),
-            Err(ExecutorError::Llm(error @ LlmError::Incomplete { .. })) => Err(crate::roles::RoleError { message: error.to_string(), usage, budget_blocked:false }),
-            Err(ExecutorError::Llm(error)) => Err(crate::roles::RoleError::from_model(error, usage)),
+            // decide already accounts for any metered terminal response.
+            Err(ExecutorError::Llm(error)) => Err(crate::roles::RoleError {
+                budget_blocked: matches!(error, LlmError::TaskBudget { .. }),
+                message: error.to_string(), usage,
+            }),
             Err(error) => Err(crate::roles::RoleError { message: error.to_string(), usage, budget_blocked: false }),
         }
     }
@@ -1765,10 +1891,13 @@ impl Executor {
                 format!("{intent}\n委派 {} 个子任务\n{}", tasks.len(), h.observation)
             }
             ExecutorStep::Recall { intent, .. } => format!("查阅历史记忆\n{intent}"),
-            ExecutorStep::Read { file, intent, .. } => {
-                format!("读取 {file}\n{intent}\n\n{}", h.observation)
+            ExecutorStep::Read { file, offset, intent, .. } => {
+                format!("{}\n{intent}\n\n{}", read_label(file, *offset), h.observation)
             }
-            ExecutorStep::Inspect { path, intent, .. } => format!("检查 {path}\n{intent}\n\n{}", h.observation),
+            ExecutorStep::Inspect { path, pattern, offset, intent, .. } => {
+                let label = inspect_label(path, pattern.as_deref(), *offset);
+                format!("{label}\n{intent}\n\n{}", h.observation)
+            }
             ExecutorStep::Edit { file, intent, .. } | ExecutorStep::Replace { file, intent, .. } => {
                 format!("修改 {file}\n{intent}\n\n{}", h.observation)
             }
@@ -1783,12 +1912,16 @@ impl Executor {
                 ConversationAction::FindActivity { .. } => "查找项目工具记录".into(),
                 ConversationAction::Search { .. } => "搜索对话".into(),
                 ConversationAction::LocateMessages { task_id, .. } => format!("定位对话 {task_id} 的相关消息"),
-                ConversationAction::GetTodo { .. } => format!("读取待办\n{}", h.observation),
+                // Use the same public projection for searchable text, QA and ToolStep.
+                ConversationAction::GetTodo { id } => match self.last_tool.as_ref().and_then(|t| t.output.as_deref()) {
+                    Some(output) => format!("读取待办\n{output}"),
+                    None => format!("读取待办 {id}"),
+                },
                 ConversationAction::UpdateTodo { .. } => format!("更新待办并回读\n{}", h.observation),
                 ConversationAction::RecordTodo { .. } => format!("登记待办\n{}", h.observation),
                 ConversationAction::AutonomousPublishItem { .. } => format!("发布自主协作卡片\n{}", h.observation),
                 ConversationAction::AutonomousUpdateSettings { .. } => format!("更新自主协作设置\n{}", h.observation),
-                ConversationAction::AutonomousProbeWorkspace { workspace, .. } => format!("跨工作区侦察 {workspace}\n{}", h.observation),
+                ConversationAction::AutonomousProbeWorkspace { .. } => format!("{}\n{}", conversation_step_label(action), h.observation),
                 ConversationAction::AutonomousSetWorkspacePolicy { workspace, .. } => format!("更新工作区巡检策略 {workspace}\n{}", h.observation),
                 ConversationAction::AutonomousSetLongTermTask { enabled, .. } => format!(
                     "{}\n{}",
@@ -1920,12 +2053,23 @@ impl Executor {
         } else {
             None
         };
-        Self::observation_message(index, entry, action.unwrap_or_else(|| entry.action_json()))
+        self.observation_message(index, entry, action)
     }
 
-    fn observation_message(index: usize, entry: &HistoryEntry, action: String) -> Message {
+    fn observation_message(&self, index: usize, entry: &HistoryEntry, action: Option<String>) -> Message {
         let step = index + 1;
-        let observation = &entry.observation;
+        let folded = match &entry.step {
+            ExecutorStep::Run { .. } if action.is_some() && self.conversations => self.last_activity
+                .filter(|(id, _)| Some(*id) == entry.activity_id)
+                .zip(self.durable.as_ref())
+                .and_then(|((_, seq), (_, task, _))| command_receipt::fold_progress(&entry.observation, *task, seq)),
+            ExecutorStep::Conversation {
+                action: ConversationAction::AutonomousPublishItem { preview_html: Some(html), .. }, ..
+            } if action.is_some() => entry.published_preview(html),
+            _ => None,
+        };
+        let observation = folded.as_deref().unwrap_or(&entry.observation);
+        let action = action.unwrap_or_else(|| entry.action_json());
         let hint=entry.recovery_hint.as_deref().unwrap_or_default();
         let read_range=match (&entry.step,entry.read_total){
             (ExecutorStep::Read{offset,..},Some(total)) if entry.truncated=>{
@@ -2034,12 +2178,30 @@ impl Executor {
         if let Some(call) = self.state.pending_call.take() {
             let output = if let Some(text) = call.feedback { text }
             else if let Some(entry) = self.history.get(call.observation) {
-                self.state.pending_input.retain(|item| !matches!(item,PendingInput::Observation(i) if *i == call.observation));
-                if self.assignment.is_some() {
-                    live_receipt = entry.receipt_action().map(|action|
-                        Self::observation_message(call.observation, entry, action).content);
+                // A single function call can represent several lookups.
+                // Return its executed prefix once, including any failure.
+                // Interventions remain in their own stream.
+                let start = call.observation;
+                let count = entry.step.lookup().map_or(1, |kind| self.history[start..].iter()
+                    .take(LOOKUP_COUNT)
+                    .take_while(|h| h.step.lookup() == Some(kind)).count());
+                let range = start..start + count;
+                self.state.pending_input.retain(|item| {
+                    !matches!(item, PendingInput::Observation(i) if range.contains(i))
+                });
+                if count > 1 {
+                    if self.assignment.is_some() {
+                        live_receipt = probe_receipt::grouped(&self.history[range.clone()], start);
+                    }
+                    range.map(|i| self.history_message(i, &self.history[i]).content)
+                        .collect::<Vec<_>>().join("\n\n")
+                } else {
+                    if self.assignment.is_some() {
+                        live_receipt = entry.receipt_action().map(|action|
+                            self.observation_message(start, entry, Some(action)).content);
+                    }
+                    self.history_message(start,entry).content
                 }
-                self.history_message(call.observation,entry).content
             } else {
                 "The operation was interrupted before a result was recorded. Inspect current state before considering any retry.".into()
             };
@@ -2068,12 +2230,25 @@ impl Executor {
         if plan.review_criteria.iter().any(|c| c.trim().is_empty()) {
             return Err("review_criteria must contain nonempty criteria".into());
         }
+        let count = plan.steps.len();
+        let shared_probe = self.conversations && self.role == AgentRole::Assistant
+            && count <= LOOKUP_COUNT && plan.is_lookup();
         for step in &plan.steps {
-            if plan.steps.len() > 1 && !matches!(step,
-                ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
-                ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. })
-            {
-                return Err("batches may contain only read, inspect, edit, replace and run; delivery and delegation need their own decision".into());
+            if count > 1 {
+                match step {
+                    ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
+                    ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. } => {}
+                    ExecutorStep::Conversation {
+                        action: ConversationAction::AutonomousProbeWorkspace { mode, max_bytes, .. }, ..
+                    } if shared_probe => {
+                        if *mode == crate::autonomous::WorkspaceProbeMode::Overview
+                            || max_bytes.is_none_or(|size| size > LOOKUP_BYTES / count)
+                        {
+                            return Err("Group only bounded list, search and read probes within 8 KiB".into());
+                        }
+                    }
+                    _ => return Err("Use read, inspect, edit, replace and run in batches. Group up to four probes of one workspace separately. Other actions need their own decision.".into()),
+                }
             }
             self.validate_step(step)?;
         }
@@ -2250,10 +2425,14 @@ impl Executor {
                                     "Exact replacement exceeds the {replace_limit} combined UTF-8 byte limit ({combined} bytes); split into smaller replace calls or use edit. No write was made."
                                 )));
                             }
-                            if text.match_indices(&old).count() != 1 {
-                                return Ok(Err("Exact replacement requires one unique match in the file. No write was made.".into()));
-                            }
-                            let replaced = text.replacen(&old, &new, 1);
+                            let start = match files::replacement_start(text, &old) {
+                                Ok(start) => start,
+                                Err(message) => return Ok(Err(message)),
+                            };
+                            let mut replaced = String::with_capacity(text.len() - old.len() + new.len());
+                            replaced.push_str(&text[..start]);
+                            replaced.push_str(&new);
+                            replaced.push_str(&text[start + old.len()..]);
                             let (diff, lines) = unified_diff(Some(text), &replaced, &tuning);
                             (replaced.into_bytes(), diff, lines)
                         }
@@ -2482,21 +2661,29 @@ async fn run_shell(
     workspace: &Path, command: &str, intent: &str, required: bool, room: usize,
     tuning: polaris_core::RuntimeTuning, progress: Option<command::ProgressCallback>,
 ) -> io::Result<ShellObservation> {
-    let output = command::run_with_progress(workspace, command, &tuning, progress).await?;
+    let mut output = command::run_with_progress(workspace, command, &tuning, progress).await?;
     let mut event = StepEvent::tool("run", intent, None, Some(command), None,
         Some(output.exit_code), err_summary(&output));
     if let EventKind::ToolCall(call) = &mut event.kind {
         call.required = Some(required);
+        call.timeout = output.timeout;
     }
+    let notice = output.timeout_notice();
+    let room = room.saturating_sub(notice.len());
     let stderr_len = output.stderr.len().min(room / 2)
         .max(room.saturating_sub(output.stdout.len()).min(output.stderr.len()));
     let stdout = truncate(&output.stdout, room.saturating_sub(stderr_len));
     let stderr = truncate(&output.stderr, room.saturating_sub(stdout.len()));
     let truncated = output.truncated || stdout.len() < output.stdout.len() || stderr.len() < output.stderr.len();
+    let observation = format!("exit={} stdout={stdout} stderr={notice}{stderr}", output.exit_code);
+    let streams = (stdout.to_owned(), stderr.to_owned());
+    // Checks and model observations carry the interruption diagnostic even
+    // when the program itself produced no stderr. UI streams remain verbatim.
+    if !notice.is_empty() {
+        output.stderr.insert_str(0, &notice);
+    }
     Ok(ShellObservation {
-        event, truncated,
-        streams: (stdout.to_owned(), stderr.to_owned()),
-        observation: format!("exit={} stdout={} stderr={}", output.exit_code, stdout, stderr),
+        event, truncated, streams, observation,
         result: crate::CheckResult::from_output(command, output),
     })
 }
@@ -2721,6 +2908,40 @@ fn non_empty_string(text: &str) -> Option<String> {
     (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
+fn conversation_receipt(action: &ConversationAction, observation: &str) -> Option<String> {
+    if matches!(action, ConversationAction::GetTodo { .. }) {
+        // Read only the store's top-level marker. Text in a todo is never a policy.
+        #[derive(Deserialize)]
+        struct Scope {
+            #[serde(default)]
+            patrol_read_only: bool,
+        }
+        if serde_json::from_str::<Scope>(observation).ok()?.patrol_read_only {
+            return None;
+        }
+    }
+    non_empty_string(observation)
+}
+
+// QA indexes the first line of the public observation. Keep byte offsets
+// distinct from match cursors, and a long literal on a single, bounded line.
+fn read_label(path: &str, offset: usize) -> String {
+    let label = format!("读取 {}", path.replace(['\r','\n'], " "));
+    if offset == 0 { label } else { format!("{label} @{offset}") }
+}
+
+fn inspect_label(path: &str, pattern: Option<&str>, offset: usize) -> String {
+    let path = path.replace(['\r','\n'], " ");
+    let cursor = if offset == 0 { String::new() } else { format!(" offset={offset}") };
+    if let Some(literal) = pattern {
+        let part = truncate(literal, 96);
+        let more = if part == literal { "" } else { "…" };
+        format!("搜索 {path}{cursor} ({part:?}{more})")
+    } else {
+        format!("检查 {path}{cursor}")
+    }
+}
+
 fn conversation_step_label(action: &ConversationAction) -> String {
     match action {
         ConversationAction::AncestorSources { .. } => "委派链来源".into(),
@@ -2733,7 +2954,23 @@ fn conversation_step_label(action: &ConversationAction) -> String {
         ConversationAction::RecordTodo { title, .. } => format!("登记待办 · {title}"),
         ConversationAction::AutonomousPublishItem { title, .. } => format!("自主卡片 · {title}"),
         ConversationAction::AutonomousUpdateSettings { .. } => "自主协作设置".into(),
-        ConversationAction::AutonomousProbeWorkspace { workspace, .. } => format!("侦察工作区 · {workspace}"),
+        ConversationAction::AutonomousProbeWorkspace { workspace, mode, path, pattern, offset, .. } => {
+            use crate::autonomous::WorkspaceProbeMode;
+            let mut target = workspace.trim().replace(['\r','\n'], " ");
+            if *mode != WorkspaceProbeMode::Overview {
+                if let Some(path) = path.as_deref().map(str::trim).filter(|p| !p.is_empty() && *p != ".") {
+                    if !target.ends_with(['/', '\\']) { target.push('/'); }
+                    target.push_str(&path.replace(['\r','\n'], " "));
+                }
+            }
+            match mode {
+                WorkspaceProbeMode::Overview => format!("概览 {target}"),
+                WorkspaceProbeMode::Read => read_label(&target, *offset),
+                WorkspaceProbeMode::List if *offset > 0 => format!("目录 {target} offset={offset}"),
+                WorkspaceProbeMode::List => format!("目录 {target}"),
+                WorkspaceProbeMode::Search => inspect_label(&target, pattern.as_deref().map(str::trim), *offset),
+            }
+        }
         ConversationAction::AutonomousSetWorkspacePolicy { workspace, .. } => format!("巡检策略 · {workspace}"),
         ConversationAction::AutonomousSetLongTermTask { enabled, .. } => {
             if *enabled {
@@ -2779,6 +3016,7 @@ fn build_tool_step(
             }),
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed: None,
             duration_ms: Some(duration_ms),
             required: false,
@@ -2795,6 +3033,7 @@ fn build_tool_step(
             target: Some(file.clone()),
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed: None,
             duration_ms: Some(duration_ms),
             required: false,
@@ -2811,6 +3050,7 @@ fn build_tool_step(
             target: Some(file.clone()),
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed,
             duration_ms: Some(duration_ms),
             required: false,
@@ -2827,6 +3067,7 @@ fn build_tool_step(
             target: Some(file.clone()),
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed,
             duration_ms: Some(duration_ms),
             required: false,
@@ -2847,6 +3088,7 @@ fn build_tool_step(
                 target: None,
                 command: Some(command.clone()),
                 exit_code,
+                timeout: call.and_then(|c| c.timeout),
                 lines_changed: None,
                 duration_ms: Some(duration_ms),
                 required: *required,
@@ -2864,6 +3106,7 @@ fn build_tool_step(
             target: Some(filename.clone()),
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed: None,
             duration_ms: Some(duration_ms),
             required: false,
@@ -2880,6 +3123,7 @@ fn build_tool_step(
             target: None,
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed: None,
             duration_ms: Some(duration_ms),
             required: false,
@@ -2896,12 +3140,13 @@ fn build_tool_step(
             target: Some(conversation_step_label(action)),
             command: None,
             exit_code: None,
+            timeout: None,
             lines_changed: None,
             duration_ms: Some(duration_ms),
             required: false,
             stdout: None,
             stderr: None,
-            output: non_empty_string(observation),
+            output: conversation_receipt(action, observation),
             diff: None,
             error,
         }),
@@ -2963,6 +3208,7 @@ mod tests {
 
     mod inspect;
     mod receipts;
+    mod repair;
 
     struct Scripted {
         replies: Mutex<VecDeque<std::result::Result<crate::llm::LlmResponse, LlmError>>>,
@@ -3270,6 +3516,8 @@ mod tests {
                 .await
                 .unwrap();
             executor.push_history(HistoryEntry {
+                decision_profile: None,
+                read_plan: None,
                 activity_id: Some(activity.id),
                 evidence_id: None,
                 read_total: None,
@@ -3516,6 +3764,8 @@ mod tests {
         );
         for i in 0..3 {
             executor.push_history(HistoryEntry {
+                decision_profile: None,
+                read_plan: None,
                 read_total:None,
             recovery_hint:None,
                 step: ExecutorStep::Read {

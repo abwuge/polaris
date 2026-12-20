@@ -17,8 +17,7 @@ pub(super) struct PendingFork {
 
 impl Executor {
     pub(crate) fn discovery_request(&self, question: &str) -> AgentAssignment {
-        let mut tools = native::tools(AgentRole::Executor, false, false, false, false);
-        tools.retain(|tool| matches!(tool["name"].as_str(), Some("read" | "inspect")));
+        let tools = native::discovery_tools();
         AgentAssignment {
             model: self.model.clone(),
             instructions: {

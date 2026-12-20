@@ -16,6 +16,9 @@ Technical directors design and coordinate delegated work. Executors implement bo
 Prefer good value without sacrificing task requirements. Unknown capabilities, prices and limited observations are uncertain. For workflow roles, successful_runs counts accepted tasks. For reflection, it counts completed reflection jobs; input_tokens and output_tokens contain only provider-reported confirmed usage (never unconfirmed timeout reservations), and timeout_runs / avg_duration_ms reflect observed reflection latency. These are observations, not proof of model quality. Keep the main model when no alternative fits. Null or absent role assignments mean the main model. Skip manual roles.
 Return only a JSON object with optional integer candidate IDs under executor, tech_director, quality_gate and reflection. To change the reasoning effort independently, use an optional reasoning_efforts object keyed by role. Pick an exact level listed for the chosen model. Omit a role's effort to inherit main_reasoning_effort. Do not generate task content."#;
 const CATALOG: &str = include_str!("catalog.json");
+/// Only the most recent finished tasks of a workspace inform role selection.
+/// Older history must not make each selection scan an unbounded event log.
+const OUTCOME_TASK_WINDOW: i64 = 200;
 static MODEL_CATALOG: LazyLock<BTreeMap<String, ModelNotes>> =
     LazyLock::new(|| serde_json::from_str(CATALOG).expect("embedded model catalog must be valid JSON"));
 
@@ -112,6 +115,7 @@ impl ModelPlan {
 pub struct ModelSelection {
     pub plan: ModelPlan,
     pub usage: TokenUsage,
+    pub(crate) planner_failed: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -189,18 +193,21 @@ impl Models {
     /// A known cheaper worker on the planner's connection, with the same effort.
     /// Use the inventory already loaded while starting the planner. No extra
     /// model or discovery request just to advertise an optional delegation.
-    pub(crate) fn economy_worker(
-        &self, profile: &ProviderProfile, planner: &crate::llm::ModelId,
+    pub(crate) async fn economy_worker(
+        &self, profile_id: &str, planner: &crate::llm::ModelId,
     ) -> Option<RoleSettings> {
         let candidate = MODEL_CATALOG.get(&planner.id)?.economy_executor.as_ref()?;
+        // A task can override the model. The cached catalog is keyed by the
+        // persisted connection, including its original default model.
+        let profile = self.profile(profile_id).await.ok()?;
         if !candidate.protocols.contains(&profile.protocol) { return None; }
-        let options = self.cached_catalog(profile)?;
+        let options = self.cached_catalog(&profile)?;
         let option = options.iter().find(|option| option.id == candidate.model)?;
         let effort = planner.effort.as_str();
         if !option.reasoning_efforts.as_ref()?.iter().any(|item| item == effort) {
             return None;
         }
-        let mut selected = binding(profile, &option.id);
+        let mut selected = binding(&profile, &option.id);
         selected.reasoning_effort = Some(planner.effort.clone());
         Some(selected)
     }
@@ -233,6 +240,7 @@ impl Models {
         let mut selection = ModelSelection {
             plan: ModelPlan::new(settings, primary),
             usage: TokenUsage::default(),
+            planner_failed: false,
         };
         selection.plan.reasoning_effort = assistant.model.effort.clone();
         // A host-managed role must not use an agent as a raw planning model.
@@ -258,13 +266,11 @@ impl Models {
                 }
             }
         }
-        // Keep configured and documented choices ahead of the remaining discovered inventory.
-        candidates[1..].sort_by_key(|(profile, model)| {
-            (
-                profile.default_model != *model,
-                !catalog.contains_key(model),
-            )
-        });
+        // Explicitly configured connection defaults come first; everything else
+        // keeps its discovered order. A catalog entry only contributes notes: it
+        // must neither promote an older documented model nor demote a newer
+        // model that has no entry yet.
+        candidates[1..].sort_by_key(|(profile, model)| profile.default_model != *model);
         if candidates.len() < 2 {
             return Ok(selection);
         }
@@ -327,8 +333,16 @@ impl Models {
                 Err(_)=>return Ok(selection),
             }
         } else { call.await };
-        let Ok(response) = result else {
-            return Ok(selection);
+        let response = match result {
+            Ok(response) => response,
+            Err(error) => {
+                // Falling back to the default plan does not undo a billed request.
+                if let Some(usage) = error.reported_usage() {
+                    selection.usage = usage;
+                }
+                selection.planner_failed = true;
+                return Ok(selection);
+            }
         };
         selection.usage = response.usage;
         let body = response.text.trim();
@@ -339,6 +353,7 @@ impl Models {
             .unwrap_or(body)
             .trim();
         let Ok(choices) = serde_json::from_str::<Choices>(body) else {
+            selection.planner_failed = true;
             return Ok(selection);
         };
         for ((name, enabled), choice, target) in [
@@ -516,44 +531,80 @@ impl Store {
         Ok(())
     }
 
+    /// Observed outcomes from the most recent finished tasks of a workspace.
+    ///
+    /// Usage is attributed to a connection only when the actual binding is
+    /// known. Each usage receipt takes priority over the contemporaneous
+    /// agent snapshot. Both override the role plan even
+    /// when the same model ID exists on multiple connections. If a later
+    /// binding replaced an unknown one, leave earlier totals unassigned.
     async fn model_outcomes(&self, workspace: &str) -> crate::store::Result<Vec<Outcome>> {
         Ok(sqlx::query(
             "WITH recent AS (
                 SELECT id, status, model_plan_json AS plan FROM tasks
                 WHERE workspace=? AND memory_enabled=1 AND model_plan_json IS NOT NULL
                   AND status IN ('succeeded','failed')
-            ), reflection_stats AS (
-                SELECT j.task_id,
-                    j.status='completed' AS successful,
-                    COALESCE(MAX(r.model), json_extract(recent.plan,'$.reflection.model_override')) AS model,
-                    COALESCE(SUM(CASE WHEN r.input_tokens IS NOT NULL THEN r.input_tokens ELSE 0 END), 0) AS input_tokens,
-                    COALESCE(SUM(CASE WHEN r.input_tokens IS NOT NULL THEN COALESCE(r.output_tokens, 0) ELSE 0 END), 0) AS output_tokens,
-                    COALESCE(SUM(CASE WHEN r.outcome='timeout' THEN 1 ELSE 0 END), 0) AS timeout_runs,
-                    CAST(AVG(r.duration_ms) AS INTEGER) AS avg_duration_ms
+                ORDER BY updated_at DESC, rowid DESC
+                LIMIT ?
+            ), reflection_rows AS (
+                SELECT j.id AS job_id, j.task_id, j.status='completed' AS successful,
+                    json_extract(recent.plan,'$.reflection.model_override') AS planned_model,
+                    NULLIF(json_extract(recent.plan,'$.reflection.profile_id'),'') AS planned_connection,
+                    COALESCE(r.model, json_extract(recent.plan,'$.reflection.model_override')) AS used_model,
+                    r.input_tokens AS request_input, r.output_tokens AS request_output,
+                    r.outcome AS request_outcome, r.duration_ms AS request_duration
                 FROM recent JOIN memory_jobs j ON j.task_id=recent.id
                 LEFT JOIN memory_reflection_requests r ON r.job_id=j.id
                 WHERE j.status IN ('completed','failed')
-                GROUP BY j.id
-            ), activity AS (
-                SELECT recent.id, recent.status='succeeded' AS successful,
+            ), reflection_stats AS (
+                SELECT task_id, successful, used_model AS model,
+                    CASE WHEN used_model=planned_model THEN planned_connection END AS connection_id,
+                    COALESCE(SUM(CASE WHEN request_input IS NOT NULL THEN request_input ELSE 0 END), 0) AS input_tokens,
+                    COALESCE(SUM(CASE WHEN request_input IS NOT NULL THEN COALESCE(request_output, 0) ELSE 0 END), 0) AS output_tokens,
+                    COALESCE(SUM(CASE WHEN request_outcome='timeout' THEN 1 ELSE 0 END), 0) AS timeout_runs,
+                    CAST(AVG(request_duration) AS INTEGER) AS avg_duration_ms
+                FROM reflection_rows
+                GROUP BY job_id, used_model
+            ), role_rows AS (
+                SELECT recent.id, recent.status='succeeded' AS successful, recent.plan,
                     json_extract(events.kind_json,'$.role') AS role,
-                    json_extract(recent.plan,'$.' || json_extract(events.kind_json,'$.role') || '.profile_id') AS connection_id,
                     json_extract(events.kind_json,'$.model') AS model,
+                    COALESCE(json_extract(events.kind_json,'$.model_binding'),
+                        CASE WHEN snapshot.seq IS NULL THEN json_extract(a.body,'$.model_binding')
+                             ELSE json_extract(snapshot.kind_json,'$.node.model_binding')
+                        END) AS binding,
+                    snapshot.seq IS NOT NULL AND json_extract(a.body,'$.model_binding') IS NOT NULL
+                        AS has_current_binding,
                     events.input_tokens AS input_tokens,
-                    events.output_tokens AS output_tokens,
+                    events.output_tokens AS output_tokens
+                FROM recent JOIN events ON events.task_id=recent.id
+                LEFT JOIN agent_nodes a ON a.id=events.agent_id AND a.task_id=recent.id
+                LEFT JOIN events snapshot ON snapshot.task_id=recent.id AND snapshot.seq=
+                    CASE WHEN json_extract(events.kind_json,'$.model_binding') IS NULL THEN (
+                        SELECT b.seq FROM events b
+                        WHERE b.task_id=events.task_id AND b.kind_type='agent_changed'
+                          AND b.agent_id=events.agent_id AND b.seq<=events.seq
+                        ORDER BY b.seq DESC LIMIT 1
+                    ) END
+                WHERE events.kind_type='role_activity' AND (events.input_tokens>0 OR events.output_tokens>0)
+            ), activity AS (
+                SELECT id, successful, role,
+                    CASE
+                        WHEN NULLIF(json_extract(binding,'$.profile_id'),'') IS NOT NULL THEN
+                            CASE WHEN json_extract(binding,'$.model_override')=model
+                                 THEN json_extract(binding,'$.profile_id') END
+                        WHEN binding IS NULL AND has_current_binding THEN NULL
+                        WHEN json_extract(plan,'$.' || role || '.model_override')=model THEN
+                            NULLIF(json_extract(plan,'$.' || role || '.profile_id'),'')
+                    END AS connection_id,
+                    model, input_tokens, output_tokens,
                     0 AS timeout_runs,
                     NULL AS avg_duration_ms
-                FROM recent JOIN events ON events.task_id=recent.id
-                WHERE events.kind_type='role_activity'
+                FROM role_rows
                 UNION ALL
-                SELECT recent.id, reflection_stats.successful, 'reflection',
-                    json_extract(recent.plan,'$.reflection.profile_id'),
-                    reflection_stats.model,
-                    reflection_stats.input_tokens,
-                    reflection_stats.output_tokens,
-                    reflection_stats.timeout_runs,
-                    reflection_stats.avg_duration_ms
-                FROM recent JOIN reflection_stats ON reflection_stats.task_id=recent.id
+                SELECT task_id, successful, 'reflection', connection_id, model,
+                    input_tokens, output_tokens, timeout_runs, avg_duration_ms
+                FROM reflection_stats
             )
             SELECT role, connection_id, model, count(DISTINCT id) AS completed_runs,
                 count(DISTINCT CASE WHEN successful THEN id END) AS successful_runs,
@@ -565,6 +616,7 @@ impl Store {
             GROUP BY role, connection_id, model ORDER BY completed_runs DESC,role,connection_id,model",
         )
         .bind(workspace)
+        .bind(OUTCOME_TASK_WINDOW)
         .map(|row: sqlx::sqlite::SqliteRow| {
             let role: String = row.get("role");
             let timeouts: i64 = row.get("timeout_runs");
@@ -585,6 +637,9 @@ impl Store {
         .await?)
     }
 }
+
+#[cfg(test)]
+mod attribution_tests;
 
 #[cfg(test)]
 mod tests {
@@ -863,6 +918,7 @@ mod tests {
                     role: AgentRole::Executor,
                     status: RoleStatus::Completed,
                     model: "gpt-6-luna".into(),
+                    model_binding: None,
                     summary: String::new(),
                     input_tokens: 12,
                     output_tokens: 2,

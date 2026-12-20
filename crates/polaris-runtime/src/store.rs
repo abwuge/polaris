@@ -1774,7 +1774,7 @@ impl Store {
         &self, task: TaskId, agent: AgentId, executor: &impl serde::Serialize,
         control: Option<(&impl serde::Serialize, Option<&str>)>,
         batch: Option<(usize, String)>, activity: Option<crate::chat::ExecutionMessage>,
-    ) -> Result<()> {
+    ) -> Result<Option<(uuid::Uuid, u64)>> {
         let executor = serde_json::to_string(executor)?;
         let checks = control.and_then(|(_, checks)| checks);
         let control = control.map(|(body, _)| serde_json::to_string(body)).transpose()?;
@@ -1791,15 +1791,15 @@ impl Store {
             sqlx::query("INSERT INTO context_batches(task_id,agent_id,stream,seq,body) VALUES(?,?,'executor',?,?)")
                 .bind(&owner).bind(&role).bind(seq as i64).bind(body).execute(&mut *tx).await?;
         }
-        let message_id = match activity {
+        let receipt = match activity {
             Some(activity) => Some(activity.insert(&mut tx).await?),
             None => None,
         };
         tx.commit().await?;
-        if let Some(id) = message_id {
+        if let Some((id, _)) = receipt {
             self.publish_chat(task, vec![id]);
         }
-        Ok(())
+        Ok(receipt)
     }
 
     pub async fn append_event(&self, event: &Event) -> Result<()> {
@@ -2030,6 +2030,39 @@ impl Store {
         Ok(out)
     }
 
+    /// Pull only metering fields on demand, newest first. New activity during
+    /// pagination cannot shift the boundary or duplicate an older receipt.
+    pub async fn model_usage_page(
+        &self, task: TaskId, before: Option<EventSeq>,
+    ) -> Result<(Vec<polaris_core::ModelUsageReceipt>, Option<EventSeq>)> {
+        const LIMIT: usize = 128;
+        let ceiling = before.map_or(i64::MAX, |seq| seq.0.min(i64::MAX as u64) as i64);
+        let rows = sqlx::query_scalar::<_, String>(
+            "SELECT json_object(
+                 'seq', seq, 'timestamp', timestamp,
+                 'role', json_extract(kind_json, '$.role'),
+                 'model', json_extract(kind_json, '$.model'),
+                 'model_binding', json_extract(kind_json, '$.model_binding'),
+                 'input_tokens', input_tokens, 'output_tokens', output_tokens,
+                 'cached_input_tokens', cached_tokens
+             ) FROM events
+             WHERE task_id=? AND kind_type='role_activity' AND seq<?
+               AND (input_tokens > 0 OR output_tokens > 0)
+             ORDER BY seq DESC LIMIT ?",
+        )
+        .bind(task.to_string())
+        .bind(ceiling)
+        .bind((LIMIT + 1) as i64)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut receipts = Vec::<polaris_core::ModelUsageReceipt>::with_capacity(rows.len().min(LIMIT));
+        for row in rows.iter().take(LIMIT) {
+            receipts.push(serde_json::from_str(row)?);
+        }
+        let next = (rows.len() > LIMIT).then(|| receipts[LIMIT - 1].seq);
+        Ok((receipts, next))
+    }
+
     /// Aggregate the recorded usage up to a sequence boundary (not the
     /// limited snapshot history or the current round's mutable budget).
     pub async fn recorded_usage(&self, task: TaskId, through: EventSeq) -> Result<polaris_core::RecordedUsage> {
@@ -2107,14 +2140,14 @@ impl Store {
     /// Used by the server for member chat after the execution round has
     /// closed. The caller owns the task's chat/round lock.
     pub async fn append_closed_chat_usage(
-        &self, task: TaskId, role: &AgentNode, model: &str, tokens: crate::llm::TokenUsage,
+        &self, task: TaskId, role: &AgentNode, binding: polaris_core::RoleSettings, tokens: crate::llm::TokenUsage,
     ) -> Result<Event> {
         let event = Event {
             seq: self.last_event_seq(task).await?.next(),
             task_id: task, agent_id: Some(role.id), timestamp: Utc::now(),
             kind: EventKind::RoleActivity {
                 role: role.role, status: polaris_core::RoleStatus::Completed,
-                model: model.into(), summary: "会话回复计量".into(),
+                model: binding.model_override.clone(), model_binding: Some(binding), summary: "会话回复计量".into(),
                 input_tokens: tokens.input_tokens, output_tokens: tokens.output_tokens,
                 cached_input_tokens: tokens.cached_input_tokens,
             },

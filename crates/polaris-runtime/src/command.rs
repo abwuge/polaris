@@ -1,4 +1,4 @@
-use polaris_core::RuntimeTuning;
+use polaris_core::{CommandTimeout, RuntimeTuning};
 use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
@@ -60,9 +60,23 @@ impl CapturedStream {
 
 pub(crate) struct ExecOutput {
     pub(crate) exit_code: i32,
+    pub(crate) timeout: Option<CommandTimeout>,
     pub(crate) stdout: String,
     pub(crate) stderr: String,
     pub(crate) truncated: bool,
+}
+
+impl ExecOutput {
+    /// Keep the host diagnostic separate from the program's stderr for the UI.
+    pub(crate) fn timeout_notice(&self) -> String {
+        let Some(timeout) = self.timeout else { return String::new() };
+        let phase = timeout.shell_exit.map(|code| format!(" waiting for output pipes (shell exit={code})"))
+            .unwrap_or_default();
+        format!(
+            "[Polaris] command timed out after {}s{phase}. Output may be incomplete. Check for side effects before retrying.\n",
+            timeout.seconds,
+        )
+    }
 }
 
 struct ProcessGroupGuard {
@@ -156,7 +170,7 @@ pub(crate) async fn run_with_progress(
 
     // Keep the pipe readers in this future. A timeout preserves bytes already
     // read, and cancellation cannot leave a detached reader publishing progress.
-    let (exit_code, timeout_notice) = loop {
+    let (exit_code, timeout) = loop {
         if let Some(code) = status {
             if out_done && err_done {
                 pg_guard.disarm();
@@ -166,17 +180,13 @@ pub(crate) async fn run_with_progress(
         tokio::select! {
             _ = &mut deadline => {
                 drop(pg_guard);
-                let phase = if let Some(code) = status {
-                    format!(" waiting for output pipes (shell exit={code})")
-                } else {
+                if status.is_none() {
                     let _ = child.kill().await;
-                    String::new()
-                };
-                let notice = format!(
-                    "[Polaris] command timed out after {}s{phase}. Output may be incomplete. Check for side effects before retrying.",
-                    timeout.as_secs()
-                );
-                break (HOST_TIMEOUT_EXIT_CODE, Some(notice));
+                }
+                break (HOST_TIMEOUT_EXIT_CODE, Some(CommandTimeout {
+                    seconds: tuning.command_timeout_secs,
+                    shell_exit: status,
+                }));
             }
             result = child.wait(), if status.is_none() => {
                 status = Some(result?.code().unwrap_or(-1));
@@ -209,16 +219,13 @@ pub(crate) async fn run_with_progress(
         }
     };
 
-    let timed_out = timeout_notice.is_some();
+    let timed_out = timeout.is_some();
     let truncated = timed_out || stdout.truncated || stderr.truncated;
-    let mut stderr = stderr.finish(timed_out);
-    if let Some(notice) = timeout_notice {
-        stderr = format!("{notice}\n{stderr}");
-    }
     Ok(ExecOutput {
         exit_code,
+        timeout,
         stdout: stdout.finish(timed_out),
-        stderr,
+        stderr: stderr.finish(timed_out),
         truncated,
     })
 }
@@ -289,8 +296,8 @@ mod tests {
         let output = run_with_progress(dir.path(), cmd, &tuning, None).await.unwrap();
         assert_eq!(output.exit_code, HOST_TIMEOUT_EXIT_CODE);
         assert_eq!(output.stdout.trim(), "before");
-        assert!(output.stderr.starts_with("[Polaris] command timed out after 1s"));
-        assert!(output.stderr.contains("warning"));
+        assert_eq!(output.timeout, Some(CommandTimeout { seconds: 1, shell_exit: None }));
+        assert_eq!(output.stderr.trim(), "warning");
         assert!(output.truncated);
     }
 }

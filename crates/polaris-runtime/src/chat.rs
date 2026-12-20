@@ -22,12 +22,12 @@ pub(crate) struct ExecutionMessage {
 }
 
 impl ExecutionMessage {
-    pub async fn insert(self, tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<Uuid> {
+    pub async fn insert(self, tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>) -> Result<(Uuid, u64)> {
         let message = insert_message(tx, self.message).await?;
         if let Some(tool) = self.acquisition {
             crate::acquisition::remember_tool(tx, &message, tool).await?;
         }
-        Ok(message.id)
+        Ok((message.id, message.seq))
     }
 }
 
@@ -684,11 +684,18 @@ impl Store {
         after: u64,
     ) -> Result<Vec<String>> {
         let outputs = sqlx::query_scalar(
-            "SELECT CASE WHEN m.sender_role=?2 THEN json_extract(m.body, '$.content')
+            "SELECT CASE
+                     WHEN m.sender_role=?2 AND json_extract(m.body,'$.tool.kind') IN ('edit','replace')
+                          AND json_type(m.body,'$.tool.diff')='text'
+                     THEN json_object('source_message_id',m.id,'agent_id',m.sender_role,
+                          'seq',m.seq,'observation',json_extract(m.body,'$.content'),
+                          'change_preview',json_extract(m.body,'$.tool.diff'))
+                     WHEN m.sender_role=?2 THEN json_extract(m.body, '$.content')
                      ELSE json_object('source_message_id',m.id,'agent_id',m.sender_role,
                           'seq',m.seq,'observation',json_extract(m.body,'$.content')) END
              FROM chat_messages m
-             WHERE m.task_id=?1 AND m.seq>?3 AND m.kind='tool' AND m.private=0
+             WHERE m.task_id=?1 AND m.seq>?3 AND m.kind='tool' AND m.private=0 AND m.sender_type='role'
+               AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=m.reply_to AND p.private=1)
                AND (m.sender_role=?2 OR (
                     m.sender_role IN (SELECT id FROM agent_nodes WHERE task_id=?1 AND role='quality_gate')
                     AND json_extract(m.body,'$.recipients')=json_array(?2)))
@@ -743,7 +750,9 @@ impl Store {
         let owned_json = serde_json::to_string(&owned)?;
         let after_i64 = after.min(i64::MAX as u64) as i64;
         let rows = sqlx::query(
-            "SELECT m.seq, m.id, m.task_id, m.sender_role, json_extract(m.body,'$.content') AS observation
+            "SELECT m.seq, m.id, m.task_id, m.sender_role, json_extract(m.body,'$.content') AS observation,
+                    CASE WHEN json_extract(m.body,'$.tool.kind') IN ('edit','replace')
+                    THEN json_extract(m.body,'$.tool.diff') END AS change_preview
              FROM chat_messages m
              WHERE m.seq>?3 AND m.kind='tool' AND m.private=0 AND m.sender_type='role'
                AND NOT EXISTS(SELECT 1 FROM chat_messages p WHERE p.id=m.reply_to AND p.private=1)
@@ -760,17 +769,21 @@ impl Store {
         .bind(&owned_json)
         .fetch_all(&self.pool)
         .await?;
-        // Keep the same wire representation (and thus evidence IDs) without
-        // deserializing duplicated tool streams, diffs or artifact metadata.
+        // Reuse only the recorded preview already attached to the public
+        // receipt. A later workspace diff may include unrelated changes.
         let mut output = Vec::with_capacity(rows.len());
         for row in rows {
-            output.push(serde_json::json!({
+            let mut receipt = serde_json::json!({
                 "source_message_id": row.try_get::<&str, _>("id")?,
                 "seq": row.try_get::<i64, _>("seq")?,
                 "task_id": row.try_get::<&str, _>("task_id")?,
                 "agent_id": row.try_get::<&str, _>("sender_role")?,
                 "observation": row.try_get::<&str, _>("observation")?,
-            }).to_string());
+            });
+            if let Some(preview) = row.try_get::<Option<&str>, _>("change_preview")? {
+                receipt["change_preview"] = preview.into();
+            }
+            output.push(receipt.to_string());
         }
         // Independent task event sequences are local to their task. Carry
         // the original task ID and sequence as evidence, not as parent events.
@@ -2254,7 +2267,7 @@ pub async fn respond_pending_with_context(
         let capacity=limits.get_or_insert_with(ModelLimits::default);
         capacity.context=Some(capacity.context.map_or(tokens,|limit|limit.min(tokens)));
     }
-    let client=context.memory.map(|service|service.enrich(client.clone(),task,node.role,role)).unwrap_or_else(||client.clone());
+    let client=context.memory.map(|service|service.enrich(client.clone(),task,node.role,role,model_limits)).unwrap_or_else(||client.clone());
     let background_need = (!message.content.trim().is_empty() && !goal.trim().is_empty() && goal.trim() != message.content.trim())
         .then_some(goal.clone());
     let goal_message=Message { role:Role::User, images:vec![], content:serde_json::json!({"role_id":role,"goal":goal}).to_string() };

@@ -433,12 +433,7 @@ impl RunContext {
             .models
             .limits_for_profile(&role_settings.profile_id, &new_binding.model.id)
             .await;
-        let economy = selection
-            .models
-            .profile(&role_settings.profile_id)
-            .await
-            .ok()
-            .and_then(|profile| selection.models.economy_worker(&profile, &new_binding.model));
+        let economy = self.economy_worker(node.role, Some(&role_settings), &new_binding.model).await;
         let raw_client = new_binding
             .client
             .execution_session()
@@ -448,7 +443,7 @@ impl RunContext {
             node,
             raw_client,
             self.allowance.clone(),
-            limits.and_then(|l| l.output),
+            limits,
         );
         executor.hot_swap_model(
             &role_settings.profile_id,
@@ -520,7 +515,7 @@ impl RunContext {
         let client = binding.client.execution_session().unwrap_or_else(|| binding.client.clone());
         let limits = self.model_limits(node, &binding.model).await;
         let mut executor = Executor::new(
-            self.runner.scoped_client(self.task, node, client, self.allowance.clone(), limits.and_then(|l| l.output)),
+            self.runner.scoped_client(self.task, node, client, self.allowance.clone(), limits),
             binding.model.clone(), workspace.clone(), goal.clone(),
             control.review.dod.criteria.iter().cloned().chain(
                 control.review.dod.checks.iter().map(|check|
@@ -534,7 +529,9 @@ impl RunContext {
         if let Some(roles) = self.runner.config.roles.dynamic_models() {
             executor.configure_prompt(&roles.settings);
         }
-        executor.set_economy_worker(self.economy_worker(node, &binding.model).await);
+        executor.set_economy_worker(
+            self.economy_worker(node.role, node.model_binding.as_ref(), &binding.model).await,
+        );
         if node.parent_id.is_some() {
             let ids = self.runner.store.context_state(self.task,node.id,"inherited-activity").await?.unwrap_or_default();
             executor.inherit_activity(ids);
@@ -732,6 +729,7 @@ impl RunContext {
         }
         executor.checkpoint(Some(&control), None).await?;
         let review_saved_work = is_root && self.review_saved_work;
+        let mut restored_preview = control.review.published_reply.as_ref().map(|p| p.message_id);
         let mut project_peers = crate::project_peers::ProjectPeers::default();
         let mut pending_review = None;
         let mut deferred_worktree_cleanup: Option<Option<crate::worktree::IntegrationOutcome>> = None;
@@ -815,7 +813,7 @@ impl RunContext {
                             return Err(RoleError::new(error.to_string()).into());
                         }
                         Err(error) => {
-                            self.charge(executor.take_usage(), 0).await?;
+                            self.charge_interrupted(node, &binding.model, executor.take_usage(), 0, &error).await?;
                             return Err(error);
                         }
                     };
@@ -1135,16 +1133,33 @@ impl RunContext {
                             control.review.superseded_replies.retain(|p| p.user_seq == user_seq);
                             let summary_hash = crate::util::hash(&summary);
                             let artifacts_hash = artifacts_signature(&artifacts);
-                            let already_published = control
+                            let matching_preview = control
                                 .review
                                 .published_reply
                                 .as_ref()
-                                .is_some_and(|p| {
+                                .filter(|p| {
                                     p.summary_hash == summary_hash
                                         && p.artifacts_hash == artifacts_hash
                                         && p.user_seq == user_seq
                                 });
-                            if !already_published {
+                            if let Some(preview) = matching_preview {
+                                // Stopping clears the live badge. Restore it once on retry,
+                                // leaving superseded, rejected and accepted messages alone.
+                                if restored_preview.take() == Some(preview.message_id) {
+                                    let store = &self.runner.store;
+                                    let ids = [preview.message_id];
+                                    let messages = store.chat_since(self.task, u64::MAX, &ids).await?;
+                                    if messages.first().is_some_and(|m| {
+                                        m.kind == ChatKind::Reply
+                                            && m.sender == ChatSender::Role(node.id)
+                                            && m.review_status.is_none()
+                                    }) {
+                                        store.set_message_review_status(
+                                            self.task, &ids, Some(ChatReviewStatus::Reviewing),
+                                        ).await?;
+                                    }
+                                }
+                            } else {
                                 let mut supersede_ids: Vec<uuid::Uuid> = control
                                     .review
                                     .superseded_replies
@@ -1208,7 +1223,7 @@ impl RunContext {
                                 .unwrap_or_else(|| binding.client.clone());
                             let limits = self.model_limits(&quality, &binding.model).await;
                             QualityGate::new(
-                                self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), limits.and_then(|l| l.output)),
+                                self.runner.scoped_client(self.task, &quality, client, self.allowance.clone(), limits),
                                 binding.model.clone(),self.runner.store.clone(),quality.id,
                             ).with_context(self.runner.config.context.clone()).with_limits(limits)
                         }).await;
@@ -1800,7 +1815,7 @@ impl RunContext {
                 executor.clear_preview();
                 let reason = crate::util::scrub(&error.to_string());
                 self.role_event(parent, executor.model(), RoleStatus::Failed,
-                    reason.clone(), TokenUsage::default()).await?;
+                    reason.clone(), error.usage).await?;
                 if let WaitingTrigger::Addressed(message) = trigger {
                     self.runner.store.finish_delivery(message.id, parent.id, Some(&reason)).await?;
                 }
@@ -1910,14 +1925,17 @@ impl RunContext {
                 if let Some(left)=&mut executor.task_tokens_left { *left=left.saturating_sub(self.usage.lock().await.tokens_used); }
                 executor.decide_during_delegation(request).await.map_err(OrchestratorError::Role)
             }).await;
-            let usage = match &decision {
-                Ok((_, usage)) => *usage,
-                Err(OrchestratorError::Role(error)) => error.usage,
-                _ => TokenUsage::default(),
-            };
-            let (action, _) = match decision {
+            let (action, usage) = match decision {
                 Ok(result) => result,
-                Err(error) => { self.charge(usage, 1).await?; return Err(error); }
+                Err(error) => {
+                    if let OrchestratorError::Role(role) = &error {
+                        // The waiting controller publishes this failure once, with its usage.
+                        self.charge(role.usage, 1).await?;
+                    } else {
+                        self.charge_interrupted(parent, &model, executor.take_usage(), 1, &error).await?;
+                    }
+                    return Err(error);
+                }
             };
             let reply = match action {
                 WaitingAction::Reply(reply) => Some(reply),
@@ -1954,7 +1972,8 @@ impl RunContext {
                                 ExecutorStep::ListModels { .. } | ExecutorStep::Conversation {
                                     action: ConversationAction::GetTodo { .. } | ConversationAction::Read { .. } |
                                         ConversationAction::LocateMessages { .. } | ConversationAction::Search { .. } |
-                                        ConversationAction::OwnedTasks | ConversationAction::FindActivity { .. }, .. }));
+                                        ConversationAction::OwnedTasks | ConversationAction::FindActivity { .. } |
+                                        ConversationAction::AutonomousProbeWorkspace { .. }, .. }));
                             let user_seq = self.request_revision(parent).await?;
                             Box::pin(self.execute_plan(parent, executor, plan, control, &conversations,
                                 &stop, user_seq, usage, true)).await?;
@@ -2087,6 +2106,7 @@ impl RunContext {
         mut usage: TokenUsage,
         waiting: bool,
     ) -> Result<Option<String>> {
+        let lookup = plan.is_lookup();
         let effort = match node.role {
             AgentRole::Assistant | AgentRole::TechDirector => plan.review_reasoning_effort,
             _ => None,
@@ -2123,8 +2143,9 @@ impl RunContext {
                 }
             }
             let is_read = matches!(&step, ExecutorStep::Read { .. });
+            let read_plan = lookup.then_some(crate::executor::ReadPlan { index, requested: count });
             let (completion, failed) = self.execute_operation(
-                node, executor, step, control, conversations, stop, user_seq,
+                node, executor, step, read_plan, control, conversations, stop, user_seq,
                 std::mem::take(&mut usage), waiting,
             ).await?;
             if completion.is_some() { return Ok(completion); }
@@ -2146,6 +2167,21 @@ impl RunContext {
         Ok(None)
     }
 
+    // An interrupted action may already have a billed decision or repair
+    // attempt. Settle only reported usage and leave the task outcome to the
+    // original cancellation, budget or update error.
+    async fn charge_interrupted(
+        &self, node: &AgentNode, model: &ModelId, usage: TokenUsage, steps: u64,
+        error: &OrchestratorError,
+    ) -> Result<()> {
+        self.charge(usage, steps).await?;
+        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            self.role_event(node, model, RoleStatus::Failed,
+                crate::util::scrub(&error.to_string()), usage).await?;
+        }
+        Ok(())
+    }
+
     /// One operation boundary for both active and waiting controllers. The
     /// scheduler decides what request is active; it does not reimplement tools.
     #[allow(clippy::too_many_arguments)]
@@ -2154,6 +2190,7 @@ impl RunContext {
         node: &AgentNode,
         executor: &mut Executor,
         step: crate::executor::ExecutorStep,
+        read_plan: Option<crate::executor::ReadPlan>,
         control: &mut ExecutionControl,
         conversations: &crate::conversations::ConversationAccess<'_>,
         stop: &CancellationToken,
@@ -2163,31 +2200,44 @@ impl RunContext {
     ) -> Result<(Option<String>, bool)> {
         use crate::executor::ExecutorStep;
         let depth = control.pending_effects.len();
-        if stop.is_cancelled() {
-            usage.add(executor.take_usage());
-            self.charge(usage, 0).await?;
-            return Err(OrchestratorError::Cancelled);
+        // Waiting on a child can run additional decisions, even on a newly
+        // selected model. Keep this decision separate from those requests.
+        let model = executor.model().clone();
+        let profile = executor.decision_profile();
+        usage.add(executor.take_usage());
+        let ready = if stop.is_cancelled() {
+            Err(OrchestratorError::Cancelled)
+        } else {
+            control.review.begin_operation(&step);
+            match &step {
+                ExecutorStep::ListModels { .. } => self.wait(Some(stop), self.delegation_models()).await
+                    .map(|models| executor.set_delegation_models(models)),
+                // Invalid ownership is returned as a normal tool error. Never
+                // wait for another role's task or create a cyclic wait.
+                ExecutorStep::Conversation { action: crate::conversations::ConversationAction::AwaitTask { task_id }, .. }
+                    if conversations.require_owned(*task_id).await.is_ok() =>
+                        Box::pin(self.wait_owned_task(node, executor, user_seq, control, *task_id, waiting)).await.map(|_| ()),
+                _ => Ok(()),
+            }
+        };
+        if let Err(error) = ready {
+            if usage.input_tokens > 0 || usage.output_tokens > 0 {
+                // Consume the accepted decision before publishing its usage.
+                // No pending-effect checkpoint has been written yet.
+                executor.checkpoint(None::<&()>, None).await?;
+            }
+            self.charge_interrupted(node, &model, usage, 0, &error).await?;
+            return Err(error);
         }
-        control.review.begin_operation(&step);
         if let Some(effect) = pending_effect(&step) {
             let description = self.runner.store.redact(&effect).await;
             control.pending_effects.push(PendingEffect { description });
             executor.checkpoint(Some(control), None).await?;
         }
         let interruptible = executor.streaming() || matches!(step, ExecutorStep::Run { .. } | ExecutorStep::GenerateImage { .. });
-        if matches!(step, ExecutorStep::ListModels { .. }) {
-            executor.set_delegation_models(self.wait(Some(stop), self.delegation_models()).await?);
-        }
-        if let ExecutorStep::Conversation { action: crate::conversations::ConversationAction::AwaitTask { task_id }, .. } = &step {
-            // Invalid ownership is returned as a normal tool error; never wait
-            // for another role's task or create a cyclic wait.
-            if conversations.require_owned(*task_id).await.is_ok() {
-                Box::pin(self.wait_owned_task(node, executor, user_seq, control, *task_id, waiting)).await?;
-            }
-        }
         if let Some(summary) = running_step_summary(&step) {
             let summary = self.runner.store.redact(&summary).await;
-            self.role_event(node, executor.model(), RoleStatus::Running, summary, TokenUsage::default()).await?;
+            self.role_event(node, &model, RoleStatus::Running, summary, TokenUsage::default()).await?;
         }
         let action = executor.execute_step(step, Some(conversations));
         let result = if interruptible {
@@ -2195,17 +2245,28 @@ impl RunContext {
         } else {
             Ok(action.await)
         };
-        usage.add(executor.take_usage());
+        let operation_usage = executor.take_usage();
+        usage.add(operation_usage);
         let event = match result {
             Ok(Ok(result)) => result,
             Ok(Err(error)) => {
                 self.charge(usage, 0).await?;
-                self.role_event(node, executor.model(), RoleStatus::Failed,
+                self.role_event(node, &model, RoleStatus::Failed,
                     crate::util::scrub(&error.to_string()), usage).await?;
                 return Err(RoleError::new(error.to_string()).into());
             }
-            Err(error) => { self.charge(usage, 0).await?; return Err(error); }
+            Err(error) => {
+                // A read can still be running after the provider committed.
+                // Preserve its pending call before billing so resume closes
+                // the call instead of billing the frozen decision again.
+                if control.pending_effects.len() == depth && operation_usage.total() > 0 {
+                    executor.checkpoint(None::<&()>, None).await?;
+                }
+                self.charge_interrupted(node, &model, usage, 0, &error).await?;
+                return Err(error);
+            }
         };
+        executor.record_decision(profile, read_plan);
         self.record_operation_result(executor, control, user_seq).await?;
         if self.memory_enabled().await {
             if let Some((text, truncated)) = executor.latest_evidence() {
@@ -2265,7 +2326,7 @@ impl RunContext {
             }
         }
         self.charge(usage, 1).await?;
-        self.role_event(node, executor.model(), RoleStatus::Completed, "执行步骤完成".into(), usage).await?;
+        self.role_event(node, &model, RoleStatus::Completed, "执行步骤完成".into(), usage).await?;
         self.emit(node.id, event.kind, event.intent).await?;
         if let Some((tasks, integration_checks)) = delegation {
             let workspace = executor.workspace();
@@ -2741,6 +2802,7 @@ mod wait_target_tests {
                 command: command.map(str::to_owned),
                 lines_changed: None,
                 exit_code: Some(0),
+                timeout: None,
                 error: None,
                 required: None,
             }),

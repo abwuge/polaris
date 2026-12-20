@@ -2,7 +2,13 @@
 import type { AgentId } from "./AgentId";
 import type { AgentNode } from "./AgentNode";
 import type { AgentRole } from "./AgentRole";
+import type { RoleSettings } from "./RoleSettings";
 import type { RoleStatus } from "./RoleStatus";
 import type { ToolCall } from "./ToolCall";
 
-export type EventKind = { "type": "task_title_changed", title: string, } | { "type": "agent_changed", node: AgentNode, } | { "type": "role_activity", role: AgentRole, status: RoleStatus, model: string, summary: string, input_tokens: number, output_tokens: number, cached_input_tokens: number | null, } | { "type": "quality_review", subject: AgentId, passed: boolean, reason: string, criteria: Array<string>, checks: Array<string>, evidence: Array<string>, } | { "type": "tool_call" } & ToolCall | { "type": "self_report", step: number, current_action: string, completed: Array<string>, blocked: string | null, self_assessment: string | null, } | { "type": "executor_exited", exit_code: number, reason: string, };
+export type EventKind = { "type": "task_title_changed", title: string, } | { "type": "agent_changed", node: AgentNode, } | { "type": "role_activity", role: AgentRole, status: RoleStatus, model: string,
+/**
+ * The actual connection and effort selected for this usage, when
+ * known. A role's next request can use a different assignment.
+ */
+model_binding?: RoleSettings, summary: string, input_tokens: number, output_tokens: number, cached_input_tokens: number | null, } | { "type": "quality_review", subject: AgentId, passed: boolean, reason: string, criteria: Array<string>, checks: Array<string>, evidence: Array<string>, } | { "type": "tool_call" } & ToolCall | { "type": "self_report", step: number, current_action: string, completed: Array<string>, blocked: string | null, self_assessment: string | null, } | { "type": "executor_exited", exit_code: number, reason: string, };

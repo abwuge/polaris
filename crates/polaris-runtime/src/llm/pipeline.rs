@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use polaris_core::{AgentId, AgentRole, TaskId};
+use polaris_core::{AgentId, AgentRole, ModelLimits, TaskId};
 use serde_json::Value;
 
 use super::allowance::TaskAllowance;
@@ -34,11 +34,13 @@ impl TurnPipeline {
         agent: AgentId,
         memory: Option<Arc<MemoryService>>,
         allowance: Option<Arc<TaskAllowance>>,
-        output_ceiling: Option<u32>,
+        limits: Option<ModelLimits>,
     ) -> Arc<dyn LlmClient> {
-        let memory = memory.map(|service| Arc::new(MemoryEnricher::new(service, task, role, agent)));
+        let memory = memory.map(|service| {
+            Arc::new(MemoryEnricher::new(service, task, role, agent).with_limits(limits))
+        });
         Arc::new(Self {
-            transport: DurableTransport::new(inner, store, task, agent, allowance, output_ceiling),
+            transport: DurableTransport::new(inner, store, task, agent, allowance, limits.and_then(|l| l.output)),
             guidance: true,
             memory,
             retry: true,
@@ -61,13 +63,11 @@ impl TurnPipeline {
 
     pub(crate) fn memory_only(
         inner: Arc<dyn LlmClient>,
-        service: Arc<MemoryService>,
+        store: Arc<Store>,
         task: TaskId,
-        role: AgentRole,
         agent: AgentId,
+        memory: MemoryEnricher,
     ) -> Arc<dyn LlmClient> {
-        let store = service.store.clone();
-        let memory = MemoryEnricher::new(service, task, role, agent);
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, None, None),
             guidance: false,

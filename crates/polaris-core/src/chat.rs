@@ -134,6 +134,14 @@ pub enum ToolStepKind {
     GenerateImage,
 }
 
+/// The host reached its deadline. The shell may already have exited while
+/// another process still held an output pipe open.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct CommandTimeout {
+    pub seconds: u32,
+    pub shell_exit: Option<i32>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ToolStep {
     pub kind: ToolStepKind,
@@ -150,6 +158,9 @@ pub struct ToolStep {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub timeout: Option<CommandTimeout>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub lines_changed: Option<u32>,

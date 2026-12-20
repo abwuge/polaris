@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: &str = "0.63";
+pub const PROTOCOL_VERSION: &str = "0.66";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +186,11 @@ pub enum Command {
         task_id: TaskId,
     },
     GetTaskModels { task_id: TaskId },
+    GetTaskUsage {
+        task_id: TaskId,
+        /// Exclusive sequence cursor. Omit the bound to start with the newest receipts.
+        before: Option<polaris_core::EventSeq>,
+    },
     GetTaskChat {
         task_id: TaskId,
         after_seq: u64,
@@ -591,6 +596,11 @@ pub enum ServerEvent {
     },
     TaskModelsChanged {
         task_id: TaskId,
+    },
+    TaskUsage {
+        task_id: TaskId,
+        receipts: Vec<polaris_core::ModelUsageReceipt>,
+        next_before: Option<polaris_core::EventSeq>,
     },
     TaskChat {
         task_id: TaskId,

@@ -227,7 +227,7 @@ async fn quality_history_survives_reopen_outside_recent_window() {
     let other = team(&store).await;
     let start = store.last_event_seq(t.task).await.unwrap().0;
     let activity = |role| EventKind::RoleActivity {
-        role, status: RoleStatus::Completed, model: "test".into(),
+        role, status: RoleStatus::Completed, model: "test".into(), model_binding: None,
         summary: "summary only".into(), input_tokens: 0, output_tokens: 0,
         cached_input_tokens: None,
     };

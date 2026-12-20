@@ -65,9 +65,17 @@ async fn timed_out_check_reaches_the_executor_and_can_be_repaired_without_automa
         .into_iter()
         .filter_map(|m| m.tool)
         .filter(|t| t.command.as_deref() == Some(CHECK))
-        .map(|t| (t.exit_code, t.required))
+        .map(|t| {
+            assert!(!t.stderr.as_deref().unwrap_or_default().contains("[Polaris] command timed out"));
+            (t.exit_code, t.required, t.timeout.map(|info| info.seconds))
+        })
         .collect();
-    assert_eq!(receipts, [(Some(-2), true), (Some(0), true)]);
+    assert_eq!(receipts, [(Some(-2), true, Some(1)), (Some(0), true, None)]);
+    let events = store.events_after(task, EventSeq::ZERO).await.unwrap();
+    assert!(events.iter().any(|event| matches!(&event.kind,
+        EventKind::ToolCall(call) if call.timeout.is_some_and(|info| info.seconds == 1)
+            && call.command.as_deref() == Some(CHECK)
+    )));
     let pool = sqlx::SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new()
             .filename(db.path().join("test.db"))

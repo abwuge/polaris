@@ -18,6 +18,8 @@ use discovery::Discovery;
 
 mod execution;
 #[cfg(test)]
+mod selection_tests;
+#[cfg(test)]
 mod wait_tests;
 use crate::llm::models::{ModelPlan, Models};
 use crate::llm::{LlmClient, ModelId, TokenUsage};
@@ -302,7 +304,7 @@ impl Orchestrator {
         node: &AgentNode,
         inner: Arc<dyn LlmClient>,
         allowance: Option<Arc<crate::llm::allowance::TaskAllowance>>,
-        output_ceiling: Option<u32>,
+        limits: Option<ModelLimits>,
     ) -> Arc<dyn LlmClient> {
         crate::llm::pipeline::TurnPipeline::role(
             inner,
@@ -312,7 +314,7 @@ impl Orchestrator {
             node.id,
             self.memory.clone(),
             allowance,
-            output_ceiling,
+            limits,
         )
     }
     pub async fn prepare(&self, text: String) -> Result<TaskId> {
@@ -597,6 +599,11 @@ impl Orchestrator {
     }
 }
 
+struct AssignedRole {
+    client: RoleClient,
+    profile_id: String,
+}
+
 struct RunContext {
     all_roles: bool,
     runner: Orchestrator,
@@ -621,7 +628,7 @@ struct RunContext {
     delegated_in_flight: Arc<std::sync::Mutex<std::collections::HashSet<AgentId>>>,
     qa_node: Mutex<Option<AgentNode>>,
     reviewer: OnceCell<crate::qa::QualityGate>,
-    role_clients: Mutex<HashMap<AgentRole, Arc<OnceCell<RoleClient>>>>,
+    role_clients: Mutex<HashMap<AgentRole, Arc<OnceCell<AssignedRole>>>>,
     automatic_plan: OnceCell<ModelPlan>,
     delegation_models: OnceCell<DelegationModels>,
     last_verification: Mutex<Option<VerificationOutcome>>,
@@ -634,6 +641,54 @@ impl RunContext {
         } else {
             selection.models.limits_for(self.task, node.role, &model.id).await
         }
+    }
+
+    async fn select_role_models(&self, selection: &DynamicRoles) -> Result<ModelPlan> {
+        let workspace = self.runner.config.workspace.to_string_lossy();
+        let use_memory = self.memory_enabled().await;
+        let mut planner = selection.assistant.clone();
+        if self.allowance.is_some() {
+            planner.client = crate::llm::durable::scoped_with_budget(
+                planner.client, self.runner.store.clone(), self.task, self.root, self.allowance.clone(), None);
+        }
+        let selected = self.wait(None, async {
+            selection.models.choose(
+                &selection.settings, &selection.primary,
+                &planner, &self.goal,
+                use_memory.then_some(workspace.as_ref()),
+                &["executor", "tech_director", "quality_gate"],
+            ).await.map_err(|e| RoleError::new(e.to_string()).into())
+        }).await?;
+        let usage = selected.usage;
+        self.charge(usage, 0).await?;
+        if usage.input_tokens > 0 || usage.output_tokens > 0 {
+            // The root can switch connections while this request is in flight.
+            // Record the planner's binding without changing the root's assignment.
+            let (status, summary) = if selected.planner_failed {
+                (RoleStatus::Failed, "自动选模失败，沿用默认模型")
+            } else {
+                (RoleStatus::Completed, "角色自动选模")
+            };
+            self.emit(
+                self.root,
+                EventKind::RoleActivity {
+                    role: AgentRole::Assistant,
+                    status,
+                    model_binding: Some(RoleSettings {
+                        profile_id: selection.primary.id.clone(),
+                        model_override: planner.model.id.clone(),
+                        reasoning_effort: Some(planner.model.effort),
+                    }),
+                    model: planner.model.id,
+                    summary: summary.into(),
+                    input_tokens: usage.input_tokens,
+                    output_tokens: usage.output_tokens,
+                    cached_input_tokens: usage.cached_input_tokens,
+                },
+                None,
+            ).await?;
+        }
+        Ok(selected.plan)
     }
 
     async fn binding(&self, role: AgentRole) -> Result<RoleClient> {
@@ -676,25 +731,8 @@ impl RunContext {
             let wanted = if let Some(saved) = resolved {
                 saved
             } else if manual == &RoleSettings::default() {
-                let plan = self.automatic_plan.get_or_try_init(|| async {
-                    let workspace = self.runner.config.workspace.to_string_lossy();
-                    let use_memory = self.memory_enabled().await;
-                    let mut planner = selection.assistant.clone();
-                    if self.allowance.is_some() {
-                        planner.client = crate::llm::durable::scoped_with_budget(
-                            planner.client, self.runner.store.clone(), self.task, self.root, self.allowance.clone(), None);
-                    }
-                    let selected = self.wait(None, async {
-                        selection.models.choose(
-                            &selection.settings, &selection.primary,
-                            &planner, &self.goal,
-                            use_memory.then_some(workspace.as_ref()),
-                            &["executor", "tech_director", "quality_gate"],
-                        ).await.map_err(|e| RoleError::new(e.to_string()).into())
-                    }).await?;
-                    self.charge(selected.usage, 0).await?;
-                    Ok::<_, OrchestratorError>(selected.plan)
-                }).await?;
+                let plan = self.automatic_plan
+                    .get_or_try_init(|| self.select_role_models(selection)).await?;
                 plan.role(role)
             } else {
                 default
@@ -716,9 +754,9 @@ impl RunContext {
             assignment.reasoning_effort = Some(binding.model.effort.clone());
             self.runner.store.save_task_role_binding(self.task, role, &assignment).await?;
             (selection.changed)(self.task);
-            Ok::<_, OrchestratorError>(binding)
+            Ok::<_, OrchestratorError>(AssignedRole { client: binding, profile_id: assignment.profile_id })
         }).await?;
-        Ok(client.clone())
+        Ok(client.client.clone())
     }
 
     async fn delegation_models(&self) -> Result<&DelegationModels> {
@@ -748,24 +786,23 @@ impl RunContext {
             .await
     }
 
-    async fn economy_worker(&self, parent: &AgentNode, model: &ModelId) -> Option<RoleSettings> {
+    async fn economy_worker(
+        &self,
+        role: AgentRole,
+        assigned: Option<&RoleSettings>,
+        model: &ModelId,
+    ) -> Option<RoleSettings> {
         let selection = self.runner.config.roles.dynamic_models()?;
         if self.all_roles || selection.settings.executor != RoleSettings::default()
-            || !matches!(parent.role, AgentRole::Assistant | AgentRole::TechDirector) {
+            || !matches!(role, AgentRole::Assistant | AgentRole::TechDirector) {
             return None;
         }
-        let profile_id = if parent.role == AgentRole::Assistant {
-            selection.primary.id.clone()
-        } else {
-            match &parent.model_binding {
-                Some(assigned) => assigned.profile_id.clone(),
-                None => self.runner.store.task_model_plan(self.task).await.ok().flatten()?.tech_director.profile_id,
-            }
+        let profile_id = match assigned.filter(|binding| !binding.profile_id.is_empty()) {
+            Some(binding) => binding.profile_id.clone(),
+            None if role == AgentRole::Assistant => selection.primary.id.clone(),
+            None => self.runner.store.task_model_plan(self.task).await.ok().flatten()?.tech_director.profile_id,
         };
-        // The task's primary may carry a temporary model selection, while the
-        // catalog was loaded using the persisted connection profile.
-        let profile = selection.models.profile(&profile_id).await.ok()?;
-        selection.models.economy_worker(&profile, model)
+        selection.models.economy_worker(&profile_id, model).await
     }
 
     async fn delegated_binding(&self, role: AgentRole, model: &str) -> Result<Option<RoleSettings>> {
@@ -930,6 +967,27 @@ impl RunContext {
         .await?;
         Ok(())
     }
+    /// Use the in-flight selection, including a review's per-call effort.
+    /// Agent snapshots and the saved plan can change before or after settlement.
+    async fn usage_binding(&self, node: &AgentNode, model: &ModelId) -> Option<RoleSettings> {
+        let roles = self.runner.config.roles.dynamic_models()?;
+        let profile_id = if self.all_roles && node.role != AgentRole::Assistant {
+            roles.primary.id.clone()
+        } else if let Some(binding) = &node.model_binding {
+            binding.profile_id.clone()
+        } else if node.role == AgentRole::Assistant {
+            roles.primary.id.clone()
+        } else {
+            let clients = self.role_clients.lock().await;
+            clients.get(&node.role)?.get()?.profile_id.clone()
+        };
+        (!profile_id.is_empty()).then(|| RoleSettings {
+            profile_id,
+            model_override: model.id.clone(),
+            reasoning_effort: Some(model.effort.clone()),
+        })
+    }
+
     async fn role_event(
         &self,
         node: &AgentNode,
@@ -939,9 +997,15 @@ impl RunContext {
         tokens: TokenUsage,
     ) -> Result<()> {
         self.runner.active_roles.touch(node.id, node.status);
+        let model_binding = if tokens.input_tokens > 0 || tokens.output_tokens > 0 {
+            self.usage_binding(node, model).await
+        } else {
+            None
+        };
         self.emit(
             node.id,
             EventKind::RoleActivity {
+                model_binding,
                 role: node.role,
                 status,
                 model: model.id.clone(),

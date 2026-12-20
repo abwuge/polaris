@@ -3,7 +3,10 @@
 //! A receipt is sent only after the executor checkpoint has recorded the result.
 use super::*;
 use crate::llm::{FunctionCall, StreamEvent};
-use polaris_plugin_sdk::agent::{AgentAssignment, AgentEvent, AgentInput, AgentSession};
+use polaris_plugin_sdk::agent::{
+    AgentAssignment, AgentEvent, AgentInput, AgentSession, TOOL_CALLBACK_EXPIRED,
+};
+use polaris_plugin_sdk::llm::TransientKind;
 use std::collections::{HashSet, VecDeque};
 
 type AgentResult<T> = std::result::Result<T, LlmError>;
@@ -54,8 +57,28 @@ impl Assignment {
     }
 
     async fn input(&mut self, input: AgentInput) -> AgentResult<()> {
+        self.send(input, false).await
+    }
+
+    async fn send(&mut self, input: AgentInput, terminal_ack: bool) -> AgentResult<()> {
         match self.session.input(input).await {
             Ok(()) => Ok(()),
+            Err(err) if terminal_ack && err.to_string() == TOOL_CALLBACK_EXPIRED => {
+                // Only this receipt was lost. Preserve a failure already delivered
+                // in the same batch, even if its text matches the SDK marker.
+                if let Some(reason) = self.queued.iter().find_map(|event| match event {
+                    AgentEvent::Failed(reason) => Some(reason),
+                    _ => None,
+                }) {
+                    return Err(LlmError::Provider(reason.clone()));
+                }
+                // The boundary handler drops the stale session and continues
+                // validation without asking the agent to repeat its submission.
+                Err(LlmError::transient_detail(
+                    TransientKind::InterruptedStream,
+                    TOOL_CALLBACK_EXPIRED,
+                ))
+            }
             Err(err) => {
                 let error = provider(err);
                 // If the remote agent process exited due to a network error
@@ -117,16 +140,19 @@ impl Assignment {
         &mut self,
         call: &FunctionCall,
     ) -> AgentResult<Option<TokenUsage>> {
-        let content = match call.name.as_str() {
-            "delegate" | "conversation_await_task" => "Request queued. Stop now. The host will send the outcome or a new instruction as a follow-up message. Do not poll or assume success.",
-            "done" | "deliver" | "blocked" | "handoff" => "Submission received for validation. End this turn now without further actions. Do not repeat your submission.",
+        let (content, terminal) = match call.name.as_str() {
+            "delegate" | "conversation_await_task" => ("Request queued. Stop now. The host will send the outcome or a new instruction as a follow-up message. Do not poll or assume success.", false),
+            "done" | "deliver" | "blocked" | "handoff" => ("Submission received for validation. End this turn now without further actions. Do not repeat your submission.", true),
             _ => return Ok(None),
         };
-        self.input(AgentInput::ToolResult {
-            call_id: call.call_id.clone(),
-            content: content.into(),
-            is_error: false,
-        })
+        self.send(
+            AgentInput::ToolResult {
+                call_id: call.call_id.clone(),
+                content: content.into(),
+                is_error: false,
+            },
+            terminal,
+        )
         .await?;
         loop {
             match self.next().await? {

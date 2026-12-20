@@ -1,4 +1,5 @@
 //! Coordinate workspace reads and retain the versions required by structured writes.
+use crate::text_page::{self, FileRevision};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -39,27 +40,6 @@ pub(super) enum FileVersion {
     },
 }
 
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FileRevision {
-    len: u64,
-    modified: std::time::SystemTime,
-    #[cfg(unix)]
-    identity: (u64, u64, i64, i64),
-}
-
-impl FileRevision {
-    fn read(meta: &std::fs::Metadata) -> io::Result<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        Ok(Self {
-            len: meta.len(),
-            modified: meta.modified()?,
-            #[cfg(unix)]
-            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
-        })
-    }
-}
-
 impl FileVersion {
     pub(super) fn matches(&self, path: &Path, current: &io::Result<Vec<u8>>) -> bool {
         match (self, current) {
@@ -97,46 +77,33 @@ pub(super) struct ReadPage {
     pub digest: String,
 }
 
-pub(super) fn read_page(path: &Path, offset: usize, limit: usize) -> io::Result<ReadPage> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut file = std::fs::File::open(path)?;
-    let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "expected a regular file",
-        ));
-    }
-    let total = usize::try_from(meta.len()).map_err(io::Error::other)?;
-    let invalid_offset =
-        || io::Error::new(io::ErrorKind::InvalidInput, "Invalid UTF-8 byte offset");
-    let remaining = total.checked_sub(offset).ok_or_else(invalid_offset)?;
-    let count = limit.min(remaining);
-    file.seek(SeekFrom::Start(offset as u64))?;
-    let mut data = Vec::new();
-    (&mut file).take(count as u64).read_to_end(&mut data)?;
-    let revision = FileRevision::read(&meta)?;
-    if data.len() != count || FileRevision::read(&file.metadata()?)? != revision {
-        return Err(io::Error::other(
-            "File changed during read, retry the requested range.",
-        ));
-    }
-    if offset > 0 && data.first().is_some_and(|byte| byte & 0xc0 == 0x80) {
-        return Err(invalid_offset());
-    }
-    let text = match String::from_utf8(data) {
-        Ok(text) => text,
-        Err(error) if count < remaining && error.utf8_error().error_len().is_none() => {
-            let end = error.utf8_error().valid_up_to();
-            let mut data = error.into_bytes();
-            data.truncate(end);
-            String::from_utf8(data).expect("validated UTF-8 prefix")
+/// A match can overlap itself. Locate both ends, even for e.g. "aaa" / "aa".
+/// Diagnostic hints only point at byte offsets. Never substitute a near match.
+pub(super) fn replacement_start(text: &str, old: &str) -> Result<usize, String> {
+    let Some(first) = text.find(old) else {
+        let mut message = "No exact match. No write was made.".to_owned();
+        if let Some(line) = old.lines().map(str::trim).max_by_key(|s| s.len()) {
+            if let Some(offset) = text.find(line).filter(|_| !line.is_empty()) {
+                if text.rfind(line) == Some(offset) {
+                    message.push_str(&format!(" One line matches at offset={offset}. Re-read and revise the match."));
+                    return Err(message);
+                }
+            }
         }
-        Err(error) => return Err(io::Error::new(io::ErrorKind::InvalidData, error)),
+        message.push_str(" Inspect for a distinctive literal and re-read the surrounding range.");
+        return Err(message);
     };
-    if remaining != 0 && text.is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Insufficient room for the next UTF-8 character; narrow the requested scope or free context."));
+    let last = text.rfind(old).expect("forward match");
+    if first != last {
+        return Err(format!(
+            "Multiple matches at UTF-8 byte offsets {first} and {last}. Include unique surrounding text. No write was made."
+        ));
     }
+    Ok(first)
+}
+
+pub(super) fn read_page(path: &Path, offset: usize, limit: usize) -> io::Result<ReadPage> {
+    let text_page::TextPage { text, total, revision } = text_page::read(path, offset, limit)?;
     let hash = Sha256::digest(text.as_bytes());
     let digest = hash.into();
     let version = if text.len() == total {
@@ -568,6 +535,38 @@ mod tests {
             let _ = workspace_file_lock(&root.path().join(i.to_string()));
         }
         assert!(Arc::ptr_eq(&active, &workspace_file_lock(&root.path().join("."))));
+    }
+
+    #[test]
+    fn invalid_page_offset_distinguishes_past_eof_from_split_code_points() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("page");
+        std::fs::write(&path, "a中🙂é").unwrap();
+        for (offset, expected) in [(2, 1), (3, 1), (5, 4), (6, 4), (7, 4), (9, 8)] {
+            let error = read_page(&path, offset, 1).err().unwrap();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(&format!("offset={expected} ")));
+            assert!(read_page(&path, expected, 4).is_ok());
+        }
+        let eof = read_page(&path, 11, usize::MAX).err().unwrap();
+        assert!(eof.to_string().contains("past EOF (10 bytes)"));
+        std::fs::write(&path, [b'a', 0x80, b'b']).unwrap();
+        let binary = read_page(&path, 1, 1).err().unwrap();
+        assert!(!binary.to_string().contains("Retry"));
+    }
+
+    #[test]
+    fn exact_match_hints_are_byte_offsets_and_never_approve_near_or_overlapping_text() {
+        assert_eq!(replacement_start("🙂ab", "a"), Ok(4));
+        let overlap = replacement_start("🙂界界界", "界界").unwrap_err();
+        assert!(overlap.contains("4 and 7"));
+        let hint = replacement_start("a🙂anchor\nno\n", "anchor\nyes\n").unwrap_err();
+        assert!(hint.contains("offset=5"));
+        assert!(!hint.contains("anchor"));
+        for old in ["xxx", " \n", "anchor\nyes"] {
+            let hint = replacement_start("anchor\nanchor\n", old).unwrap_err();
+            assert!(hint.contains("Inspect"));
+        }
     }
 
     #[test]

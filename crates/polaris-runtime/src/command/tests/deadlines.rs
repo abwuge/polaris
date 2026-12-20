@@ -10,6 +10,7 @@ async fn program_exit_124_is_not_a_host_timeout() {
     };
     let output = run(dir.path(), command).await.unwrap();
     assert_eq!(output.exit_code, 124);
+    assert_eq!(output.timeout, None);
     assert_eq!(output.stderr.trim(), "failed");
     assert!(!output.truncated);
 }
@@ -38,7 +39,7 @@ async fn timed_out_command_keeps_bounded_output_and_does_not_repeat_effects() {
     assert_eq!(output.exit_code, HOST_TIMEOUT_EXIT_CODE);
     assert!(output.truncated);
     assert!(output
-        .stderr
+        .timeout_notice()
         .starts_with("[Polaris] command timed out after 2s"));
     for (stream, data) in [("out", output.stdout), ("err", output.stderr)] {
         assert!(data.contains(&format!("start-{stream}")));
@@ -109,9 +110,8 @@ async fn shell_exit_with_open_pipes_is_incomplete_and_does_not_stop_other_comman
     let blocked = blocked.unwrap();
     assert_eq!(blocked.exit_code, HOST_TIMEOUT_EXIT_CODE);
     assert_eq!(blocked.stdout, "started");
-    assert!(blocked
-        .stderr
-        .contains("waiting for output pipes (shell exit=0)"));
+    assert_eq!(blocked.timeout.unwrap().shell_exit, Some(0));
+    assert!(blocked.timeout_notice().contains("waiting for output pipes (shell exit=0)"));
     let peer = peer.unwrap();
     assert_eq!(peer.exit_code, 0);
     assert_eq!(peer.stdout, "peer");
