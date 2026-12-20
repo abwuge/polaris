@@ -30,6 +30,7 @@
   import Markdown from "./Markdown.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import ArtifactAttachment from "./ArtifactAttachment.svelte";
+  import MessageQuickActions from "./MessageQuickActions.svelte";
 
   let {
     session,
@@ -43,6 +44,8 @@
     resendError = null,
     resolveQuoteSender,
     oncontextmenu,
+    oncopy,
+    onquote,
     onresend,
     onjumpQuote,
     onselectAgent,
@@ -67,6 +70,8 @@
         targetAgent?: AgentId;
       },
     ) => void;
+    oncopy?: (text: string) => Promise<boolean> | boolean | void;
+    onquote?: (source: ChatQuoteSource, text: string) => void;
     onresend: (message: ChatMessage, recipient: AgentId) => void;
     onjumpQuote: (source: Exclude<ChatQuoteSource, { type: "autonomous_item" }>) => void;
     onselectAgent?: (id: AgentId) => void;
@@ -437,6 +442,15 @@
             {/each}
           {/if}
         </div>
+      {/if}
+
+      {#if message.content.trim() && oncopy && onquote}
+        <MessageQuickActions
+          text={message.content}
+          {busy}
+          {oncopy}
+          onquote={() => onquote({ type: "message", message_id: message.id }, message.content)}
+        />
       {/if}
     </div>
   </article>

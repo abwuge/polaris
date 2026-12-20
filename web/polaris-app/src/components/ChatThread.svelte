@@ -27,6 +27,7 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
+  import { copyPlainText } from "../lib/conversation-link";
   import {
     applyDomSearchHighlight,
     buildConversationOutline,
@@ -51,6 +52,7 @@
   import ImagePreviews from "./ImagePreviews.svelte";
   import PendingFiles from "./PendingFiles.svelte";
   import Markdown from "./Markdown.svelte";
+  import MessageQuickActions from "./MessageQuickActions.svelte";
   import ToolStepGroup from "./ToolStepGroup.svelte";
   import ChatMessageRow from "./ChatMessageRow.svelte";
   import ChatComposer from "./ChatComposer.svelte";
@@ -958,14 +960,16 @@
     composerRef?.focus();
   }
 
-  async function copyText(text: string): Promise<void> {
+  async function copyText(text: string): Promise<boolean> {
     closeSelectionToolbar();
     closeMessageMenu();
     try {
-      await navigator.clipboard.writeText(text);
+      await copyPlainText(text);
       session.notice = t("common.copiedToClipboard");
+      return true;
     } catch {
       // Clipboard may be unavailable in restricted contexts.
+      return false;
     }
   }
 
@@ -1174,6 +1178,14 @@
                 <ArtifactAttachment {session} {taskId} {artifact} />
               {/each}
             </div>
+            {#if initialMessage.trim()}
+              <MessageQuickActions
+                text={initialMessage}
+                busy={draft.busy}
+                oncopy={copyText}
+                onquote={() => applyQuote({ type: "goal" }, initialMessage)}
+              />
+            {/if}
           </div>
         </article>
       {/if}
@@ -1207,6 +1219,8 @@
             {resendError}
             {resolveQuoteSender}
             oncontextmenu={openMessageMenu}
+            oncopy={copyText}
+            onquote={applyQuote}
             onresend={(msg, rec) => void resend(msg, rec)}
             onjumpQuote={jumpToQuote}
             {onselectAgent}
@@ -1277,6 +1291,14 @@
                 onSelectChoice={mode === "assistant" ? handleCardChoice : undefined}
               />
             </div>
+            {#if result.trim()}
+              <MessageQuickActions
+                text={result}
+                busy={draft.busy}
+                oncopy={copyText}
+                onquote={() => applyQuote({ type: "result" }, result)}
+              />
+            {/if}
           </div>
         </article>
       {/if}

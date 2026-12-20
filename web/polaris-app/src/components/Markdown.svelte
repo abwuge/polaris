@@ -23,6 +23,13 @@
     gitCommitContext,
     type GitCommitResolverContext,
   } from "../lib/git-commits";
+  import {
+    enhanceCodeBlocks,
+    extractCodeBlockText,
+    sanitizeCodeClasses,
+    setCodeCopyButtonState,
+    toggleCodeBlockWrap,
+  } from "../lib/code-blocks";
   import { parseRichMarkdown } from "../lib/rich-markdown";
   import { openExternal } from "../lib/session.svelte";
   import { userMarkdownParts } from "../lib/user-markdown";
@@ -60,7 +67,7 @@
     "tbody", "tr", "th", "td", "a", "input",
   ];
   const RICH_ALLOWED_TAGS = [...BASE_ALLOWED_TAGS, "details", "summary"];
-  const BASE_ALLOWED_ATTR = ["href", "title", "start", "align", "type", "checked", "disabled"];
+  const BASE_ALLOWED_ATTR = ["href", "title", "start", "align", "type", "checked", "disabled", "class"];
   const RICH_ALLOWED_ATTR = [...BASE_ALLOWED_ATTR, "open"];
 
   const CALLOUT_LABELS: Record<string, string> = {
@@ -271,13 +278,15 @@
     const content = DOMPurify.sanitize(parsed.html, {
       ALLOWED_TAGS: allowRich ? RICH_ALLOWED_TAGS : BASE_ALLOWED_TAGS,
       ALLOWED_ATTR: allowRich ? RICH_ALLOWED_ATTR : BASE_ALLOWED_ATTR,
-      ADD_URI_SAFE_ATTR: ["align", "type", "checked", "disabled"],
+      ADD_URI_SAFE_ATTR: ["align", "type", "checked", "disabled", "class"],
       ALLOWED_URI_REGEXP: /^(?:https?:\/\/|polaris:\/\/conversation\/)/i,
       ALLOW_DATA_ATTR: false,
       RETURN_DOM_FRAGMENT: true,
     });
+    sanitizeCodeClasses(content);
     enhanceTaskLists(content);
     sanitizeTableAlignment(content);
+    enhanceCodeBlocks(content);
     if (allowRich) {
       enhanceCallouts(content);
     }
@@ -371,7 +380,7 @@
       const node = walker.currentNode as Text;
       if (
         !node.parentElement?.closest(
-          "a, code, pre, .entity-chip, math, .math-inline, .math-block, .math-fallback",
+          "a, code, pre, .entity-chip, .code-block-header, math, .math-inline, .math-block, .math-fallback",
         )
       ) {
         plainText.push(node);
@@ -418,9 +427,41 @@
       });
   }
 
+  function copyCodeBlock(button: HTMLElement): void {
+    const block = button.closest<HTMLElement>(".code-block");
+    if (!block) return;
+    const text = extractCodeBlockText(block);
+    void copyPlainText(text)
+      .then(() => {
+        setCodeCopyButtonState(button, true);
+        const prev = copiedTimers.get(button);
+        if (prev) window.clearTimeout(prev);
+        const timer = window.setTimeout(() => {
+          setCodeCopyButtonState(button, false);
+          copiedTimers.delete(button);
+        }, 1400);
+        copiedTimers.set(button, timer);
+      })
+      .catch(() => {
+        // Ignore clipboard errors in restricted environments.
+      });
+  }
+
   function interceptInteractions(node: HTMLElement) {
     const onClick = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
+      const codeActionBtn = target?.closest<HTMLElement>("[data-code-action]");
+      if (codeActionBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const action = codeActionBtn.dataset.codeAction;
+        if (action === "copy") {
+          copyCodeBlock(codeActionBtn);
+        } else if (action === "wrap") {
+          toggleCodeBlockWrap(codeActionBtn);
+        }
+        return;
+      }
       const commitBadge = target?.closest<HTMLElement>(".entity-chip-commit");
       if (commitBadge) {
         if (window.getSelection()?.toString()) return;
@@ -630,6 +671,94 @@
     background: transparent;
     padding: 0;
     font-size: 12px;
+  }
+  .markdown :global(.code-block) {
+    margin: 0.75em 0;
+    border-radius: var(--radius-sm);
+    background: var(--bg-code);
+    border: 1px solid var(--border-subtle);
+    overflow: hidden;
+  }
+  .markdown :global(.code-block-header) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px 5px 12px;
+    background: color-mix(in srgb, var(--bg-surface-2) 72%, var(--bg-code));
+    border-bottom: 1px solid var(--border-subtle);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .markdown :global(.code-block-lang) {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-muted);
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .markdown :global(.code-block-actions) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .markdown :global(.code-block-btn) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 520;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .markdown :global(.code-block-btn:hover),
+  .markdown :global(.code-block-btn:focus-visible) {
+    background: var(--bg-surface);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+  .markdown :global(.code-block-btn:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .markdown :global(.code-block-btn[aria-pressed="true"]) {
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+    color: var(--accent);
+  }
+  .markdown :global(.code-block-btn[data-copied="1"]) {
+    background: var(--status-success-soft);
+    border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+    color: var(--status-success);
+  }
+  .markdown :global(.code-block > pre) {
+    margin: 0;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    padding: 11px 13px;
+    overflow-x: auto;
+  }
+  .markdown :global(.code-block.is-wrapped > pre) {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    overflow-x: hidden;
+  }
+  .markdown :global(.code-block.is-wrapped > pre code) {
+    white-space: inherit;
   }
   .markdown :global(blockquote) { border-left: 2.5px solid var(--border-strong); padding-left: 12px; color: var(--text-secondary); }
   .markdown :global(table) { border-collapse: collapse; width: max-content; max-width: 100%; display: block; overflow-x: auto; }

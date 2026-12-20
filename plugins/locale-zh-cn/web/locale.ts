@@ -1624,6 +1624,7 @@ const messages: Record<string, string> = {
   "rich.viewSource": "查看源码",
   "rich.showDiagram": "查看图表",
   "rich.expandDiagram": "放大图表",
+  "rich.copySource": "复制 Mermaid 源码",
   "rich.interactiveCard": "交互卡片",
   "rich.cardLoading": "正在生成交互卡片…",
   "rich.expandCard": "展开卡片",
@@ -1634,6 +1635,14 @@ const messages: Record<string, string> = {
   "rich.cardDocked": "已在右侧分屏打开",
   "rich.returnInline": "切回内嵌",
   "rich.focusDocked": "查看右侧",
+  "code.plainText": "纯文本",
+  "code.copy": "复制",
+  "code.copyCode": "复制代码",
+  "code.copied": "已复制",
+  "code.wrap": "换行",
+  "code.unwrap": "单行",
+  "code.wrapLines": "自动换行",
+  "code.unwrapLines": "单行滚动",
 
   // ---- In-conversation Find, Outline & Export ----
   "find.openTitle": "在对话中查找（{shortcut}）",

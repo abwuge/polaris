@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import DOMPurify from "dompurify";
-  import { Code2, Eye, Maximize2, X } from "@lucide/svelte";
+  import { Check, Code2, Copy, Eye, Maximize2, X } from "@lucide/svelte";
+  import { copyPlainText } from "../lib/conversation-link";
   import { t } from "../lib/i18n";
 
   let { code, pending = false }: { code: string; pending?: boolean } = $props();
@@ -11,6 +12,8 @@
   let renderFailed = $state(false);
   let showSource = $state(false);
   let expanded = $state(false);
+  let copied = $state(false);
+  let copiedTimer: number | null = null;
   let modal = $state<HTMLDialogElement>();
 
   function detectTheme(): "dark" | "light" {
@@ -107,6 +110,15 @@
     };
   });
 
+  $effect(() => {
+    return () => {
+      if (copiedTimer !== null) {
+        window.clearTimeout(copiedTimer);
+        copiedTimer = null;
+      }
+    };
+  });
+
   function openModal() {
     expanded = true;
     queueMicrotask(() => {
@@ -118,6 +130,20 @@
     expanded = false;
     if (modal?.open) modal.close();
   }
+
+  async function copySource() {
+    try {
+      await copyPlainText(code.replace(/\r?\n$/, ""));
+      copied = true;
+      if (copiedTimer !== null) window.clearTimeout(copiedTimer);
+      copiedTimer = window.setTimeout(() => {
+        copied = false;
+        copiedTimer = null;
+      }, 1400);
+    } catch {
+      // Ignore clipboard errors in restricted environments.
+    }
+  }
 </script>
 
 {#if pending}
@@ -127,19 +153,39 @@
   </div>
 {:else if renderFailed || showSource || !svgHtml}
   <div class="mermaid-block is-source" data-rich-block="mermaid">
-    {#if svgHtml}
-      <div class="mermaid-actions">
+    <div class="mermaid-source-header">
+      <span class="mermaid-source-lang">mermaid</span>
+      <div class="mermaid-source-actions">
         <button
           type="button"
-          class="icon-btn sm-action"
-          aria-label={t("rich.showDiagram")}
-          title={t("rich.showDiagram")}
-          onclick={() => (showSource = false)}
+          class="mermaid-source-btn"
+          class:is-copied={copied}
+          aria-label={copied ? t("code.copied") : t("rich.copySource")}
+          title={copied ? t("code.copied") : t("rich.copySource")}
+          onclick={() => void copySource()}
         >
-          <Eye size={13} />
+          {#if copied}
+            <Check size={12} />
+            <span>{t("code.copied")}</span>
+          {:else}
+            <Copy size={12} />
+            <span>{t("code.copy")}</span>
+          {/if}
         </button>
+        {#if svgHtml}
+          <button
+            type="button"
+            class="mermaid-source-btn"
+            aria-label={t("rich.showDiagram")}
+            title={t("rich.showDiagram")}
+            onclick={() => (showSource = false)}
+          >
+            <Eye size={12} />
+            <span>{t("rich.showDiagram")}</span>
+          </button>
+        {/if}
       </div>
-    {/if}
+    </div>
     <pre><code>{code}</code></pre>
   </div>
 {:else}
@@ -219,10 +265,76 @@
     overflow: hidden;
   }
 
+  .mermaid-block.is-source {
+    background: var(--bg-code);
+  }
+
   .mermaid-block.is-source pre {
     margin: 0;
     border: 0;
     border-radius: 0;
+    background: transparent;
+  }
+
+  .mermaid-source-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px 5px 12px;
+    background: color-mix(in srgb, var(--bg-surface-2) 72%, var(--bg-code));
+    border-bottom: 1px solid var(--border-subtle);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+
+  .mermaid-source-lang {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 550;
+    color: var(--text-muted);
+  }
+
+  .mermaid-source-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .mermaid-source-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 520;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+
+  .mermaid-source-btn:hover,
+  .mermaid-source-btn:focus-visible {
+    background: var(--bg-surface);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .mermaid-source-btn:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .mermaid-source-btn.is-copied {
+    color: var(--status-success);
+    background: var(--status-success-soft);
+    border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
   }
 
   .mermaid-canvas {

@@ -1624,6 +1624,7 @@ export const enMessages = {
   "rich.viewSource": "View source",
   "rich.showDiagram": "Show diagram",
   "rich.expandDiagram": "Expand diagram",
+  "rich.copySource": "Copy Mermaid source",
   "rich.interactiveCard": "Interactive card",
   "rich.cardLoading": "Loading interactive card…",
   "rich.expandCard": "Expand card",
@@ -1634,6 +1635,14 @@ export const enMessages = {
   "rich.cardDocked": "Opened in side panel",
   "rich.returnInline": "Return inline",
   "rich.focusDocked": "Focus panel",
+  "code.plainText": "text",
+  "code.copy": "Copy",
+  "code.copyCode": "Copy code",
+  "code.copied": "Copied",
+  "code.wrap": "Wrap",
+  "code.unwrap": "Scroll",
+  "code.wrapLines": "Wrap long lines",
+  "code.unwrapLines": "Disable line wrap",
 
   // ---- In-conversation Find, Outline & Export ----
   "find.openTitle": "Find in conversation ({shortcut})",
