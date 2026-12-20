@@ -200,6 +200,64 @@ impl RunContext {
                 .await?;
             let calls = match next {
                 Ok(DiscoveryAction::Ready) => {
+                    if ready {
+                        if let Ok(Some(version)) =
+                            seed.committed_version(&self.runner.store, self.task).await
+                        {
+                            let scope = crate::util::scope(&scout.workspace().to_string_lossy());
+                            let prefix_hash = crate::util::hash(&format!(
+                                "discovery|{}|{}|{}",
+                                scope,
+                                question.trim(),
+                                crate::util::hash(&assignment.instructions),
+                            ));
+                            let config_hash = crate::memory::tree::cache::config_fingerprint(
+                                scout.model().effort.as_str(),
+                                &request.tools,
+                                Some(&assignment.instructions),
+                            );
+                            let domain = crate::memory::tree::cache::PhysicalCacheDomain {
+                                scope,
+                                node_id: None,
+                                prefix_hash,
+                                provider_protocol: binding
+                                    .client
+                                    .provider_protocol()
+                                    .unwrap_or("generic")
+                                    .to_owned(),
+                                auth_domain: crate::memory::tree::cache::auth_domain_from_identity(
+                                    binding.client.provider_protocol(),
+                                    binding.client.execution_identity(),
+                                ),
+                                model: scout.model().id.clone(),
+                                config_hash,
+                            };
+                            if let Ok(Some(slot_key)) = self
+                                .runner
+                                .store
+                                .register_warm_fork_checkpoint(
+                                    &domain,
+                                    self.task,
+                                    seed.owner(),
+                                    &format!("model:{}", seed.cache_key()),
+                                    version,
+                                )
+                                .await
+                            {
+                                let _ = self
+                                    .runner
+                                    .store
+                                    .record_cache_slot_observation(
+                                        &slot_key,
+                                        self.task,
+                                        seed.owner(),
+                                        usage.input_tokens,
+                                        usage.cached_input_tokens,
+                                    )
+                                    .await;
+                            }
+                        }
+                    }
                     return Ok(ready.then_some(Seed::Native(seed)));
                 }
                 Ok(DiscoveryAction::Calls(calls)) => calls,

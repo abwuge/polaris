@@ -70,6 +70,27 @@ pub(super) struct DiscoveryPlan {
 }
 
 impl Discovery {
+    /// Guard for direct parent-to-child native forking: never make the parent
+    /// pre-read shared material on behalf of children; only permit direct
+    /// parent forking when the parent already holds an authorized, clean prefix
+    /// in the exact same physical cache domain (role, model binding, provider
+    /// execution identity) and the shared prefix contains no private steering.
+    #[allow(dead_code)]
+    pub(super) fn can_direct_fork_parent(
+        parent_has_authorized_shared_prefix: bool,
+        parent_has_private_guidance: bool,
+        parent_key: &DiscoveryGroupKey,
+        child_key: &DiscoveryGroupKey,
+        parent_identity: Option<u64>,
+        child_identity: Option<u64>,
+    ) -> bool {
+        parent_has_authorized_shared_prefix
+            && !parent_has_private_guidance
+            && parent_key == child_key
+            && parent_identity.is_some()
+            && parent_identity == child_identity
+    }
+
     /// Partition a delegation batch into shared discovery subgroups:
     /// 1. Homogeneous subgroups of 2+ fresh peers sharing the same role and
     ///    resolved model binding get their own native KV-cache / prefix fork.
@@ -653,6 +674,74 @@ mod tests {
         assert!(!Arc::ptr_eq(
             two_groups.groups[0].as_ref().unwrap(),
             two_groups.groups[1].as_ref().unwrap()
+        ));
+    }
+
+    #[test]
+    fn direct_parent_fork_requires_authorized_clean_prefix_and_matching_physical_domain() {
+        let same = DiscoveryGroupKey {
+            role: AgentRole::Executor,
+            binding: Some(RoleSettings {
+                profile_id: "p1".into(),
+                model_override: "gpt-5.4".into(),
+                reasoning_effort: None,
+            }),
+        };
+        let different = DiscoveryGroupKey {
+            role: AgentRole::Executor,
+            binding: Some(RoleSettings {
+                profile_id: "p1".into(),
+                model_override: "claude-sonnet-4".into(),
+                reasoning_effort: None,
+            }),
+        };
+        assert!(Discovery::can_direct_fork_parent(
+            true,
+            false,
+            &same,
+            &same,
+            Some(42),
+            Some(42)
+        ));
+        assert!(!Discovery::can_direct_fork_parent(
+            false,
+            false,
+            &same,
+            &same,
+            Some(42),
+            Some(42)
+        ));
+        assert!(!Discovery::can_direct_fork_parent(
+            true,
+            true,
+            &same,
+            &same,
+            Some(42),
+            Some(42)
+        ));
+        assert!(!Discovery::can_direct_fork_parent(
+            true,
+            false,
+            &same,
+            &different,
+            Some(42),
+            Some(42)
+        ));
+        assert!(!Discovery::can_direct_fork_parent(
+            true,
+            false,
+            &same,
+            &same,
+            Some(42),
+            Some(99)
+        ));
+        assert!(!Discovery::can_direct_fork_parent(
+            true,
+            false,
+            &same,
+            &same,
+            None,
+            None
         ));
     }
 }

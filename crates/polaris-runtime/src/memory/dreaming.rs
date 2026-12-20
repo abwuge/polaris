@@ -144,6 +144,13 @@ impl MemoryService {
         }
         tx.commit().await?;
 
+        // Evolve the self-growing logical context tree from cross-session
+        // recall history without requiring an LLM call or altering dream_once's
+        // consolidation return contract.
+        if let Err(error) = super::tree::evolution::evolve_context_tree(&self.store, None).await {
+            tracing::warn!(%error, "context-tree evolution skipped during idle maintenance");
+        }
+
         let anchor: Option<String> = sqlx::query_scalar(
             "SELECT r.body FROM memory_records r LEFT JOIN memory_dream_reviews d ON d.memory_id=r.id
              WHERE r.status IN ('active','tentative','conflict')

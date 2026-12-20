@@ -68,6 +68,74 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_confirmations(memory_id TEXT NOT NULL, usage_id TEXT NOT NULL, version INTEGER NOT NULL, task_id TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(memory_id,usage_id))",
             "CREATE TABLE IF NOT EXISTS memory_feedback(usage_id TEXT NOT NULL,memory_id TEXT NOT NULL,kind TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(usage_id,memory_id))",
             "CREATE INDEX IF NOT EXISTS memory_feedback_memory_kind ON memory_feedback(memory_id,kind)",
+            "CREATE TABLE IF NOT EXISTS context_tree_nodes(
+                id TEXT PRIMARY KEY,
+                parent_id TEXT REFERENCES context_tree_nodes(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                role TEXT,
+                label TEXT NOT NULL,
+                nav_summary TEXT NOT NULL,
+                membership_hash TEXT NOT NULL,
+                prefix_hash TEXT NOT NULL,
+                valid INTEGER NOT NULL DEFAULT 1,
+                invalidated_reason TEXT,
+                depth INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                cross_session_hits INTEGER NOT NULL DEFAULT 0,
+                distinct_tasks INTEGER NOT NULL DEFAULT 0,
+                positive_feedback INTEGER NOT NULL DEFAULT 0,
+                negative_feedback INTEGER NOT NULL DEFAULT 0,
+                stability_score REAL NOT NULL DEFAULT 0.0,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_used_at TEXT
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_context_tree_nodes_scope ON context_tree_nodes(scope, status, valid)",
+            "CREATE INDEX IF NOT EXISTS idx_context_tree_nodes_parent ON context_tree_nodes(parent_id, sort_order)",
+            "CREATE TABLE IF NOT EXISTS context_tree_refs(
+                node_id TEXT NOT NULL REFERENCES context_tree_nodes(id) ON DELETE CASCADE,
+                position INTEGER NOT NULL,
+                memory_id TEXT NOT NULL,
+                memory_version INTEGER NOT NULL,
+                PRIMARY KEY(node_id, position),
+                UNIQUE(node_id, memory_id)
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_context_tree_refs_memory ON context_tree_refs(memory_id, memory_version)",
+            "CREATE TABLE IF NOT EXISTS context_tree_task_hits(
+                node_id TEXT NOT NULL REFERENCES context_tree_nodes(id) ON DELETE CASCADE,
+                task_id TEXT NOT NULL,
+                first_hit_at TEXT NOT NULL,
+                PRIMARY KEY(node_id, task_id)
+            )",
+            "CREATE TABLE IF NOT EXISTS context_cache_slots(
+                slot_key TEXT PRIMARY KEY,
+                prompt_cache_key TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                node_id TEXT REFERENCES context_tree_nodes(id) ON DELETE SET NULL,
+                prefix_hash TEXT NOT NULL,
+                provider_protocol TEXT NOT NULL,
+                auth_domain TEXT NOT NULL,
+                model TEXT NOT NULL,
+                config_hash TEXT NOT NULL,
+                valid INTEGER NOT NULL DEFAULT 1,
+                requests INTEGER NOT NULL DEFAULT 0,
+                observed_hits INTEGER NOT NULL DEFAULT 0,
+                total_input_tokens INTEGER NOT NULL DEFAULT 0,
+                total_cached_tokens INTEGER NOT NULL DEFAULT 0,
+                last_task_id TEXT,
+                last_agent_id TEXT,
+                source_task_id TEXT,
+                source_agent_id TEXT,
+                source_stream TEXT,
+                source_version TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                last_hit_at TEXT
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_context_cache_slots_prefix ON context_cache_slots(prefix_hash, valid)",
+            "CREATE INDEX IF NOT EXISTS idx_context_cache_slots_node ON context_cache_slots(node_id, valid)",
         ] { sqlx::query(sql).execute(&self.pool).await?; }
         let existing_cols: std::collections::HashSet<String> =
             sqlx::query("PRAGMA table_info(memory_reflection_requests)")
@@ -111,6 +179,57 @@ impl Store {
         .execute(&mut **tx)
         .await?;
         Ok(())
+    }
+
+    /// Invalidate only the context-tree nodes referencing `memory_id`, their
+    /// descendants, and any physical cache slots backed by those affected nodes
+    /// or prefixes. Unrelated sibling branches and ancestor prefixes stay valid.
+    pub(super) async fn invalidate_tree_for_memory(
+        tx: &mut Transaction<'_, Sqlite>,
+        memory_id: &str,
+        reason: &str,
+    ) -> Result<u64> {
+        let now = Utc::now().to_rfc3339();
+        let affected_nodes: Vec<(String, String)> = sqlx::query_as(
+            "WITH RECURSIVE affected(id) AS (
+                SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id=?
+                UNION
+                SELECT n.id FROM context_tree_nodes n
+                JOIN affected a ON n.parent_id = a.id
+            )
+            SELECT n.id, n.prefix_hash FROM context_tree_nodes n
+            JOIN affected a ON n.id = a.id",
+        )
+        .bind(memory_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        if affected_nodes.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<&str> = affected_nodes.iter().map(|(id, _)| id.as_str()).collect();
+        let hashes: Vec<&str> = affected_nodes.iter().map(|(_, h)| h.as_str()).collect();
+        let res = sqlx::query(
+            "UPDATE context_tree_nodes
+             SET valid=0, invalidated_reason=?, updated_at=?
+             WHERE id IN (SELECT value FROM json_each(?))",
+        )
+        .bind(reason)
+        .bind(&now)
+        .bind(serde_json::to_string(&ids)?)
+        .execute(&mut **tx)
+        .await?;
+        sqlx::query(
+            "UPDATE context_cache_slots
+             SET valid=0, updated_at=?
+             WHERE node_id IN (SELECT value FROM json_each(?))
+                OR prefix_hash IN (SELECT value FROM json_each(?))",
+        )
+        .bind(&now)
+        .bind(serde_json::to_string(&ids)?)
+        .bind(serde_json::to_string(&hashes)?)
+        .execute(&mut **tx)
+        .await?;
+        Ok(res.rows_affected())
     }
 
     pub(super) async fn recall_records(
@@ -439,6 +558,14 @@ impl Store {
         if let Some(old) = before.as_ref().filter(|old| old.scope != record.scope) {
             Self::advance_recall(tx, &old.scope).await?;
         }
+        if expected != 0 {
+            let inv_reason = format!("memory {} updated to v{} ({})", record.id, record.version, record.status);
+            Self::invalidate_tree_for_memory(tx, &record.id, &inv_reason).await?;
+        }
+        for superseded_id in &record.supersedes {
+            let inv_reason = format!("superseded by {}@v{}", record.id, record.version);
+            Self::invalidate_tree_for_memory(tx, superseded_id, &inv_reason).await?;
+        }
         sqlx::query("DELETE FROM memory_paths WHERE memory_id=?")
             .bind(&record.id)
             .execute(&mut **tx)
@@ -748,6 +875,31 @@ impl Store {
                 .bind(memory_id).bind(usage_id).execute(&mut *tx).await?;
         }
         Self::advance_recall(&mut tx, &project).await?;
+        match kind {
+            "correct" => {
+                sqlx::query(
+                    "UPDATE context_tree_nodes
+                     SET positive_feedback = positive_feedback + 1, updated_at = ?
+                     WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
+                )
+                .bind(Utc::now().to_rfc3339())
+                .bind(memory_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            "inapplicable" | "error" => {
+                sqlx::query(
+                    "UPDATE context_tree_nodes
+                     SET negative_feedback = negative_feedback + 1, updated_at = ?
+                     WHERE id IN (SELECT DISTINCT node_id FROM context_tree_refs WHERE memory_id = ?)",
+                )
+                .bind(Utc::now().to_rfc3339())
+                .bind(memory_id)
+                .execute(&mut *tx)
+                .await?;
+            }
+            _ => {}
+        }
         if kind == "error" {
             // A complaint about an older projection cannot revive a deleted claim
             // or override a subsequent correction. Keep the feedback on its receipt.

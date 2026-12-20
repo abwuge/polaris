@@ -36,8 +36,14 @@ impl TurnPipeline {
         allowance: Option<Arc<TaskAllowance>>,
         limits: Option<ModelLimits>,
     ) -> Arc<dyn LlmClient> {
+        let protocol = inner.provider_protocol();
+        let identity = inner.execution_identity();
         let memory = memory.map(|service| {
-            Arc::new(MemoryEnricher::new(service, task, role, agent).with_limits(limits))
+            Arc::new(
+                MemoryEnricher::new(service, task, role, agent)
+                    .with_limits(limits)
+                    .with_provider_identity(protocol, identity),
+            )
         });
         Arc::new(Self {
             transport: DurableTransport::new(inner, store, task, agent, allowance, limits.and_then(|l| l.output)),

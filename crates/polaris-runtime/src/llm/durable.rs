@@ -54,6 +54,7 @@ pub(crate) struct Turn {
     allow_parallel_calls: bool,
     updates: Mutex<BTreeMap<String, Value>>,
     revocation: Mutex<Option<&'static str>>,
+    cache_route: Mutex<Option<String>>,
     // Costs outside the model receipt. Only a committed compaction changes
     // the active window and sets `compacted`.
     extra_usage: Mutex<TokenUsage>,
@@ -66,13 +67,13 @@ pub(crate) struct Turn {
 impl Turn {
     pub(crate) fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, allow_parallel_calls: false, updates: Default::default(), revocation: Default::default(),
-            extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
+            cache_route: Default::default(), extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
             review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
     }
 
     pub(crate) fn with_parallel_calls(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, allow_parallel_calls: true, updates: Default::default(), revocation: Default::default(),
-            extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
+            cache_route: Default::default(), extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
             review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
     }
 
@@ -114,6 +115,14 @@ pub(crate) fn stage<T: Serialize>(stream: String, state: &T) -> Result<(), LlmEr
     let value = serde_json::to_value(state).map_err(|e| LlmError::Parse(e.to_string()))?;
     TURN.try_with(|turn| { turn.updates.lock().unwrap().insert(stream, value); })
         .map_err(|_| LlmError::Provider("context generation transaction missing".into()))
+}
+
+/// Propose a cross-session physical `prompt_cache_key` for a fresh durable
+/// window while keeping the role's local SQLite context stream isolated.
+pub(crate) fn stage_cache_route(prompt_cache_key: String) {
+    let _ = TURN.try_with(|turn| {
+        *turn.cache_route.lock().unwrap() = Some(prompt_cache_key);
+    });
 }
 
 // Only the owner of the actual dispatch window can tell whether a review's
@@ -167,6 +176,10 @@ struct Timeline {
     // its own role-local stream, turn receipts and contributor cursors.
     #[serde(skip_serializing_if = "Option::is_none")]
     shared_cache: Option<Uuid>,
+    /// Stable cross-session provider-facing `prompt_cache_key` resolved from
+    /// the logical context tree + physical cache domain on a fresh window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routed_cache_key: Option<String>,
     #[serde(skip)]
     system: Option<String>,
     instruction_hash: Option<String>,
@@ -522,6 +535,13 @@ impl DurableTransport {
         let mut addition = addition;
         if let Some(id) = state.shared_cache {
             addition.prompt_cache_key = Some(SharedWindow::key(id));
+        } else if let Some(route) = &state.routed_cache_key {
+            addition.prompt_cache_key = Some(route.clone());
+        } else if !state.has_history() {
+            if let Some(route) = turn.cache_route.lock().unwrap().clone() {
+                state.routed_cache_key = Some(route.clone());
+                addition.prompt_cache_key = Some(route);
+            }
         }
         let model = addition.model.clone();
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);

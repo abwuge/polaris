@@ -10,6 +10,8 @@ mod agent_context_tests;
 mod agent_maintenance_tests;
 #[path = "receipt_tests.rs"]
 mod receipt_tests;
+#[path = "tree_tests.rs"]
+mod tree_tests;
 use super::*;
 use crate::llm::{ModelId, TokenUsage};
 use std::sync::Mutex;

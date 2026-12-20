@@ -26,6 +26,10 @@ pub struct MemorySettings {
     pub enabled: bool,
     pub maintenance_paused: bool,
     pub reflection: RoleSettings,
+    /// Optional independent low-latency/low-cost router model for ambiguous
+    /// context-tree branches. Empty uses deterministic index routing only.
+    #[serde(default)]
+    pub router: RoleSettings,
     /// Optional user ceiling on serialized recall. The model and available input govern by default.
     pub recall_max_chars: Option<u32>,
     #[serde(deserialize_with = "crate::settings::required_option")]
@@ -41,6 +45,7 @@ impl Default for MemorySettings {
             enabled: true,
             maintenance_paused: false,
             reflection: RoleSettings::default(),
+            router: RoleSettings::default(),
             recall_max_chars: None,
             reflection_max_tokens: None,
             reflection_daily_tokens: None,
@@ -178,14 +183,137 @@ pub struct ContextPacket {
     pub estimated_chars: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+pub struct RecallCandidate {
+    pub memory_id: String,
+    pub version: u32,
+    pub score: f32,
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub tree_node_id: Option<String>,
+    pub selected: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, TS)]
 pub struct MemoryUsage {
     pub id: String,
     pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_id: Option<crate::AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub turn_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub provider_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub connection_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub decision_source: Option<String>,
+    #[serde(default)]
+    pub tree_path: Vec<String>,
+    #[serde(default)]
+    pub candidates: Vec<RecallCandidate>,
+    #[serde(default)]
+    pub dynamic_additions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub observed_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub observed_cached_tokens: Option<u32>,
     pub embedding_tokens: u32,
     pub packet: ContextPacket,
     pub excluded: std::collections::BTreeMap<String, u32>,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ContextTreeRef {
+    pub position: u32,
+    pub memory_id: String,
+    pub memory_version: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ContextTreeNode {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub parent_id: Option<String>,
+    pub scope: String,
+    /// root, prefix, role_branch, topic_branch, task_branch
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub role: Option<AgentRole>,
+    pub label: String,
+    pub nav_summary: String,
+    pub membership_hash: String,
+    pub prefix_hash: String,
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub invalidated_reason: Option<String>,
+    pub depth: u32,
+    pub sort_order: i32,
+    pub cross_session_hits: u32,
+    pub distinct_tasks: u32,
+    pub positive_feedback: u32,
+    pub negative_feedback: u32,
+    pub stability_score: f64,
+    /// active, demoted, archived
+    pub status: String,
+    pub refs: Vec<ContextTreeRef>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_used_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+pub struct ContextCacheSlot {
+    pub slot_key: String,
+    pub prompt_cache_key: String,
+    pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub node_id: Option<String>,
+    pub prefix_hash: String,
+    pub provider_protocol: String,
+    pub auth_domain: String,
+    pub model: String,
+    pub config_hash: String,
+    pub valid: bool,
+    pub requests: u32,
+    pub observed_hits: u32,
+    pub total_input_tokens: u64,
+    pub total_cached_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_agent_id: Option<crate::AgentId>,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub last_hit_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]

@@ -5,11 +5,16 @@ use super::*;
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Batch {
-    // Only the first batch of a new role can reference a sealed investigation.
-    // Its owner is in this task; compaction materializes a standalone window.
+    // Only the first batch of a new role can reference a sealed investigation
+    // or a verified cross-task warm prefix checkpoint. Compaction materializes
+    // a standalone window.
     Fork {
+        source_task: TaskId,
         owner: AgentId,
+        source_stream: String,
         version: Uuid,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_hash: Option<String>,
     },
     // A fresh window, compaction, revocation, or changed provider envelope
     // carries its own exact scope and parameters. Never read the audit log.
@@ -41,12 +46,33 @@ impl SharedWindow {
         }
     }
 
+    pub(crate) fn owner(&self) -> AgentId {
+        self.owner
+    }
+
     pub(super) fn key(id: Uuid) -> String {
         format!("polaris:shared:{id}")
     }
 
     pub(crate) fn cache_key(&self) -> String {
         Self::key(self.id)
+    }
+
+    /// Return the committed window version of this shared discovery stream if
+    /// sealed and ready for cross-session/sibling forking.
+    pub(crate) async fn committed_version(
+        &self,
+        store: &Store,
+        task: TaskId,
+    ) -> Result<Option<Uuid>, LlmError> {
+        let source = format!("model:{}", self.cache_key());
+        let state = store
+            .context_state::<Timeline>(task, self.owner, &source)
+            .await
+            .map_err(storage)?;
+        Ok(state
+            .filter(|s| s.shared_cache.is_none() && s.has_history() && s.receipt.is_some())
+            .map(|s| s.version))
     }
 
     pub(crate) async fn fork(
@@ -56,16 +82,39 @@ impl SharedWindow {
         child: AgentId,
         key: &str,
     ) -> Result<(), LlmError> {
-        let source = format!("model:{}", self.cache_key());
+        self.fork_from_task(store, task, task, child, key, None).await
+    }
+
+    /// Fork a committed `SharedWindow` from `source_task` into `target_task`'s
+    /// `child` agent, optionally guarded by a logical `prefix_hash` so tree
+    /// invalidation immediately prevents stale cross-task forks.
+    pub(crate) async fn fork_from_task(
+        &self,
+        store: &Store,
+        source_task: TaskId,
+        target_task: TaskId,
+        child: AgentId,
+        key: &str,
+        prefix_hash: Option<String>,
+    ) -> Result<(), LlmError> {
+        let source_stream = format!("model:{}", self.cache_key());
         let mut state = store
-            .context_state::<Timeline>(task, self.owner, &source)
+            .context_state::<Timeline>(source_task, self.owner, &source_stream)
             .await
             .map_err(storage)?
             .filter(|s| s.shared_cache.is_none() && s.has_history() && s.receipt.is_some())
             .ok_or_else(|| LlmError::Parse("共同调查缺少已提交的上下文".into()))?;
+        if let Some(ref hash) = prefix_hash {
+            if !store.prefix_hash_valid(hash).await.map_err(storage)? {
+                return Err(LlmError::Parse("分叉引用的逻辑前缀已失效".into()));
+            }
+        }
         let fork = Batch::Fork {
+            source_task,
             owner: self.owner,
+            source_stream,
             version: state.version,
+            prefix_hash,
         };
         state.version = Uuid::new_v4();
         state.receipt = None;
@@ -73,7 +122,62 @@ impl SharedWindow {
         // CAS against a missing stream. Never overwrite a resumed child.
         store
             .commit_model_turn(
-                task,
+                target_task,
+                child,
+                &format!("model:{key}"),
+                ("fork", &fork),
+                &state,
+                &BTreeMap::new(),
+                (true, None, &fork),
+            )
+            .await
+            .map_err(storage)
+    }
+
+    /// Fork a verified cross-task warm prefix checkpoint registered in
+    /// `context_cache_slots` into `target_task`'s `child` agent.
+    pub(crate) async fn fork_warm_checkpoint(
+        store: &Store,
+        checkpoint: &crate::memory::tree::cache::WarmForkCheckpoint,
+        target_task: TaskId,
+        child: AgentId,
+        key: &str,
+    ) -> Result<(), LlmError> {
+        if !store
+            .prefix_hash_valid(&checkpoint.prefix_hash)
+            .await
+            .map_err(storage)?
+        {
+            return Err(LlmError::Parse("跨任务分叉引用的逻辑前缀已失效".into()));
+        }
+        let mut state = store
+            .context_state::<Timeline>(
+                checkpoint.source_task,
+                checkpoint.source_agent,
+                &checkpoint.source_stream,
+            )
+            .await
+            .map_err(storage)?
+            .filter(|s| {
+                s.version == checkpoint.source_version
+                    && s.has_history()
+                    && s.receipt.is_some()
+            })
+            .ok_or_else(|| LlmError::Parse("跨任务分叉源检查点已变更或不存在".into()))?;
+        let fork = Batch::Fork {
+            source_task: checkpoint.source_task,
+            owner: checkpoint.source_agent,
+            source_stream: checkpoint.source_stream.clone(),
+            version: state.version,
+            prefix_hash: Some(checkpoint.prefix_hash.clone()),
+        };
+        state.version = Uuid::new_v4();
+        state.receipt = None;
+        state.shared_cache = None;
+        state.routed_cache_key = Some(checkpoint.prompt_cache_key.clone());
+        store
+            .commit_model_turn(
+                target_task,
                 child,
                 &format!("model:{key}"),
                 ("fork", &fork),
@@ -241,19 +345,27 @@ impl DurableTransport {
             .context_batches(self.task, self.agent, stream)
             .await
             .map_err(storage)?;
-        if let Some(Batch::Fork { owner, version }) = batches.first() {
-            let id = state
-                .shared_cache
-                .ok_or_else(|| LlmError::Parse("分叉窗口缺少缓存键".into()))?;
-            let source = format!("model:{}", SharedWindow::key(id));
+        if let Some(Batch::Fork {
+            source_task,
+            owner,
+            source_stream,
+            version,
+            prefix_hash,
+        }) = batches.first()
+        {
+            if let Some(hash) = prefix_hash {
+                if !self.store.prefix_hash_valid(hash).await.map_err(storage)? {
+                    return Err(LlmError::Parse("分叉引用的逻辑前缀已失效".into()));
+                }
+            }
             let mut prefix = self
                 .store
-                .context_batches(self.task, *owner, &source)
+                .context_batches(*source_task, *owner, source_stream)
                 .await
                 .map_err(storage)?;
             let committed = self
                 .store
-                .context_state_text_field(self.task, *owner, &source, "$.version")
+                .context_state_text_field(*source_task, *owner, source_stream, "$.version")
                 .await
                 .map_err(storage)?;
             if prefix.is_empty() || committed != Some(version.to_string()) {

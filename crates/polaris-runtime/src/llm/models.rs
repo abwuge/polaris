@@ -486,6 +486,31 @@ impl Models {
         self.build_reflection_role(&primary, &settings.reflection, None)
             .await
     }
+
+    /// Resolve an optional independent low-latency/low-cost context-tree
+    /// router model. Returns `Ok(None)` when unconfigured so deterministic
+    /// tree navigation runs with zero extra model calls.
+    pub async fn context_router(
+        &self,
+        settings: &polaris_core::MemorySettings,
+    ) -> Result<Option<RoleClient>> {
+        if settings.router.profile_id.is_empty() && settings.router.model_override.is_empty() {
+            return Ok(None);
+        }
+        if !settings.router.profile_id.is_empty() {
+            let profile = self.profile(&settings.router.profile_id).await?;
+            return Ok(Some(
+                self.build_reflection_role(&profile, &settings.router, None)
+                    .await?,
+            ));
+        }
+        let app = self.store.load_app_settings().await?;
+        let primary = self.primary(&app).await?;
+        Ok(Some(
+            self.build_reflection_role(&primary, &settings.router, None)
+                .await?,
+        ))
+    }
 }
 
 #[cfg(test)]

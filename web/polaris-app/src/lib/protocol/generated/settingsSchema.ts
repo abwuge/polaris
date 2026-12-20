@@ -8,6 +8,10 @@ export const DEFAULT_SETTINGS: AppSettings = {
       "profile_id": "",
       "model_override": ""
     },
+    "router": {
+      "profile_id": "",
+      "model_override": ""
+    },
     "recall_max_chars": null,
     "reflection_max_tokens": null,
     "reflection_daily_tokens": null,

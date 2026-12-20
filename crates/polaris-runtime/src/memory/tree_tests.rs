@@ -1,0 +1,1367 @@
+//! Comprehensive regression and A/B benchmark tests for Route A:
+//! - M1: Observable recall receipts (candidates, agent/turn/model/protocol/connection,
+//!   provider-reported `observed_cached_tokens`, cross-session vs in-session co-occurrence)
+//! - M2: Self-growing logical context tree (reference-only nodes, prefix promotion,
+//!   branch growth/split/merge, low-value demotion, stability hysteresis, exact
+//!   subtree invalidation, privacy/scope/role/disabled isolation, associative links)
+//! - M3: Physical cache slot routing (decoupled from logical tree, cross-model isolation,
+//!   observed-only hit accounting), independent lightweight router model (summary-only
+//!   payload, called only on ambiguous branches), cross-task native prefix forking,
+//!   and flat-vs-tree workload benchmark.
+
+use super::*;
+use crate::llm::durable::SharedWindow;
+use crate::llm::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, ModelId, ReplayHistory, Role, TokenUsage};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+struct ObservingProvider {
+    protocol: &'static str,
+    identity: u64,
+    requests: Mutex<Vec<LlmRequest>>,
+    responses: Mutex<Vec<TokenUsage>>,
+}
+
+impl ObservingProvider {
+    fn new(protocol: &'static str, identity: u64, usages: Vec<TokenUsage>) -> Arc<Self> {
+        Arc::new(Self {
+            protocol,
+            identity,
+            requests: Mutex::default(),
+            responses: Mutex::new(usages),
+        })
+    }
+
+    fn captured(&self) -> Vec<LlmRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for ObservingProvider {
+    fn provider_protocol(&self) -> Option<&str> {
+        Some(self.protocol)
+    }
+
+    fn execution_identity(&self) -> Option<u64> {
+        Some(self.identity)
+    }
+
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.requests.lock().unwrap().push(request);
+        let mut queue = self.responses.lock().unwrap();
+        let usage = if queue.is_empty() {
+            TokenUsage {
+                input_tokens: 500,
+                output_tokens: 60,
+                cached_input_tokens: None,
+                embedding_tokens: 0,
+            }
+        } else {
+            queue.remove(0)
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            replay: None,
+            text: "ok".into(),
+            usage,
+        })
+    }
+}
+
+struct SpyRouter {
+    calls: AtomicUsize,
+    prompts: Mutex<Vec<String>>,
+    reply: String,
+    usage: TokenUsage,
+}
+
+impl SpyRouter {
+    fn new(reply: impl Into<String>, usage: TokenUsage) -> Arc<Self> {
+        Arc::new(Self {
+            calls: AtomicUsize::new(0),
+            prompts: Mutex::default(),
+            reply: reply.into(),
+            usage,
+        })
+    }
+
+    fn call_count(&self) -> usize {
+        self.calls.load(Ordering::SeqCst)
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.prompts.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for SpyRouter {
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        let body = request
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.prompts.lock().unwrap().push(body);
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            replay: None,
+            text: self.reply.clone(),
+            usage: self.usage,
+        })
+    }
+}
+
+struct NativePrefixProvider {
+    requests: Mutex<Vec<LlmRequest>>,
+}
+
+impl NativePrefixProvider {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            requests: Mutex::default(),
+        })
+    }
+
+    fn captured(&self) -> Vec<LlmRequest> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+#[async_trait::async_trait]
+impl LlmClient for NativePrefixProvider {
+    fn provider_protocol(&self) -> Option<&str> {
+        Some("responses")
+    }
+
+    fn execution_identity(&self) -> Option<u64> {
+        Some(4242)
+    }
+
+    fn supports_native_tools(&self) -> bool {
+        true
+    }
+
+    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
+        self.requests.lock().unwrap().push(request.clone());
+        let mut input = request
+            .replay
+            .as_ref()
+            .map(|r| r.input.clone())
+            .unwrap_or_default();
+        input.extend(request.response_input());
+        let sent_len = input.len();
+        input.push(json!({"role":"assistant","content":"ack"}));
+        let cached = if request.replay.is_some() {
+            Some(900)
+        } else {
+            Some(0)
+        };
+        Ok(LlmResponse {
+            tool_calls: Vec::new(),
+            replay: Some(ReplayHistory {
+                scope: "responses-v1".into(),
+                parameters: json!({
+                    "model": request.model.id,
+                    "prompt_cache_key": request.prompt_cache_key,
+                }),
+                input,
+                sent_len,
+            }),
+            text: "ack".into(),
+            usage: TokenUsage {
+                input_tokens: 1200,
+                output_tokens: 80,
+                cached_input_tokens: cached,
+                embedding_tokens: 0,
+            },
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn commit_memory(
+    service: &MemoryService,
+    task_id: TaskId,
+    workspace: &str,
+    title: &str,
+    content: &str,
+    purpose: MemoryPurpose,
+    roles: Vec<AgentRole>,
+    related_ids: Vec<String>,
+) -> MemoryRecord {
+    let ev = service
+        .store
+        .memory_evidence(task_id, "user_statement", content)
+        .await
+        .unwrap();
+    let mut rec = record(workspace, ev.id);
+    rec.title = title.into();
+    rec.content = content.into();
+    rec.purpose = Some(purpose);
+    rec.roles = roles;
+    rec.related_ids = related_ids;
+    rec.paths = vec![MemoryPath {
+        uri: format!("memory://{}", rec.id),
+        disclosure: title.into(),
+        priority: 90,
+    }];
+    service
+        .store
+        .memory_commit(rec, 0, "user", "test fixture")
+        .await
+        .unwrap()
+        .after
+}
+
+fn make_request(model: &str, cache_key: &str, prompt: &str) -> LlmRequest {
+    LlmRequest {
+        tools: Vec::new(),
+        replay: None,
+        context_items: Vec::new(),
+        prompt_cache_key: Some(cache_key.into()),
+        model: ModelId::new(model),
+        system: Some("Polaris system base prompt".into()),
+        messages: vec![Message {
+            role: Role::User,
+            content: prompt.into(),
+            images: Vec::new(),
+        }],
+        temperature: Some(0.0),
+        max_tokens: Some(256),
+    }
+}
+
+#[tokio::test]
+async fn m1_receipt_records_candidates_metadata_and_settles_observed_cached_tokens() {
+    let (dir, service, t1) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let m1 = commit_memory(
+        &service,
+        t1,
+        ws,
+        "Rust build command preference",
+        "Always run cargo check --workspace before final delivery in this Rust repository. UNIQUE_SECRET_MARKER_A",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let _m2 = commit_memory(
+        &service,
+        t1,
+        ws,
+        "Frontend CSS theme notes",
+        "Use quiet neutral color tokens in Svelte components.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    let provider = ObservingProvider::new(
+        "responses",
+        9901,
+        vec![
+            TokenUsage {
+                input_tokens: 1200,
+                output_tokens: 80,
+                cached_input_tokens: Some(850),
+                embedding_tokens: 0,
+            },
+            TokenUsage {
+                input_tokens: 1400,
+                output_tokens: 90,
+                cached_input_tokens: None,
+                embedding_tokens: 0,
+            },
+        ],
+    );
+    let agent = AgentId::new();
+    let client = service.client(provider.clone(), t1, AgentRole::Executor, agent);
+
+    // Turn 1: provider reports cached_input_tokens = Some(850).
+    let req1 = make_request("gpt-5.4", "exec-m1-1", "Run cargo check for this Rust repository");
+    let _ = client.complete(req1).await.unwrap();
+
+    // Turn 2: provider omits cached_input_tokens (None) -> must NOT fabricate a hit.
+    let req2 = make_request("gpt-5.4", "exec-m1-2", "Inspect Svelte CSS theme tokens");
+    let _ = client.complete(req2).await.unwrap();
+
+    let usages = service.store.usage_history(Some(ws), 10).await.unwrap();
+    assert_eq!(usages.len(), 2);
+    // Ordered newest-first in usage_history.
+    let u2 = &usages[0];
+    let u1 = &usages[1];
+
+    assert_eq!(u1.agent_id, Some(agent));
+    assert_eq!(u1.turn_index, Some(0));
+    assert_eq!(u1.model.as_deref(), Some("gpt-5.4"));
+    assert_eq!(u1.provider_protocol.as_deref(), Some("responses"));
+    assert!(u1.connection_key.is_some());
+    assert!(u1.trigger.is_some());
+    assert_eq!(u1.observed_input_tokens, Some(1200));
+    assert_eq!(u1.observed_cached_tokens, Some(850));
+    assert!(u1.candidates.iter().any(|c| c.memory_id == m1.id && c.selected));
+
+    assert_eq!(u2.observed_input_tokens, Some(1400));
+    assert_eq!(u2.observed_cached_tokens, None);
+
+    // Raw stored JSON must never duplicate memory body text.
+    let stored: String = sqlx::query_scalar("SELECT body FROM memory_usages WHERE id = ?")
+        .bind(&u1.id)
+        .fetch_one(&service.store.pool)
+        .await
+        .unwrap();
+    assert!(!stored.contains("UNIQUE_SECRET_MARKER_A"));
+}
+
+#[tokio::test]
+async fn m1_cooccurrence_distinguishes_in_session_repeats_from_cross_session_reuse() {
+    let (dir, service, t1) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+    let noisy = commit_memory(
+        &service,
+        t1,
+        ws,
+        "Single-session noisy note",
+        "Noisy note repeated many times in one debugging session about widget_alpha.",
+        MemoryPurpose::SourceNavigation,
+        vec![],
+        vec![],
+    )
+    .await;
+    let shared_a = commit_memory(
+        &service,
+        t1,
+        ws,
+        "Project testing convention",
+        "Run cargo test --locked for backend validation across tasks.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let shared_b = commit_memory(
+        &service,
+        t1,
+        ws,
+        "SQLite transaction rule",
+        "Use BEGIN IMMEDIATE transactions for SQLite writes across tasks.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // Task 1: repeat `noisy` 5 times inside the SAME (task, agent) session.
+    let agent_a = AgentId::new();
+    for turn in 0..5 {
+        let mut usage = service
+            .compose(t1, AgentRole::Executor, "widget_alpha debugging")
+            .await
+            .unwrap();
+        usage.id = Uuid::new_v4().to_string();
+        usage.agent_id = Some(agent_a);
+        usage.turn_index = Some(turn);
+        service.store.memory_save_usage(&usage).await.unwrap();
+    }
+
+    // Tasks 2, 3, 4: each recalls `shared_a` and `shared_b` once across 3 distinct tasks.
+    for _ in 0..3 {
+        let tid = task(&service, ws).await;
+        let mut usage = service
+            .compose(
+                tid,
+                AgentRole::Executor,
+                "cargo test --locked SQLite BEGIN IMMEDIATE validation",
+            )
+            .await
+            .unwrap();
+        assert!(usage.packet.items.iter().any(|i| i.memory_id == shared_a.id));
+        assert!(usage.packet.items.iter().any(|i| i.memory_id == shared_b.id));
+        usage.agent_id = Some(AgentId::new());
+        // Already saved by compose, update agent_id via a fresh distinct task check:
+        let _ = usage;
+    }
+
+    let report = service.analyze_recall_cooccurrence(Some(ws)).await.unwrap();
+    let noisy_stats = report
+        .per_memory
+        .iter()
+        .find(|m| m.memory_id == noisy.id)
+        .expect("noisy memory tracked");
+    assert_eq!(noisy_stats.cross_session_tasks, 1);
+    assert!(noisy_stats.in_session_repeats >= 4);
+    assert_eq!(noisy_stats.effective_score, 0.0);
+
+    let shared_a_stats = report
+        .per_memory
+        .iter()
+        .find(|m| m.memory_id == shared_a.id)
+        .expect("shared_a tracked");
+    assert_eq!(shared_a_stats.cross_session_tasks, 3);
+    assert!(shared_a_stats.effective_score > 0.0);
+
+    // Only cross-session memories enter `common_prefixes`, NEVER single-session repeats!
+    assert_eq!(report.common_prefixes.len(), 1);
+    let prefix = &report.common_prefixes[0].memory_ids;
+    assert!(prefix.contains(&shared_a.id));
+    assert!(prefix.contains(&shared_b.id));
+    assert!(!prefix.contains(&noisy.id));
+}
+
+#[tokio::test]
+async fn m2_self_growing_tree_promotes_common_prefix_grows_branches_and_navigates_on_subsequent_tasks() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    let pref = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Workspace Rust convention",
+        "Always keep Polaris Rust code warning-free with clippy -D warnings.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let arch = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Append-only window invariant",
+        "Never rewrite committed prompt prefixes inside a running Polaris session.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let linked_secret = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "OAuth PKCE verifier detail",
+        "PKCE code verifier must be S256 hashed during token exchange.",
+        MemoryPurpose::CausalLesson,
+        vec![],
+        vec![],
+    )
+    .await;
+    let auth_mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "OAuth login flow architecture",
+        "OAuth sign-in stores credentials in private files outside SQLite.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![linked_secret.id.clone()],
+    )
+    .await;
+    let _db_mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "SQLite WAL tuning rule",
+        "SQLite uses WAL mode and BEGIN IMMEDIATE for concurrent writers.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let novel_mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "WebSocket reconnect backoff",
+        "WebSocket transport uses exponential jitter backoff when reconnecting.",
+        MemoryPurpose::CausalLesson,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // Simulate 4 historical tasks:
+    // - All 4 recall `pref` + `arch` (common prefix)
+    // - 2 tasks also recall `auth_mem` (auth branch)
+    // - 2 tasks also recall `db_mem` (db branch)
+    for query in [
+        "Workspace Rust clippy warnings append-only prompt OAuth sign-in credentials",
+        "Workspace Rust clippy warnings append-only prompt OAuth login flow",
+        "Workspace Rust clippy warnings append-only prompt SQLite WAL concurrent writers",
+        "Workspace Rust clippy warnings append-only prompt SQLite WAL tuning",
+    ] {
+        let tid = task(&service, ws).await;
+        let u = service.compose(tid, AgentRole::Executor, query).await.unwrap();
+        assert!(u.packet.items.iter().any(|i| i.memory_id == pref.id));
+        assert!(u.packet.items.iter().any(|i| i.memory_id == arch.id));
+    }
+
+    // Evolve tree asynchronously (as dream_once does in idle maintenance).
+    let outcome = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(outcome.promoted_prefixes >= 1);
+    assert!(outcome.created_or_updated_branches >= 2);
+
+    let nodes = service.store.context_tree_nodes(Some(ws), false).await.unwrap();
+    let root = nodes.iter().find(|n| n.parent_id.is_none()).expect("root prefix node");
+    let root_ref_ids: Vec<&str> = root.refs.iter().map(|r| r.memory_id.as_str()).collect();
+    assert_eq!(root_ref_ids, vec![pref.id.as_str(), arch.id.as_str()]);
+
+    // Child branches must reference ONLY delta memories (zero parent duplication).
+    let branches: Vec<&ContextTreeNode> = nodes.iter().filter(|n| n.parent_id.is_some()).collect();
+    assert!(branches.len() >= 2);
+    for b in &branches {
+        for r in &b.refs {
+            assert!(!root_ref_ids.contains(&r.memory_id.as_str()));
+        }
+    }
+
+    // Re-running evolution without membership changes keeps nav_summary untouched (no recursive drift).
+    let summary_before = root.nav_summary.clone();
+    let _ = service.evolve_context_tree(Some(ws)).await.unwrap();
+    let nodes_after = service.store.context_tree_nodes(Some(ws), false).await.unwrap();
+    let root_after = nodes_after.iter().find(|n| n.id == root.id).unwrap();
+    assert_eq!(root_after.nav_summary, summary_before);
+
+    // Subsequent task #5 on OAuth topic: tree-first navigation + canonical prefix order + 1-hop link!
+    let t5 = task(&service, ws).await;
+    let u5 = service
+        .compose(t5, AgentRole::Executor, "Fix OAuth login flow credentials issue")
+        .await
+        .unwrap();
+    assert_eq!(u5.decision_source.as_deref(), Some("tree_deterministic"));
+    assert!(!u5.tree_path.is_empty());
+    assert_eq!(u5.tree_path[0], root.id);
+    // Common prefix memories appear first in exact canonical order.
+    let item_ids: Vec<&str> = u5.packet.items.iter().map(|i| i.memory_id.as_str()).collect();
+    assert_eq!(item_ids[0], pref.id);
+    assert_eq!(item_ids[1], arch.id);
+    assert!(item_ids.contains(&auth_mem.id.as_str()));
+    // 1-hop linked memory (`linked_secret`) is activated via semantic association graph!
+    assert!(item_ids.contains(&linked_secret.id.as_str()));
+
+    // Subsequent task #6 on a novel topic (WebSocket reconnect): falls back to supplemental retrieval
+    // and records the newly discovered memory in `dynamic_additions`!
+    let t6 = task(&service, ws).await;
+    let u6 = service
+        .compose(t6, AgentRole::Executor, "Fix WebSocket reconnect exponential jitter backoff")
+        .await
+        .unwrap();
+    assert!(u6.packet.items.iter().any(|i| i.memory_id == novel_mem.id));
+    assert!(u6.dynamic_additions.contains(&novel_mem.id));
+}
+
+#[tokio::test]
+async fn m2_exact_subtree_invalidation_preserves_unrelated_branches_and_enforces_isolation() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    let shared = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Shared project rule",
+        "Shared rule across all modules in Polaris runtime.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let branch_a = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Billing invoice ledger",
+        "Billing invoices reconcile daily against settlement ledger.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let branch_b = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Audio waveform renderer",
+        "Waveform canvas renders stereo PCM samples at 60fps.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let qa_only = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "QA review checklist",
+        "QualityGate verifies required checks and open_evidence before approval.",
+        MemoryPurpose::UserPreference,
+        vec![AgentRole::QualityGate],
+        vec![],
+    )
+    .await;
+
+    for (role, query) in [
+        (AgentRole::Executor, "Shared rule Billing invoices settlement ledger"),
+        (AgentRole::Executor, "Shared rule Billing invoice daily ledger"),
+        (AgentRole::Executor, "Shared rule Audio waveform stereo PCM"),
+        (AgentRole::Executor, "Shared rule Audio waveform canvas 60fps"),
+        (AgentRole::QualityGate, "Shared rule QualityGate open_evidence checklist"),
+        (AgentRole::QualityGate, "Shared rule QualityGate approval checklist"),
+    ] {
+        let tid = task(&service, ws).await;
+        let _ = service.compose(tid, role, query).await.unwrap();
+    }
+    service.evolve_context_tree(Some(ws)).await.unwrap();
+
+    let nodes = service.store.context_tree_nodes(Some(ws), false).await.unwrap();
+    let root = nodes.iter().find(|n| n.parent_id.is_none()).unwrap();
+    let node_a = nodes
+        .iter()
+        .find(|n| n.refs.iter().any(|r| r.memory_id == branch_a.id))
+        .expect("branch A node");
+    let node_b = nodes
+        .iter()
+        .find(|n| n.refs.iter().any(|r| r.memory_id == branch_b.id))
+        .expect("branch B node");
+    let node_qa = nodes
+        .iter()
+        .find(|n| n.refs.iter().any(|r| r.memory_id == qa_only.id))
+        .expect("QA role branch");
+    assert_eq!(node_qa.role, Some(AgentRole::QualityGate));
+
+    // Attach physical cache slots to both branch A and branch B.
+    let domain_a = PhysicalCacheDomain {
+        scope: crate::util::scope(ws),
+        node_id: Some(node_a.id.clone()),
+        prefix_hash: node_a.prefix_hash.clone(),
+        provider_protocol: "responses".into(),
+        auth_domain: "auth-1".into(),
+        model: "gpt-5.4".into(),
+        config_hash: "cfg-1".into(),
+    };
+    let domain_b = PhysicalCacheDomain {
+        scope: crate::util::scope(ws),
+        node_id: Some(node_b.id.clone()),
+        prefix_hash: node_b.prefix_hash.clone(),
+        provider_protocol: "responses".into(),
+        auth_domain: "auth-1".into(),
+        model: "gpt-5.4".into(),
+        config_hash: "cfg-1".into(),
+    };
+    let slot_a = service.store.resolve_cache_slot(&domain_a).await.unwrap().unwrap();
+    let slot_b = service.store.resolve_cache_slot(&domain_b).await.unwrap().unwrap();
+    assert!(slot_a.valid && slot_b.valid);
+
+    // Mutate `branch_a` to v2 -> ONLY node_a and slot_a become invalid!
+    // Root and sibling node_b + slot_b MUST remain valid!
+    let mut updated_a = branch_a.clone();
+    updated_a.content = "Billing invoices reconcile hourly in v2.".into();
+    let v1 = updated_a.version;
+    service
+        .store
+        .memory_commit(updated_a, v1, "user", "billing schedule changed")
+        .await
+        .unwrap();
+
+    let all_nodes = service.store.context_tree_nodes(Some(ws), true).await.unwrap();
+    assert!(all_nodes.iter().find(|n| n.id == root.id).unwrap().valid);
+    assert!(all_nodes.iter().find(|n| n.id == node_b.id).unwrap().valid);
+    assert!(!all_nodes.iter().find(|n| n.id == node_a.id).unwrap().valid);
+
+    assert!(!service.store.get_cache_slot(&slot_a.slot_key).await.unwrap().unwrap().valid);
+    assert!(service.store.get_cache_slot(&slot_b.slot_key).await.unwrap().unwrap().valid);
+
+    // Role isolation: Executor must NEVER activate QualityGate's role branch!
+    let t_exec = task(&service, ws).await;
+    let u_exec = service
+        .compose(t_exec, AgentRole::Executor, "QualityGate open_evidence checklist")
+        .await
+        .unwrap();
+    assert!(!u_exec.tree_path.contains(&node_qa.id));
+    assert!(!u_exec.packet.items.iter().any(|i| i.memory_id == qa_only.id));
+
+    // Workspace isolation: a different workspace must NOT see this project's tree nodes.
+    let other_ws = dir.path().join("other-project");
+    std::fs::create_dir_all(&other_ws).unwrap();
+    let t_other = task(&service, other_ws.to_str().unwrap()).await;
+    let u_other = service
+        .compose(t_other, AgentRole::Executor, "Shared rule Audio waveform stereo PCM")
+        .await
+        .unwrap();
+    assert!(u_other.tree_path.is_empty());
+    assert!(u_other.packet.items.is_empty());
+
+    // Disabled memory: must return zero items and zero tree path.
+    let t_off = task(&service, ws).await;
+    service.store.set_memory_task_enabled(t_off, false).await.unwrap();
+    let u_off = service
+        .compose(t_off, AgentRole::Executor, "Shared rule Audio waveform stereo PCM")
+        .await
+        .unwrap();
+    assert!(u_off.tree_path.is_empty());
+    assert!(u_off.packet.items.is_empty());
+
+    // Low-value demotion via negative feedback without deleting the underlying memory record.
+    let t_fb1 = task(&service, ws).await;
+    let u_fb1 = service
+        .compose(t_fb1, AgentRole::Executor, "Audio waveform stereo PCM")
+        .await
+        .unwrap();
+    let t_fb2 = task(&service, ws).await;
+    let u_fb2 = service
+        .compose(t_fb2, AgentRole::Executor, "Audio waveform stereo PCM")
+        .await
+        .unwrap();
+    service
+        .store
+        .memory_usage_feedback(&u_fb1.id, &branch_b.id, "inapplicable", "not relevant 1")
+        .await
+        .unwrap();
+    service
+        .store
+        .memory_usage_feedback(&u_fb2.id, &branch_b.id, "inapplicable", "not relevant 2")
+        .await
+        .unwrap();
+    let evo = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo.demoted_nodes >= 1);
+    let after_demote = service.store.context_tree_nodes(Some(ws), true).await.unwrap();
+    assert_eq!(
+        after_demote.iter().find(|n| n.id == node_b.id).unwrap().status,
+        "demoted"
+    );
+    // Underlying memory record remains intact.
+    assert_eq!(service.store.memory_record(&branch_b.id).await.unwrap().status, "active");
+
+    // Superseding `shared` invalidates root immediately.
+    let mut replacement = record(
+        ws,
+        service
+            .store
+            .memory_evidence(seed_task, "user_statement", "Updated shared rule")
+            .await
+            .unwrap()
+            .id,
+    );
+    replacement.title = "Updated shared project rule".into();
+    replacement.content = "Updated shared rule replacing the previous convention.".into();
+    replacement.supersedes = vec![shared.id.clone()];
+    service
+        .store
+        .memory_commit(replacement, 0, "user", "supersede shared")
+        .await
+        .unwrap();
+    let after_sup = service.store.context_tree_nodes(Some(ws), true).await.unwrap();
+    assert!(!after_sup.iter().find(|n| n.id == root.id).unwrap().valid);
+}
+
+#[tokio::test]
+async fn m3_independent_router_model_only_called_for_ambiguous_branches_with_summary_only_payload() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    let alpha = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Deployment pipeline blue environment",
+        "Blue deployment cluster uses region us-east. BODY_SECRET_ALPHA_DO_NOT_SEND_TO_ROUTER",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let beta = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Deployment pipeline green environment",
+        "Green deployment cluster uses region eu-west. BODY_SECRET_BETA_DO_NOT_SEND_TO_ROUTER",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // Seed two competing sibling branches under the same scope root.
+    let scope_str = crate::util::scope(ws);
+    let mut tx = service.store.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    let root_p = Store::upsert_tree_node_tx(
+        &mut tx,
+        "root:test",
+        None,
+        &scope_str,
+        tree::KIND_ROOT,
+        None,
+        "Project Root",
+        "Project Root",
+        &[],
+        None,
+        0,
+        0,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:blue",
+        Some("root:test"),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Deployment pipeline blue",
+        "Deployment pipeline blue environment",
+        &[(alpha.id.clone(), alpha.version)],
+        Some(&root_p),
+        1,
+        1,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    Store::upsert_tree_node_tx(
+        &mut tx,
+        "branch:green",
+        Some("root:test"),
+        &scope_str,
+        tree::KIND_TOPIC_BRANCH,
+        None,
+        "Deployment pipeline green",
+        "Deployment pipeline green environment",
+        &[(beta.id.clone(), beta.version)],
+        Some(&root_p),
+        1,
+        2,
+        2,
+        2.0,
+        "active",
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    // Inject spy lightweight router returning `branch:green` + one hallucinated ID that MUST be filtered out.
+    let spy = SpyRouter::new(
+        r#"{"selected_node_ids":["branch:green","branch:invented-hallucination"],"explore_flat":false,"reason":"green selected"}"#,
+        TokenUsage {
+            input_tokens: 90,
+            output_tokens: 24,
+            cached_input_tokens: None,
+            embedding_tokens: 0,
+        },
+    );
+    service
+        .set_router_override(spy.clone(), ModelId::new("router-mini"))
+        .await;
+
+    // Case 1: Clear deterministic match ("blue environment") -> router MUST NOT be called!
+    let t_clear = task(&service, ws).await;
+    let u_clear = service
+        .compose(t_clear, AgentRole::Executor, "Deployment pipeline blue environment")
+        .await
+        .unwrap();
+    assert_eq!(spy.call_count(), 0);
+    assert_eq!(u_clear.decision_source.as_deref(), Some("tree_deterministic"));
+    assert!(u_clear.tree_path.contains(&"branch:blue".to_owned()));
+
+    // Case 2: Ambiguous query ("Deployment pipeline environment") -> equal scores on blue & green -> router IS called!
+    let t_ambig = task(&service, ws).await;
+    let u_ambig = service
+        .compose(t_ambig, AgentRole::Executor, "Deployment pipeline environment")
+        .await
+        .unwrap();
+    assert_eq!(spy.call_count(), 1);
+    assert_eq!(u_ambig.decision_source.as_deref(), Some("tree_router_model"));
+    assert_eq!(u_ambig.tree_path, vec!["branch:green".to_owned()]);
+    assert!(u_ambig.packet.items.iter().any(|i| i.memory_id == beta.id));
+    assert!(!u_ambig.packet.items.iter().any(|i| i.memory_id == alpha.id));
+
+    // Verify router received ONLY compact summaries, NEVER raw memory body contents!
+    let prompts = spy.prompts();
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("branch:blue"));
+    assert!(prompts[0].contains("branch:green"));
+    assert!(!prompts[0].contains("BODY_SECRET_ALPHA_DO_NOT_SEND_TO_ROUTER"));
+    assert!(!prompts[0].contains("BODY_SECRET_BETA_DO_NOT_SEND_TO_ROUTER"));
+
+    service.clear_router_override().await;
+}
+
+#[tokio::test]
+async fn m3_physical_cache_slots_share_within_domain_isolate_across_models_and_track_observed_hits_only() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    let pref = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Project Rust verification rule",
+        "Run cargo test --workspace --locked before delivery.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // Seed cross-session history across 2 tasks and evolve tree.
+    for _ in 0..2 {
+        let tid = task(&service, ws).await;
+        let _ = service
+            .compose(tid, AgentRole::Executor, "cargo test --workspace --locked verification")
+            .await
+            .unwrap();
+    }
+    service.evolve_context_tree(Some(ws)).await.unwrap();
+
+    // Task A & Task B: SAME provider protocol, auth identity, model, tools, system prompt.
+    let provider_a = ObservingProvider::new(
+        "responses",
+        7001,
+        vec![TokenUsage {
+            input_tokens: 1500,
+            output_tokens: 100,
+            cached_input_tokens: Some(0), // Cold write
+            embedding_tokens: 0,
+        }],
+    );
+    let provider_b = ObservingProvider::new(
+        "responses",
+        7001,
+        vec![TokenUsage {
+            input_tokens: 1520,
+            output_tokens: 95,
+            cached_input_tokens: Some(1100), // Real provider-reported cross-session cache hit!
+            embedding_tokens: 0,
+        }],
+    );
+    let provider_c_no_cache_metric = ObservingProvider::new(
+        "responses",
+        7001,
+        vec![TokenUsage {
+            input_tokens: 1510,
+            output_tokens: 80,
+            cached_input_tokens: None, // Omitted by provider -> must NOT count as a hit!
+            embedding_tokens: 0,
+        }],
+    );
+    // Task D: DIFFERENT model on the SAME logical tree!
+    let provider_d_other_model = ObservingProvider::new(
+        "anthropic",
+        7001,
+        vec![TokenUsage {
+            input_tokens: 1500,
+            output_tokens: 90,
+            cached_input_tokens: Some(0),
+            embedding_tokens: 0,
+        }],
+    );
+
+    let ta = task(&service, ws).await;
+    let tb = task(&service, ws).await;
+    let tc = task(&service, ws).await;
+    let td = task(&service, ws).await;
+
+    let ca = service.client(provider_a.clone(), ta, AgentRole::Executor, AgentId::new());
+    let cb = service.client(provider_b.clone(), tb, AgentRole::Executor, AgentId::new());
+    let cc = service.client(provider_c_no_cache_metric.clone(), tc, AgentRole::Executor, AgentId::new());
+    let cd = service.client(provider_d_other_model.clone(), td, AgentRole::Executor, AgentId::new());
+
+    ca.complete(make_request("gpt-5.4", "exec-a", "Run cargo test verification"))
+        .await
+        .unwrap();
+    cb.complete(make_request("gpt-5.4", "exec-b", "Run cargo test verification"))
+        .await
+        .unwrap();
+    cc.complete(make_request("gpt-5.4", "exec-c", "Run cargo test verification"))
+        .await
+        .unwrap();
+    cd.complete(make_request("claude-sonnet-4", "exec-d", "Run cargo test verification"))
+        .await
+        .unwrap();
+
+    let key_a = provider_a.captured()[0].prompt_cache_key.clone().unwrap();
+    let key_b = provider_b.captured()[0].prompt_cache_key.clone().unwrap();
+    let key_c = provider_c_no_cache_metric.captured()[0].prompt_cache_key.clone().unwrap();
+    let key_d = provider_d_other_model.captured()[0].prompt_cache_key.clone().unwrap();
+
+    // Same physical domain + exact logical prefix -> identical cross-session prompt_cache_key!
+    assert!(key_a.starts_with("polaris:ctx:"));
+    assert_eq!(key_a, key_b);
+    assert_eq!(key_a, key_c);
+    // Different provider/model -> strictly distinct physical prompt_cache_key!
+    assert!(key_d.starts_with("polaris:ctx:"));
+    assert_ne!(key_a, key_d);
+
+    let slots = service.store.list_cache_slots(Some(ws), true).await.unwrap();
+    let gpt_slot = slots.iter().find(|s| s.model == "gpt-5.4").unwrap();
+    assert_eq!(gpt_slot.requests, 3);
+    // Only Task B had provider-reported cached_input_tokens > 0!
+    assert_eq!(gpt_slot.observed_hits, 1);
+    assert_eq!(gpt_slot.total_cached_tokens, 1100);
+
+    let claude_slot = slots.iter().find(|s| s.model == "claude-sonnet-4").unwrap();
+    assert_eq!(claude_slot.requests, 1);
+    assert_eq!(claude_slot.observed_hits, 0);
+    // Both slots share the same logical prefix_hash while keeping physical KV domains separate!
+    assert_eq!(gpt_slot.prefix_hash, claude_slot.prefix_hash);
+
+    // Mutate `pref` -> ALL physical slots backed by its prefix immediately invalidate!
+    let mut edited = pref.clone();
+    edited.content = "Run cargo nextest before delivery.".into();
+    let old_ver = edited.version;
+    service
+        .store
+        .memory_commit(edited, old_ver, "user", "updated test runner")
+        .await
+        .unwrap();
+    assert!(service.store.list_cache_slots(Some(ws), true).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn m3_cross_task_native_fork_inherits_replay_and_rejects_invalidated_prefix() {
+    let (dir, service, task1) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    let mem = commit_memory(
+        &service,
+        task1,
+        ws,
+        "Shared architecture summary",
+        "Polaris uses SQLite durable windows for native replay.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    for _ in 0..2 {
+        let tid = task(&service, ws).await;
+        let _ = service
+            .compose(tid, AgentRole::Executor, "Polaris SQLite durable windows")
+            .await
+            .unwrap();
+    }
+    service.evolve_context_tree(Some(ws)).await.unwrap();
+    let root = service
+        .store
+        .context_tree_nodes(Some(ws), false)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|n| n.parent_id.is_none())
+        .unwrap();
+
+    // Task 1 commits a warm native prefix in a SharedWindow.
+    let scout_agent = AgentId::new();
+    let shared = SharedWindow::new(scout_agent);
+    let provider = NativePrefixProvider::new();
+    let transport1 = crate::llm::durable::scoped(
+        provider.clone(),
+        service.store.clone(),
+        task1,
+        scout_agent,
+    );
+    let (res1, _, _) = crate::llm::durable::complete_window(
+        &ContextSettings::default(),
+        None,
+        Uuid::new_v4(),
+        transport1.complete(make_request(
+            "gpt-5.4",
+            &shared.cache_key(),
+            "Read shared workspace architecture docs",
+        )),
+    )
+    .await;
+    res1.unwrap();
+
+    let committed_ver = shared
+        .committed_version(&service.store, task1)
+        .await
+        .unwrap()
+        .expect("committed shared version");
+    let domain = PhysicalCacheDomain {
+        scope: crate::util::scope(ws),
+        node_id: Some(root.id.clone()),
+        prefix_hash: root.prefix_hash.clone(),
+        provider_protocol: "responses".into(),
+        auth_domain: tree::cache::auth_domain_from_identity(Some("responses"), Some(4242)),
+        model: "gpt-5.4".into(),
+        config_hash: "cfg-native".into(),
+    };
+    service
+        .store
+        .register_warm_fork_checkpoint(
+            &domain,
+            task1,
+            scout_agent,
+            &format!("model:{}", shared.cache_key()),
+            committed_ver,
+        )
+        .await
+        .unwrap()
+        .expect("checkpoint registered");
+
+    // Task 2 forks natively across tasks from Task 1's warm checkpoint!
+    let task2 = task(&service, ws).await;
+    let worker2 = AgentId::new();
+    let forked = service
+        .try_fork_warm_prefix(&domain, task2, worker2, "worker2-local-stream")
+        .await
+        .unwrap()
+        .expect("warm checkpoint found and forked");
+
+    let transport2 = crate::llm::durable::scoped(
+        provider.clone(),
+        service.store.clone(),
+        task2,
+        worker2,
+    );
+    let (res2, _, _) = crate::llm::durable::complete_window(
+        &ContextSettings::default(),
+        None,
+        Uuid::new_v4(),
+        transport2.complete(make_request(
+            "gpt-5.4",
+            "worker2-local-stream",
+            "Now implement feature B on top of shared understanding",
+        )),
+    )
+    .await;
+    let res2 = res2.unwrap();
+    assert_eq!(res2.usage.cached_input_tokens, Some(900));
+
+    let reqs = provider.captured();
+    assert_eq!(reqs.len(), 2);
+    // Task 2 inherited Task 1's committed ReplayHistory and stable physical cache key!
+    let inherited = reqs[1].replay.as_ref().expect("inherited native replay");
+    assert!(inherited
+        .input
+        .iter()
+        .any(|item| item.to_string().contains("Read shared workspace architecture docs")));
+    assert_eq!(
+        reqs[1].prompt_cache_key.as_deref(),
+        Some(forked.prompt_cache_key.as_str())
+    );
+
+    // Mutate the memory -> prefix_hash invalidates -> Task 3 CANNOT fork the stale checkpoint!
+    let mut changed = mem.clone();
+    changed.content = "Polaris v2 architecture change.".into();
+    let v = changed.version;
+    service
+        .store
+        .memory_commit(changed, v, "user", "invalidate fork prefix")
+        .await
+        .unwrap();
+
+    let task3 = task(&service, ws).await;
+    let worker3 = AgentId::new();
+    assert!(service
+        .try_fork_warm_prefix(&domain, task3, worker3, "worker3-stream")
+        .await
+        .unwrap()
+        .is_none());
+    let direct_err = shared
+        .fork_from_task(
+            &service.store,
+            task1,
+            task3,
+            worker3,
+            "worker3-direct",
+            Some(root.prefix_hash.clone()),
+        )
+        .await;
+    assert!(direct_err.is_err());
+}
+
+#[tokio::test]
+async fn m3_real_workload_benchmark_flat_vs_tree_navigation_and_cache_accounting() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    // Populate a realistic 16-memory workspace corpus:
+    // - 2 standing project conventions/decisions (shared prefix)
+    // - 2 auth topic memories
+    // - 2 storage topic memories
+    // - 10 unrelated domain memories (noise for flat scan)
+    let standing_pref = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Rust workspace test command",
+        "Verify workspace changes with cargo test --workspace --locked.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+    let standing_arch = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Protocol TypeScript generation",
+        "Regenerate TypeScript bindings with cargo run --locked -p polaris-protocol --bin generate-ts.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let auth_rule = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "OAuth token refresh handling",
+        "Refresh OAuth access tokens atomically with single-flight lock.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    let storage_rule = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "SQLite compaction durability",
+        "Commit SQLite compaction output and cursor updates in one transaction.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    for i in 0..10 {
+        commit_memory(
+            &service,
+            seed_task,
+            ws,
+            &format!("Subsystem note {i}"),
+            &format!("Subsystem {i} manages telemetry chart rendering detail_{i}."),
+            MemoryPurpose::SourceNavigation,
+            vec![],
+            vec![],
+        )
+        .await;
+    }
+
+    // Phase 1 (Flat Baseline): 4 tasks with flat recall (cold per-agent cache keys).
+    let flat_provider = ObservingProvider::new(
+        "responses",
+        5555,
+        vec![
+            TokenUsage { input_tokens: 2000, output_tokens: 120, cached_input_tokens: Some(0), embedding_tokens: 0 },
+            TokenUsage { input_tokens: 2000, output_tokens: 120, cached_input_tokens: Some(0), embedding_tokens: 0 },
+            TokenUsage { input_tokens: 2000, output_tokens: 120, cached_input_tokens: Some(0), embedding_tokens: 0 },
+            TokenUsage { input_tokens: 2000, output_tokens: 120, cached_input_tokens: Some(0), embedding_tokens: 0 },
+        ],
+    );
+    let workload = [
+        "Run cargo test --workspace --locked and regenerate TypeScript bindings for OAuth token refresh",
+        "Run cargo test --workspace --locked and regenerate TypeScript bindings for OAuth single-flight lock",
+        "Run cargo test --workspace --locked and regenerate TypeScript bindings for SQLite compaction transaction",
+        "Run cargo test --workspace --locked and regenerate TypeScript bindings for SQLite compaction durability",
+    ];
+    let mut flat_candidates_scanned = 0usize;
+    let mut flat_gold_hits = 0usize;
+    for (idx, prompt) in workload.iter().enumerate() {
+        let tid = task(&service, ws).await;
+        let client = service.client(flat_provider.clone(), tid, AgentRole::Executor, AgentId::new());
+        client
+            .complete(make_request("gpt-5.4", &format!("flat-{idx}"), prompt))
+            .await
+            .unwrap();
+        let latest = &service.store.usage_history(Some(ws), 1).await.unwrap()[0];
+        assert_eq!(latest.decision_source.as_deref(), Some("flat"));
+        flat_candidates_scanned += latest.candidates.len();
+        if latest.packet.items.iter().any(|i| i.memory_id == standing_pref.id)
+            && latest.packet.items.iter().any(|i| i.memory_id == standing_arch.id)
+        {
+            flat_gold_hits += 1;
+        }
+    }
+    assert_eq!(flat_gold_hits, 4);
+    let flat_keys: HashSet<String> = flat_provider
+        .captured()
+        .into_iter()
+        .filter_map(|r| r.prompt_cache_key)
+        .collect();
+    assert_eq!(flat_keys.len(), 4, "flat cold per-agent keys never share across tasks");
+
+    // Phase 2 (Evolve logical context tree from Phase 1 history).
+    let evo = service.evolve_context_tree(Some(ws)).await.unwrap();
+    assert!(evo.promoted_prefixes >= 1);
+    assert!(evo.created_or_updated_branches >= 2);
+
+    // Phase 3 (Tree + Physical Cache Routing): run 4 equivalent subsequent tasks.
+    let tree_provider = ObservingProvider::new(
+        "responses",
+        5555,
+        vec![
+            TokenUsage { input_tokens: 2000, output_tokens: 115, cached_input_tokens: Some(0), embedding_tokens: 0 },
+            TokenUsage { input_tokens: 2000, output_tokens: 115, cached_input_tokens: Some(1450), embedding_tokens: 0 },
+            TokenUsage { input_tokens: 2000, output_tokens: 115, cached_input_tokens: Some(1450), embedding_tokens: 0 },
+            TokenUsage { input_tokens: 2000, output_tokens: 115, cached_input_tokens: Some(1450), embedding_tokens: 0 },
+        ],
+    );
+    let tree_queries = [
+        ("OAuth token refresh handling", auth_rule.id.as_str()),
+        ("OAuth token refresh handling", auth_rule.id.as_str()),
+        ("SQLite compaction durability", storage_rule.id.as_str()),
+        ("SQLite compaction durability", storage_rule.id.as_str()),
+    ];
+    let mut tree_candidates_scanned = 0usize;
+    let mut tree_gold_hits = 0usize;
+    for (idx, (prompt, expected_branch_mem)) in tree_queries.iter().enumerate() {
+        let tid = task(&service, ws).await;
+        let client = service.client(tree_provider.clone(), tid, AgentRole::Executor, AgentId::new());
+        client
+            .complete(make_request("gpt-5.4", &format!("tree-{idx}"), prompt))
+            .await
+            .unwrap();
+        let latest = &service.store.usage_history(Some(ws), 1).await.unwrap()[0];
+        assert_eq!(latest.decision_source.as_deref(), Some("tree_deterministic"));
+        tree_candidates_scanned += latest.candidates.len();
+        let ids: HashSet<&str> = latest
+            .packet
+            .items
+            .iter()
+            .map(|i| i.memory_id.as_str())
+            .collect();
+        if ids.contains(standing_pref.id.as_str())
+            && ids.contains(standing_arch.id.as_str())
+            && ids.contains(*expected_branch_mem)
+        {
+            tree_gold_hits += 1;
+        }
+    }
+
+    // Quality preserved (100% gold recall including standing prefix even when prompt didn't repeat prefix keywords!).
+    assert_eq!(tree_gold_hits, 4);
+    // Tree navigation narrows candidate evaluation instead of scanning all 14 corpus records per turn!
+    assert!(
+        tree_candidates_scanned < flat_candidates_scanned,
+        "tree scanned {tree_candidates_scanned} vs flat {flat_candidates_scanned}"
+    );
+    // Physical cache keys converged to reusable topic-branch slots (2 distinct keys across 4 tasks instead of 4 cold keys).
+    let tree_keys: HashSet<String> = tree_provider
+        .captured()
+        .into_iter()
+        .filter_map(|r| r.prompt_cache_key)
+        .collect();
+    assert!(tree_keys.len() <= 2);
+    assert!(tree_keys.iter().all(|k| k.starts_with("polaris:ctx:")));
+
+    // Co-occurrence analytics reports real observed cache metrics separately from flat requests.
+    let report = service.analyze_recall_cooccurrence(Some(ws)).await.unwrap();
+    assert_eq!(report.observed_cache.tree_routed_receipts, 4);
+    assert_eq!(report.observed_cache.flat_receipts, 4);
+    assert_eq!(report.observed_cache.receipts_with_observed_hits, 3);
+    assert_eq!(report.observed_cache.total_observed_cached_tokens, 4350);
+}

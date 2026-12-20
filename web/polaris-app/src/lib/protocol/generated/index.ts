@@ -97,6 +97,7 @@ export * from "./ProviderAccount";
 export * from "./ProviderListItem";
 export * from "./ProviderProfile";
 export * from "./ProviderUsageFact";
+export * from "./RecallCandidate";
 export * from "./RecordedUsage";
 export * from "./ReflectionMetrics";
 export * from "./RemoteEmbeddingSettings";

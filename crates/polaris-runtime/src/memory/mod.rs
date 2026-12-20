@@ -10,6 +10,7 @@ mod reflection;
 mod retrieval;
 mod source_context;
 mod store;
+pub(crate) mod tree;
 mod usage;
 use crate::{
     llm::{LlmClient, LlmError, LlmRequest, LlmResponse, Message, Role},
@@ -20,6 +21,11 @@ use embedding::{cosine, Embeddings};
 use polaris_core::*;
 pub use adaptation::RevisionIntent;
 pub use reflection::MemoryProposal;
+pub use tree::{
+    analytics::RecallCooccurrenceReport,
+    cache::{PhysicalCacheDomain, WarmForkCheckpoint},
+    evolution::TreeEvolutionOutcome,
+};
 use serde_json::{json, Map, Value};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
@@ -56,6 +62,9 @@ struct HistoryValidation {
     unavailable_read: bool,
     source_indices: Vec<usize>,
     decision_page: Option<decision::Page>,
+    tree_primary_node_id: Option<String>,
+    tree_prefix_hash: Option<String>,
+    router_tokens: u32,
 }
 
 #[derive(Default)]
@@ -72,6 +81,12 @@ struct RecallInput<'a> {
     task_enabled: Option<bool>,
     project: Option<&'a str>,
     preview: bool,
+    agent_id: Option<AgentId>,
+    turn_index: Option<u32>,
+    model: Option<&'a str>,
+    provider_protocol: Option<&'a str>,
+    connection_key: Option<&'a str>,
+    prompt_cache_key: Option<&'a str>,
 }
 
 enum RecallProjection {
@@ -165,6 +180,7 @@ pub struct MemoryService {
     index_cursor: Arc<tokio::sync::Mutex<i64>>,
     source_cache: source_context::Cache,
     reflection_session: Arc<tokio::sync::Mutex<Option<reflection::CachedSession>>>,
+    pub(crate) router_override: Arc<tokio::sync::Mutex<Option<tree::router::RouterOverride>>>,
 }
 
 impl MemoryService {
@@ -177,11 +193,69 @@ impl MemoryService {
             index_cursor: Default::default(),
             source_cache: Default::default(),
             reflection_session: Default::default(),
+            router_override: Default::default(),
         })
     }
     pub fn with_models(mut self: Arc<Self>, models: Arc<crate::llm::models::Models>) -> Arc<Self> {
         Arc::make_mut(&mut self).models = models;
         self
+    }
+
+    pub async fn analyze_recall_cooccurrence(
+        &self,
+        project: Option<&str>,
+    ) -> crate::store::Result<RecallCooccurrenceReport> {
+        tree::analytics::analyze_recall_cooccurrence(&self.store, project, 5000).await
+    }
+
+    pub async fn evolve_context_tree(
+        &self,
+        scope: Option<&str>,
+    ) -> crate::store::Result<TreeEvolutionOutcome> {
+        tree::evolution::evolve_context_tree(&self.store, scope).await
+    }
+
+    /// Fork a verified cross-task warm prefix checkpoint matching `domain`
+    /// into `(target_task, target_agent, target_cache_key)` when both the
+    /// logical `prefix_hash` and source window remain valid.
+    pub async fn try_fork_warm_prefix(
+        &self,
+        domain: &PhysicalCacheDomain,
+        target_task: TaskId,
+        target_agent: AgentId,
+        target_cache_key: &str,
+    ) -> Result<Option<WarmForkCheckpoint>, LlmError> {
+        let Some(checkpoint) = self
+            .store
+            .find_warm_fork_checkpoint(domain)
+            .await
+            .map_err(|e| LlmError::Provider(e.to_string()))?
+        else {
+            return Ok(None);
+        };
+        crate::llm::durable::SharedWindow::fork_warm_checkpoint(
+            &self.store,
+            &checkpoint,
+            target_task,
+            target_agent,
+            target_cache_key,
+        )
+        .await?;
+        Ok(Some(checkpoint))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn set_router_override(
+        &self,
+        client: Arc<dyn LlmClient>,
+        model: crate::llm::ModelId,
+    ) {
+        *self.router_override.lock().await = Some(tree::router::RouterOverride { client, model });
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn clear_router_override(&self) {
+        *self.router_override.lock().await = None;
     }
 
     pub fn client(
@@ -191,7 +265,8 @@ impl MemoryService {
         role: AgentRole,
         agent: AgentId,
     ) -> Arc<dyn LlmClient> {
-        let enricher = MemoryEnricher::new(self.clone(), task_id, role, agent);
+        let enricher = MemoryEnricher::new(self.clone(), task_id, role, agent)
+            .with_provider_identity(client.provider_protocol(), client.execution_identity());
         crate::llm::pipeline::TurnPipeline::memory_only(client, self.store.clone(), task_id, agent, enricher)
     }
 
@@ -203,7 +278,9 @@ impl MemoryService {
         agent: AgentId,
         limits: Option<ModelLimits>,
     ) -> Arc<dyn LlmClient> {
-        let enricher = MemoryEnricher::new(self.clone(), task_id, role, agent).with_limits(limits);
+        let enricher = MemoryEnricher::new(self.clone(), task_id, role, agent)
+            .with_limits(limits)
+            .with_provider_identity(client.provider_protocol(), client.execution_identity());
         if client.agent().is_some() {
             return crate::llm::pipeline::TurnPipeline::memory_only(
                 client, self.store.clone(), task_id, agent, enricher,
@@ -591,6 +668,12 @@ impl MemoryService {
             task_enabled,
             project,
             preview,
+            agent_id,
+            turn_index,
+            model,
+            provider_protocol,
+            connection_key,
+            prompt_cache_key,
         } = input;
         let owned_settings;
         let settings = match settings {
@@ -609,9 +692,26 @@ impl MemoryService {
                 scope(&workspace)
             }
         };
+        let trigger = queries
+            .iter()
+            .find(|(_, text)| !text.trim().is_empty())
+            .map(|(src, _)| (*src).to_owned());
         let mut usage = MemoryUsage {
             id: Uuid::new_v4().to_string(),
             task_id: task,
+            agent_id,
+            turn_index,
+            model: model.map(str::to_owned),
+            provider_protocol: provider_protocol.map(str::to_owned),
+            connection_key: connection_key.map(str::to_owned),
+            trigger,
+            decision_source: lookup.map(|_| "explicit_lookup".to_owned()),
+            tree_path: Vec::new(),
+            candidates: Vec::new(),
+            dynamic_additions: Vec::new(),
+            prompt_cache_key: prompt_cache_key.map(str::to_owned),
+            observed_input_tokens: None,
+            observed_cached_tokens: None,
             packet: ContextPacket {
                 scope: project.clone(),
                 role,
@@ -645,6 +745,7 @@ impl MemoryService {
                 unavailable_read: matches!(lookup, Some(crate::executor::MemoryLookup::Read { .. })),
                 source_indices: Vec::new(),
                 decision_page: None,
+                ..Default::default()
             };
             if !preview { self.store.memory_save_usage(&usage).await?; }
             return Ok((usage, validation, chrono::DateTime::<Utc>::MAX_UTC, room));
@@ -710,6 +811,54 @@ impl MemoryService {
             let query = retrieval::Query::new(source, text);
             // Empty lexical queries must never select an uncalibrated cosine.
             if !query.is_empty() { searches.push(query); }
+        }
+        let tree_plan = if lookup.is_none() && !searches.is_empty() {
+            let live_by_id: HashMap<&str, &MemoryRecord> =
+                records.iter().map(|r| (r.id.as_str(), r)).collect();
+            let nav_queries: Vec<(&str, &str)> = searches
+                .iter()
+                .map(|q| (q.source, q.text.as_str()))
+                .collect();
+            self.navigate_context_tree(&project, role, &nav_queries, &live_by_id, settings)
+                .await?
+        } else {
+            tree::navigation::TreeNavigationPlan {
+                explore_flat: true,
+                ..Default::default()
+            }
+        };
+        let tree_order: HashMap<String, (usize, String, f32)> = tree_plan
+            .ordered_memories
+            .iter()
+            .enumerate()
+            .map(|(pos, (mid, nid, boost))| (mid.clone(), (pos, nid.clone(), *boost)))
+            .collect();
+        if !tree_plan.tree_path.is_empty() {
+            usage.tree_path = tree_plan.tree_path.clone();
+            if let Some(src) = tree_plan.decision_source {
+                usage.decision_source = Some(src.to_owned());
+            }
+            if !tree_plan.explore_flat && decision.is_none() {
+                // High-confidence tree navigation: narrow evaluation to the
+                // navigated tree path, its 1-hop semantic association neighbors,
+                // standing user corrections, prior known items, and acquired refs.
+                let mut targeted: HashSet<String> = tree_order.keys().cloned().collect();
+                for r in &records {
+                    if tree_order.contains_key(&r.id) {
+                        targeted.extend(r.related_ids.iter().cloned());
+                    } else if r.related_ids.iter().any(|rel| tree_order.contains_key(rel)) {
+                        targeted.insert(r.id.clone());
+                    }
+                }
+                targeted.extend(corrections.iter().cloned());
+                if let Some(h) = prior {
+                    targeted.extend(h.known.keys().cloned());
+                }
+                if let Some(acq) = acquired {
+                    targeted.extend(acq.memory_versions.keys().cloned());
+                }
+                records.retain(|r| targeted.contains(&r.id));
+            }
         }
         let source_ids: BTreeSet<_> = records.iter()
             .filter(|r| read_id.is_none() && r.source_ids.len() > 1)
@@ -816,8 +965,20 @@ impl MemoryService {
                 !r.title.trim().is_empty() && searches.iter().any(|q| q.text.to_lowercase().contains(&r.title.to_lowercase()));
             let score = if reused && !searches.is_empty() && score > 0.0 { score.max(1.0) }
                 else if continuing {score.max(policy.minimum)} else {score};
-            let reason = format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}");
-            let range = if reused && best.end == 0 {
+            let (score, mut reason) = if let Some((_, node_id, boost)) = tree_order.get(&r.id) {
+                let boosted = (score + *boost).max(policy.minimum + *boost * 0.5);
+                let text = format!(
+                    "段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}, 树路径={node_id}"
+                );
+                (boosted, text)
+            } else {
+                (
+                    score,
+                    format!("段落={lex:.2}（{source}）, 语义={semantic:.2}, 入口={fixed:.2}"),
+                )
+            };
+            let _ = &mut reason;
+            let range = if (reused || tree_order.contains_key(&r.id)) && best.end == 0 {
                 (0, r.content.chars().count())
             } else {
                 (best.start, best.end)
@@ -875,7 +1036,10 @@ impl MemoryService {
             }
         }
         // Spread only through candidates eligible in this task and role.
-        let links = if policy.link_decay > 0.0 && matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. })) {
+        let links = if policy.link_decay > 0.0
+            && (matches!(lookup, Some(crate::executor::MemoryLookup::Search { .. }))
+                || !tree_order.is_empty())
+        {
             associations(&candidates, policy.link_minimum)
         } else { HashMap::new() };
         for (r, score, reason) in &mut candidates {
@@ -889,9 +1053,18 @@ impl MemoryService {
             }
         }
         candidates.sort_by(|a, b| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| corrections.contains(&b.0.id).cmp(&corrections.contains(&a.0.id)))
-                .then_with(|| a.0.id.cmp(&b.0.id))
+            let ta = tree_order.get(&a.0.id).map(|(pos, _, _)| *pos);
+            let tb = tree_order.get(&b.0.id).map(|(pos, _, _)| *pos);
+            match (ta, tb) {
+                (Some(pa), Some(pb)) => pa.cmp(&pb),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => b
+                    .1
+                    .total_cmp(&a.1)
+                    .then_with(|| corrections.contains(&b.0.id).cmp(&corrections.contains(&a.0.id)))
+                    .then_with(|| a.0.id.cmp(&b.0.id)),
+            }
         });
         // The UI receipt measures serialized items. An explicit model page
         // additionally needs the update envelope and its cursor; keep room
@@ -1082,10 +1255,56 @@ impl MemoryService {
                 projection.fit(&mut usage.packet, room)?;
             }
         }
+        let selected_set: HashSet<&str> = usage
+            .packet
+            .items
+            .iter()
+            .map(|i| i.memory_id.as_str())
+            .collect();
+        usage.candidates = candidates
+            .iter()
+            .take(32)
+            .map(|(r, score, _)| {
+                let tree_node_id = tree_order.get(&r.id).map(|(_, nid, _)| nid.clone());
+                let src = if tree_node_id.is_some() {
+                    "tree"
+                } else if links.contains_key(&r.id) {
+                    "link"
+                } else {
+                    "flat"
+                };
+                RecallCandidate {
+                    memory_id: r.id.clone(),
+                    version: r.version,
+                    score: (*score * 1000.0).round() / 1000.0,
+                    source: src.to_owned(),
+                    tree_node_id,
+                    selected: selected_set.contains(r.id.as_str()),
+                }
+            })
+            .collect();
+        if !usage.tree_path.is_empty() {
+            usage.dynamic_additions = usage
+                .packet
+                .items
+                .iter()
+                .filter(|i| !tree_order.contains_key(&i.memory_id))
+                .map(|i| i.memory_id.clone())
+                .collect();
+        }
+        if usage.decision_source.is_none() {
+            usage.decision_source = Some("flat".to_owned());
+        }
+        validation.tree_primary_node_id = tree_plan.primary_node_id;
+        validation.tree_prefix_hash = tree_plan.prefix_hash;
+        validation.router_tokens = tree_plan.router_tokens;
         let pending_decision = validation.decision_page.as_ref().is_some_and(|page|
             prior.is_none_or(|history|!history.decision.active(page)));
         if !pending_decision && !preview {
             self.store.memory_save_usage(&usage).await?;
+            if !usage.tree_path.is_empty() {
+                let _ = self.store.record_tree_path_hit(&usage.tree_path, task).await;
+            }
         }
         Ok((usage, validation, if complete { refresh_at } else { now }, room))
     }
@@ -1198,6 +1417,8 @@ pub(crate) struct MemoryEnricher {
     task_id: TaskId,
     role: AgentRole,
     agent: AgentId,
+    provider_protocol: Option<String>,
+    connection_key: Option<String>,
 }
 
 impl MemoryEnricher {
@@ -1214,11 +1435,26 @@ impl MemoryEnricher {
             task_id,
             role,
             agent,
+            provider_protocol: None,
+            connection_key: None,
         }
     }
 
     pub(crate) fn with_limits(mut self, limits: Option<ModelLimits>) -> Self {
         self.capacity = ModelCapacity::Bound(limits);
+        self
+    }
+
+    pub(crate) fn with_provider_identity(
+        mut self,
+        provider_protocol: Option<&str>,
+        execution_identity: Option<u64>,
+    ) -> Self {
+        self.provider_protocol = provider_protocol.map(str::to_owned);
+        self.connection_key = Some(tree::cache::auth_domain_from_identity(
+            provider_protocol,
+            execution_identity,
+        ));
         self
     }
 }
@@ -1238,6 +1474,19 @@ struct RecallHistory {
     optional_limit: Option<u32>,
     #[serde(default)]
     decision: decision::History,
+    #[serde(default)]
+    turn_index: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cache_slot_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routed_cache_key: Option<String>,
+}
+
+#[derive(Default)]
+struct UsageSettlement {
+    usage_id: Option<String>,
+    cache_slot_key: Option<String>,
+    routed_cache_key: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -1456,7 +1705,41 @@ impl MemoryEnricher {
         F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
         Fut: std::future::Future<Output = Result<(LlmResponse, bool), LlmError>>,
     {
-        let (mut response, reused, cost) = self.with_context(request, base_staged, dispatch).await?;
+        let (mut response, reused, cost, settlement) =
+            self.with_context_settled(request, base_staged, dispatch).await?;
+        if !reused {
+            if let Some(usage_id) = settlement.usage_id.as_deref() {
+                if let Err(error) = self
+                    .service
+                    .store
+                    .memory_settle_usage_tokens(
+                        usage_id,
+                        response.usage.input_tokens,
+                        response.usage.cached_input_tokens,
+                        settlement.routed_cache_key.as_deref(),
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "unable to settle recall receipt token usage");
+                }
+            }
+            if let Some(slot_key) = settlement.cache_slot_key.as_deref() {
+                if let Err(error) = self
+                    .service
+                    .store
+                    .record_cache_slot_observation(
+                        slot_key,
+                        self.task_id,
+                        self.agent,
+                        response.usage.input_tokens,
+                        response.usage.cached_input_tokens,
+                    )
+                    .await
+                {
+                    tracing::warn!(%error, "unable to record physical cache slot observation");
+                }
+            }
+        }
         response.usage.add(cost);
         Ok((response, reused))
     }
@@ -1473,12 +1756,31 @@ impl MemoryEnricher {
         F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
         Fut: std::future::Future<Output = Result<(T, bool), LlmError>>,
     {
+        let (value, reused, usage, _) = self
+            .with_context_settled(request, base_staged, dispatch)
+            .await?;
+        Ok((value, reused, usage))
+    }
+
+    async fn with_context_settled<T, F, Fut>(
+        &self,
+        request: LlmRequest,
+        base_staged: &BTreeMap<String, Value>,
+        dispatch: F,
+    ) -> Result<(T, bool, crate::llm::TokenUsage, UsageSettlement), LlmError>
+    where
+        F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
+        Fut: std::future::Future<Output = Result<(T, bool), LlmError>>,
+    {
         let mut probe = ContextProbe::default();
         loop {
             match self.attempt(request.clone(), &probe, base_staged, &dispatch).await {
-                Ok((response,reused,embedding_tokens)) => {
-                    let usage=crate::llm::TokenUsage {embedding_tokens,..Default::default()};
-                    return Ok((response,reused,usage));
+                Ok((response, reused, embedding_tokens, settlement)) => {
+                    let usage = crate::llm::TokenUsage {
+                        embedding_tokens,
+                        ..Default::default()
+                    };
+                    return Ok((response, reused, usage, settlement));
                 }
                 Err(AttemptError::Model(error)) => return Err(error),
                 Err(AttemptError::RecallSnapshotChanged { embedding_tokens }) => {
@@ -1510,7 +1812,7 @@ impl MemoryEnricher {
         probe: &ContextProbe,
         base_staged: &BTreeMap<String, Value>,
         dispatch: &F,
-    ) -> Result<(T, bool, u32), AttemptError>
+    ) -> Result<(T, bool, u32, UsageSettlement), AttemptError>
     where
         F: Fn(LlmRequest, BTreeMap<String, Value>, Option<&'static str>, Option<u64>) -> Fut,
         Fut: std::future::Future<Output = Result<(T, bool), LlmError>>,
@@ -1648,6 +1950,7 @@ impl MemoryEnricher {
         let reuse = request.messages.is_empty() && revision.as_ref().is_some_and(|revision| {
             history.stamp.as_ref().is_some_and(|stamp| &stamp.revision == revision && Utc::now() < stamp.refresh_at)
         });
+        let turn_index = history.turn_index;
         let memory_usage = if reuse {
             None
         } else {
@@ -1666,6 +1969,15 @@ impl MemoryEnricher {
                 task_enabled: Some(task_enabled),
                 project: Some(&project),
                 preview: false,
+                agent_id: Some(self.agent),
+                turn_index: Some(turn_index),
+                model: Some(&request.model.id),
+                provider_protocol: self.provider_protocol.as_deref(),
+                connection_key: self.connection_key.as_deref(),
+                prompt_cache_key: history
+                    .routed_cache_key
+                    .as_deref()
+                    .or(request.prompt_cache_key.as_deref()),
             };
             Some(self.service.compose_queries(self.task_id, self.role, queries, input).await)
         };
@@ -1693,9 +2005,15 @@ impl MemoryEnricher {
         }
         let mut retired_decision=false;
         let mut presented_decision=None;
+        let mut recorded_usage_id = None;
+        let mut routed_tree_prefix: Option<(Option<String>, String)> = None;
         match memory_usage {
             None => {}
             Some(Ok((mut usage, mut validation, refresh_at, budget))) if execution => {
+                recorded_usage_id = Some(usage.id.clone());
+                if let Some(prefix_hash) = validation.tree_prefix_hash.take() {
+                    routed_tree_prefix = Some((validation.tree_primary_node_id.take(), prefix_hash));
+                }
                 // Explicit navigation is an interstitial read, not a new
                 // pending decision. Let the next business turn re-evaluate it.
                 let pending_page=validation.decision_page.take();
@@ -1719,13 +2037,57 @@ impl MemoryEnricher {
                 history.stamp = revision.map(|revision| RecallStamp { revision,refresh_at });
             }
             Some(Ok((usage, _, _, _))) if !usage.packet.items.is_empty() => {
+                recorded_usage_id = Some(usage.id.clone());
                 request.messages.push(Message { role:Role::User, images:vec![],
                     content:packet_message(&usage.packet).map_err(|e| LlmError::Provider(e.to_string()))? });
                 selected = usage.packet.items;
             }
-            Some(Ok(_)) => {}
+            Some(Ok((usage, _, _, _))) => {
+                recorded_usage_id = Some(usage.id.clone());
+            }
             Some(Err(error)) => tracing::warn!(%error,"memory recall unavailable"),
         }
+        // Resolve a decoupled physical cache slot on a fresh execution window
+        // when a valid logical tree prefix is active. Keep single-session
+        // windows pinned to their initial slot so append-only KV caching is preserved.
+        if execution && history.turn_index == 0 && history.routed_cache_key.is_none() {
+            if let Some((node_id, prefix_hash)) = routed_tree_prefix {
+                let config_hash = tree::cache::config_fingerprint(
+                    request.model.effort.as_str(),
+                    &request.tools,
+                    request.system.as_deref(),
+                );
+                let domain = tree::cache::PhysicalCacheDomain {
+                    scope: project.clone(),
+                    node_id,
+                    prefix_hash,
+                    provider_protocol: self
+                        .provider_protocol
+                        .clone()
+                        .unwrap_or_else(|| "generic".into()),
+                    auth_domain: self
+                        .connection_key
+                        .clone()
+                        .unwrap_or_else(|| "anon:generic".into()),
+                    model: request.model.id.clone(),
+                    config_hash,
+                };
+                if let Ok(Some(slot)) = self.service.store.resolve_cache_slot(&domain).await {
+                    history.cache_slot_key = Some(slot.slot_key);
+                    history.routed_cache_key = Some(slot.prompt_cache_key.clone());
+                    crate::llm::durable::stage_cache_route(slot.prompt_cache_key);
+                }
+            }
+        }
+        let settlement = UsageSettlement {
+            usage_id: recorded_usage_id,
+            cache_slot_key: history.cache_slot_key.clone(),
+            routed_cache_key: history
+                .routed_cache_key
+                .clone()
+                .or_else(|| request.prompt_cache_key.clone()),
+        };
+        history.turn_index = history.turn_index.saturating_add(1);
         let total=ObservedContext::base_bytes(&request);
         let new_optional=total.saturating_sub(base_bytes);
         let optional=request.messages.len()>acquired_base+usize::from(retired_decision);
@@ -1769,7 +2131,7 @@ impl MemoryEnricher {
         };
         if reused {
             crate::acquisition::accept_files(&[]);
-            return Ok((response, true, 0));
+            return Ok((response, true, 0, UsageSettlement::default()));
         }
         if let Some(usage)=presented_decision {
             if let Err(error)=self.service.store.memory_save_usage(&usage).await {
@@ -1788,7 +2150,7 @@ impl MemoryEnricher {
                 tracing::warn!(%error, "unable to remember acquired revisions");
             }
         }
-        Ok((response, false, spent))
+        Ok((response, false, spent, settlement))
     }
 }
 async fn maintenance_wait(

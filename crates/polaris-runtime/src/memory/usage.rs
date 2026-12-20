@@ -12,6 +12,32 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 struct Receipt {
     id: String,
     task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    agent_id: Option<AgentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    turn_index: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider_protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    connection_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tree_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    candidates: Vec<RecallCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dynamic_additions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_input_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_cached_tokens: Option<u32>,
     embedding_tokens: u32,
     packet: PacketRefs,
     excluded: BTreeMap<String, u32>,
@@ -38,6 +64,20 @@ struct Selection {
     reason: String,
 }
 
+/// Compact receipt projection used by cross-session co-occurrence analytics
+/// and tree evolution without hydrating memory revision text.
+#[derive(Debug, Clone)]
+pub(crate) struct UsageAnalyticsRow {
+    pub task_id: TaskId,
+    pub agent_id: Option<AgentId>,
+    pub scope: String,
+    pub role: AgentRole,
+    pub decision_source: Option<String>,
+    pub selected: Vec<(String, u32)>,
+    pub observed_input_tokens: Option<u32>,
+    pub observed_cached_tokens: Option<u32>,
+}
+
 type Revisions = HashMap<(String, u32), MemoryRevision>;
 
 impl Store {
@@ -47,8 +87,11 @@ impl Store {
         }
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT r.body FROM json_each(?) k JOIN memory_revisions r
-             ON r.memory_id=json_extract(k.value,'$[0]') AND r.version=json_extract(k.value,'$[1]')"
-        ).bind(serde_json::to_string(&keys)?).fetch_all(&self.pool).await?;
+             ON r.memory_id=json_extract(k.value,'$[0]') AND r.version=json_extract(k.value,'$[1]')",
+        )
+        .bind(serde_json::to_string(&keys)?)
+        .fetch_all(&self.pool)
+        .await?;
         rows.into_iter()
             .map(|body| {
                 let rev: MemoryRevision = serde_json::from_str(&body)?;
@@ -102,6 +145,19 @@ impl Store {
         let receipt = Receipt {
             id: usage.id.clone(),
             task_id: usage.task_id,
+            agent_id: usage.agent_id,
+            turn_index: usage.turn_index,
+            model: usage.model.clone(),
+            provider_protocol: usage.provider_protocol.clone(),
+            connection_key: usage.connection_key.clone(),
+            trigger: usage.trigger.clone(),
+            decision_source: usage.decision_source.clone(),
+            tree_path: usage.tree_path.clone(),
+            candidates: usage.candidates.clone(),
+            dynamic_additions: usage.dynamic_additions.clone(),
+            prompt_cache_key: usage.prompt_cache_key.clone(),
+            observed_input_tokens: usage.observed_input_tokens,
+            observed_cached_tokens: usage.observed_cached_tokens,
             embedding_tokens: usage.embedding_tokens,
             packet: PacketRefs {
                 scope: usage.packet.scope.clone(),
@@ -123,13 +179,89 @@ impl Store {
         Ok(())
     }
 
-    pub(super) async fn usage_history(&self, project: Option<&str>,limit:i64) -> Result<Vec<MemoryUsage>> {
+    /// Settle provider-reported token & cache usage on an already recorded
+    /// recall receipt after the model request completes. Only provider-reported
+    /// `cached_input_tokens` are persisted; absence stays `None`.
+    pub async fn memory_settle_usage_tokens(
+        &self,
+        usage_id: &str,
+        input_tokens: u32,
+        cached_input_tokens: Option<u32>,
+        prompt_cache_key: Option<&str>,
+    ) -> Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let Some(body): Option<String> =
+            sqlx::query_scalar("SELECT body FROM memory_usages WHERE id=?")
+                .bind(usage_id)
+                .fetch_optional(&mut *tx)
+                .await?
+        else {
+            return Ok(());
+        };
+        let mut receipt: Receipt = serde_json::from_str(&body)?;
+        receipt.observed_input_tokens = Some(input_tokens);
+        receipt.observed_cached_tokens = cached_input_tokens.map(|c| c.min(input_tokens));
+        if let Some(key) = prompt_cache_key {
+            receipt.prompt_cache_key = Some(key.to_owned());
+        }
+        sqlx::query("UPDATE memory_usages SET body=? WHERE id=?")
+            .bind(serde_json::to_string(&receipt)?)
+            .bind(usage_id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn usage_receipts_for_analytics(
+        &self,
+        project: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<UsageAnalyticsRow>> {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT body FROM memory_usages
+             WHERE ? IS NULL OR json_extract(body,'$.packet.scope')=?
+             ORDER BY seq ASC LIMIT ?",
+        )
+        .bind(project)
+        .bind(project.map(super::scope))
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut out = Vec::with_capacity(rows.len());
+        for body in rows {
+            let receipt: Receipt = serde_json::from_str(&body)?;
+            out.push(UsageAnalyticsRow {
+                task_id: receipt.task_id,
+                agent_id: receipt.agent_id,
+                scope: receipt.packet.scope,
+                role: receipt.packet.role,
+                decision_source: receipt.decision_source,
+                selected: receipt
+                    .packet
+                    .items
+                    .into_iter()
+                    .map(|i| (i.memory_id, i.version))
+                    .collect(),
+                observed_input_tokens: receipt.observed_input_tokens,
+                observed_cached_tokens: receipt.observed_cached_tokens,
+            });
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn usage_history(
+        &self,
+        project: Option<&str>,
+        limit: i64,
+    ) -> Result<Vec<MemoryUsage>> {
         let rows: Vec<String> = sqlx::query_scalar(
             "SELECT body FROM memory_usages
             WHERE ? IS NULL OR json_extract(body,'$.packet.scope')=? ORDER BY seq DESC LIMIT ?",
         )
         .bind(project)
-        .bind(project.map(super::scope)).bind(limit)
+        .bind(project.map(super::scope))
+        .bind(limit)
         .fetch_all(&self.pool)
         .await?;
         let receipts = rows
@@ -177,6 +309,19 @@ impl Store {
                 Ok(MemoryUsage {
                     id: u.id,
                     task_id: u.task_id,
+                    agent_id: u.agent_id,
+                    turn_index: u.turn_index,
+                    model: u.model,
+                    provider_protocol: u.provider_protocol,
+                    connection_key: u.connection_key,
+                    trigger: u.trigger,
+                    decision_source: u.decision_source,
+                    tree_path: u.tree_path,
+                    candidates: u.candidates,
+                    dynamic_additions: u.dynamic_additions,
+                    prompt_cache_key: u.prompt_cache_key,
+                    observed_input_tokens: u.observed_input_tokens,
+                    observed_cached_tokens: u.observed_cached_tokens,
                     embedding_tokens: u.embedding_tokens,
                     packet: ContextPacket {
                         scope: u.packet.scope,
