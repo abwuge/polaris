@@ -5,6 +5,16 @@
 //! in one group contribute only their strongest remaining signal.
 use std::{collections::HashMap, hash::Hash, time::Duration};
 
+/// Decay a positive finite weight by a non-negative number of half-lives.
+/// Non-positive or non-finite weights collapse to zero; negative elapsed
+/// halvings cannot amplify the weight.
+pub fn decay(weight: f64, halvings: f64) -> f64 {
+    if !weight.is_finite() || weight <= 0.0 || !halvings.is_finite() {
+        return 0.0;
+    }
+    weight * (-halvings.max(0.0)).exp2()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
     pub weight: f64,
@@ -15,11 +25,11 @@ pub struct Signal {
 impl Signal {
     /// UTC seconds. A clock moving backwards cannot amplify an observation.
     pub fn at(self, now: i64) -> f64 {
-        if !self.weight.is_finite() || self.weight <= 0.0 || self.half_life.is_zero() {
+        if self.half_life.is_zero() {
             return 0.0;
         }
         let age = now.saturating_sub(self.observed_at).max(0) as f64;
-        self.weight * (-age / self.half_life.as_secs_f64()).exp2()
+        decay(self.weight, age / self.half_life.as_secs_f64())
     }
 }
 
@@ -68,6 +78,14 @@ mod tests {
 
     #[test]
     fn repeated_observations_are_not_independent() {
+        assert_eq!(decay(2.0, 0.0), 2.0);
+        assert_eq!(decay(2.0, -3.0), 2.0);
+        assert_eq!(decay(2.0, 1.0), 1.0);
+        assert_eq!(decay(2.0, 2.0), 0.5);
+        assert_eq!(decay(f64::NAN, 1.0), 0.0);
+        assert_eq!(decay(2.0, f64::NAN), 0.0);
+        assert_eq!(decay(-1.0, 1.0), 0.0);
+
         let old = Signal {
             weight: 2.,
             observed_at: 0,

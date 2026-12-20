@@ -991,15 +991,26 @@
                           <strong class="tabular">
                             {t("memory.stabilityScore", {
                               strength: stability.resistance.toFixed(2),
+                              tasks: Math.round(stability.half_life_tasks),
                               days: Math.round(stability.half_life_days),
                             })}
                           </strong>
+                          <span class="muted tabular">
+                            {t("memory.stabilityClock", {
+                              weight: stability.activity_weight_pct,
+                              subsequent: stability.subsequent_tasks,
+                              inapplicable: stability.inapplicable_tasks,
+                            })}
+                          </span>
                           <span class="muted">
                             {t("memory.stabilityEvidence", {
                               tasks: stability.independent_tasks,
                               date: formatDateTime(stability.last_supported_at),
                             })}
                           </span>
+                          {#if stability.dormant_protected}
+                            <span class="muted">{t("memory.stabilityDormantProtected")}</span>
+                          {/if}
                           <span>{t("memory.stabilityHint")}</span>
                         </div>
                       </div>

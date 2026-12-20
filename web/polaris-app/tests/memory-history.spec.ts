@@ -70,7 +70,17 @@ test('memory stability is computed on demand and shown separately from confidenc
     if (command.type === 'get_memory_history') return {
       type: 'memory_history', memory_id: entry.id, evidence: [], revisions: [{
         memory_id: entry.id, version: 2, record: entry, actor: 'user', reason: '', created_at: entry.created_at,
-        stability: { resistance: 2.477, half_life_days: 300, independent_tasks: 1, last_supported_at: entry.created_at },
+        stability: {
+          resistance: 2.477,
+          half_life_days: 180,
+          half_life_tasks: 45,
+          independent_tasks: 1,
+          subsequent_tasks: 0,
+          inapplicable_tasks: 0,
+          activity_weight_pct: 70,
+          dormant_protected: true,
+          last_supported_at: entry.created_at,
+        },
       }],
     };
   }});
@@ -78,8 +88,10 @@ test('memory stability is computed on demand and shown separately from confidenc
   await page.locator('.mem-card').filter({ hasText: entry.title }).click();
   await expect(page.getByText('Revision stability')).toHaveCount(0);
   await page.getByText('Source Evidence & Revision History').click();
-  await expect(page.getByText('Strength 2.48 · Half-life 300 days')).toBeVisible();
+  await expect(page.getByText('Strength 2.48 · Half-life 45 tasks / 180 days')).toBeVisible();
+  await expect(page.getByText('Activity clock 70% · Subsequent tasks: 0 · Inapplicable: 0')).toBeVisible();
   await expect(page.getByText(/Independent tasks: 1/)).toBeVisible();
+  await expect(page.getByText(/Dormancy floor active/)).toBeVisible();
   await expect(page.getByText(/Recall alone does not renew it/)).toBeVisible();
 });
 

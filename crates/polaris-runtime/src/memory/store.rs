@@ -67,6 +67,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_challenges(memory_id TEXT NOT NULL, version INTEGER NOT NULL, proposal TEXT NOT NULL, source_id TEXT NOT NULL, PRIMARY KEY(memory_id,version,proposal,source_id))",
             "CREATE TABLE IF NOT EXISTS memory_confirmations(memory_id TEXT NOT NULL, usage_id TEXT NOT NULL, version INTEGER NOT NULL, task_id TEXT NOT NULL, confirmed_at TEXT NOT NULL, PRIMARY KEY(memory_id,usage_id))",
             "CREATE TABLE IF NOT EXISTS memory_feedback(usage_id TEXT NOT NULL,memory_id TEXT NOT NULL,kind TEXT NOT NULL,note TEXT NOT NULL,PRIMARY KEY(usage_id,memory_id))",
+            "CREATE INDEX IF NOT EXISTS memory_feedback_memory_kind ON memory_feedback(memory_id,kind)",
         ] { sqlx::query(sql).execute(&self.pool).await?; }
         let existing_cols: std::collections::HashSet<String> =
             sqlx::query("PRAGMA table_info(memory_reflection_requests)")
@@ -796,7 +797,8 @@ impl Store {
         let mut revisions = revisions.iter().map(|body| serde_json::from_str::<MemoryRevision>(body))
             .collect::<serde_json::Result<Vec<_>>>()?;
         if let Some(head) = revisions.first_mut().filter(|r| !matches!(r.record.status.as_str(), "archived" | "deleted")) {
-            head.stability = Some(super::adaptation::stability(&mut tx, &head.record, Utc::now()).await?);
+            let tuning = self.tuning();
+            head.stability = Some(super::adaptation::stability(&mut tx, &head.record, &tuning, Utc::now()).await?);
         }
         tx.commit().await?;
 

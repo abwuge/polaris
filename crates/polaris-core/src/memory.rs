@@ -115,7 +115,17 @@ pub struct MemoryStability {
     /// Strength in units of evidence, not calibrated probability or certainty.
     pub resistance: f64,
     pub half_life_days: f64,
+    #[serde(default)]
+    pub half_life_tasks: f64,
     pub independent_tasks: u32,
+    #[serde(default)]
+    pub subsequent_tasks: u32,
+    #[serde(default)]
+    pub inapplicable_tasks: u32,
+    #[serde(default)]
+    pub activity_weight_pct: u32,
+    #[serde(default)]
+    pub dormant_protected: bool,
     pub last_supported_at: String,
 }
 

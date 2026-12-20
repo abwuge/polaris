@@ -155,6 +155,22 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "active_confidence_pct": 70,
     "conflict_confidence_pct": 50,
     "memory_path_priority": 40,
+    "decay_preference_half_tasks": 45,
+    "decay_preference_half_days": 180,
+    "decay_preference_activity_pct": 70,
+    "decay_preference_dormant_floor_pct": 35,
+    "decay_design_half_tasks": 40,
+    "decay_design_half_days": 150,
+    "decay_lesson_half_tasks": 35,
+    "decay_lesson_half_days": 120,
+    "decay_navigation_half_tasks": 20,
+    "decay_navigation_half_days": 60,
+    "decay_navigation_activity_pct": 85,
+    "decay_default_activity_pct": 75,
+    "decay_inapplicable_erosion_pct": 25,
+    "decay_archive_threshold_pct": 8,
+    "decay_challenge_half_days": 90,
+    "decay_correction_half_days": 730,
     "recent_workspaces_limit": 6,
     "activity_events_limit": 80,
     "chat_group_secs": 300,
@@ -933,6 +949,108 @@ export const TUNING_GROUPS = [
         "min": 0,
         "max": 100,
         "unit": ""
+      }
+    ]
+  },
+  {
+    "key": "decay",
+    "applies": "immediate",
+    "fields": [
+      {
+        "key": "decay_preference_half_tasks",
+        "min": 5,
+        "max": 500,
+        "unit": "tasks"
+      },
+      {
+        "key": "decay_preference_half_days",
+        "min": 14,
+        "max": 1825,
+        "unit": "d"
+      },
+      {
+        "key": "decay_preference_activity_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "decay_preference_dormant_floor_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "decay_design_half_tasks",
+        "min": 5,
+        "max": 500,
+        "unit": "tasks"
+      },
+      {
+        "key": "decay_design_half_days",
+        "min": 14,
+        "max": 1825,
+        "unit": "d"
+      },
+      {
+        "key": "decay_lesson_half_tasks",
+        "min": 5,
+        "max": 500,
+        "unit": "tasks"
+      },
+      {
+        "key": "decay_lesson_half_days",
+        "min": 14,
+        "max": 1825,
+        "unit": "d"
+      },
+      {
+        "key": "decay_navigation_half_tasks",
+        "min": 5,
+        "max": 500,
+        "unit": "tasks"
+      },
+      {
+        "key": "decay_navigation_half_days",
+        "min": 7,
+        "max": 1825,
+        "unit": "d"
+      },
+      {
+        "key": "decay_navigation_activity_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "decay_default_activity_pct",
+        "min": 0,
+        "max": 100,
+        "unit": "%"
+      },
+      {
+        "key": "decay_inapplicable_erosion_pct",
+        "min": 0,
+        "max": 90,
+        "unit": "%"
+      },
+      {
+        "key": "decay_archive_threshold_pct",
+        "min": 1,
+        "max": 50,
+        "unit": "%"
+      },
+      {
+        "key": "decay_challenge_half_days",
+        "min": 7,
+        "max": 1825,
+        "unit": "d"
+      },
+      {
+        "key": "decay_correction_half_days",
+        "min": 30,
+        "max": 3650,
+        "unit": "d"
       }
     ]
   },

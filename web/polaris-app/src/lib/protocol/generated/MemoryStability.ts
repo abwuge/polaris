@@ -4,4 +4,4 @@ export type MemoryStability = {
 /**
  * Strength in units of evidence, not calibrated probability or certainty.
  */
-resistance: number, half_life_days: number, independent_tasks: number, last_supported_at: string, };
+resistance: number, half_life_days: number, half_life_tasks: number, independent_tasks: number, subsequent_tasks: number, inapplicable_tasks: number, activity_weight_pct: number, dormant_protected: boolean, last_supported_at: string, };

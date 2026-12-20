@@ -127,7 +127,7 @@ async fn fading_is_graded_idle_reversible_and_does_not_touch_live_claims() {
         .unwrap()
         .after;
     let now = Utc::now();
-    let later = now + TimeDelta::days(180);
+    let later = now + TimeDelta::days(500);
     assert!(!m.fade_at(later).await.unwrap());
     idle(&m).await;
     let mut settings = m.store.load_app_settings().await.unwrap();
@@ -149,6 +149,21 @@ async fn fading_is_graded_idle_reversible_and_does_not_touch_live_claims() {
     assert_eq!(restored.content, weak.content);
     assert_eq!(restored.status, weak.status);
     assert!(profile(&m, &weak.id).await.resistance > 0.08);
+    // Dormant repo (0 subsequent tasks, 0 inapplicable feedback): active
+    // UserPreference stays protected by the dormancy floor even after years.
+    assert!(profile(&m, &strong.id).await.dormant_protected);
+    assert!(m.fade_at(now + TimeDelta::days(5000)).await.unwrap());
+    assert_eq!(
+        m.store.memory_record(&strong.id).await.unwrap().status,
+        "active"
+    );
+    // Once activity resumes in the same workspace, dormancy protection lifts
+    // and prolonged unreinforced activity + time eventually retires it.
+    let resumed = task(&m, project).await;
+    idle(&m).await;
+    assert!(!profile(&m, &strong.id).await.dormant_protected);
+    assert_eq!(profile(&m, &strong.id).await.subsequent_tasks, 1);
+    let _ = resumed;
     assert!(m.fade_at(now + TimeDelta::days(5000)).await.unwrap());
     assert_eq!(
         m.store.memory_record(&strong.id).await.unwrap().status,
@@ -194,6 +209,7 @@ async fn endorsement_is_revision_and_task_scoped_but_recalls_and_links_do_not_re
     let supported = profile(&m, &item.id).await;
     assert_eq!(supported.independent_tasks, 2);
     assert!(supported.half_life_days > initial.half_life_days);
+    assert!(supported.half_life_tasks > initial.half_life_tasks);
     assert!(supported.resistance > initial.resistance);
     let mut update = item.clone();
     update.paths[0].disclosure = "new alias".into();
@@ -212,10 +228,10 @@ async fn endorsement_is_revision_and_task_scoped_but_recalls_and_links_do_not_re
             .await
             .unwrap();
     }
-    assert_eq!(
-        profile(&m, &item.id).await.last_supported_at,
-        initial.last_supported_at
-    );
+    let eroded = profile(&m, &item.id).await;
+    assert_eq!(eroded.last_supported_at, initial.last_supported_at);
+    assert_eq!(eroded.inapplicable_tasks, 1);
+    assert!(eroded.resistance < initial.resistance * 0.8);
     changed.content = "reversed decision".into();
     m.store
         .memory_commit(changed, 2, "user", "change")
@@ -225,7 +241,9 @@ async fn endorsement_is_revision_and_task_scoped_but_recalls_and_links_do_not_re
         .memory_usage_feedback(&receipt.id, &item.id, "correct", "")
         .await
         .unwrap();
-    assert_eq!(profile(&m, &item.id).await.independent_tasks, 0);
+    let reset = profile(&m, &item.id).await;
+    assert_eq!(reset.independent_tasks, 0);
+    assert_eq!(reset.inapplicable_tasks, 0);
     let history = m.store.memory_history(&item.id, None).await.unwrap().0;
     assert!(history[0].stability.is_some());
     assert!(history[1..].iter().all(|h| h.stability.is_none()));
@@ -416,7 +434,12 @@ async fn a_weak_challenge_needs_aging_or_independent_corroboration_not_retries()
         0
     );
     let aged = preference(&m, project).await;
-    backdate(&m, &aged.id, 370).await;
+    backdate(&m, &aged.id, 90).await;
+    // Active project cadence (~65 subsequent tasks in 90 days) softens the
+    // preference smoothly without waiting 370 calendar days.
+    for _ in 0..62 {
+        task(&m, project).await;
+    }
     let exception = m
         .store
         .memory_evidence(first, "user_statement", "这轮只打包")
@@ -794,4 +817,264 @@ async fn repeated_public_statements_reinforce_the_rule_without_copying_chat_evid
         .await
         .unwrap();
     assert_eq!(profile(&m, &a.id).await.independent_tasks, 1);
+}
+
+#[tokio::test]
+async fn hot_repo_activity_clock_metabolizes_navigation_and_isolates_workspaces() {
+    let (tmp_a, m, t_a) = setup().await;
+    let project_a = tmp_a.path().to_str().unwrap();
+    let tmp_b = tempfile::tempdir().unwrap();
+    let project_b = tmp_b.path().to_str().unwrap();
+    let t_b = task(&m, project_b).await;
+
+    let src_a = m
+        .store
+        .memory_evidence(t_a, "tool_observation", "nav a")
+        .await
+        .unwrap();
+    let mut nav_a = record(project_a, src_a.id.clone());
+    nav_a.purpose = Some(MemoryPurpose::SourceNavigation);
+    nav_a.confidence = 0.8;
+    let nav_a = m
+        .store
+        .memory_commit(nav_a, 0, "agent", "nav-a")
+        .await
+        .unwrap()
+        .after;
+
+    let src_b = m
+        .store
+        .memory_evidence(t_b, "tool_observation", "nav b")
+        .await
+        .unwrap();
+    let mut nav_b = record(project_b, src_b.id);
+    nav_b.purpose = Some(MemoryPurpose::SourceNavigation);
+    nav_b.confidence = 0.8;
+    let nav_b = m
+        .store
+        .memory_commit(nav_b, 0, "agent", "nav-b")
+        .await
+        .unwrap()
+        .after;
+
+    let mut global_nav = record("global", src_a.id.clone());
+    global_nav.scope = "global".into();
+    global_nav.purpose = Some(MemoryPurpose::SourceNavigation);
+    global_nav.confidence = 0.8;
+    let global_nav = m
+        .store
+        .memory_commit(global_nav, 0, "agent", "nav-global")
+        .await
+        .unwrap()
+        .after;
+
+    let initial_a = profile(&m, &nav_a.id).await;
+    let initial_b = profile(&m, &nav_b.id).await;
+    assert_eq!(initial_a.activity_weight_pct, 85);
+    assert_eq!(initial_a.subsequent_tasks, 0);
+
+    // Run 40 tasks in workspace A within the same day (plus 1 memory-disabled task).
+    for _ in 0..40 {
+        task(&m, project_a).await;
+    }
+    let disabled = m
+        .store
+        .queue_task("private".into(), project_a, false)
+        .await
+        .unwrap();
+    let _ = disabled;
+
+    let hot_a = profile(&m, &nav_a.id).await;
+    let quiet_b = profile(&m, &nav_b.id).await;
+    let global_after = profile(&m, &global_nav.id).await;
+    assert_eq!(hot_a.subsequent_tasks, 40);
+    assert_eq!(quiet_b.subsequent_tasks, 0);
+    assert_eq!(global_after.subsequent_tasks, 40);
+    // 40 tasks ≈ 1.7 halvings -> resistance drops below 35% of initial within the same day.
+    assert!(hot_a.resistance < initial_a.resistance * 0.35);
+    assert!((quiet_b.resistance - initial_b.resistance).abs() < 0.01);
+
+    // 40 more tasks push nav_a below KEEP_COST (0.08) and fade_at archives it
+    // even with only 1 elapsed calendar day (< 30 days).
+    for _ in 0..40 {
+        task(&m, project_a).await;
+    }
+    idle(&m).await;
+    assert!(m.fade_at(Utc::now() + TimeDelta::days(1)).await.unwrap());
+    assert_eq!(
+        m.store.memory_record(&nav_a.id).await.unwrap().status,
+        "archived"
+    );
+    assert_eq!(
+        m.store.memory_record(&nav_b.id).await.unwrap().status,
+        "active"
+    );
+    let reason = &m.store.memory_history(&nav_a.id, Some(1)).await.unwrap().0[0].reason;
+    assert!(reason.contains("后续 80 任务"), "unexpected reason: {reason}");
+}
+
+#[tokio::test]
+async fn cross_task_inapplicable_feedback_erodes_resistance_and_triggers_fade() {
+    let (tmp, m, t0) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let src = m
+        .store
+        .memory_evidence(t0, "tool_observation", "causal lesson")
+        .await
+        .unwrap();
+    let mut lesson = record(project, src.id);
+    lesson.purpose = Some(MemoryPurpose::CausalLesson);
+    lesson.confidence = 0.8;
+    let lesson = m
+        .store
+        .memory_commit(lesson, 0, "agent", "lesson")
+        .await
+        .unwrap()
+        .after;
+
+    let initial = profile(&m, &lesson.id).await;
+    assert_eq!(initial.inapplicable_tasks, 0);
+
+    // Marking inapplicable twice in one task only counts once.
+    let t1 = task(&m, project).await;
+    let r1a = m
+        .compose(t1, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    let r1b = m
+        .compose(t1, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    m.store
+        .memory_usage_feedback(&r1a.id, &lesson.id, "inapplicable", "")
+        .await
+        .unwrap();
+    m.store
+        .memory_usage_feedback(&r1b.id, &lesson.id, "inapplicable", "")
+        .await
+        .unwrap();
+    let after_one = profile(&m, &lesson.id).await;
+    assert_eq!(after_one.inapplicable_tasks, 1);
+    assert!(after_one.resistance < initial.resistance * 0.78);
+
+    // Distinct tasks compound erosion; disabling memory on a task excludes its feedback.
+    let t2 = task(&m, project).await;
+    let r2 = m
+        .compose(t2, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    m.store
+        .memory_usage_feedback(&r2.id, &lesson.id, "inapplicable", "")
+        .await
+        .unwrap();
+    assert_eq!(profile(&m, &lesson.id).await.inapplicable_tasks, 2);
+
+    m.store.set_memory_task_enabled(t2, false).await.unwrap();
+    assert_eq!(profile(&m, &lesson.id).await.inapplicable_tasks, 1);
+    m.store.set_memory_task_enabled(t2, true).await.unwrap();
+    assert_eq!(profile(&m, &lesson.id).await.inapplicable_tasks, 2);
+
+    // Enough cross-task inapplicable feedback triggers fade_at even on day 0 (< 30 days).
+    for _ in 0..8 {
+        let tk = task(&m, project).await;
+        let rk = m
+            .compose(tk, AgentRole::Executor, "rust memory recall")
+            .await
+            .unwrap();
+        m.store
+            .memory_usage_feedback(&rk.id, &lesson.id, "inapplicable", "")
+            .await
+            .unwrap();
+    }
+    let heavily_eroded = profile(&m, &lesson.id).await;
+    assert_eq!(heavily_eroded.inapplicable_tasks, 10);
+    assert!(heavily_eroded.resistance < 0.08);
+    idle(&m).await;
+    assert!(m.fade_at(Utc::now()).await.unwrap());
+    assert_eq!(
+        m.store.memory_record(&lesson.id).await.unwrap().status,
+        "archived"
+    );
+    let reason = &m.store.memory_history(&lesson.id, Some(1)).await.unwrap().0[0].reason;
+    assert!(reason.contains("不适用 10 任务"), "unexpected reason: {reason}");
+}
+
+#[tokio::test]
+async fn runtime_tuning_overrides_apply_immediately_to_dual_clock_erosion_and_thresholds() {
+    let (tmp, m, t0) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let src = m
+        .store
+        .memory_evidence(t0, "tool_observation", "tuning target")
+        .await
+        .unwrap();
+    let mut nav = record(project, src.id);
+    nav.purpose = Some(MemoryPurpose::SourceNavigation);
+    nav.confidence = 0.8;
+    let nav = m
+        .store
+        .memory_commit(nav, 0, "agent", "nav")
+        .await
+        .unwrap()
+        .after;
+    let pref = preference(&m, project).await;
+
+    // 10 subsequent tasks + 1 inapplicable feedback on nav.
+    for _ in 0..9 {
+        task(&m, project).await;
+    }
+    let fb_task = task(&m, project).await;
+    let receipt = m
+        .compose(fb_task, AgentRole::Executor, "rust memory recall")
+        .await
+        .unwrap();
+    m.store
+        .memory_usage_feedback(&receipt.id, &nav.id, "inapplicable", "")
+        .await
+        .unwrap();
+
+    // Pure calendar clock (activity=0%) with erosion=0%: subsequent tasks & feedback do not decay nav.
+    let mut settings = m.store.load_app_settings().await.unwrap();
+    settings.tuning.decay_navigation_activity_pct = 0;
+    settings.tuning.decay_inapplicable_erosion_pct = 0;
+    m.store.save_app_settings(&settings).await.unwrap();
+    let pure_time = profile(&m, &nav.id).await;
+    assert_eq!(pure_time.activity_weight_pct, 0);
+    assert!(pure_time.resistance > 0.72);
+
+    // Pure activity clock (activity=100%, half_tasks=10) + 50% erosion drops nav sharply.
+    settings.tuning.decay_navigation_activity_pct = 100;
+    settings.tuning.decay_navigation_half_tasks = 10;
+    settings.tuning.decay_inapplicable_erosion_pct = 50;
+    m.store.save_app_settings(&settings).await.unwrap();
+    let pure_activity = profile(&m, &nav.id).await;
+    assert_eq!(pure_activity.activity_weight_pct, 100);
+    assert_eq!(pure_activity.half_life_tasks, 10.0);
+    // 10 tasks / 10 half_life_tasks = 1 halving (0.5x), 1 inapplicable at 50% = 0.5x -> ~0.25x initial (~0.184).
+    assert!((pure_activity.resistance - 0.184).abs() < 0.02);
+
+    // Raising archive threshold to 25% immediately allows fade_at to archive nav.
+    settings.tuning.decay_archive_threshold_pct = 25;
+    m.store.save_app_settings(&settings).await.unwrap();
+    idle(&m).await;
+    assert!(m.fade_at(Utc::now()).await.unwrap());
+    assert_eq!(
+        m.store.memory_record(&nav.id).await.unwrap().status,
+        "archived"
+    );
+
+    // Disabling dormancy floor (0%) lets a dormant preference archive on long calendar decay.
+    let dormant_tmp = tempfile::tempdir().unwrap();
+    let dormant_project = dormant_tmp.path().to_str().unwrap();
+    let dormant_pref = preference(&m, dormant_project).await;
+    settings.tuning.decay_preference_dormant_floor_pct = 0;
+    settings.tuning.decay_archive_threshold_pct = 8;
+    m.store.save_app_settings(&settings).await.unwrap();
+    assert!(!profile(&m, &dormant_pref.id).await.dormant_protected);
+    assert!(m.fade_at(Utc::now() + TimeDelta::days(5000)).await.unwrap());
+    assert_eq!(
+        m.store.memory_record(&dormant_pref.id).await.unwrap().status,
+        "archived"
+    );
+    let _ = pref;
 }

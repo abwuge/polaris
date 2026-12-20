@@ -60,7 +60,7 @@
   }
 
   function displayUnit(unit: string) {
-    if (unit === "s" || unit === "ms" || unit === "chars" || unit === "lines") {
+    if (unit === "s" || unit === "ms" || unit === "chars" || unit === "lines" || unit === "d" || unit === "tasks") {
       return t(`tuning.unit.${unit}`);
     }
     return unit;

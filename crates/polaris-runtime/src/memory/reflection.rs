@@ -1047,7 +1047,7 @@ impl MemoryService {
                 let cited: Vec<_> = witnesses.iter().map(|(id, _, _)| id.clone()).collect();
                 let now = Utc::now();
                 for prior in targets {
-                    let Some(decision) = adaptation::decide(&mut tx, &prior, &record, intent, &cited, now).await?
+                    let Some(decision) = adaptation::decide(&mut tx, &prior, &record, intent, &cited, &tuning, now).await?
                         else { continue 'change; };
                     record.source_ids.extend(decision.supporting);
                     reason.push_str(&format!("（{}）", decision.reason));

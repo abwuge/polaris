@@ -218,6 +218,24 @@ runtime_tuning! {
         conflict_confidence_pct: 50, 0..=100, "%";
         memory_path_priority: 40, 0..=100, "";
     }
+    decay(immediate) {
+        decay_preference_half_tasks: 45, 5..=500, "tasks";
+        decay_preference_half_days: 180, 14..=1_825, "d";
+        decay_preference_activity_pct: 70, 0..=100, "%";
+        decay_preference_dormant_floor_pct: 35, 0..=100, "%";
+        decay_design_half_tasks: 40, 5..=500, "tasks";
+        decay_design_half_days: 150, 14..=1_825, "d";
+        decay_lesson_half_tasks: 35, 5..=500, "tasks";
+        decay_lesson_half_days: 120, 14..=1_825, "d";
+        decay_navigation_half_tasks: 20, 5..=500, "tasks";
+        decay_navigation_half_days: 60, 7..=1_825, "d";
+        decay_navigation_activity_pct: 85, 0..=100, "%";
+        decay_default_activity_pct: 75, 0..=100, "%";
+        decay_inapplicable_erosion_pct: 25, 0..=90, "%";
+        decay_archive_threshold_pct: 8, 1..=50, "%";
+        decay_challenge_half_days: 90, 7..=1_825, "d";
+        decay_correction_half_days: 730, 30..=3_650, "d";
+    }
     display(immediate) {
         recent_workspaces_limit: 6, 1..=100, "";
         activity_events_limit: 80, 1..=10_000, "";

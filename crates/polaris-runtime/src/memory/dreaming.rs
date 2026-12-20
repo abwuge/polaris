@@ -734,7 +734,8 @@ impl MemoryService {
             }
         }
         if let Some((prior, intent, source)) = replacement {
-            let Some(decision) = adaptation::decide(&mut tx, prior, &record, intent, &[source], Utc::now()).await?
+            let tuning = self.store.tuning();
+            let Some(decision) = adaptation::decide(&mut tx, prior, &record, intent, &[source], &tuning, Utc::now()).await?
                 else { tx.commit().await?; return Ok(false); };
             reason.push_str(&format!("（{}）", decision.reason));
         }

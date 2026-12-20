@@ -1,24 +1,24 @@
-//! A claim accumulates resistance from independent support and relaxes in
-//! the absence of new support. Neither retrieval nor a maintenance pass is
-//! evidence. Time can retire a claim, but cannot invent its replacement.
+//! A claim accumulates resistance from independent support and relaxes via a
+//! dual clock (same-scope task activity + low-weight calendar time) plus
+//! cross-task negative feedback erosion. Neither retrieval nor a maintenance
+//! pass is evidence. Time or activity can retire a claim, but cannot invent
+//! its replacement.
 use super::{dreaming, MemoryService};
 use crate::{
-    adaptive::{independent_support, Opportunity, Signal},
+    adaptive::{decay, independent_support, Opportunity, Signal},
     store::{Result, StoreError},
     Store,
 };
 use chrono::{DateTime, Utc};
 use futures_util::TryStreamExt;
-use polaris_core::{MemoryPurpose, MemoryRecord, MemoryRevision, MemoryStability};
+use polaris_core::{MemoryPurpose, MemoryRecord, MemoryRevision, MemoryStability, RuntimeTuning};
 use serde::{Deserialize, Serialize};
 use sqlx::{Row, Sqlite, Transaction};
 use std::{collections::HashSet, time::Duration};
 
 const DAY: u64 = 86_400;
-// The weakest allowed claim still survives a full half-life. These are
-// evidence units and a time scale, not an estimated probability of truth.
-const MIN_HALF_LIFE_DAYS: i64 = 30;
-const KEEP_COST: f64 = 0.08;
+const DAY_MS: f64 = 86_400_000.0;
+const JULIAN_PAD_DAYS: f64 = 0.001;
 
 fn date(value: &str) -> Result<DateTime<Utc>> {
     value
@@ -49,20 +49,68 @@ struct Support {
     manual: bool,
     at: DateTime<Utc>,
     tasks: HashSet<String>,
+    inapplicable_tasks: HashSet<String>,
+}
+
+struct PurposeDecay {
+    half_tasks: f64,
+    half_days: f64,
+    activity_weight_pct: u32,
+    dormant_floor: f64,
+}
+
+fn purpose_decay(record: &MemoryRecord, tuning: &RuntimeTuning) -> PurposeDecay {
+    if preference(record) {
+        return PurposeDecay {
+            half_tasks: f64::from(tuning.decay_preference_half_tasks),
+            half_days: f64::from(tuning.decay_preference_half_days),
+            activity_weight_pct: tuning.decay_preference_activity_pct,
+            dormant_floor: f64::from(tuning.decay_preference_dormant_floor_pct) / 100.0,
+        };
+    }
+    match record.purpose {
+        Some(MemoryPurpose::DesignDecision) => PurposeDecay {
+            half_tasks: f64::from(tuning.decay_design_half_tasks),
+            half_days: f64::from(tuning.decay_design_half_days),
+            activity_weight_pct: tuning.decay_default_activity_pct,
+            dormant_floor: 0.0,
+        },
+        Some(MemoryPurpose::SourceNavigation) => PurposeDecay {
+            half_tasks: f64::from(tuning.decay_navigation_half_tasks),
+            half_days: f64::from(tuning.decay_navigation_half_days),
+            activity_weight_pct: tuning.decay_navigation_activity_pct,
+            dormant_floor: 0.0,
+        },
+        Some(MemoryPurpose::CausalLesson) | None => PurposeDecay {
+            half_tasks: f64::from(tuning.decay_lesson_half_tasks),
+            half_days: f64::from(tuning.decay_lesson_half_days),
+            activity_weight_pct: tuning.decay_default_activity_pct,
+            dormant_floor: 0.0,
+        },
+        Some(MemoryPurpose::UserPreference) => unreachable!(),
+    }
+}
+
+fn aging_start(record: &MemoryRecord, support_at: DateTime<Utc>) -> Result<DateTime<Utc>> {
+    // A scheduled rule starts aging only once applicable. Its actual
+    // confirmation date is still the one to compare against new evidence.
+    let mut starts = support_at;
+    if let Some(start) = &record.valid_from {
+        starts = starts.max(date(start)?);
+    }
+    Ok(starts)
 }
 
 fn estimate(
     record: &MemoryRecord,
-    support: Support,
+    support: &Support,
+    starts: DateTime<Utc>,
+    subsequent_tasks: u32,
+    tuning: &RuntimeTuning,
     now: DateTime<Utc>,
-) -> Result<MemoryStability> {
-    // A scheduled rule starts aging only once applicable. Its actual
-    // confirmation date is still the one to compare against new evidence.
-    let mut starts = support.at;
-    if let Some(start) = &record.valid_from {
-        starts = starts.max(date(start)?);
-    }
+) -> MemoryStability {
     let independent_tasks = support.tasks.len() as u32;
+    let inapplicable_tasks = support.inapplicable_tasks.len() as u32;
     let prior = match record.purpose {
         Some(MemoryPurpose::UserPreference) => 2.5,
         _ if support.manual => 2.0,
@@ -80,24 +128,49 @@ fn estimate(
     // Diminishing returns: even thousands of confirmations leave a finite
     // half-life, and a direct correction can still outweigh the strongest claim.
     let reinforcement = 1. - 1. / f64::from(independent_tasks.max(1));
-    let half_life_days = (120. * intrinsic * (1. + reinforcement)).max(MIN_HALF_LIFE_DAYS as f64);
-    let resistance = Signal {
-        weight: intrinsic * (1. + reinforcement / 2.),
-        observed_at: starts.timestamp(),
-        half_life: Duration::from_secs_f64(half_life_days * DAY as f64),
+    let initial_weight = intrinsic * (1. + reinforcement / 2.);
+
+    let profile = purpose_decay(record, tuning);
+    let scale = firmness * (1. + reinforcement * 0.6);
+    let half_life_tasks = (profile.half_tasks * scale).max(1.0);
+    let half_life_days = (profile.half_days * scale).max(1.0);
+    let activity_weight = f64::from(profile.activity_weight_pct) / 100.0;
+
+    let elapsed_days = (now - starts).num_milliseconds().max(0) as f64 / DAY_MS;
+    let task_decay = f64::from(subsequent_tasks) / half_life_tasks;
+    let time_decay = elapsed_days / half_life_days;
+    let combined_halvings = activity_weight * task_decay + (1.0 - activity_weight) * time_decay;
+
+    let retention = (1.0 - f64::from(tuning.decay_inapplicable_erosion_pct) / 100.0).clamp(0.0, 1.0);
+    let negative_factor = retention.powi(inapplicable_tasks.min(i32::MAX as u32) as i32);
+
+    let mut resistance = decay(initial_weight, combined_halvings) * negative_factor;
+    let dormant_protected = profile.dormant_floor > 0.0
+        && record.status == "active"
+        && !record.inference
+        && subsequent_tasks == 0
+        && inapplicable_tasks == 0;
+    if dormant_protected {
+        resistance = resistance.max(profile.dormant_floor);
     }
-    .at(now.timestamp());
-    Ok(MemoryStability {
+
+    MemoryStability {
         resistance,
         half_life_days,
+        half_life_tasks,
         independent_tasks,
+        subsequent_tasks,
+        inapplicable_tasks,
+        activity_weight_pct: profile.activity_weight_pct,
+        dormant_protected,
         last_supported_at: support.at.to_rfc3339(),
-    })
+    }
 }
 
 async fn direct_support(
     tx: &mut Transaction<'_, Sqlite>,
     record: &MemoryRecord,
+    now: DateTime<Utc>,
 ) -> Result<Support> {
     // Sources intentionally survive every edit for provenance. Only count
     // ones introduced for this assertion, not evidence for its opposite.
@@ -133,8 +206,39 @@ async fn direct_support(
          SELECT c.task_id,c.confirmed_at FROM memory_confirmations c
          JOIN tasks t ON t.id=c.task_id AND t.memory_enabled=1
          WHERE c.memory_id=? AND c.version BETWEEN ? AND ?",
-    ).bind(&record.id).bind(serde_json::to_string(&previous)?).bind(&record.id)
-        .bind(basis).bind(record.version).fetch_all(&mut **tx).await?;
+    )
+    .bind(&record.id)
+    .bind(serde_json::to_string(&previous)?)
+    .bind(&record.id)
+    .bind(basis)
+    .bind(record.version)
+    .fetch_all(&mut **tx)
+    .await?;
+
+    // Cross-task "inapplicable" feedback on the same claim erodes resistance,
+    // scoped to memory-enabled tasks and revision range [basis..=version].
+    let inapplicable_rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT json_extract(u.body,'$.task_id'), json_extract(u.body,'$.created_at')
+         FROM memory_feedback f
+         JOIN memory_usages u ON u.id=f.usage_id
+         JOIN tasks t ON t.id=json_extract(u.body,'$.task_id') AND t.memory_enabled=1
+         JOIN json_each(u.body,'$.packet.items') item
+         WHERE f.memory_id=? AND f.kind='inapplicable'
+           AND json_extract(item.value,'$.memory_id')=f.memory_id
+           AND json_extract(item.value,'$.version') BETWEEN ? AND ?",
+    )
+    .bind(&record.id)
+    .bind(basis)
+    .bind(record.version)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut inapplicable_tasks = HashSet::new();
+    for (task_id, created_at) in inapplicable_rows {
+        if date(&created_at)? <= now {
+            inapplicable_tasks.insert(task_id);
+        }
+    }
+
     // A delayed maintenance job must not make its source newer than a
     // correction that arrived while it was queued. A direct manual edit,
     // on the other hand, is itself fresh evidence at the time of the edit.
@@ -149,15 +253,83 @@ async fn direct_support(
         manual,
         at: latest.unwrap_or(at),
         tasks,
+        inapplicable_tasks,
     })
+}
+
+async fn count_subsequent_tasks(
+    tx: &mut Transaction<'_, Sqlite>,
+    scope: &str,
+    starts: DateTime<Utc>,
+    now: DateTime<Utc>,
+    excluded_tasks: &HashSet<String>,
+) -> Result<u32> {
+    if now <= starts {
+        return Ok(0);
+    }
+    let starts_rfc = starts.to_rfc3339();
+    let now_rfc = now.to_rfc3339();
+    let rows: Vec<(String, String)> = if scope == "global" {
+        sqlx::query_as(
+            "SELECT id, created_at FROM tasks
+             WHERE memory_enabled=1 AND owner_task_id IS NULL
+               AND julianday(created_at) >= julianday(?) - ?
+               AND julianday(created_at) <= julianday(?) + ?",
+        )
+        .bind(&starts_rfc)
+        .bind(JULIAN_PAD_DAYS)
+        .bind(&now_rfc)
+        .bind(JULIAN_PAD_DAYS)
+        .fetch_all(&mut **tx)
+        .await?
+    } else {
+        let raw_workspaces: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT workspace FROM tasks WHERE memory_enabled=1 AND owner_task_id IS NULL",
+        )
+        .fetch_all(&mut **tx)
+        .await?;
+        let matching: Vec<String> = raw_workspaces
+            .into_iter()
+            .filter(|w| super::scope(w) == scope)
+            .collect();
+        if matching.is_empty() {
+            return Ok(0);
+        }
+        sqlx::query_as(
+            "SELECT id, created_at FROM tasks
+             WHERE memory_enabled=1 AND owner_task_id IS NULL
+               AND workspace IN (SELECT value FROM json_each(?))
+               AND julianday(created_at) >= julianday(?) - ?
+               AND julianday(created_at) <= julianday(?) + ?",
+        )
+        .bind(serde_json::to_string(&matching)?)
+        .bind(&starts_rfc)
+        .bind(JULIAN_PAD_DAYS)
+        .bind(&now_rfc)
+        .bind(JULIAN_PAD_DAYS)
+        .fetch_all(&mut **tx)
+        .await?
+    };
+    let mut count = 0u32;
+    for (id, created_at) in rows {
+        if excluded_tasks.contains(&id) {
+            continue;
+        }
+        let created = date(&created_at)?;
+        if created > starts && created <= now {
+            count = count.saturating_add(1);
+        }
+    }
+    Ok(count)
 }
 
 pub(super) async fn stability(
     tx: &mut Transaction<'_, Sqlite>,
     record: &MemoryRecord,
+    tuning: &RuntimeTuning,
     now: DateTime<Utc>,
 ) -> Result<MemoryStability> {
-    let mut support = direct_support(tx, record).await?;
+    let mut support = direct_support(tx, record, now).await?;
     // Chat evidence belongs to its original ID, including after a duplicate
     // merge. Count support through a live edge, not by copying that evidence.
     // Revocation, undo, or a change in either claim severs the corroboration.
@@ -170,12 +342,15 @@ pub(super) async fn stability(
             continue;
         };
         if same_claim(record, &peer) && public_source(tx, &peer).await? {
-            let extra = direct_support(tx, &peer).await?;
+            let extra = direct_support(tx, &peer, now).await?;
             support.at = support.at.max(extra.at);
             support.tasks.extend(extra.tasks);
+            support.inapplicable_tasks.extend(extra.inapplicable_tasks);
         }
     }
-    estimate(record, support, now)
+    let starts = aging_start(record, support.at)?;
+    let subsequent = count_subsequent_tasks(tx, &record.scope, starts, now, &support.tasks).await?;
+    Ok(estimate(record, &support, starts, subsequent, tuning, now))
 }
 
 /// Semantics supplied by the existing reflection / consolidation pass.
@@ -272,6 +447,7 @@ pub(super) async fn decide(
     after: &MemoryRecord,
     intent: RevisionIntent,
     witnesses: &[String],
+    tuning: &RuntimeTuning,
     now: DateTime<Utc>,
 ) -> Result<Option<Decision>> {
     let retiring = before.id != after.id || after.status == "archived";
@@ -285,7 +461,7 @@ pub(super) async fn decide(
         return Ok(None);
     }
     let preference = preference(before) || preference(after);
-    let profile = stability(tx, before, now).await?;
+    let profile = stability(tx, before, tuning, now).await?;
     let supported = date(&profile.last_supported_at)?;
     let candidate = super::hash(&serde_json::to_string(&(
         retiring,
@@ -320,6 +496,8 @@ pub(super) async fn decide(
     let mut fresh = Vec::new();
     let mut supporting = Vec::new();
     let mut signals = Vec::new();
+    let correction_half_life = Duration::from_secs(u64::from(tuning.decay_correction_half_days) * DAY);
+    let challenge_half_life = Duration::from_secs(u64::from(tuning.decay_challenge_half_days) * DAY);
     for row in rows {
         let prior: bool = row.get("prior");
         let kind: &str = row.get("kind");
@@ -366,11 +544,11 @@ pub(super) async fn decide(
         let signal = Signal {
             weight,
             observed_at: observed.timestamp(),
-            half_life: Duration::from_secs(if meaning == RevisionIntent::Correction {
-                730 * DAY
+            half_life: if meaning == RevisionIntent::Correction {
+                correction_half_life
             } else {
-                90 * DAY
-            }),
+                challenge_half_life
+            },
         };
         signals.push((row.get::<String, _>("task_id"), signal));
     }
@@ -403,28 +581,141 @@ pub(super) async fn decide(
     Ok(None)
 }
 
+/// Sound pigeonhole lower bounds for pre-filtering fade candidates with zero
+/// inapplicable feedback: at least one clock must reach half of the minimum
+/// halvings needed for the weakest possible claim (`intrinsic = 0.2`) to drop
+/// below `keep_cost`.
+fn fade_prefilter_bounds(tuning: &RuntimeTuning) -> (Option<f64>, Option<i64>) {
+    let keep_cost = f64::from(tuning.decay_archive_threshold_pct) / 100.0;
+    if keep_cost >= 0.2 {
+        return (Some(0.0), Some(0));
+    }
+    let min_halvings = (0.2 / keep_cost).log2();
+    let min_base_days = [
+        tuning.decay_preference_half_days,
+        tuning.decay_design_half_days,
+        tuning.decay_lesson_half_days,
+        tuning.decay_navigation_half_days,
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(60);
+    let min_base_tasks = [
+        tuning.decay_preference_half_tasks,
+        tuning.decay_design_half_tasks,
+        tuning.decay_lesson_half_tasks,
+        tuning.decay_navigation_half_tasks,
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(20);
+    let min_activity_pct = [
+        tuning.decay_preference_activity_pct,
+        tuning.decay_navigation_activity_pct,
+        tuning.decay_default_activity_pct,
+    ]
+    .into_iter()
+    .min()
+    .unwrap_or(70);
+    let max_activity_pct = [
+        tuning.decay_preference_activity_pct,
+        tuning.decay_navigation_activity_pct,
+        tuning.decay_default_activity_pct,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(85);
+    let max_time_weight = f64::from(100u32.saturating_sub(min_activity_pct)) / 100.0;
+    let max_task_weight = f64::from(max_activity_pct) / 100.0;
+    let min_half_days = (f64::from(min_base_days) * 0.3).max(1.0);
+    let min_half_tasks = (f64::from(min_base_tasks) * 0.3).max(1.0);
+    let (days_share, tasks_share) = match (max_time_weight > 0.0, max_task_weight > 0.0) {
+        (true, true) => (min_halvings * 0.5, min_halvings * 0.5),
+        (true, false) => (min_halvings, f64::INFINITY),
+        (false, true) => (f64::INFINITY, min_halvings),
+        (false, false) => (f64::INFINITY, f64::INFINITY),
+    };
+    let min_days = (max_time_weight > 0.0 && days_share.is_finite())
+        .then(|| (days_share * min_half_days / max_time_weight).floor().max(0.0));
+    let min_tasks = (max_task_weight > 0.0 && tasks_share.is_finite())
+        .then(|| (tasks_share * min_half_tasks / max_task_weight).floor().max(0.0) as i64);
+    (min_days, min_tasks)
+}
+
 impl MemoryService {
     /// False means the work was deferred. Inspect one row per transaction
     /// so a foreground edit or freshly started task can preempt a sweep.
     pub(super) async fn fade_at(&self, now: DateTime<Utc>) -> Result<bool> {
+        let tuning = self.store.tuning();
+        let keep_cost = f64::from(tuning.decay_archive_threshold_pct) / 100.0;
+        let (min_days, min_tasks) = fade_prefilter_bounds(&tuning);
+        let now_rfc = now.to_rfc3339();
+
         let mut tx = self.store.pool.begin().await?;
         if !dreaming::idle(&mut tx).await? {
             return Ok(false);
         }
-        let ids: Vec<String> = sqlx::query_scalar(
-            "WITH earliest(cutoff) AS (SELECT julianday(?) - ?)
-             SELECT id FROM memory_records r, earliest
-             WHERE status IN ('active','tentative','conflict')
-               AND (julianday(json_extract(body,'$.created_at')) < cutoff OR EXISTS(
-                   SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
-                   WHERE s.memory_id=r.id AND julianday(json_extract(e.body,'$.created_at')) < cutoff))
-             ORDER BY r.rowid",
-        )
-        .bind(now.to_rfc3339())
-        .bind(MIN_HALF_LIFE_DAYS)
-        .fetch_all(&mut *tx)
-        .await?;
+        let ids: Vec<String> = if min_days == Some(0.0) || min_tasks == Some(0) {
+            sqlx::query_scalar(
+                "SELECT id FROM memory_records r
+                 WHERE status IN ('active','tentative','conflict')
+                   AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records child ON child.id=l.child_id
+                     WHERE l.parent_id=r.id AND l.kind='supersedes' AND child.status IN ('active','tentative','conflict'))
+                 ORDER BY r.rowid",
+            )
+            .fetch_all(&mut *tx)
+            .await?
+        } else {
+            let total_tasks: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM tasks
+                 WHERE memory_enabled=1 AND owner_task_id IS NULL
+                   AND julianday(created_at) <= julianday(?) + ?",
+            )
+            .bind(&now_rfc)
+            .bind(JULIAN_PAD_DAYS)
+            .fetch_one(&mut *tx)
+            .await?;
+            let check_tasks = min_tasks.filter(|&threshold| total_tasks >= threshold);
+            sqlx::query_scalar(
+                "SELECT id FROM memory_records r
+                 WHERE status IN ('active','tentative','conflict')
+                   AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records child ON child.id=l.child_id
+                     WHERE l.parent_id=r.id AND l.kind='supersedes' AND child.status IN ('active','tentative','conflict'))
+                   AND (
+                     EXISTS(SELECT 1 FROM memory_feedback f WHERE f.memory_id=r.id AND f.kind='inapplicable')
+                     OR (?1 IS NOT NULL AND (
+                         julianday(json_extract(r.body,'$.created_at')) < julianday(?2) - ?1
+                         OR EXISTS(
+                           SELECT 1 FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
+                           WHERE s.memory_id=r.id AND julianday(json_extract(e.body,'$.created_at')) < julianday(?2) - ?1
+                         )
+                     ))
+                     OR (?3 IS NOT NULL AND (
+                         SELECT COUNT(*) FROM tasks t
+                         WHERE t.memory_enabled=1 AND t.owner_task_id IS NULL
+                           AND julianday(t.created_at) <= julianday(?2) + ?4
+                           AND julianday(t.created_at) >= MIN(
+                               julianday(json_extract(r.body,'$.created_at')),
+                               COALESCE(
+                                   (SELECT MIN(julianday(json_extract(e.body,'$.created_at')))
+                                    FROM memory_sources s JOIN memory_evidence e ON e.id=s.source_id
+                                    WHERE s.memory_id=r.id),
+                                   julianday(json_extract(r.body,'$.created_at'))
+                               )
+                           ) - ?4
+                     ) >= ?3)
+                   )
+                 ORDER BY r.rowid",
+            )
+            .bind(min_days)
+            .bind(&now_rfc)
+            .bind(check_tasks)
+            .bind(JULIAN_PAD_DAYS)
+            .fetch_all(&mut *tx)
+            .await?
+        };
         tx.commit().await?;
+
         for id in ids {
             // A deferred transaction does not take the writer lock just to
             // inspect a retained claim. A racing write invalidates the snapshot,
@@ -440,24 +731,41 @@ impl MemoryService {
                    WHERE s.memory_id=r.id AND t.memory_enabled IS NOT 1)
                  AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records child ON child.id=l.child_id
                    WHERE l.parent_id=r.id AND l.kind='supersedes' AND child.status IN ('active','tentative','conflict'))",
-            ).bind(id).fetch_optional(&mut *tx).await?;
+            )
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
             // Retire predecessors first. Dropping a successor alone would
             // accidentally bring back the very rule that it replaced.
             if let Some(body) = body {
                 let mut record: MemoryRecord = serde_json::from_str(&body)?;
-                let profile = stability(&mut tx, &record, now).await?;
+                let profile = stability(&mut tx, &record, &tuning, now).await?;
                 let fading = Opportunity {
-                    gain: KEEP_COST,
+                    gain: keep_cost,
                     cost: profile.resistance,
                 };
-                if fading.intensity() > 0. {
+                if !profile.dormant_protected && fading.intensity() > 0. {
                     let version = record.version;
                     record.status = "archived".into();
-                    let days = (now - date(&profile.last_supported_at)?).num_days();
-                    let reason = format!(
-                        "长期未获新支持（{days} 天，半衰期 {:.0} 天，强度 {:.3}），自动归档",
-                        profile.half_life_days, profile.resistance
-                    );
+                    let days = (now - date(&profile.last_supported_at)?).num_days().max(0);
+                    let reason = if profile.inapplicable_tasks > 0 {
+                        format!(
+                            "长期未获新支持且收到负反馈（{days} 天，后续 {} 任务，不适用 {} 任务，半衰期 {:.0} 任务 / {:.0} 天，强度 {:.3}），自动归档",
+                            profile.subsequent_tasks,
+                            profile.inapplicable_tasks,
+                            profile.half_life_tasks,
+                            profile.half_life_days,
+                            profile.resistance
+                        )
+                    } else {
+                        format!(
+                            "长期未获新支持（{days} 天，后续 {} 任务，半衰期 {:.0} 任务 / {:.0} 天，强度 {:.3}），自动归档",
+                            profile.subsequent_tasks,
+                            profile.half_life_tasks,
+                            profile.half_life_days,
+                            profile.resistance
+                        )
+                    };
                     Store::write_memory_change(&mut tx, record, version, "lifecycle", reason)
                         .await?;
                     tx.commit().await?;
