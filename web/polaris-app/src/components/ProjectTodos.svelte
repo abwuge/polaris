@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { onDestroy } from "svelte";
   import {
     Check,
     Play,
@@ -32,6 +33,8 @@
   const list = $derived(session.todoList?.workspace === workspace ? session.todoList : null);
   const todos = $derived(list?.todos ?? []);
   let tab = $state<"open" | "closed">("open");
+  let disposed = false;
+  onDestroy(() => { disposed = true; });
   let query = $state("");
   let closedPages = $state(1);
   const closedLimit = $derived(closedPages * (session.settings ?? DEFAULT_SETTINGS).tuning.closed_todos_page);
@@ -92,7 +95,7 @@
         }
         await session.request({ type: "create_project_todo", todo: target.submission });
         target.submission = null;
-        if (draft === target) tab = "open";
+        if (!disposed && draft === target) tab = "open";
       }
       if (target.editing === editing && target.title === title && target.description === description) {
         target.reset();

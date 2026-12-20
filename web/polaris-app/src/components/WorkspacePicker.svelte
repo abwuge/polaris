@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { protectComposition } from "../lib/composition";
   import { ChevronDown, FolderOpen } from "@lucide/svelte";
   import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
@@ -67,7 +68,7 @@
       {/each}
       {#if enteringPath}
         <div class="workspace-entry">
-          <input aria-label={t("workspace.directory")} placeholder={t("workspace.directory")} bind:value={path}
+          <input use:protectComposition aria-label={t("workspace.directory")} placeholder={t("workspace.directory")} bind:value={path}
             onkeydown={(event) => { if (event.key === "Enter") { event.preventDefault(); choose(path); } }} />
           <button type="button" onclick={() => choose(path)}>{t("workspace.choose")}</button>
         </div>

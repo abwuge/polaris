@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { protectComposition } from "../lib/composition";
   import { tick } from "svelte";
   import {
     Send,
@@ -237,7 +238,6 @@
   }
 
   function handleKeyDown(e: KeyboardEvent): void {
-    if (e.isComposing || e.keyCode === 229) return;
     if (mentionOpen && mentionOptions.length > 0) {
       if (e.key === "ArrowDown") {
         e.preventDefault();
@@ -434,6 +434,7 @@
       {/if}
 
       <textarea
+        use:protectComposition
         aria-label={t("composer.inputLabel")}
         rows="1"
         bind:this={composer}
@@ -517,6 +518,7 @@
       <div class="field">
         <label class="field-label" for="broadcast-confirm">{t("composer.confirmTextLabel")}</label>
         <input
+          use:protectComposition
           id="broadcast-confirm"
           bind:this={confirmInput}
           bind:value={confirmation}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { protectComposition } from "../lib/composition";
   import { onDestroy, tick, untrack } from "svelte";
   import {
     ArrowUp,
@@ -472,7 +473,6 @@
   }
 
   function handleInputKeyDown(event: KeyboardEvent): void {
-    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       void sendChat();
@@ -480,7 +480,6 @@
   }
 
   function handleDecisionKeyDown(event: KeyboardEvent): void {
-    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Enter" && !event.shiftKey) {
       event.preventDefault();
       if (submissionPreview) {
@@ -637,6 +636,7 @@
           }}
         >
           <textarea
+            use:protectComposition
             bind:this={chatInput}
             class="mini-chat-input"
             rows="1"
@@ -791,6 +791,7 @@
 
           {#if supportsDecisionBar}
             <input
+              use:protectComposition
               type="text"
               class="decision-note-input"
               bind:value={decisionNote}

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { protectComposition } from "../lib/composition";
   import { tick } from "svelte";
   import {
     ArrowUp,
@@ -280,6 +281,7 @@
       >
         <div class="composer-editor">
           <textarea
+            use:protectComposition
             bind:this={goalInput}
             class="goal-textarea"
             aria-label={t("launch.goalLabel")}
