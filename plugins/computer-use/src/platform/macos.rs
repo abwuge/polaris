@@ -682,6 +682,7 @@ fn collect_onscreen_windows() -> Vec<(i32, String, WindowInfo)> {
             if bounds.width < 2.0 || bounds.height < 2.0 {
                 continue;
             }
+            let z_order = u32::try_from(out.len()).unwrap_or(u32::MAX);
             out.push((
                 pid,
                 owner_name,
@@ -691,6 +692,7 @@ fn collect_onscreen_windows() -> Vec<(i32, String, WindowInfo)> {
                     bounds,
                     layer,
                     on_screen,
+                    z_order: Some(z_order),
                 },
             ));
         }
@@ -772,6 +774,23 @@ async fn list_apps_and_windows_impl() -> Result<Vec<AppInfo>> {
     Ok(apps)
 }
 
+fn is_secure_text_field(role: &str, subrole: Option<&str>) -> bool {
+    role == "AXSecureTextField" || subrole == Some("AXSecureTextField")
+}
+
+fn sanitize_ax_value(
+    role: &str,
+    subrole: Option<&str>,
+    raw_value: Option<String>,
+) -> Option<String> {
+    let val = raw_value.filter(|s| !s.is_empty())?;
+    if is_secure_text_field(role, subrole) {
+        Some("[REDACTED]".into())
+    } else {
+        Some(val)
+    }
+}
+
 fn traverse_ax_element(
     element: CFTypeRef,
     depth: u32,
@@ -793,6 +812,7 @@ fn traverse_ax_element(
     let role = ax_copy_attr(element, "AXRole")
         .and_then(|r| cf_to_string(r.as_ptr()))
         .unwrap_or_else(|| "AXUnknown".into());
+    let subrole = ax_copy_attr(element, "AXSubrole").and_then(|r| cf_to_string(r.as_ptr()));
     let title = ax_copy_attr(element, "AXTitle")
         .and_then(|r| cf_to_string(r.as_ptr()))
         .filter(|s| !s.is_empty())
@@ -801,10 +821,13 @@ fn traverse_ax_element(
         .and_then(|r| cf_to_string(r.as_ptr()))
         .filter(|s| !s.is_empty())
         .map(|s| truncate_text(s, 200));
+    let is_secure = is_secure_text_field(&role, subrole.as_deref());
     let value = ax_copy_attr(element, "AXValue").and_then(|r| {
-        if let Some(s) = cf_to_string(r.as_ptr()) {
+        let extracted = if let Some(s) = cf_to_string(r.as_ptr()) {
             if s.is_empty() {
                 None
+            } else if is_secure {
+                Some("[REDACTED]".into())
             } else {
                 Some(truncate_text(s, 200))
             }
@@ -812,7 +835,8 @@ fn traverse_ax_element(
             Some(b.to_string())
         } else {
             cf_to_f64(r.as_ptr()).map(|n| format!("{n}"))
-        }
+        };
+        sanitize_ax_value(&role, subrole.as_deref(), extracted)
     });
     let enabled = ax_copy_attr(element, "AXEnabled").and_then(|r| cf_to_bool(r.as_ptr()));
     let focused = ax_copy_attr(element, "AXFocused").and_then(|r| cf_to_bool(r.as_ptr()));
@@ -1323,6 +1347,63 @@ fn post_unicode_chunk(utf16: &[u16]) -> Result<()> {
     Ok(())
 }
 
+const MAX_UNICODE_CHUNK_UNITS: usize = 20;
+const KEYCODE_RETURN: u16 = 36;
+const KEYCODE_TAB: u16 = 48;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TypeTextSegment {
+    Unicode(Vec<u16>),
+    Key(u16),
+}
+
+/// Splits text into UTF-16 Unicode chunks (at most 20 code units each) and special
+/// key events, normalizing `\r\n`, standalone `\r`, and `\n` to a single Return press
+/// (keycode 36) and `\t` to Tab (keycode 48).
+fn segment_type_text(text: &str) -> Vec<TypeTextSegment> {
+    let mut segments = Vec::new();
+    let mut chunk: Vec<u16> = Vec::with_capacity(MAX_UNICODE_CHUNK_UNITS);
+    let mut chars = text.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                if !chunk.is_empty() {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut chunk)));
+                }
+                segments.push(TypeTextSegment::Key(KEYCODE_RETURN));
+            }
+            '\n' => {
+                if !chunk.is_empty() {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut chunk)));
+                }
+                segments.push(TypeTextSegment::Key(KEYCODE_RETURN));
+            }
+            '\t' => {
+                if !chunk.is_empty() {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut chunk)));
+                }
+                segments.push(TypeTextSegment::Key(KEYCODE_TAB));
+            }
+            other => {
+                let mut buf = [0u16; 2];
+                let encoded = other.encode_utf16(&mut buf);
+                if chunk.len() + encoded.len() > MAX_UNICODE_CHUNK_UNITS {
+                    segments.push(TypeTextSegment::Unicode(std::mem::take(&mut chunk)));
+                }
+                chunk.extend_from_slice(encoded);
+            }
+        }
+    }
+    if !chunk.is_empty() {
+        segments.push(TypeTextSegment::Unicode(chunk));
+    }
+    segments
+}
+
 fn execute_keyboard_sync(req: KeyboardRequest) -> Result<String> {
     if !unsafe { AXIsProcessTrusted() } {
         bail!(
@@ -1333,29 +1414,12 @@ fn execute_keyboard_sync(req: KeyboardRequest) -> Result<String> {
 
     match req {
         KeyboardRequest::TypeText { text } => {
-            let mut chunk: Vec<u16> = Vec::with_capacity(20);
-            for ch in text.chars() {
-                if ch == '\n' {
-                    post_unicode_chunk(&chunk)?;
-                    chunk.clear();
-                    post_key_with_flags(36, 0)?;
-                    continue;
+            for segment in segment_type_text(&text) {
+                match segment {
+                    TypeTextSegment::Unicode(units) => post_unicode_chunk(&units)?,
+                    TypeTextSegment::Key(keycode) => post_key_with_flags(keycode, 0)?,
                 }
-                if ch == '\t' {
-                    post_unicode_chunk(&chunk)?;
-                    chunk.clear();
-                    post_key_with_flags(48, 0)?;
-                    continue;
-                }
-                let mut buf = [0u16; 2];
-                let encoded = ch.encode_utf16(&mut buf);
-                if chunk.len() + encoded.len() > 20 {
-                    post_unicode_chunk(&chunk)?;
-                    chunk.clear();
-                }
-                chunk.extend_from_slice(encoded);
             }
-            post_unicode_chunk(&chunk)?;
             Ok(format!("Typed {} characters", text.chars().count()))
         }
         KeyboardRequest::KeyPress { key, modifiers } => {
@@ -1647,7 +1711,7 @@ impl DesktopBackend for MacOsBackend {
             let found = apps
                 .iter()
                 .find(|a| {
-                    a.name.eq_ignore_ascii_case(name)
+                    crate::config::app_names_match(&a.name, name)
                         || a.bundle_id
                             .as_deref()
                             .is_some_and(|b| b.eq_ignore_ascii_case(name))
@@ -1877,5 +1941,89 @@ mod tests {
         assert_eq!(lookup_macos_keycode("f1"), Some(122));
         assert_eq!(lookup_macos_keycode("f12"), Some(111));
         assert_eq!(lookup_macos_keycode("unknown_key_xyz"), None);
+    }
+
+    #[test]
+    fn sanitize_ax_value_redacts_secure_text_fields() {
+        assert_eq!(
+            sanitize_ax_value("AXSecureTextField", None, Some("s3cr3t".into())),
+            Some("[REDACTED]".into())
+        );
+        assert_eq!(
+            sanitize_ax_value("AXSecureTextField", None, Some(String::new())),
+            None
+        );
+        assert_eq!(sanitize_ax_value("AXSecureTextField", None, None), None);
+        assert_eq!(
+            sanitize_ax_value(
+                "AXTextField",
+                Some("AXSecureTextField"),
+                Some("hunter2".into())
+            ),
+            Some("[REDACTED]".into())
+        );
+        assert_eq!(
+            sanitize_ax_value("AXTextField", Some("AXSecureTextField"), Some(String::new())),
+            None
+        );
+        assert_eq!(
+            sanitize_ax_value("AXTextField", None, Some("visible text".into())),
+            Some("visible text".into())
+        );
+    }
+
+    #[test]
+    fn segment_type_text_normalizes_crlf_and_cr_to_single_return() {
+        let u = |s: &str| TypeTextSegment::Unicode(s.encode_utf16().collect());
+
+        assert_eq!(
+            segment_type_text("a\r\nb"),
+            vec![u("a"), TypeTextSegment::Key(KEYCODE_RETURN), u("b")]
+        );
+        assert_eq!(
+            segment_type_text("a\rb"),
+            vec![u("a"), TypeTextSegment::Key(KEYCODE_RETURN), u("b")]
+        );
+        assert_eq!(
+            segment_type_text("a\nb"),
+            vec![u("a"), TypeTextSegment::Key(KEYCODE_RETURN), u("b")]
+        );
+        assert_eq!(
+            segment_type_text("\r\n\r\n"),
+            vec![
+                TypeTextSegment::Key(KEYCODE_RETURN),
+                TypeTextSegment::Key(KEYCODE_RETURN),
+            ]
+        );
+        assert_eq!(
+            segment_type_text("\r\r\n"),
+            vec![
+                TypeTextSegment::Key(KEYCODE_RETURN),
+                TypeTextSegment::Key(KEYCODE_RETURN),
+            ]
+        );
+        assert_eq!(
+            segment_type_text("hi\tthere\r\nline2"),
+            vec![
+                u("hi"),
+                TypeTextSegment::Key(KEYCODE_TAB),
+                u("there"),
+                TypeTextSegment::Key(KEYCODE_RETURN),
+                u("line2"),
+            ]
+        );
+        // Ensure no raw CR (0x000D) ever leaks into Unicode chunks.
+        for seg in segment_type_text("line1\r\nline2\rline3\n") {
+            if let TypeTextSegment::Unicode(units) = seg {
+                assert!(!units.contains(&0x000D));
+                assert!(!units.contains(&0x000A));
+            }
+        }
+        // Chunking respects 20 UTF-16 code units without splitting surrogate pairs.
+        let emojis = "😀".repeat(12); // 24 UTF-16 code units
+        let segs = segment_type_text(&emojis);
+        assert_eq!(segs.len(), 2);
+        assert_eq!(segs[0], u(&"😀".repeat(10)));
+        assert_eq!(segs[1], u(&"😀".repeat(2)));
     }
 }

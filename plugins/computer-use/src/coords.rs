@@ -70,6 +70,15 @@ impl LogicalRect {
             y: self.y + self.height.max(0.0) * 0.5,
         }
     }
+
+    pub fn contains_point(self, point: LogicalPoint) -> bool {
+        self.width > 0.0
+            && self.height > 0.0
+            && point.x >= self.x
+            && point.x <= self.x + self.width
+            && point.y >= self.y
+            && point.y <= self.y + self.height
+    }
 }
 
 impl NormalizedRect {

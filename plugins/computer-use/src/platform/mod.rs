@@ -42,6 +42,8 @@ pub struct WindowInfo {
     pub bounds: LogicalRect,
     pub layer: i32,
     pub on_screen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub z_order: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

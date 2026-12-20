@@ -155,7 +155,86 @@ pub fn normalize_app_list(raw: &str) -> Vec<String> {
     out
 }
 
+fn looks_like_bundle_id(s: &str) -> bool {
+    if s.contains('/') || s.contains('\\') || s.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = s.split('.');
+    let Some(first) = parts.next() else {
+        return false;
+    };
+    if first.is_empty()
+        || !first.as_bytes()[0].is_ascii_alphabetic()
+        || !first
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let mut count = 1usize;
+    for part in parts {
+        if part.is_empty()
+            || !part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 3
+}
+
+/// Normalizes an application name or macOS `.app` path for policy comparison:
+/// trims whitespace and trailing `/`, strips directory prefixes, and removes a
+/// case-insensitive `.app` suffix unless the bare string looks like a reverse-DNS
+/// bundle identifier (such as `com.example.app`).
+pub fn normalize_app_name(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let no_trailing = trimmed.trim_end_matches('/').trim();
+    if no_trailing.is_empty() {
+        return None;
+    }
+    let has_path_sep = no_trailing.contains('/');
+    let base = no_trailing.rsplit('/').next().unwrap_or(no_trailing).trim();
+    if base.is_empty() {
+        return None;
+    }
+    if !has_path_sep && looks_like_bundle_id(base) {
+        return Some(base);
+    }
+    if base.len() > 4 && base.as_bytes()[base.len() - 4..].eq_ignore_ascii_case(b".app") {
+        let stripped = base[..base.len() - 4].trim();
+        if !stripped.is_empty() {
+            return Some(stripped);
+        }
+    }
+    Some(base)
+}
+
+/// Compares two application names case-insensitively, accepting raw exact matches
+/// as well as normalized `.app` / path variants.
+pub fn app_names_match(lhs: &str, rhs: &str) -> bool {
+    let lhs = lhs.trim();
+    let rhs = rhs.trim();
+    if lhs.is_empty() || rhs.is_empty() {
+        return false;
+    }
+    if lhs.eq_ignore_ascii_case(rhs) {
+        return true;
+    }
+    match (normalize_app_name(lhs), normalize_app_name(rhs)) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
 /// Case-insensitive check whether either `app_name` or `bundle_id` appears in `list`.
+/// Preserves raw exact matching (including bundle IDs) while also matching normalized
+/// application names with stripped path prefixes, trailing `/`, and `.app` suffixes.
 pub fn matches_app_list(
     list: &[String],
     app_name: Option<&str>,
@@ -168,8 +247,12 @@ pub fn matches_app_list(
         if entry.is_empty() {
             return false;
         }
-        app_name.is_some_and(|name| name.eq_ignore_ascii_case(entry))
+        if app_name.is_some_and(|name| name.eq_ignore_ascii_case(entry))
             || bundle_id.is_some_and(|bid| bid.eq_ignore_ascii_case(entry))
+        {
+            return true;
+        }
+        app_name.is_some_and(|name| app_names_match(name, entry))
     })
 }
 
@@ -190,6 +273,12 @@ mod tests {
                 "Bitwarden",
                 "System Settings",
                 "Passwords",
+                "com.apple.keychainaccess",
+                "com.1password.1password",
+                "com.agilebits.onepassword7",
+                "com.bitwarden.desktop",
+                "com.apple.systempreferences",
+                "com.apple.Passwords",
             ]
         );
         assert_eq!(cfg.max_screenshot_width, 1280);
@@ -280,7 +369,7 @@ mod tests {
 
     #[test]
     fn matches_app_list_is_case_insensitive_for_name_and_bundle_id() {
-        let list = normalize_app_list("Keychain Access, com.1password.1password");
+        let list = normalize_app_list("Keychain Access, com.1password.1password, com.example");
         assert!(matches_app_list(&list, Some("keychain access"), None));
         assert!(matches_app_list(
             &list,
@@ -291,6 +380,33 @@ mod tests {
             &list,
             Some("Safari"),
             Some("com.apple.Safari")
+        ));
+
+        // Path prefix, trailing slash, and case-insensitive `.app` suffix must all match.
+        assert!(matches_app_list(&list, Some("Keychain Access.app"), None));
+        assert!(matches_app_list(&list, Some("KEYCHAIN ACCESS.APP/"), None));
+        assert!(matches_app_list(
+            &list,
+            Some("/System/Applications/Utilities/Keychain Access.app"),
+            None
+        ));
+        assert!(matches_app_list(
+            &list,
+            Some("/System/Applications/Utilities/Keychain Access.app/"),
+            None
+        ));
+
+        // Reverse-DNS bundle IDs ending with `.app` must not be stripped into a shorter package name.
+        assert!(!matches_app_list(&list, Some("com.example.app"), None));
+        assert!(!matches_app_list(&list, None, Some("com.example.app")));
+        let bundle_list = normalize_app_list("com.example.app, /Applications/Safari.app/");
+        assert!(matches_app_list(&bundle_list, None, Some("com.example.app")));
+        assert!(!matches_app_list(&bundle_list, Some("com.example"), None));
+        assert!(matches_app_list(&bundle_list, Some("Safari"), None));
+        assert!(matches_app_list(
+            &bundle_list,
+            Some("/Applications/Safari.app"),
+            None
         ));
     }
 }

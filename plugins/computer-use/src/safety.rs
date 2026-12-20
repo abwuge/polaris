@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use polaris_plugin_sdk::tool::{ToolConfirmationRequest, ToolRiskLevel};
 
-use crate::config::{matches_app_list, ComputerUseConfig, SafetyMode};
+use crate::config::{app_names_match, matches_app_list, ComputerUseConfig, SafetyMode};
 
 #[derive(Debug, Clone, Default)]
 pub struct EmergencyStopFlag(Arc<AtomicBool>);
@@ -149,6 +149,93 @@ impl SafetyPolicy {
             SafetyDecision::Allow
         }
     }
+
+    /// Evaluates `denied-apps` and `allowed-apps` against a resolved target application
+    /// (for example, the topmost on-screen window under a mouse click or drag endpoint).
+    pub fn check_target_app_policy(
+        config: &ComputerUseConfig,
+        app: &AppIdentity,
+        target_role: &str,
+    ) -> Option<String> {
+        if !config.denied_apps.is_empty()
+            && matches_app_list(
+                &config.denied_apps,
+                Some(&app.name),
+                app.bundle_id.as_deref(),
+            )
+        {
+            return Some(format!(
+                "Action blocked: {target_role} application '{}' is protected by denied-apps.",
+                app.display_label()
+            ));
+        }
+        if !config.allowed_apps.is_empty()
+            && !matches_app_list(
+                &config.allowed_apps,
+                Some(&app.name),
+                app.bundle_id.as_deref(),
+            )
+        {
+            return Some(format!(
+                "Action blocked: {target_role} application '{}' is not in allowed-apps.",
+                app.display_label()
+            ));
+        }
+        None
+    }
+
+    /// Evaluates `denied-apps` and `allowed-apps` for `ui_tree` inspection with fail-closed
+    /// semantics when either list is non-empty and the target application cannot be identified.
+    pub fn evaluate_ui_tree(
+        config: &ComputerUseConfig,
+        target_app: Option<&AppIdentity>,
+    ) -> Option<String> {
+        if !config.denied_apps.is_empty() {
+            match target_app {
+                Some(app) => {
+                    if matches_app_list(
+                        &config.denied_apps,
+                        Some(&app.name),
+                        app.bundle_id.as_deref(),
+                    ) {
+                        return Some(format!(
+                            "Action blocked: ui_tree target application '{}' is protected by denied-apps.",
+                            app.display_label()
+                        ));
+                    }
+                }
+                None => {
+                    return Some(
+                        "Action blocked: unable to verify ui_tree target application against denied-apps."
+                            .into(),
+                    );
+                }
+            }
+        }
+        if !config.allowed_apps.is_empty() {
+            match target_app {
+                Some(app) => {
+                    if !matches_app_list(
+                        &config.allowed_apps,
+                        Some(&app.name),
+                        app.bundle_id.as_deref(),
+                    ) {
+                        return Some(format!(
+                            "Action blocked: ui_tree target application '{}' is not in allowed-apps.",
+                            app.display_label()
+                        ));
+                    }
+                }
+                None => {
+                    return Some(
+                        "Action blocked: unable to verify ui_tree target application against allowed-apps."
+                            .into(),
+                    );
+                }
+            }
+        }
+        None
+    }
 }
 
 fn check_denied_apps(config: &ComputerUseConfig, ctx: &ActionContext) -> Option<String> {
@@ -192,21 +279,26 @@ fn check_denied_apps(config: &ComputerUseConfig, ctx: &ActionContext) -> Option<
         ActionKind::Mouse { .. }
         | ActionKind::KeyboardTypeText { .. }
         | ActionKind::KeyboardKeyPress { .. }
-        | ActionKind::KeyboardHotkey { .. } => {
-            if let Some(front) = &ctx.frontmost_app {
+        | ActionKind::KeyboardHotkey { .. } => match &ctx.frontmost_app {
+            Some(front) => {
                 if matches_app_list(
                     &config.denied_apps,
                     Some(&front.name),
                     front.bundle_id.as_deref(),
                 ) {
-                    return Some(format!(
+                    Some(format!(
                         "Action blocked: frontmost application '{}' is protected by denied-apps.",
                         front.display_label()
-                    ));
+                    ))
+                } else {
+                    None
                 }
             }
-            None
-        }
+            None => Some(
+                "Action blocked: unable to verify frontmost application against denied-apps."
+                    .into(),
+            ),
+        },
     }
 }
 
@@ -331,7 +423,7 @@ fn tiered_confirmation_needed(
             let already_frontmost = ctx.frontmost_app.as_ref().is_some_and(|front| {
                 target_app
                     .as_deref()
-                    .is_some_and(|name| front.name.eq_ignore_ascii_case(name.trim()))
+                    .is_some_and(|name| app_names_match(&front.name, name))
                     || target_bundle_id.as_deref().is_some_and(|bid| {
                         front
                             .bundle_id
@@ -754,5 +846,164 @@ mod tests {
             SafetyPolicy::evaluate(&cfg, &flag, &cmd_q),
             SafetyDecision::Allow
         );
+    }
+
+    #[test]
+    fn denied_apps_fails_closed_when_frontmost_is_unknown() {
+        let flag = EmergencyStopFlag::new();
+        for mode in [SafetyMode::Tiered, SafetyMode::Auto] {
+            let cfg = ComputerUseConfig {
+                safety_mode: mode,
+                ..ComputerUseConfig::default()
+            };
+
+            let actions = [
+                ActionKind::Mouse {
+                    action: "left_click".into(),
+                    summary: "click".into(),
+                },
+                ActionKind::KeyboardTypeText {
+                    char_count: 5,
+                    preview: "hello".into(),
+                },
+                ActionKind::KeyboardKeyPress {
+                    key: "a".into(),
+                    modifiers: vec![],
+                },
+                ActionKind::KeyboardHotkey {
+                    keys: vec!["cmd".into(), "c".into()],
+                },
+            ];
+
+            for kind in actions {
+                let decision = SafetyPolicy::evaluate(
+                    &cfg,
+                    &flag,
+                    &ActionContext {
+                        kind,
+                        frontmost_app: None,
+                        confirmed: true,
+                    },
+                );
+                assert!(
+                    matches!(decision, SafetyDecision::Deny(ref msg) if msg.contains("denied-apps")),
+                    "expected fail-closed deny in mode {mode:?}, got {decision:?}"
+                );
+            }
+        }
+
+        // If denied_apps and allowed_apps are both empty, unknown frontmost does not block.
+        let open_cfg = ComputerUseConfig {
+            safety_mode: SafetyMode::Auto,
+            denied_apps: vec![],
+            allowed_apps: vec![],
+            ..ComputerUseConfig::default()
+        };
+        assert_eq!(
+            SafetyPolicy::evaluate(
+                &open_cfg,
+                &flag,
+                &ActionContext {
+                    kind: ActionKind::Mouse {
+                        action: "left_click".into(),
+                        summary: "click".into(),
+                    },
+                    frontmost_app: None,
+                    confirmed: false,
+                }
+            ),
+            SafetyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn focus_app_blocks_path_and_dot_app_variants_and_bundle_ids() {
+        let cfg = ComputerUseConfig::default();
+        let flag = EmergencyStopFlag::new();
+
+        for target in [
+            "Keychain Access.app",
+            "/System/Applications/Utilities/Keychain Access.app",
+            "/System/Applications/Utilities/Keychain Access.app/",
+            "1Password.APP",
+            "/Applications/Bitwarden.app",
+        ] {
+            let decision = SafetyPolicy::evaluate(
+                &cfg,
+                &flag,
+                &ActionContext {
+                    kind: ActionKind::FocusApp {
+                        target_app: Some(target.into()),
+                        target_bundle_id: None,
+                    },
+                    frontmost_app: safari(),
+                    confirmed: true,
+                },
+            );
+            assert!(
+                matches!(decision, SafetyDecision::Deny(ref msg) if msg.contains("denied-apps")),
+                "expected deny for target `{target}`, got {decision:?}"
+            );
+        }
+
+        for bundle_id in [
+            "com.apple.keychainaccess",
+            "com.1password.1password",
+            "com.agilebits.onepassword7",
+            "com.bitwarden.desktop",
+            "com.apple.systempreferences",
+            "com.apple.Passwords",
+        ] {
+            let decision = SafetyPolicy::evaluate(
+                &cfg,
+                &flag,
+                &ActionContext {
+                    kind: ActionKind::FocusApp {
+                        target_app: None,
+                        target_bundle_id: Some(bundle_id.into()),
+                    },
+                    frontmost_app: safari(),
+                    confirmed: true,
+                },
+            );
+            assert!(
+                matches!(decision, SafetyDecision::Deny(ref msg) if msg.contains("denied-apps")),
+                "expected deny for bundle_id `{bundle_id}`, got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ui_tree_and_target_window_policy_enforce_denylist_and_allowlist() {
+        let default_cfg = ComputerUseConfig::default();
+        assert!(SafetyPolicy::evaluate_ui_tree(&default_cfg, safari().as_ref()).is_none());
+        assert!(SafetyPolicy::evaluate_ui_tree(&default_cfg, one_password().as_ref())
+            .is_some_and(|m| m.contains("denied-apps")));
+        assert!(SafetyPolicy::evaluate_ui_tree(&default_cfg, None)
+            .is_some_and(|m| m.contains("denied-apps")));
+
+        let restricted_cfg = ComputerUseConfig {
+            allowed_apps: vec!["Safari".into()],
+            ..ComputerUseConfig::default()
+        };
+        let notes = AppIdentity {
+            name: "Notes".into(),
+            bundle_id: Some("com.apple.Notes".into()),
+        };
+        assert!(SafetyPolicy::evaluate_ui_tree(&restricted_cfg, safari().as_ref()).is_none());
+        assert!(SafetyPolicy::evaluate_ui_tree(&restricted_cfg, Some(&notes))
+            .is_some_and(|m| m.contains("allowed-apps")));
+        assert!(SafetyPolicy::check_target_app_policy(
+            &restricted_cfg,
+            &notes,
+            "target window"
+        )
+        .is_some_and(|m| m.contains("allowed-apps")));
+        assert!(SafetyPolicy::check_target_app_policy(
+            &default_cfg,
+            one_password().as_ref().unwrap(),
+            "target window"
+        )
+        .is_some_and(|m| m.contains("denied-apps")));
     }
 }

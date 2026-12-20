@@ -31,7 +31,7 @@
       "id": "denied-apps",
       "label": "Denied Applications",
       "placeholder": "Comma-separated app names or bundle IDs always blocked from mutation",
-      "default": "Keychain Access,1Password,Bitwarden,System Settings,Passwords"
+      "default": "Keychain Access,1Password,Bitwarden,System Settings,Passwords,com.apple.keychainaccess,com.1password.1password,com.agilebits.onepassword7,com.bitwarden.desktop,com.apple.systempreferences,com.apple.Passwords"
     },
     {
       "id": "max-screenshot-width",

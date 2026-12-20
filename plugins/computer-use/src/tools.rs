@@ -10,10 +10,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
-use crate::config::{ComputerUseConfig, CoordinateSpace};
-use crate::coords::{resolve_point, resolve_rect, select_display};
+use crate::config::{app_names_match, matches_app_list, ComputerUseConfig, CoordinateSpace};
+use crate::coords::{resolve_point, resolve_rect, select_display, LogicalPoint};
 use crate::platform::{
-    DesktopBackend, FocusAppRequest, KeyboardRequest, MouseActionKind, MouseRequest,
+    AppInfo, DesktopBackend, FocusAppRequest, KeyboardRequest, MouseActionKind, MouseRequest,
     ScreenshotRequest,
 };
 use crate::safety::{
@@ -239,6 +239,13 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
             Err(err) => return ToolInvokeResponse::err(format!("Invalid ui_tree arguments: {err}")),
         };
         let cfg = self.config.read().await.clone();
+        let apps = self.backend.list_apps_and_windows().await.ok();
+        let target_app =
+            resolve_ui_tree_target(&cfg, apps.as_deref(), args.app_name.as_deref(), args.pid);
+        if let Some(reason) = SafetyPolicy::evaluate_ui_tree(&cfg, target_app.as_ref()) {
+            return ToolInvokeResponse::err(reason);
+        }
+
         let max_depth = args.max_depth.unwrap_or(cfg.ax_max_depth).clamp(1, 12);
         let max_nodes = args.max_nodes.unwrap_or(cfg.ax_max_nodes).clamp(1, 400);
 
@@ -281,7 +288,10 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
             None => cfg.coordinate_space,
         };
 
-        let frontmost = self.frontmost_app().await;
+        let apps = self.backend.list_apps_and_windows().await.ok();
+        let frontmost = apps
+            .as_deref()
+            .and_then(|list| list.iter().find(|app| app.frontmost).map(AppInfo::identity));
         let decision = SafetyPolicy::evaluate(
             &cfg,
             &self.emergency_stop,
@@ -327,6 +337,29 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
         }
         if args.action == MouseActionKind::Move && point.is_none() {
             return ToolInvokeResponse::err("move requires x and y");
+        }
+
+        if let Some(app_list) = apps.as_deref() {
+            if let Some(pt) = point {
+                if let Some(target_app) = topmost_window_app_at(app_list, pt) {
+                    if let Some(reason) =
+                        SafetyPolicy::check_target_app_policy(&cfg, &target_app, "target window")
+                    {
+                        return ToolInvokeResponse::err(reason);
+                    }
+                }
+            }
+            if let Some(dest_pt) = to_point {
+                if let Some(dest_app) = topmost_window_app_at(app_list, dest_pt) {
+                    if let Some(reason) = SafetyPolicy::check_target_app_policy(
+                        &cfg,
+                        &dest_app,
+                        "drag destination window",
+                    ) {
+                        return ToolInvokeResponse::err(reason);
+                    }
+                }
+            }
         }
 
         let action_msg = match self
@@ -484,14 +517,17 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
         }
 
         let cfg = self.config.read().await.clone();
-        let frontmost = self.frontmost_app().await;
+        let apps = self.backend.list_apps_and_windows().await.unwrap_or_default();
+        let frontmost = apps.iter().find(|app| app.frontmost).map(AppInfo::identity);
+        let (eval_app_name, eval_bundle_id) =
+            enrich_focus_target(&apps, app_name.clone(), bundle_id.clone());
         let decision = SafetyPolicy::evaluate(
             &cfg,
             &self.emergency_stop,
             &ActionContext {
                 kind: ActionKind::FocusApp {
-                    target_app: app_name.clone(),
-                    target_bundle_id: bundle_id.clone(),
+                    target_app: eval_app_name,
+                    target_bundle_id: eval_bundle_id,
                 },
                 frontmost_app: frontmost,
                 confirmed: request.confirmed,
@@ -581,6 +617,110 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
         ToolInvokeResponse::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
             .with_images(images)
     }
+}
+
+fn app_matches_query(app: &AppInfo, query: &str) -> bool {
+    let query = query.trim();
+    if query.is_empty() {
+        return false;
+    }
+    app_names_match(&app.name, query)
+        || app
+            .bundle_id
+            .as_deref()
+            .is_some_and(|bid| bid.eq_ignore_ascii_case(query))
+}
+
+fn enrich_focus_target(
+    apps: &[AppInfo],
+    app_name: Option<String>,
+    bundle_id: Option<String>,
+) -> (Option<String>, Option<String>) {
+    match (&app_name, &bundle_id) {
+        (Some(name), None) => {
+            if let Some(found) = apps.iter().find(|app| app_matches_query(app, name)) {
+                (app_name, found.bundle_id.clone())
+            } else {
+                (app_name, None)
+            }
+        }
+        (None, Some(bid)) => {
+            if let Some(found) = apps.iter().find(|app| {
+                app.bundle_id
+                    .as_deref()
+                    .is_some_and(|b| b.eq_ignore_ascii_case(bid))
+            }) {
+                (Some(found.name.clone()), bundle_id)
+            } else {
+                (None, bundle_id)
+            }
+        }
+        _ => (app_name, bundle_id),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct WindowZRank {
+    missing_z_order: bool,
+    z_order: u32,
+    not_frontmost: bool,
+    app_idx: usize,
+    win_idx: usize,
+}
+
+fn topmost_window_app_at(apps: &[AppInfo], point: LogicalPoint) -> Option<AppIdentity> {
+    let mut best: Option<(WindowZRank, &AppInfo)> = None;
+    for (app_idx, app) in apps.iter().enumerate() {
+        for (win_idx, win) in app.windows.iter().enumerate() {
+            if !win.on_screen || !win.bounds.contains_point(point) {
+                continue;
+            }
+            let rank = WindowZRank {
+                missing_z_order: win.z_order.is_none(),
+                z_order: win.z_order.unwrap_or(u32::MAX),
+                not_frontmost: !app.frontmost,
+                app_idx,
+                win_idx,
+            };
+            if best.as_ref().is_none_or(|(best_rank, _)| rank < *best_rank) {
+                best = Some((rank, app));
+            }
+        }
+    }
+    best.map(|(_, app)| app.identity())
+}
+
+fn resolve_ui_tree_target(
+    cfg: &ComputerUseConfig,
+    apps: Option<&[AppInfo]>,
+    app_name: Option<&str>,
+    pid: Option<i32>,
+) -> Option<AppIdentity> {
+    if let Some(explicit_pid) = pid {
+        return apps
+            .and_then(|list| list.iter().find(|app| app.pid == explicit_pid))
+            .map(AppInfo::identity);
+    }
+    if let Some(name) = app_name.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(list) = apps {
+            if let Some(found) = list.iter().find(|app| app_matches_query(app, name)) {
+                return Some(found.identity());
+            }
+            return Some(AppIdentity {
+                name: name.to_owned(),
+                bundle_id: None,
+            });
+        }
+        if matches_app_list(&cfg.denied_apps, Some(name), Some(name)) {
+            return Some(AppIdentity {
+                name: name.to_owned(),
+                bundle_id: None,
+            });
+        }
+        return None;
+    }
+    apps.and_then(|list| list.iter().find(|app| app.frontmost))
+        .map(AppInfo::identity)
 }
 
 fn decision_to_response(decision: SafetyDecision) -> Option<ToolInvokeResponse> {
@@ -956,6 +1096,7 @@ pub mod tests {
                         },
                         layer: 0,
                         on_screen: true,
+                        z_order: Some(0),
                     }],
                 }]),
                 ..Self::default()
@@ -1279,5 +1420,344 @@ pub mod tests {
         let status_json: Value = serde_json::from_str(&status.output).unwrap();
         assert_eq!(status_json["emergency_stopped"], false);
         assert_eq!(status_json["safety_mode"], "auto");
+    }
+
+    #[tokio::test]
+    async fn focus_app_enriches_missing_identity_from_running_apps_before_policy() {
+        let backend = Arc::new(MockBackend {
+            apps: Mutex::new(vec![
+                AppInfo {
+                    name: "Safari".into(),
+                    pid: 100,
+                    bundle_id: Some("com.apple.Safari".into()),
+                    frontmost: true,
+                    windows: vec![],
+                },
+                AppInfo {
+                    name: "钥匙串访问".into(),
+                    pid: 200,
+                    bundle_id: Some("com.apple.keychainaccess".into()),
+                    frontmost: false,
+                    windows: vec![],
+                },
+                AppInfo {
+                    name: "VaultApp".into(),
+                    pid: 300,
+                    bundle_id: Some("com.example.vault".into()),
+                    frontmost: false,
+                    windows: vec![],
+                },
+            ]),
+            ..MockBackend::default()
+        });
+
+        let service = ToolService::new(backend.clone(), ComputerUseConfig::default());
+
+        // Localized app_name resolves bundle_id com.apple.keychainaccess -> blocked by default denied-apps
+        let localized = service
+            .invoke_tool(req("focus_app", json!({"app_name": "钥匙串访问"}), true))
+            .await;
+        assert!(localized.is_error);
+        assert!(localized.output.contains("denied-apps"));
+        assert!(backend.focus_calls.lock().unwrap().is_empty());
+
+        // Path / .app suffix bypass attempt -> blocked
+        let path_bypass = service
+            .invoke_tool(req(
+                "focus_app",
+                json!({"app_name": "/System/Applications/Utilities/Keychain Access.app"}),
+                true,
+            ))
+            .await;
+        assert!(path_bypass.is_error);
+        assert!(path_bypass.output.contains("denied-apps"));
+
+        // Custom name-only denied-apps still blocks bundle_id-only request via running app enrichment
+        let custom_cfg = ComputerUseConfig {
+            denied_apps: vec!["VaultApp".into()],
+            ..ComputerUseConfig::default()
+        };
+        service.update_config(custom_cfg).await;
+        let bundle_only = service
+            .invoke_tool(req(
+                "focus_app",
+                json!({"bundle_id": "com.example.vault"}),
+                true,
+            ))
+            .await;
+        assert!(bundle_only.is_error);
+        assert!(bundle_only.output.contains("denied-apps"));
+        assert!(backend.focus_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn mouse_blocks_non_frontmost_denied_and_non_allowed_windows_by_z_order() {
+        let backend = Arc::new(MockBackend {
+            apps: Mutex::new(vec![
+                AppInfo {
+                    name: "Safari".into(),
+                    pid: 100,
+                    bundle_id: Some("com.apple.Safari".into()),
+                    frontmost: true,
+                    windows: vec![WindowInfo {
+                        window_id: 1,
+                        title: "Safari".into(),
+                        bounds: LogicalRect {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 800.0,
+                            height: 600.0,
+                        },
+                        layer: 0,
+                        on_screen: true,
+                        z_order: Some(0),
+                    }],
+                },
+                AppInfo {
+                    name: "1Password".into(),
+                    pid: 200,
+                    bundle_id: Some("com.1password.1password".into()),
+                    frontmost: false,
+                    windows: vec![WindowInfo {
+                        window_id: 2,
+                        title: "1Password".into(),
+                        bounds: LogicalRect {
+                            x: 400.0,
+                            y: 0.0,
+                            width: 800.0,
+                            height: 600.0,
+                        },
+                        layer: 0,
+                        on_screen: true,
+                        z_order: Some(1),
+                    }],
+                },
+                AppInfo {
+                    name: "Terminal".into(),
+                    pid: 300,
+                    bundle_id: Some("com.apple.Terminal".into()),
+                    frontmost: false,
+                    windows: vec![WindowInfo {
+                        window_id: 3,
+                        title: "Terminal".into(),
+                        bounds: LogicalRect {
+                            x: 0.0,
+                            y: 650.0,
+                            width: 400.0,
+                            height: 300.0,
+                        },
+                        layer: 0,
+                        on_screen: true,
+                        z_order: Some(2),
+                    }],
+                },
+            ]),
+            ..MockBackend::default()
+        });
+
+        let service = ToolService::new(
+            backend.clone(),
+            ComputerUseConfig {
+                safety_mode: SafetyMode::Auto,
+                ..ComputerUseConfig::default()
+            },
+        );
+
+        // Clicking inside overlap (600, 300): Safari (z_order 0) occludes 1Password (z_order 1) -> ALLOWED
+        let occluded = service
+            .invoke_tool(req(
+                "mouse",
+                json!({
+                    "action": "left_click",
+                    "x": 600.0,
+                    "y": 300.0,
+                    "coordinate_space": "logical",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(!occluded.is_error, "expected occluded click allowed: {}", occluded.output);
+        assert_eq!(backend.mouse_calls.lock().unwrap().len(), 1);
+
+        // Clicking exposed 1Password region (1000, 300) -> BLOCKED
+        let click_denied = service
+            .invoke_tool(req(
+                "mouse",
+                json!({
+                    "action": "left_click",
+                    "x": 1000.0,
+                    "y": 300.0,
+                    "coordinate_space": "logical",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(click_denied.is_error);
+        assert!(click_denied.output.contains("denied-apps"));
+        assert_eq!(backend.mouse_calls.lock().unwrap().len(), 1);
+
+        // Dragging from Safari (200, 200) into exposed 1Password region (1000, 300) -> BLOCKED
+        let drag_denied = service
+            .invoke_tool(req(
+                "mouse",
+                json!({
+                    "action": "drag",
+                    "x": 200.0,
+                    "y": 200.0,
+                    "to_x": 1000.0,
+                    "to_y": 300.0,
+                    "coordinate_space": "logical",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(drag_denied.is_error);
+        assert!(drag_denied.output.contains("denied-apps"));
+        assert_eq!(backend.mouse_calls.lock().unwrap().len(), 1);
+
+        // Empty desktop area (1500, 900) falls back to frontmost_app (Safari) -> ALLOWED
+        let empty_area = service
+            .invoke_tool(req(
+                "mouse",
+                json!({
+                    "action": "left_click",
+                    "x": 1500.0,
+                    "y": 900.0,
+                    "coordinate_space": "logical",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(!empty_area.is_error);
+        assert_eq!(backend.mouse_calls.lock().unwrap().len(), 2);
+
+        // With allowed_apps = ["Safari"], clicking visible Terminal window (100, 750) -> BLOCKED
+        service
+            .update_config(ComputerUseConfig {
+                safety_mode: SafetyMode::Auto,
+                allowed_apps: vec!["Safari".into()],
+                ..ComputerUseConfig::default()
+            })
+            .await;
+        let click_non_allowed = service
+            .invoke_tool(req(
+                "mouse",
+                json!({
+                    "action": "left_click",
+                    "x": 100.0,
+                    "y": 750.0,
+                    "coordinate_space": "logical",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(click_non_allowed.is_error);
+        assert!(click_non_allowed.output.contains("allowed-apps"));
+        assert_eq!(backend.mouse_calls.lock().unwrap().len(), 2);
+
+        // Fallback when z_order is None: frontmost app window takes precedence over non-frontmost
+        {
+            let mut apps = backend.apps.lock().unwrap();
+            for app in apps.iter_mut() {
+                for win in &mut app.windows {
+                    win.z_order = None;
+                }
+            }
+        }
+        let fallback_occluded = service
+            .invoke_tool(req(
+                "mouse",
+                json!({
+                    "action": "left_click",
+                    "x": 600.0,
+                    "y": 300.0,
+                    "coordinate_space": "logical",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(!fallback_occluded.is_error);
+        assert_eq!(backend.mouse_calls.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn ui_tree_enforces_denied_apps_allowed_apps_and_fail_closed() {
+        let backend = Arc::new(MockBackend {
+            apps: Mutex::new(vec![
+                AppInfo {
+                    name: "Safari".into(),
+                    pid: 100,
+                    bundle_id: Some("com.apple.Safari".into()),
+                    frontmost: true,
+                    windows: vec![],
+                },
+                AppInfo {
+                    name: "钥匙串访问".into(),
+                    pid: 200,
+                    bundle_id: Some("com.apple.keychainaccess".into()),
+                    frontmost: false,
+                    windows: vec![],
+                },
+                AppInfo {
+                    name: "Notes".into(),
+                    pid: 300,
+                    bundle_id: Some("com.apple.Notes".into()),
+                    frontmost: false,
+                    windows: vec![],
+                },
+            ]),
+            ..MockBackend::default()
+        });
+        let service = ToolService::new(backend.clone(), ComputerUseConfig::default());
+
+        // Frontmost allowed app succeeds
+        let ok = service.invoke_tool(req("ui_tree", json!({}), false)).await;
+        assert!(!ok.is_error);
+
+        // Explicit pid of denied app (with localized name + denied bundle_id) -> blocked
+        let denied_pid = service
+            .invoke_tool(req("ui_tree", json!({"pid": 200}), false))
+            .await;
+        assert!(denied_pid.is_error);
+        assert!(denied_pid.output.contains("denied-apps"));
+
+        // Explicit localized app_name of denied app -> blocked
+        let denied_name = service
+            .invoke_tool(req("ui_tree", json!({"app_name": "钥匙串访问"}), false))
+            .await;
+        assert!(denied_name.is_error);
+        assert!(denied_name.output.contains("denied-apps"));
+
+        // Unknown pid when denied-apps is non-empty -> fail-closed blocked
+        let unknown_pid = service
+            .invoke_tool(req("ui_tree", json!({"pid": 99999}), false))
+            .await;
+        assert!(unknown_pid.is_error);
+        assert!(unknown_pid.output.contains("denied-apps"));
+
+        // Allowed-apps rejects non-whitelisted app
+        service
+            .update_config(ComputerUseConfig {
+                allowed_apps: vec!["Safari".into()],
+                ..ComputerUseConfig::default()
+            })
+            .await;
+        let non_allowed = service
+            .invoke_tool(req("ui_tree", json!({"app_name": "Notes"}), false))
+            .await;
+        assert!(non_allowed.is_error);
+        assert!(non_allowed.output.contains("allowed-apps"));
+
+        // Missing frontmost app when denied-apps is non-empty -> fail-closed blocked
+        backend.apps.lock().unwrap().clear();
+        let no_frontmost = service.invoke_tool(req("ui_tree", json!({}), false)).await;
+        assert!(no_frontmost.is_error);
+        assert!(no_frontmost.output.contains("denied-apps"));
     }
 }

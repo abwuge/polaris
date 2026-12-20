@@ -376,30 +376,77 @@ fn contains_ascii_word(haystack: &str, needle: &str) -> bool {
 }
 
 /// Classifies a real user message as explicit confirmation, explicit denial, or neither.
-/// Denial checks always take precedence over approval keywords so negations like "不要继续"
-/// or "do not proceed" can never be misclassified as approval.
+/// Denial checks always take precedence over pause/question/approval keywords, and pauses or
+/// questions never resolve to approval.
 pub fn classify_user_confirmation(text: &str) -> UserConfirmationDecision {
     let trimmed = text.trim();
     if trimmed.is_empty() {
         return UserConfirmationDecision::None;
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower = trimmed.to_ascii_lowercase().replace('’', "'");
     let stripped = lower.trim_matches(|c: char| {
         c.is_whitespace() || matches!(c, '。' | '!' | '！' | '.' | ',' | '，' | '~' | '～' | '?' | '？')
     });
 
     const ZH_DENY: &[&str] = &[
         "取消", "拒绝", "不要", "停止", "不同意", "不允许", "不确认", "不继续", "不执行",
-        "不行", "别执行", "别继续", "算了",
+        "不行", "别执行", "别继续", "算了", "不需要", "不必", "不用", "禁止", "暂不",
+        "请勿", "切勿", "勿执行", "勿继续", "别再", "先别", "不批准", "不放行", "不准",
+        "不许", "放弃", "终止", "中止", "撤销", "撤回", "驳回", "不能继续", "不能执行",
+        "不能确认", "不能同意", "不能允许", "不可继续", "不可执行", "别确认", "别动",
+        "别点", "别按", "别发",
     ];
-    if ZH_DENY.iter().any(|kw| lower.contains(kw)) {
+    if ZH_DENY.iter().any(|kw| lower.contains(kw))
+        || (lower.contains("不可以") && !lower.contains("可不可以"))
+    {
         return UserConfirmationDecision::Deny;
     }
     const EN_DENY: &[&str] = &[
         "cancel", "deny", "no", "reject", "stop", "abort", "decline", "don't", "do not",
+        "never", "not yet", "not now", "nope", "nah", "refuse", "forbid", "disallow",
+        "cannot", "can't", "won't", "shouldn't", "should not", "mustn't", "must not",
+        "not ok", "not okay", "not allowed", "not approved", "not confirmed",
+        "rather not", "better not",
     ];
     if EN_DENY.iter().any(|kw| contains_ascii_word(&lower, kw)) {
         return UserConfirmationDecision::Deny;
+    }
+
+    const ZH_PAUSE: &[&str] = &[
+        "等一下", "等一等", "等等", "等会儿", "等会", "稍等", "先等等", "先等",
+        "暂停", "慢着", "不确定", "不太确定", "确认一下", "核对一下", "核实一下",
+        "检查一下", "先看看", "让我看看", "我想想",
+    ];
+    if ZH_PAUSE.iter().any(|kw| lower.contains(kw)) {
+        return UserConfirmationDecision::None;
+    }
+    const EN_PAUSE: &[&str] = &[
+        "wait", "hold on", "hang on", "pause", "one sec", "one second", "one moment",
+        "just a sec", "just a moment", "give me a sec", "give me a moment",
+        "let me check", "not sure", "unsure", "maybe later",
+    ];
+    if EN_PAUSE.iter().any(|kw| contains_ascii_word(&lower, kw)) {
+        return UserConfirmationDecision::None;
+    }
+
+    if lower.contains('?') || lower.contains('？') {
+        return UserConfirmationDecision::None;
+    }
+    const ZH_QUESTION: &[&str] = &[
+        "为什么", "为何", "怎么", "哪", "什么", "啥", "是否", "是不是", "能否", "能不能",
+        "可否", "可不可以", "要不要", "好不好", "行不行", "吗", "呢", "请问", "问一下",
+    ];
+    if ZH_QUESTION.iter().any(|kw| lower.contains(kw)) {
+        return UserConfirmationDecision::None;
+    }
+    const EN_QUESTION: &[&str] = &[
+        "why", "which", "what", "where", "who", "whom", "whose", "when", "how",
+        "should we", "should i", "shall we", "could you", "can you", "can we",
+        "would you", "do we", "do you", "are you", "is it", "is this", "is that",
+        "whether",
+    ];
+    if EN_QUESTION.iter().any(|kw| contains_ascii_word(&lower, kw)) {
+        return UserConfirmationDecision::None;
     }
 
     const ZH_APPROVE: &[&str] = &["确认", "同意", "允许", "继续", "执行", "可以", "批准", "放行"];
@@ -678,6 +725,15 @@ mod tests {
             "不要继续",
             "停止",
             "不同意",
+            "不需要继续",
+            "不必继续",
+            "禁止继续",
+            "暂不执行",
+            "请勿执行",
+            "别再继续",
+            "先别",
+            "先别执行",
+            "不可以继续",
             "cancel",
             "deny",
             "no",
@@ -685,6 +741,12 @@ mod tests {
             "stop",
             "do not proceed",
             "don't confirm",
+            "don’t proceed",
+            "never",
+            "never proceed",
+            "not yet",
+            "not yet, let me check",
+            "not now",
         ] {
             assert_eq!(
                 classify_user_confirmation(text),
@@ -693,7 +755,36 @@ mod tests {
             );
         }
 
-        for text in ["你好，帮我查一下日志", "now check status", "请先截图看看"] {
+        for text in [
+            "你好，帮我查一下日志",
+            "now check status",
+            "请先截图看看",
+            // Pause / hesitation phrases must not auto-approve
+            "等一下",
+            "等一下再继续",
+            "稍等",
+            "稍等，我确认一下",
+            "wait",
+            "wait, let me confirm first",
+            "hold on",
+            "hold on, proceed later",
+            "not sure if we should proceed",
+            // Questions (with or without question marks) must never approve
+            "为什么要确认？",
+            "为什么要确认",
+            "为何要继续执行？",
+            "先确认一下目标窗口？",
+            "先确认一下目标窗口",
+            "确定要执行吗",
+            "可不可以继续？",
+            "确认？",
+            "ok?",
+            "Should we proceed?",
+            "Should we proceed",
+            "Why do you need confirmation?",
+            "Which window will you proceed with",
+            "Could you confirm the target app",
+        ] {
             assert_eq!(
                 classify_user_confirmation(text),
                 UserConfirmationDecision::None,
