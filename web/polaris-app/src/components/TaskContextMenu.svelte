@@ -4,6 +4,8 @@
     Archive,
     BellOff,
     Check,
+    Download,
+    FileCode2,
     Folder,
     Link,
     Pencil,
@@ -18,6 +20,7 @@
     Trash2,
   } from "@lucide/svelte";
   import type { TaskRow } from "../lib/protocol/generated";
+  import type { ConversationExportFormat } from "../lib/conversation-tools";
   import { t, taskStatusLabel } from "../lib/i18n";
   import { taskDisplayTitle, workspaceShortName } from "../lib/sidebar-tasks";
 
@@ -39,6 +42,7 @@
     onNewTaskInWorkspace,
     onCopyLink,
     onCopyWorkspacePath,
+    onExport,
     onRemove,
   }: {
     task: TaskRow;
@@ -58,6 +62,7 @@
     onNewTaskInWorkspace: (task: TaskRow) => void;
     onCopyLink: (task: TaskRow) => void;
     onCopyWorkspacePath: (task: TaskRow) => void;
+    onExport?: (task: TaskRow, format: ConversationExportFormat) => void;
     onRemove: (task: TaskRow) => void;
   } = $props();
 
@@ -350,6 +355,31 @@
           <Folder size={ICON_SIZE} strokeWidth={ICON_STROKE} />
         </span>
         <span class="task-menu-label">{t("app.copyWorkspacePath")}</span>
+      </button>
+    {/if}
+
+    {#if onExport}
+      <button
+        type="button"
+        class="task-menu-item"
+        role="menuitem"
+        onclick={() => onExport(task, "markdown")}
+      >
+        <span class="task-menu-icon" aria-hidden="true">
+          <Download size={ICON_SIZE} strokeWidth={ICON_STROKE} />
+        </span>
+        <span class="task-menu-label">{t("export.menuMarkdown")}</span>
+      </button>
+      <button
+        type="button"
+        class="task-menu-item"
+        role="menuitem"
+        onclick={() => onExport(task, "json")}
+      >
+        <span class="task-menu-icon" aria-hidden="true">
+          <FileCode2 size={ICON_SIZE} strokeWidth={ICON_STROKE} />
+        </span>
+        <span class="task-menu-label">{t("export.menuJson")}</span>
       </button>
     {/if}
   </div>

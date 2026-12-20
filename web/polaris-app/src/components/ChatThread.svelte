@@ -28,6 +28,14 @@
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
   import {
+    applyDomSearchHighlight,
+    buildConversationOutline,
+    clearDomSearchHighlight,
+    revealToolStepForSearch,
+    scrollSearchMatchIntoView,
+    type ConversationSearchOccurrence,
+  } from "../lib/conversation-tools";
+  import {
     computeSelectionToolbarPosition,
     extractArticleSelection,
     findSelectedArticle,
@@ -46,6 +54,7 @@
   import ToolStepGroup from "./ToolStepGroup.svelte";
   import ChatMessageRow from "./ChatMessageRow.svelte";
   import ChatComposer from "./ChatComposer.svelte";
+  import ConversationOutline from "./ConversationOutline.svelte";
   import QualityHistory from "./QualityHistory.svelte";
 
   let {
@@ -73,6 +82,13 @@
     stoppingMember = false,
     onStopMember,
     onselectAgent,
+    searchQuery = "",
+    activeSearchMatch = null,
+    searchNavigationNonce = 0,
+    outlineOpen = false,
+    deliveredMessageId,
+    taskCreatedAt = "",
+    onCloseOutline,
   }: {
     session: Session;
     taskId: string;
@@ -98,6 +114,13 @@
     stoppingMember?: boolean;
     onStopMember?: () => Promise<void> | void;
     onselectAgent?: (id: AgentId) => void;
+    searchQuery?: string;
+    activeSearchMatch?: ConversationSearchOccurrence | null;
+    searchNavigationNonce?: number;
+    outlineOpen?: boolean;
+    deliveredMessageId?: string;
+    taskCreatedAt?: string;
+    onCloseOutline?: () => void;
   } = $props();
 
   const draft = $derived(session.chatDraft(taskId, channel));
@@ -333,6 +356,127 @@
     void el.offsetWidth;
     el.classList.add("msg-flash");
   }
+
+  const outlineNodes = $derived(
+    outlineOpen
+      ? buildConversationOutline({
+          timeline,
+          agents: session.agents,
+          initialMessage,
+          initialImages,
+          initialArtifacts,
+          showInitialGoal: Boolean(
+            initialMessage || initialImages.length || initialArtifacts.length,
+          ),
+          fallbackResult: result,
+          deliveredMessageId,
+          createdAt: taskCreatedAt,
+        })
+      : [],
+  );
+
+  let activeOutlineDomId = $state<string | null>(null);
+  let outlineSyncFrame = 0;
+
+  function syncActiveOutlineNode(): void {
+    if (!outlineOpen || !viewport || outlineNodes.length === 0) {
+      activeOutlineDomId = null;
+      return;
+    }
+    const vpTop = viewport.getBoundingClientRect().top + 88;
+    let current = outlineNodes[0].domId;
+    for (const node of outlineNodes) {
+      const el = document.getElementById(node.domId);
+      if (!el || !viewport.contains(el)) continue;
+      if (el.getBoundingClientRect().top <= vpTop) {
+        current = node.domId;
+      } else {
+        break;
+      }
+    }
+    activeOutlineDomId = current;
+  }
+
+  function scheduleOutlineSync(): void {
+    if (!outlineOpen || outlineSyncFrame) return;
+    outlineSyncFrame = window.requestAnimationFrame(() => {
+      outlineSyncFrame = 0;
+      syncActiveOutlineNode();
+    });
+  }
+
+  $effect(() => {
+    if (!outlineOpen) {
+      activeOutlineDomId = null;
+      return;
+    }
+    outlineNodes.length;
+    void tick().then(() => syncActiveOutlineNode());
+    return () => {
+      if (outlineSyncFrame) {
+        window.cancelAnimationFrame(outlineSyncFrame);
+        outlineSyncFrame = 0;
+      }
+    };
+  });
+
+  function jumpToOutlineNode(domId: string): void {
+    const el = document.getElementById(domId);
+    if (!el || !viewport?.contains(el)) return;
+    sourceAnchor = null;
+    follow = false;
+    activeOutlineDomId = domId;
+    revealSource(el, "smooth");
+    flashElement(el);
+    if (typeof window !== "undefined" && window.innerWidth <= 960) {
+      onCloseOutline?.();
+    }
+  }
+
+  let lastAppliedNavNonce = -1;
+  $effect(() => {
+    const q = searchQuery.trim();
+    const match = activeSearchMatch && activeSearchMatch.channel === channel ? activeSearchMatch : null;
+    const navNonce = searchNavigationNonce;
+    messages.length;
+
+    if (!q) {
+      clearDomSearchHighlight(messageList);
+      lastAppliedNavNonce = -1;
+      return;
+    }
+
+    let cancelled = false;
+    if (match?.toolLocation) {
+      untrack(() => revealToolStepForSearch(session, match.toolLocation!));
+    }
+
+    void tick().then(() => {
+      if (cancelled || !messageList || !viewport) return;
+      const shouldScroll = Boolean(match && navNonce !== lastAppliedNavNonce);
+      const applied = applyDomSearchHighlight(
+        messageList,
+        q,
+        match?.domId ?? null,
+        match?.occurrenceInTarget ?? 0,
+      );
+      if (shouldScroll && (applied.article || applied.range)) {
+        lastAppliedNavNonce = navNonce;
+        follow = false;
+        sourceAnchor = null;
+        scrollSearchMatchIntoView(viewport, applied.article, applied.range, "auto");
+        if (applied.article) {
+          flashElement(applied.article);
+        }
+        updateScrollPosition();
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      clearDomSearchHighlight(messageList);
+    };
+  });
 
   function scrollToBottom(): void {
     sourceAnchor = null;
@@ -1245,59 +1389,71 @@
       {/if}
     {/snippet}
 
-    <div
-      class="chat-stream"
-      class:locating={sourceAnchor !== null}
-      bind:this={viewport}
-      onfocusout={(event) => {
-        if (event.target === sourceAnchor) sourceAnchor = null;
-      }}
-      onclickcapture={onDisclosure}
-      onkeydowncapture={(event) => {
-        if (event.key === "Enter" || event.key === " ") onDisclosure(event);
-      }}
-      onscrollcapture={(event) => {
-        if (!selectionToolbar) return;
-        if (event.target === viewport) {
-          if (
-            viewport.scrollTop !== selectionToolbar.scrollTop ||
-            viewport.scrollLeft !== selectionToolbar.scrollLeft
-          ) {
+    <div class="chat-stream-stage">
+      <div
+        class="chat-stream"
+        class:locating={sourceAnchor !== null}
+        bind:this={viewport}
+        onfocusout={(event) => {
+          if (event.target === sourceAnchor) sourceAnchor = null;
+        }}
+        onclickcapture={onDisclosure}
+        onkeydowncapture={(event) => {
+          if (event.key === "Enter" || event.key === " ") onDisclosure(event);
+        }}
+        onscrollcapture={(event) => {
+          if (!selectionToolbar) return;
+          if (event.target === viewport) {
+            if (
+              viewport.scrollTop !== selectionToolbar.scrollTop ||
+              viewport.scrollLeft !== selectionToolbar.scrollLeft
+            ) {
+              closeSelectionToolbar();
+            }
+          } else {
             closeSelectionToolbar();
           }
-        } else {
-          closeSelectionToolbar();
-        }
-      }}
-      onscroll={() => {
-        if (!viewport) return;
-        // The browser may deliver a scroll event already queued before the menu opened.
-        if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
-          viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
-        if (viewport.scrollTop === lastScrollTop) return;
-        // A loading placeholder can disappear and clamp scrollTop, then an
-        // image can grow before that scroll event reaches us. Measure how far
-        // the reader moved against the previous end as well as the new one.
-        const stayedNearEnd = following && lastScrollEnd - viewport.scrollTop < followDistance;
-        sourceAnchor = null;
-        updateScrollPosition();
-        follow = stayedNearEnd || !moreBelow;
-      }}
-    >
-      <div class="chat-content" bind:this={messageList}>{@render threadContent()}</div>
+        }}
+        onscroll={() => {
+          if (!viewport) return;
+          scheduleOutlineSync();
+          // The browser may deliver a scroll event already queued before the menu opened.
+          if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
+            viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
+          if (viewport.scrollTop === lastScrollTop) return;
+          // A loading placeholder can disappear and clamp scrollTop, then an
+          // image can grow before that scroll event reaches us. Measure how far
+          // the reader moved against the previous end as well as the new one.
+          const stayedNearEnd = following && lastScrollEnd - viewport.scrollTop < followDistance;
+          sourceAnchor = null;
+          updateScrollPosition();
+          follow = stayedNearEnd || !moreBelow;
+        }}
+      >
+        <div class="chat-content" bind:this={messageList}>{@render threadContent()}</div>
+      </div>
+
+      {#if moreBelow}
+        <button
+          type="button"
+          class="jump-bottom"
+          bind:this={jumpBottomEl}
+          onclick={scrollToBottom}
+          aria-label={t("chat.scrollToLatest")}
+        >
+          <ArrowDown size={13} />
+          <span>{t("chat.latestMessages")}</span>
+        </button>
+      {/if}
     </div>
 
-    {#if moreBelow}
-      <button
-        type="button"
-        class="jump-bottom"
-        bind:this={jumpBottomEl}
-        onclick={scrollToBottom}
-        aria-label={t("chat.scrollToLatest")}
-      >
-        <ArrowDown size={13} />
-        <span>{t("chat.latestMessages")}</span>
-      </button>
+    {#if outlineOpen}
+      <ConversationOutline
+        nodes={outlineNodes}
+        activeDomId={activeOutlineDomId}
+        onJump={jumpToOutlineNode}
+        onClose={() => onCloseOutline?.()}
+      />
     {/if}
   </div>
 
@@ -1564,6 +1720,15 @@
   .chat-body-wrap {
     position: relative;
     flex: 1;
+    min-height: 0;
+    display: flex;
+    flex-direction: row;
+  }
+
+  .chat-stream-stage {
+    position: relative;
+    flex: 1;
+    min-width: 0;
     min-height: 0;
     display: flex;
     flex-direction: column;

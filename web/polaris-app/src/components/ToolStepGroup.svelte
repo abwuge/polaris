@@ -535,7 +535,7 @@
   </div>
 {/snippet}
 
-<div class="tool-group-row">
+<div class="tool-group-row" id={`chat-tool-group-${messages[0].id}`} tabindex="-1">
   {#if single}
     <div class="single-rail">
       {@render railStepRow(single, false)}

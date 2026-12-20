@@ -1481,3 +1481,29 @@ dialog.modal::backdrop {
   color: var(--text-secondary);
   font-size: 12px;
 }
+
+/* In-conversation search highlights (CSS Custom Highlight API + fallback) */
+::highlight(polaris-find) {
+  background-color: rgba(251, 191, 36, 0.32);
+  color: inherit;
+}
+
+::highlight(polaris-find-current) {
+  background-color: rgba(245, 158, 11, 0.85);
+  color: #111113;
+}
+
+:root[data-theme="light"] ::highlight(polaris-find) {
+  background-color: rgba(245, 158, 11, 0.28);
+}
+
+:root[data-theme="light"] ::highlight(polaris-find-current) {
+  background-color: rgba(245, 158, 11, 0.72);
+  color: #111113;
+}
+
+[data-search-current="true"] {
+  outline: 1.5px solid var(--status-warn);
+  outline-offset: -1px;
+  border-radius: var(--radius-sm);
+}

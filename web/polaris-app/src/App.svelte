@@ -33,6 +33,18 @@
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import { compactPercent, primaryBucket, quotaTone } from "./lib/agent-usage";
   import { taskDisplayTitle } from "./lib/sidebar-tasks";
+  import {
+    assistantMainMessages,
+    memberLabel,
+    rootAssistant,
+  } from "./lib/chat";
+  import {
+    buildConversationJson,
+    buildConversationMarkdown,
+    downloadConversationFile,
+    exportFilename,
+    type ConversationExportFormat,
+  } from "./lib/conversation-tools";
   import { t, tDynamic } from "./lib/i18n";
   import type { ProjectTodo, TaskRow } from "./lib/protocol/generated";
   import { Theme } from "./lib/theme.svelte";
@@ -45,6 +57,7 @@
   import MemoryPanel from "./MemoryPanel.svelte";
 
   const session = new Session();
+  $effect(() => window.__POLARIS_FIND_TITLE__?.(t("find.barLabel")));
   const theme = new Theme();
   setContext(conversationTitleContext, (id: string) => session.conversationTitle(id));
   setContext(conversationReferenceContext, (ref: string) => session.resolveConversationReference(ref));
@@ -205,6 +218,90 @@
   function newTaskFromMenu(task: TaskRow): void {
     closeTaskMenu(false);
     if (task.workspace?.trim()) openNewTaskInWorkspace(task.workspace);
+  }
+
+  async function exportTaskFromMenu(
+    task: TaskRow,
+    format: ConversationExportFormat,
+  ): Promise<void> {
+    closeTaskMenu(true);
+    let exportedFilename = "";
+    await session.perform(async () => {
+      let title = taskDisplayTitle(task);
+      let goal = task.goal_text;
+      let status = task.status;
+      let agents = session.agents;
+      let messages = session.messages;
+      let initialImages = session.initialImages;
+      let initialArtifacts = session.initialArtifacts;
+
+      if (session.selected !== task.id) {
+        const snapshot = await session.request({
+          type: "get_task_snapshot",
+          task_id: task.id,
+        });
+        if (snapshot.type !== "task_snapshot" || snapshot.task_id !== task.id) {
+          throw new Error(t("export.errorFailed"));
+        }
+        title = (snapshot.title?.trim() ? tDynamic(snapshot.title.trim()) : "") || title;
+        goal = snapshot.goal_text;
+        status = snapshot.status;
+        agents = snapshot.agents;
+        messages = snapshot.messages;
+        initialImages = snapshot.initial_images ?? [];
+        initialArtifacts = snapshot.initial_artifacts ?? [];
+      } else if (session.taskTitle?.trim()) {
+        title = tDynamic(session.taskTitle.trim());
+      }
+
+      const assistant = rootAssistant(agents);
+      const result = assistant?.status === "succeeded" ? assistant.result : "";
+      const deliveredMessage =
+        result && assistant && !messages.some((m) => m.kind === "delivery")
+          ? messages
+              .filter(
+                (m) =>
+                  m.sender.type === "role" &&
+                  m.sender.role === assistant.id &&
+                  m.kind === "reply" &&
+                  m.reply_to === null &&
+                  m.content === result,
+              )
+              .at(-1)
+          : undefined;
+      const mainMessages = assistantMainMessages(messages, assistant?.id, deliveredMessage?.id);
+      const fallbackResult =
+        !messages.some((m) => m.kind === "delivery") && !deliveredMessage ? result : "";
+      const exportInput = {
+        taskId: task.id,
+        title,
+        status,
+        workspace: task.workspace,
+        scope: "current" as const,
+        channel: "assistant",
+        channelLabel: assistant ? memberLabel(agents, assistant.id) : t("ws.channel.assistant"),
+        includeTools: false,
+        initialMessage: goal,
+        initialImages,
+        initialArtifacts,
+        showInitialGoal: true,
+        fallbackResult,
+        messages: mainMessages,
+        allMessages: messages,
+        agents,
+        assistantId: assistant?.id,
+        deliveredMessageId: deliveredMessage?.id,
+      };
+      const content =
+        format === "markdown"
+          ? buildConversationMarkdown(exportInput)
+          : buildConversationJson(exportInput);
+      const filename = exportFilename(title, format);
+      if (await downloadConversationFile(filename, content, format)) exportedFilename = filename;
+    });
+    if (exportedFilename) {
+      session.notice = t("export.noticeExported", { filename: exportedFilename });
+    }
   }
 
   async function openRenameDialog(task: TaskRow): Promise<void> {
@@ -909,6 +1006,7 @@
     onNewTaskInWorkspace={newTaskFromMenu}
     onCopyLink={(task) => void copyTaskLink(task)}
     onCopyWorkspacePath={(task) => void copyWorkspacePath(task)}
+    onExport={(task, format) => void exportTaskFromMenu(task, format)}
     onRemove={(task) => void openRemoveDialog(task)}
   />
 {/if}

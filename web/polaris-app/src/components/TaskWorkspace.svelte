@@ -15,6 +15,8 @@
     Download,
     GitCompare,
     X,
+    Search,
+    ListTree,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import { DEFAULT_SETTINGS, type AgentId, type ArtifactRef } from "../lib/protocol/generated";
@@ -55,10 +57,24 @@
     MIN_ARTIFACT_PANEL_WIDTH,
     uiPreferences,
   } from "../lib/ui-preferences.svelte";
+  import {
+    buildConversationJson,
+    buildConversationMarkdown,
+    downloadConversationFile,
+    exportFilename,
+    revealToolStepForSearch,
+    searchConversation,
+    visibleConversationChannels,
+    type ConversationExportFormat,
+    type ConversationExportScope,
+    type ConversationSearchScope,
+  } from "../lib/conversation-tools";
   import RoleTree from "./RoleTree.svelte";
   import ActivityFeed from "./ActivityFeed.svelte";
   import ModelUsage from "./ModelUsage.svelte";
   import ChatThread from "./ChatThread.svelte";
+  import ConversationFindBar from "./ConversationFindBar.svelte";
+  import ConversationExportMenu from "./ConversationExportMenu.svelte";
   import TaskAssignments from "./TaskAssignments.svelte";
   import TaskMemoryToggle from "./TaskMemoryToggle.svelte";
   import ArtifactWorkbench from "./ArtifactWorkbench.svelte";
@@ -699,13 +715,14 @@
           : t("ws.loadingTask")),
   );
 
-  const fallbackResult = $derived(
-    showInitialGoal &&
+  const taskFallback = $derived(
       !session.messages.some((message) => message.kind === "delivery") &&
       !deliveredMessage
       ? result
       : "",
   );
+
+  const fallbackResult = $derived(showInitialGoal ? taskFallback : "");
 
   function channelLabel(key: string): string {
     const roles = key.split(",") as AgentId[];
@@ -737,6 +754,251 @@
     activeChannel = ch;
     closePanelOnCompact();
   }
+
+  // ---- In-conversation Find, Outline & Export ----
+  const findShortcut =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent)
+      ? "⌘F"
+      : "Ctrl+F";
+
+  let findBarRef = $state<ConversationFindBar>();
+  let findOpen = $state(false);
+  let findQuery = $state("");
+  let findIncludeTools = $state(true);
+  let findScope = $state<ConversationSearchScope>("current");
+  let findActiveIndex = $state(0);
+  let searchNavigationNonce = $state(0);
+  let outlineOpen = $state(false);
+  let exportOpen = $state(false);
+
+  const hasMultipleChannels = $derived(hasTeam || activeChannel !== "assistant");
+
+  function displayChannelLabel(channel: string): string {
+    if (channel === "assistant") {
+      return assistant ? roleName(assistant.id) : t("ws.channel.assistant");
+    }
+    if (channel === "all") return t("ws.channel.group");
+    if (channel.startsWith("role:")) {
+      return roleName(channel.slice(5) as AgentId);
+    }
+    return channelLabel(channel);
+  }
+
+  const taskMessages = $derived(session.messages.filter(m => m.task_id === session.selected));
+  const channels = $derived(visibleConversationChannels(
+    taskMessages, session.agents, assistant?.id, deliveredMessage?.id,
+  ));
+  const visibleMessages = $derived(taskMessages.filter(m => channels.has(m.id)));
+  const searchResult = $derived(
+    findOpen && findQuery.trim()
+      ? searchConversation({
+          query: findQuery,
+          scope: hasMultipleChannels ? findScope : "current",
+          includeTools: findIncludeTools,
+          activeChannel,
+          activeMessages: activeMessages.filter(m => m.task_id === session.selected),
+          allMessages: visibleMessages,
+          channels,
+          agents: session.agents,
+          assistantId: assistant?.id,
+          deliveredMessageId: deliveredMessage?.id,
+          initialMessage: session.goal,
+          showInitialGoal,
+          fallbackResult: taskFallback,
+          groupSeconds: session.settings?.tuning.chat_group_secs,
+          channelLabel: displayChannelLabel,
+        })
+      : { query: "", hits: [], occurrences: [], total: 0, channelCount: 0 },
+  );
+
+  const activeSearchMatch = $derived(
+    searchResult.occurrences[findActiveIndex] ?? null,
+  );
+
+  function activateSearchMatch(index: number): void {
+    const match = searchResult.occurrences[index];
+    if (!match) return;
+    if (match.toolLocation) {
+      revealToolStepForSearch(session, match.toolLocation);
+    }
+    if (match.channel !== activeChannel) {
+      activeChannel = match.channel;
+    }
+    searchNavigationNonce += 1;
+  }
+
+  let lastSearchSignature = "";
+  $effect(() => {
+    const sig = findOpen
+      ? `${findQuery.trim().toLowerCase()}\0${hasMultipleChannels ? findScope : "current"}\0${findIncludeTools}`
+      : "";
+    if (sig === lastSearchSignature) return;
+    lastSearchSignature = sig;
+    if (!sig) {
+      findActiveIndex = 0;
+      return;
+    }
+    findActiveIndex = 0;
+    const first = untrack(() => searchResult.occurrences[0]);
+    if (first) {
+      untrack(() => activateSearchMatch(0));
+    }
+  });
+
+  $effect(() => {
+    if (searchResult.total > 0 && findActiveIndex >= searchResult.total) {
+      findActiveIndex = searchResult.total - 1;
+    }
+  });
+
+  function openFindBar(): void {
+    exportOpen = false;
+    findOpen = true;
+    void tick().then(() => findBarRef?.focusInput(true));
+  }
+
+  function closeFindBar(): void {
+    findOpen = false;
+    findQuery = "";
+    findActiveIndex = 0;
+  }
+
+  function stepSearch(delta: 1 | -1): void {
+    const total = searchResult.total;
+    if (total === 0) return;
+    const next = (findActiveIndex + delta + total) % total;
+    findActiveIndex = next;
+    activateSearchMatch(next);
+  }
+
+  function buildExportPayload(opts: {
+    format: ConversationExportFormat;
+    scope: ConversationExportScope;
+    includeTools: boolean;
+  }): { filename: string; content: string } {
+    const input = {
+      taskId: session.selected ?? "",
+      title: headerTitle,
+      status: session.status,
+      workspace: ownTask?.workspace ?? "",
+      scope: opts.scope,
+      channel: activeChannel,
+      channelLabel: activeTitle,
+      includeTools: opts.includeTools,
+      initialMessage: session.goal,
+      initialImages: session.initialImages,
+      initialArtifacts: session.initialArtifacts,
+      showInitialGoal: opts.scope === "all" || showInitialGoal,
+      fallbackResult: opts.scope === "all" ? taskFallback : fallbackResult,
+      messages: activeMessages,
+      allMessages: visibleMessages,
+      channels,
+      agents: session.agents,
+      assistantId: assistant?.id,
+      deliveredMessageId: deliveredMessage?.id,
+      resolveChannelLabel: displayChannelLabel,
+    };
+    const content =
+      opts.format === "markdown"
+        ? buildConversationMarkdown(input)
+        : buildConversationJson(input);
+    return {
+      filename: exportFilename(headerTitle, opts.format),
+      content,
+    };
+  }
+
+  function handleExportDownload(opts: {
+    format: ConversationExportFormat;
+    scope: ConversationExportScope;
+    includeTools: boolean;
+  }): void {
+    const { filename, content } = buildExportPayload(opts);
+    void session.perform(async () => {
+      if (await downloadConversationFile(filename, content, opts.format)) {
+        session.notice = t("export.noticeExported", { filename });
+      }
+    });
+  }
+
+  async function handleExportCopy(opts: {
+    format: ConversationExportFormat;
+    scope: ConversationExportScope;
+    includeTools: boolean;
+  }): Promise<boolean> {
+    const { content } = buildExportPayload(opts);
+    try {
+      await navigator.clipboard.writeText(content);
+      session.notice = t("export.noticeCopied");
+      return true;
+    } catch {
+      session.notice = t("export.errorFailed");
+      return false;
+    }
+  }
+
+  const currentExportMessageCount = $derived(
+    activeMessages.filter((m) => m.kind !== "tool").length +
+      (showInitialGoal && visibleInitialGoal ? 1 : 0),
+  );
+  const currentExportToolCount = $derived(
+    activeMessages.filter((m) => m.kind === "tool").length,
+  );
+  const allExportMessageCount = $derived(
+    visibleMessages.filter((m) => m.kind !== "tool").length +
+      (sanitizeTaskGoal(session.goal) ? 1 : 0),
+  );
+  const allExportToolCount = $derived(
+    visibleMessages.filter((m) => m.kind === "tool").length,
+  );
+
+  onMount(() => {
+    const onDesktopFind = () => {
+      if (session.view !== "tasks" || !session.selected) return;
+      openFindBar();
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (session.view !== "tasks" || !session.selected) return;
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === "f"
+      ) {
+        if (document.querySelector("dialog[open]")) return;
+        event.preventDefault();
+        openFindBar();
+        return;
+      }
+      if (event.key === "Escape") {
+        if (exportOpen) {
+          event.preventDefault();
+          exportOpen = false;
+        } else if (findOpen) {
+          event.preventDefault();
+          closeFindBar();
+        }
+      }
+    };
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        exportOpen &&
+        event.target instanceof Element &&
+        !event.target.closest(".ws-export-wrap")
+      ) {
+        exportOpen = false;
+      }
+    };
+    window.addEventListener("polaris-find", onDesktopFind);
+    window.addEventListener("keydown", onKeyDown);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("polaris-find", onDesktopFind);
+      window.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("pointerdown", onPointerDown);
+    };
+  });
 
   async function recoverTask(): Promise<void> {
     const taskId = session.selected;
@@ -896,6 +1158,57 @@
       <button
         type="button"
         class="icon-btn ws-tool-btn"
+        class:toolbar-active={findOpen}
+        aria-label={t("find.openTitle", { shortcut: findShortcut })}
+        title={t("find.openTitle", { shortcut: findShortcut })}
+        aria-pressed={findOpen}
+        onclick={() => (findOpen ? closeFindBar() : openFindBar())}
+      >
+        <Search size={14} />
+      </button>
+
+      <button
+        type="button"
+        class="icon-btn ws-tool-btn"
+        class:toolbar-active={outlineOpen}
+        aria-label={t("outline.openTitle")}
+        title={t("outline.openTitle")}
+        aria-pressed={outlineOpen}
+        onclick={() => (outlineOpen = !outlineOpen)}
+      >
+        <ListTree size={14} />
+      </button>
+
+      <div class="ws-export-wrap">
+        <button
+          type="button"
+          class="icon-btn ws-tool-btn"
+          class:toolbar-active={exportOpen}
+          aria-label={t("export.openTitle")}
+          title={t("export.openTitle")}
+          aria-expanded={exportOpen}
+          aria-haspopup="dialog"
+          onclick={() => (exportOpen = !exportOpen)}
+        >
+          <Download size={14} />
+        </button>
+        {#if exportOpen}
+          <ConversationExportMenu
+            {hasTeam}
+            currentMessageCount={currentExportMessageCount}
+            currentToolCount={currentExportToolCount}
+            allMessageCount={allExportMessageCount}
+            allToolCount={allExportToolCount}
+            onExport={handleExportDownload}
+            onCopy={handleExportCopy}
+            onClose={() => (exportOpen = false)}
+          />
+        {/if}
+      </div>
+
+      <button
+        type="button"
+        class="icon-btn ws-tool-btn"
         class:toolbar-active={panel === "team"}
         aria-label={t("ws.members")}
         title={t("ws.teamMembers")}
@@ -973,6 +1286,21 @@
     style={panel === "artifacts" ? `--artifact-panel-width: ${effectiveArtifactPanelWidth}px` : undefined}
   >
     <section class="ws-stage">
+      {#if findOpen}
+        <ConversationFindBar
+          bind:this={findBarRef}
+          bind:query={findQuery}
+          bind:includeTools={findIncludeTools}
+          bind:scope={findScope}
+          {hasMultipleChannels}
+          activeIndex={findActiveIndex}
+          total={searchResult.total}
+          activeMatch={activeSearchMatch}
+          onPrev={() => stepSearch(-1)}
+          onNext={() => stepSearch(1)}
+          onClose={closeFindBar}
+        />
+      {/if}
       <div class="ws-chat-host">
         {#key activeChannel}
           <ChatThread
@@ -1002,6 +1330,13 @@
             onStopMember={stopSelectedChild}
             onselectAgent={selectAgent}
             messages={activeMessages}
+            searchQuery={findOpen ? findQuery : ""}
+            {activeSearchMatch}
+            {searchNavigationNonce}
+            {outlineOpen}
+            deliveredMessageId={deliveredMessage?.id}
+            taskCreatedAt={session.messages[0]?.timestamp ?? ""}
+            onCloseOutline={() => (outlineOpen = false)}
           />
         {/key}
       </div>
@@ -1376,6 +1711,8 @@
 
   /* Unified Single-Row Top Header */
   .ws-header {
+    position: relative;
+    z-index: 5;
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -1385,6 +1722,11 @@
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
     flex-shrink: 0;
+  }
+
+  .ws-export-wrap {
+    position: relative;
+    display: inline-flex;
   }
 
   .ws-header-main {

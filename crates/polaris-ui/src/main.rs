@@ -45,7 +45,14 @@ enum DesktopEvent {
     #[cfg(target_os = "macos")]
     ConversationDocumentCommitted,
     #[cfg(target_os = "macos")]
-    ConversationDelivered { generation: u64, sequence: u64 },
+    ConversationDelivered {
+        generation: u64,
+        sequence: u64,
+    },
+    #[cfg(target_os = "macos")]
+    SaveConversation(ConversationExport),
+    #[cfg(target_os = "macos")]
+    ConversationSaved(Option<bool>),
     #[cfg(target_os = "macos")]
     PickWorkspace(String),
     #[cfg(target_os = "macos")]
@@ -54,6 +61,10 @@ enum DesktopEvent {
     Notify(macos_notify::DesktopNotificationPayload),
     #[cfg(target_os = "macos")]
     NotificationClicked(macos_notify::NotificationTarget),
+    #[cfg(target_os = "macos")]
+    FindInConversation,
+    #[cfg(target_os = "macos")]
+    FindTitle(String),
 }
 
 fn main() -> Result<()> {
@@ -73,10 +84,10 @@ fn main() -> Result<()> {
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
     let event_proxy = event_loop.create_proxy();
     #[cfg(target_os = "macos")]
-    {
+    let (edit_menu_target, find_item) = {
         macos_open_urls::install();
-        install_edit_menu();
-    }
+        macos_edit_menu::install(event_proxy.clone())
+    };
     #[cfg(target_os = "macos")]
     macos_notify::install(event_proxy.clone());
     #[cfg(target_os = "macos")]
@@ -131,6 +142,18 @@ fn main() -> Result<()> {
             wry::NewWindowResponse::Deny
         })
         .with_ipc_handler(move |request| {
+            #[cfg(target_os = "macos")]
+            if let Ok(FindTitle { find_title }) = serde_json::from_str(request.body()) {
+                if find_title.len() <= 128 && !find_title.contains(char::is_control) {
+                    let _ = ipc_proxy.send_event(DesktopEvent::FindTitle(find_title));
+                }
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if let Ok(export) = serde_json::from_str::<ConversationExport>(request.body()) {
+                let _ = ipc_proxy.send_event(DesktopEvent::SaveConversation(export));
+                return;
+            }
             #[cfg(target_os = "macos")]
             if let Ok(WorkspaceRequest { workspace }) = serde_json::from_str(request.body()) {
                 let _ = ipc_proxy.send_event(DesktopEvent::PickWorkspace(workspace));
@@ -208,7 +231,7 @@ fn main() -> Result<()> {
     event_loop.run(move |event, _, control_flow| {
         let _keep_alive = (&window, &webview, &desktop_control);
         #[cfg(target_os = "macos")]
-        let _keep_status = &status_bar;
+        let _keep_status = (&status_bar, &edit_menu_target);
         #[cfg(target_os = "windows")]
         let _keep_tray = &windows_tray;
         if !matches!(*control_flow, ControlFlow::ExitWithCode(_)) {
@@ -271,6 +294,17 @@ fn main() -> Result<()> {
                 conversations.confirm(macos_document::current(), generation, sequence);
             }
             #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::SaveConversation(export)) => {
+                save_conversation(&window, export, event_proxy.clone());
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::ConversationSaved(saved)) => {
+                let result = serde_json::json!(saved);
+                let _ = webview.evaluate_script(&format!(
+                    "window.dispatchEvent(new CustomEvent('polaris-saved', {{detail: {result}}}));"
+                ));
+            }
+            #[cfg(target_os = "macos")]
             Event::UserEvent(DesktopEvent::PickWorkspace(current)) => {
                 pick_workspace(&window, &current, event_proxy.clone());
             }
@@ -300,6 +334,16 @@ fn main() -> Result<()> {
                 let _ = webview.evaluate_script(&format!(
                     "window.dispatchEvent(new CustomEvent('polaris-desktop-notification-click', {{detail: {detail}}}));"
                 ));
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::FindTitle(title)) => {
+                find_item.setTitle(&objc2_foundation::NSString::from_str(&title));
+            }
+            #[cfg(target_os = "macos")]
+            Event::UserEvent(DesktopEvent::FindInConversation) => {
+                if let Err(error) = webview.evaluate_script(find_in_conversation_script()) {
+                    tracing::warn!(%error, "could not dispatch desktop find event");
+                }
             }
             Event::NewEvents(StartCause::Init) => info!("desktop event loop started"),
             Event::WindowEvent {
@@ -469,6 +513,19 @@ fn desktop_profile_script(server: &ServerJson) -> String {
                 return true;
             };
 
+            window.__POLARIS_FIND_TITLE__ = find_title => window.ipc.postMessage(JSON.stringify({ find_title }));
+            let saving = false;
+            window.__POLARIS_SAVE_CONVERSATION__ = (filename, content) => {
+                if (saving) return Promise.resolve(null);
+                saving = true;
+                return new Promise(resolve => {
+                    window.addEventListener('polaris-saved', event => {
+                        saving = false;
+                        resolve(event.detail);
+                    }, { once: true });
+                    window.ipc.postMessage(JSON.stringify({ filename, conversation: content }));
+                });
+            };
             let pendingPick = null;
             window.__POLARIS_PICK_WORKSPACE__ = workspace => {
                 if (pendingPick) return pendingPick;
@@ -511,77 +568,204 @@ fn is_external_http_url(url: &str) -> bool {
         && !url.bytes().any(|b| b.is_ascii_control() || b == b' ')
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn find_in_conversation_script() -> &'static str {
+    "window.dispatchEvent(new CustomEvent('polaris-find'));"
+}
+
 #[cfg(target_os = "macos")]
-fn install_edit_menu() {
-    use objc2::{sel, MainThreadMarker, MainThreadOnly};
+mod macos_edit_menu {
+    use std::sync::OnceLock;
+
+    use objc2::rc::Retained;
+    use objc2::runtime::AnyObject;
+    use objc2::{define_class, msg_send, sel, AnyThread, MainThreadMarker, MainThreadOnly};
     use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSMenu, NSMenuItem};
-    use objc2_foundation::NSString;
+    use objc2_foundation::{NSObject, NSObjectProtocol, NSString};
+    use tao::event_loop::EventLoopProxy;
 
-    let main_thread = MainThreadMarker::new().expect("install menu on the main thread");
-    let app = NSApplication::sharedApplication(main_thread);
-    let main = NSMenu::new(main_thread);
+    use crate::DesktopEvent;
 
-    let app_item = NSMenuItem::new(main_thread);
-    let app_menu =
-        NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Polaris"));
-    // These selectors are AppKit responder actions. The focused view handles them.
-    unsafe {
-        app_menu.addItemWithTitle_action_keyEquivalent(
-            &NSString::from_str("Quit Polaris"),
-            Some(sel!(terminate:)),
-            &NSString::from_str("q"),
-        );
+    static EDIT_MENU_PROXY: OnceLock<EventLoopProxy<DesktopEvent>> = OnceLock::new();
+
+    pub(crate) struct EditMenuTargetIvars;
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "PolarisEditMenuTarget"]
+        #[ivars = EditMenuTargetIvars]
+        pub(crate) struct EditMenuTarget;
+
+        unsafe impl NSObjectProtocol for EditMenuTarget {}
+
+        impl EditMenuTarget {
+            #[unsafe(method(findInConversation:))]
+            fn find_in_conversation(&self, _sender: Option<&AnyObject>) {
+                if let Some(proxy) = EDIT_MENU_PROXY.get() {
+                    let _ = proxy.send_event(DesktopEvent::FindInConversation);
+                }
+            }
+        }
+    );
+
+    impl EditMenuTarget {
+        fn new() -> Retained<Self> {
+            let this = Self::alloc().set_ivars(EditMenuTargetIvars);
+            unsafe { msg_send![super(this), init] }
+        }
     }
-    app_item.setSubmenu(Some(&app_menu));
-    main.addItem(&app_item);
 
-    let edit_item = NSMenuItem::new(main_thread);
-    let edit = NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Edit"));
-    for (title, action, key, modifiers) in [
-        ("Undo", sel!(undo:), "z", NSEventModifierFlags::Command),
-        (
-            "Redo",
-            sel!(redo:),
-            "z",
-            NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
-        ),
-        ("Cut", sel!(cut:), "x", NSEventModifierFlags::Command),
-        ("Copy", sel!(copy:), "c", NSEventModifierFlags::Command),
-        ("Paste", sel!(paste:), "v", NSEventModifierFlags::Command),
-        (
-            "Select All",
-            sel!(selectAll:),
-            "a",
-            NSEventModifierFlags::Command,
-        ),
-    ] {
-        let item = unsafe {
+    pub(crate) fn install(
+        proxy: EventLoopProxy<DesktopEvent>,
+    ) -> (Retained<EditMenuTarget>, Retained<NSMenuItem>) {
+        let _ = EDIT_MENU_PROXY.set(proxy);
+        let target = EditMenuTarget::new();
+        let main_thread = MainThreadMarker::new().expect("install menu on the main thread");
+        let app = NSApplication::sharedApplication(main_thread);
+        let main = NSMenu::new(main_thread);
+
+        let app_item = NSMenuItem::new(main_thread);
+        let app_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Polaris"));
+        // These selectors are AppKit responder actions. The focused view handles them.
+        unsafe {
+            app_menu.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Quit Polaris"),
+                Some(sel!(terminate:)),
+                &NSString::from_str("q"),
+            );
+        }
+        app_item.setSubmenu(Some(&app_menu));
+        main.addItem(&app_item);
+
+        let edit_item = NSMenuItem::new(main_thread);
+        let edit = NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Edit"));
+        for (title, action, key, modifiers) in [
+            ("Undo", sel!(undo:), "z", NSEventModifierFlags::Command),
+            (
+                "Redo",
+                sel!(redo:),
+                "z",
+                NSEventModifierFlags::Command | NSEventModifierFlags::Shift,
+            ),
+            ("Cut", sel!(cut:), "x", NSEventModifierFlags::Command),
+            ("Copy", sel!(copy:), "c", NSEventModifierFlags::Command),
+            ("Paste", sel!(paste:), "v", NSEventModifierFlags::Command),
+            (
+                "Select All",
+                sel!(selectAll:),
+                "a",
+                NSEventModifierFlags::Command,
+            ),
+        ] {
+            let item = unsafe {
+                edit.addItemWithTitle_action_keyEquivalent(
+                    &NSString::from_str(title),
+                    Some(action),
+                    &NSString::from_str(key),
+                )
+            };
+            item.setKeyEquivalentModifierMask(modifiers);
+        }
+        edit.addItem(&NSMenuItem::separatorItem(main_thread));
+        let find_item = unsafe {
             edit.addItemWithTitle_action_keyEquivalent(
-                &NSString::from_str(title),
-                Some(action),
-                &NSString::from_str(key),
+                &NSString::from_str("Find…"),
+                Some(sel!(findInConversation:)),
+                &NSString::from_str("f"),
             )
         };
-        item.setKeyEquivalentModifierMask(modifiers);
+        find_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        unsafe {
+            find_item.setTarget(Some(&target));
+        }
+        edit_item.setSubmenu(Some(&edit));
+        main.addItem(&edit_item);
+
+        let window_item = NSMenuItem::new(main_thread);
+        let window_menu =
+            NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Window"));
+        let close_item = unsafe {
+            window_menu.addItemWithTitle_action_keyEquivalent(
+                &NSString::from_str("Close Window"),
+                Some(sel!(performClose:)),
+                &NSString::from_str("w"),
+            )
+        };
+        close_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
+        window_item.setSubmenu(Some(&window_menu));
+        main.addItem(&window_item);
+
+        app.setMainMenu(Some(&main));
+        (target, find_item)
     }
-    edit_item.setSubmenu(Some(&edit));
-    main.addItem(&edit_item);
+}
 
-    let window_item = NSMenuItem::new(main_thread);
-    let window_menu =
-        NSMenu::initWithTitle(NSMenu::alloc(main_thread), &NSString::from_str("Window"));
-    let close_item = unsafe {
-        window_menu.addItemWithTitle_action_keyEquivalent(
-            &NSString::from_str("Close Window"),
-            Some(sel!(performClose:)),
-            &NSString::from_str("w"),
-        )
-    };
-    close_item.setKeyEquivalentModifierMask(NSEventModifierFlags::Command);
-    window_item.setSubmenu(Some(&window_menu));
-    main.addItem(&window_item);
+#[cfg(test)]
+mod find_menu_tests {
+    use super::find_in_conversation_script;
 
-    app.setMainMenu(Some(&main));
+    #[test]
+    fn find_script_dispatches_polaris_find_event() {
+        assert_eq!(
+            find_in_conversation_script(),
+            "window.dispatchEvent(new CustomEvent('polaris-find'));"
+        );
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ConversationExport {
+    filename: String,
+    conversation: String,
+}
+
+#[cfg(target_os = "macos")]
+fn save_conversation(
+    window: &tao::window::Window,
+    export: ConversationExport,
+    events: tao::event_loop::EventLoopProxy<DesktopEvent>,
+) {
+    use block2::RcBlock;
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponse, NSModalResponseOK, NSSavePanel, NSWindow};
+    use objc2_foundation::{NSData, NSString};
+    use tao::platform::macos::WindowExtMacOS;
+
+    // Only the native sheet can supply a destination, never the webview.
+    let name = &export.filename;
+    if !name.starts_with("polaris-")
+        || name.contains(['/', ':', '\\', '\0'])
+        || !(name.ends_with(".md") || name.ends_with(".json"))
+    {
+        let _ = events.send_event(DesktopEvent::ConversationSaved(Some(false)));
+        return;
+    }
+    let panel = NSSavePanel::savePanel(MainThreadMarker::new().expect("desktop event thread"));
+    panel.setNameFieldStringValue(&NSString::from_str(name));
+    let selection = panel.clone();
+    // Tao owns the NSWindow throughout the event loop.
+    let parent = unsafe { &*window.ns_window().cast::<NSWindow>() };
+    panel.beginSheetModalForWindow_completionHandler(
+        parent,
+        &RcBlock::new(move |result: NSModalResponse| {
+            let saved = (result == NSModalResponseOK).then(|| {
+                selection.URL().is_some_and(|url| {
+                    NSData::with_bytes(export.conversation.as_bytes())
+                        .writeToURL_atomically(&url, true)
+                })
+            });
+            let _ = events.send_event(DesktopEvent::ConversationSaved(saved));
+        }),
+    );
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+struct FindTitle {
+    find_title: String,
 }
 
 #[cfg(target_os = "macos")]
