@@ -83,8 +83,8 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
 
 function injectHtmlCsp(html: string, allowScripts: boolean): string {
   const policy = allowScripts
-    ? "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none';"
-    : "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; form-action 'none';";
+    ? "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    : "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
   const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
   const headMatch = /<head\b[^>]*>/i.exec(html);
   if (headMatch) {
@@ -96,7 +96,7 @@ function injectHtmlCsp(html: string, allowScripts: boolean): string {
     const at = htmlMatch.index + htmlMatch[0].length;
     return html.slice(0, at) + `<head>${meta}</head>` + html.slice(at);
   }
-  const doctypeMatch = /^\s*<!doctype\b[^>]*>/i.exec(html);
+  const doctypeMatch = /^(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
   if (doctypeMatch) {
     const at = doctypeMatch.index + doctypeMatch[0].length;
     return html.slice(0, at) + meta + html.slice(at);

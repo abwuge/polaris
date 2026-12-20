@@ -147,7 +147,7 @@
 </script>
 
 {#if pending}
-  <div class="mermaid-pending" data-rich-block="mermaid-pending" role="status">
+  <div class="mermaid-pending" data-rich-block="mermaid-pending" aria-live="polite" aria-busy="true">
     <span class="status-dot running" aria-hidden="true"></span>
     <span>{t("rich.diagramLoading")}</span>
   </div>
@@ -190,7 +190,21 @@
   </div>
 {:else}
   <figure class="mermaid-block hover-host" data-rich-block="mermaid">
-    <div class="mermaid-actions hover-actions">
+    <div class="mermaid-actions hover-actions" class:is-copied={copied}>
+      <button
+        type="button"
+        class="icon-btn sm-action"
+        class:is-copied={copied}
+        aria-label={copied ? t("code.copied") : t("rich.copySource")}
+        title={copied ? t("code.copied") : t("rich.copySource")}
+        onclick={() => void copySource()}
+      >
+        {#if copied}
+          <Check size={13} />
+        {:else}
+          <Copy size={13} />
+        {/if}
+      </button>
       <button
         type="button"
         class="icon-btn sm-action"
@@ -364,9 +378,19 @@
     backdrop-filter: blur(8px);
   }
 
+  .mermaid-actions.is-copied {
+    opacity: 1;
+  }
+
   .sm-action {
     width: 26px;
     height: 26px;
+  }
+
+  .sm-action.is-copied {
+    color: var(--status-success);
+    background: var(--status-success-soft);
+    border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
   }
 
   .mermaid-modal {

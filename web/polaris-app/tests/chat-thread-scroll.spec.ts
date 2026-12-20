@@ -252,3 +252,159 @@ for (const activation of ['keyboard', 'pointer']) {
     await expect.poll(() => bottomGap(stream)).toBeLessThanOrEqual(2);
   });
 }
+
+test('smooth scroll-to-bottom stays auto-following through intermediate frames while streaming and yields to manual upward scroll', async ({ page }) => {
+  await page.setViewportSize({ width: 420, height: 640 });
+  let socket!: import('@playwright/test').WebSocketRoute;
+  let seq = 200;
+  const push = (payload: ServerEvent) =>
+    socket.send(JSON.stringify({ seq: seq++, correlation: null, payload }));
+
+  const assistantId = 'assistant';
+  const agents = [{
+    id: assistantId,
+    task_id: task,
+    parent_id: null,
+    role: 'assistant' as const,
+    model_binding: null,
+    title: 'Test Assistant',
+    instruction: '',
+    verification: null,
+    status: 'running' as const,
+    result: '',
+  }];
+
+  await openFixtureApp(page, {
+    command(command, _, ws, reqSeq) {
+      if (command.type === 'subscribe_task') {
+        socket = ws;
+        const base = respond(command, reqSeq);
+        if (base.type === 'task_snapshot') {
+          return {
+            ...base,
+            status: 'running',
+            agents,
+            messages: [message(1, longBody + longBody)],
+          };
+        }
+      }
+    },
+  });
+
+  const menu = page.getByRole('button', { name: 'Open sidebar' });
+  if (await menu.isVisible()) await menu.click();
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+
+  const stream = page.locator('.chat-stream');
+  const jump = page.getByRole('button', { name: 'Scroll to latest message' });
+  await expect(stream.locator('#chat-message-message-1')).toBeVisible();
+  await expect.poll(() => bottomGap(stream)).toBeLessThanOrEqual(2);
+
+  // Scroll away from bottom to read history
+  await stream.evaluate((el) => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event('scroll'));
+  });
+  await expect(jump).toBeVisible();
+  await expect(jump).toContainText('Latest');
+  await expect(jump).not.toHaveAttribute('data-streaming', 'true');
+
+  // Start streaming -> jump button shows live streaming feedback
+  push({
+    type: 'task_generation',
+    task_id: task,
+    agent_id: assistantId,
+    status: 'Generating reply',
+    text: 'Streaming chunk 1\n\n' + 'More streamed line.\n\n'.repeat(6),
+  });
+  await expect(jump).toHaveAttribute('data-streaming', 'true');
+  await expect(jump).toContainText('Live output');
+  await expect(jump.locator('.jump-live-dot')).toBeVisible();
+
+  // Intercept smooth scrollTo to simulate real multi-frame intermediate scroll events
+  // far from the bottom before reaching the end (and cancel on user wheel like browsers do).
+  await stream.evaluate((el) => {
+    let pendingTimer: number | null = null;
+    let animating = false;
+    el.addEventListener(
+      'scrollend',
+      (ev) => {
+        // Assigning el.scrollTop inside the mock emits an instant scrollend each frame;
+        // suppress synthetic intermediate scrollend until the simulated animation finishes.
+        if (animating) ev.stopImmediatePropagation();
+      },
+      true,
+    );
+    el.addEventListener('wheel', () => {
+      animating = false;
+      if (pendingTimer !== null) {
+        clearTimeout(pendingTimer);
+        pendingTimer = null;
+      }
+    });
+    el.scrollTo = ((options?: ScrollToOptions | number, y?: number) => {
+      if (pendingTimer !== null) clearTimeout(pendingTimer);
+      animating = true;
+      const targetTop = typeof options === 'number' ? (y ?? 0) : (options?.top ?? 0);
+      const start = el.scrollTop;
+      const mid1 = Math.round(start + (targetTop - start) * 0.25);
+      const mid2 = Math.round(start + (targetTop - start) * 0.55);
+      // Intermediate frame 1: still far from bottom (would previously flip follow=false!)
+      el.scrollTop = mid1;
+      el.dispatchEvent(new Event('scroll'));
+      pendingTimer = window.setTimeout(() => {
+        pendingTimer = null;
+        el.scrollTop = mid2;
+        el.dispatchEvent(new Event('scroll'));
+        animating = false;
+      }, 25);
+    }) as typeof el.scrollTo;
+  });
+
+  await jump.click();
+  // Wait for both intermediate frames to fire while still far from bottom
+  await page.waitForTimeout(60);
+
+  // Now push a new streaming chunk: because follow stayed true during smooth scroll,
+  // ChatThread must snap and stay pinned to the bottom!
+  push({
+    type: 'task_generation',
+    task_id: task,
+    agent_id: assistantId,
+    status: 'Generating reply',
+    text: 'Streaming chunk 1\n\n' + 'More streamed line.\n\n'.repeat(18) + 'FINAL_CHUNK_MARKER',
+  });
+
+  await expect(stream).toContainText('FINAL_CHUNK_MARKER');
+  await expect.poll(() => bottomGap(stream)).toBeLessThanOrEqual(2);
+  await expect(jump).toHaveCount(0);
+
+  // Verify genuine upward wheel/reverse scroll interrupts smooth scroll protection
+  await stream.evaluate((el) => {
+    el.scrollTop = 0;
+    el.dispatchEvent(new Event('scroll'));
+  });
+  await expect(jump).toBeVisible();
+  await jump.click();
+  // User immediately scrolls upward mid-animation
+  const interruptedTop = await stream.evaluate((el) => {
+    el.dispatchEvent(new WheelEvent('wheel', { deltaY: -120, bubbles: true }));
+    el.scrollTop = Math.max(0, el.scrollTop - 80);
+    el.dispatchEvent(new Event('scroll'));
+    return el.scrollTop;
+  });
+  await page.waitForTimeout(60);
+
+  push({
+    type: 'task_generation',
+    task_id: task,
+    agent_id: assistantId,
+    status: 'Generating reply',
+    text: 'Streaming chunk 1\n\n' + 'More streamed line.\n\n'.repeat(28) + 'AFTER_INTERRUPT_MARKER',
+  });
+  await expect(stream).toContainText('AFTER_INTERRUPT_MARKER');
+  // Reader position stayed near where they scrolled back up instead of snapping to bottom
+  await expect(jump).toBeVisible();
+  expect(await stream.evaluate((el) => el.scrollTop)).toBeLessThan(interruptedTop + 600);
+});
+

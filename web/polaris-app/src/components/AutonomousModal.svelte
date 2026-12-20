@@ -17,11 +17,11 @@
   import { t } from "../lib/i18n";
   import {
     composeAutonomousSubmission,
-    injectPreviewBridge,
     matchQuickReply,
     parsePreviewBridgeMessage,
     type PreviewSelection,
   } from "../lib/preview-choice-bridge";
+  import { prepareAutonomousPreviewDocument } from "../lib/rich-markdown";
   import type { Session } from "../lib/session.svelte";
   import { workspaceShortName } from "../lib/sidebar-tasks";
   import AutonomousCardQuote from "./AutonomousCardQuote.svelte";
@@ -183,7 +183,9 @@
   );
 
   const bridgedPreviewHtml = $derived(
-    resolvedPreviewHtml ? injectPreviewBridge(resolvedPreviewHtml, bridgeToken) : "",
+    resolvedPreviewHtml
+      ? prepareAutonomousPreviewDocument(resolvedPreviewHtml, bridgeToken)
+      : "",
   );
 
   const matchedQuickReply = $derived(
@@ -747,6 +749,7 @@
                   bind:this={previewFrame}
                   class="preview-frame"
                   sandbox="allow-scripts"
+                  referrerpolicy="no-referrer"
                   title={t("autonomous.preview.frameTitle", { title: liveItem.title })}
                   srcdoc={bridgedPreviewHtml}
                 ></iframe>

@@ -334,8 +334,40 @@ function buildResizeScript(token: string): string {
 </script>`;
 }
 
-const INLINE_CARD_CSP =
-  "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:;";
+export const INLINE_CARD_CSP =
+  "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+
+function injectIntoHtmlHead(html: string, fragment: string): string {
+  const headMatch = /<head\b[^>]*>/i.exec(html);
+  if (headMatch) {
+    const at = headMatch.index + headMatch[0].length;
+    return `${html.slice(0, at)}\n${fragment}${html.slice(at)}`;
+  }
+  const htmlMatch = /<html\b[^>]*>/i.exec(html);
+  if (htmlMatch) {
+    const at = htmlMatch.index + htmlMatch[0].length;
+    return `${html.slice(0, at)}<head>${fragment}</head>${html.slice(at)}`;
+  }
+  const doctypeMatch = /^(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
+  if (doctypeMatch) {
+    const at = doctypeMatch.index + doctypeMatch[0].length;
+    return `${html.slice(0, at)}\n${fragment}${html.slice(at)}`;
+  }
+  return `${fragment}\n${html}`;
+}
+
+export function injectOfflineCsp(rawHtml: string, policy = INLINE_CARD_CSP): string {
+  const source = rawHtml ?? "";
+  if (!source.trim()) return "";
+  const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${policy}" />`;
+  return injectIntoHtmlHead(source, cspMeta);
+}
+
+export function prepareAutonomousPreviewDocument(rawHtml: string, token: string): string {
+  const withCsp = injectOfflineCsp(rawHtml);
+  if (!withCsp) return "";
+  return injectPreviewBridge(withCsp, token);
+}
 
 function themeVarsCss(theme: "dark" | "light"): string {
   if (theme === "light") {
@@ -402,15 +434,11 @@ html, body {
 *, *::before, *::after { box-sizing: border-box; }
 </style>`;
 
-  const hasFullDoc = /<!doctype\s+html|<html[\s>]/i.test(source);
+  const hasFullDoc = /<!doctype\b|<html[\s>]|<head[\s>]/i.test(source);
   let doc: string;
 
   if (hasFullDoc) {
-    if (/<head[\s>]/i.test(source)) {
-      doc = source.replace(/<head([^>]*)>/i, `<head$1>\n${cspMeta}\n${baseStyle}`);
-    } else {
-      doc = source.replace(/<html([^>]*)>/i, `<html$1><head>${cspMeta}${baseStyle}</head>`);
-    }
+    doc = injectIntoHtmlHead(source, `${cspMeta}\n${baseStyle}`);
   } else {
     doc = `<!DOCTYPE html>
 <html lang="zh-CN" data-theme="${options.theme}">

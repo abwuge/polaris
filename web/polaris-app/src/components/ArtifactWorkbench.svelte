@@ -549,7 +549,7 @@
     <div class="wb-stage">
       {#if diffMode && canCompare && resolvedBaseEntry}
         {#if activeLoading || baseLoading}
-          <div class="wb-state" role="status">{t("artifact.loading")}</div>
+          <div class="wb-state" aria-live="polite" aria-busy="true">{t("artifact.loading")}</div>
         {:else if activeError || baseError}
           <div class="wb-state error" role="alert">
             {t("artifact.loadFailed", { error: tDynamic(activeError || baseError) })}
@@ -565,7 +565,7 @@
           />
         {/if}
       {:else if activeLoading}
-        <div class="wb-state" role="status">{t("artifact.loading")}</div>
+        <div class="wb-state" aria-live="polite" aria-busy="true">{t("artifact.loading")}</div>
       {:else if activeError}
         <div class="wb-state error" role="alert">
           <p>{t("artifact.loadFailed", { error: tDynamic(activeError) })}</p>

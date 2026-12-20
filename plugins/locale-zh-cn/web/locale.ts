@@ -344,6 +344,7 @@ const messages: Record<string, string> = {
   "chat.discardFailed": "丢弃",
   "chat.scrollToLatest": "滚动到最新消息",
   "chat.latestMessages": "最新消息",
+  "chat.latestStreaming": "实时输出",
   "chat.messageActions": "消息操作",
   "chat.selectionActions": "选区操作",
   "chat.quote": "引用",

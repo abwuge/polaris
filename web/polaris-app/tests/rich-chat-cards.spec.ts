@@ -381,3 +381,235 @@ test("shows safe placeholder while streaming an unclosed polaris-card fence", as
   await expect(pending).toContainText("Live Comparison");
   await expect(page.locator("iframe.card-frame")).toHaveCount(0);
 });
+
+test("copies Mermaid source directly from diagram hover toolbar with copied feedback", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    const writes: string[] = [];
+    (window as unknown as { __copiedTexts: string[] }).__copiedTexts = writes;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: async (text: string) => {
+          writes.push(text);
+        },
+      },
+    });
+  });
+
+  const mermaidCode = "flowchart LR\n  A[Start] --> B[Finish]";
+  const messages: ChatMessage[] = [
+    makeMsg({
+      id: "assistant-mermaid-copy",
+      seq: 1,
+      sender: { type: "role", role: assistantId },
+      recipients: [],
+      kind: "delivery",
+      content: `\`\`\`mermaid\n${mermaidCode}\n\`\`\``,
+      reply_to: null,
+      private: false,
+    }),
+  ];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === "subscribe_task") {
+        return {
+          type: "task_snapshot",
+          title: null,
+          task_id: command.task_id,
+          recent_events: [],
+          models: [],
+          agents,
+          messages,
+          use_memory: true,
+          decisions: [],
+          status: "succeeded",
+          goal_text: runningTask,
+          progress: {
+            steps: 1,
+            tokens_used: 80,
+            wall_clock_secs: 3,
+            pct_used: 0,
+            recorded_usage: {
+              metered_events: 0,
+              input_tokens: 0,
+              output_tokens: 0,
+              cached_input_tokens: 0,
+              input_tokens_without_cache_breakdown: 0,
+            },
+            subtree_usage: {
+              metered_events: 0,
+              input_tokens: 0,
+              output_tokens: 0,
+              cached_input_tokens: 0,
+              input_tokens_without_cache_breakdown: 0,
+            },
+          },
+        };
+      }
+      if (command.type === "get_task_chat") {
+        return { type: "task_chat", task_id: command.task_id, messages };
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  const diagram = page.locator('#chat-message-assistant-mermaid-copy [data-rich-block="mermaid"]');
+  await expect(diagram.locator(".mermaid-canvas svg")).toBeVisible();
+
+  await diagram.hover();
+  const copyBtn = diagram.locator(".mermaid-actions").getByRole("button", { name: "Copy Mermaid source" });
+  await expect(copyBtn).toBeVisible();
+  await copyBtn.click();
+
+  const copied = await page.evaluate(() => (window as unknown as { __copiedTexts: string[] }).__copiedTexts ?? []);
+  expect(copied).toEqual([mermaidCode]);
+  await expect(diagram.locator(".mermaid-actions").getByRole("button", { name: "Copied" })).toBeVisible();
+});
+
+test("inline streaming and artifact loading placeholders avoid role=status conflicts with global toast", async ({ page }) => {
+  await page.addInitScript(() => {
+    if (window !== window.top) return;
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        write: async () => {},
+        writeText: async () => {},
+      },
+    });
+  });
+
+  let socket!: WebSocketRoute;
+  let seq = 100;
+  const push = (payload: ServerEvent) =>
+    socket.send(JSON.stringify({ seq: seq++, correlation: null, payload }));
+
+  const messages: ChatMessage[] = [
+    makeMsg({
+      id: "assistant-artifact",
+      seq: 1,
+      sender: { type: "role", role: assistantId },
+      recipients: [],
+      kind: "message",
+      content: "Attached report for review.",
+      reply_to: null,
+      private: false,
+      artifacts: [
+        {
+          id: "art-loading",
+          name: "report.txt",
+          mime: "text/plain",
+          size_bytes: 128,
+          sha256: "a".repeat(64),
+        },
+      ],
+    }),
+  ];
+
+  await openFixtureApp(page, {
+    command(command, _, route) {
+      if (command.type === "subscribe_task") {
+        socket = route;
+        return {
+          type: "task_snapshot",
+          title: null,
+          task_id: command.task_id,
+          recent_events: [],
+          models: [],
+          agents,
+          messages,
+          use_memory: true,
+          decisions: [],
+          status: "running",
+          goal_text: runningTask,
+          progress: {
+            steps: 1,
+            tokens_used: 50,
+            wall_clock_secs: 2,
+            pct_used: 0,
+            recorded_usage: {
+              metered_events: 0,
+              input_tokens: 0,
+              output_tokens: 0,
+              cached_input_tokens: 0,
+              input_tokens_without_cache_breakdown: 0,
+            },
+            subtree_usage: {
+              metered_events: 0,
+              input_tokens: 0,
+              output_tokens: 0,
+              cached_input_tokens: 0,
+              input_tokens_without_cache_breakdown: 0,
+            },
+          },
+        };
+      }
+      if (command.type === "get_task_chat") {
+        return { type: "task_chat", task_id: command.task_id, messages };
+      }
+      if (command.type === "get_artifact_chunk") {
+        // Intentionally hold loading state open to test ArtifactWorkbench .wb-state.
+        return false;
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  await expect(page.locator("#chat-message-assistant-artifact")).toBeVisible();
+
+  // Open artifact workbench in loading state via the task Artifacts button
+  await page.getByRole("button", { name: "Artifacts" }).click();
+  await page.locator('[data-artifact-list] .wb-item-main', { hasText: "report.txt" }).click();
+  const wbLoading = page.locator("[data-artifact-workbench] .wb-state");
+  await expect(wbLoading).toBeVisible();
+  await expect(wbLoading).toHaveAttribute("aria-live", "polite");
+  await expect(wbLoading).toHaveAttribute("aria-busy", "true");
+  await expect(wbLoading).not.toHaveAttribute("role", "status");
+
+  // Stream both an unclosed mermaid diagram and an unclosed card in sequence
+  push({
+    type: "task_generation",
+    task_id: taskId,
+    agent_id: assistantId,
+    status: "Streaming response",
+    text: "```mermaid\nflowchart TD\n  A --> B\n```\n\n```mermaid\ngraph LR\n  X -->",
+    detail: "",
+  });
+
+  const genStatus = page.locator(".generation-status");
+  await expect(genStatus).toBeVisible();
+  await expect(genStatus).toHaveAttribute("aria-live", "polite");
+  await expect(genStatus).toHaveAttribute("aria-busy", "true");
+  await expect(genStatus).not.toHaveAttribute("role", "status");
+
+  const mermaidPending = page.locator('[data-rich-block="mermaid-pending"]');
+  await expect(mermaidPending).toBeVisible();
+  await expect(mermaidPending).toHaveAttribute("aria-live", "polite");
+  await expect(mermaidPending).toHaveAttribute("aria-busy", "true");
+  await expect(mermaidPending).not.toHaveAttribute("role", "status");
+
+  push({
+    type: "task_generation",
+    task_id: taskId,
+    agent_id: assistantId,
+    status: "Streaming response",
+    text: "```polaris-card\n<!-- title: Pending Card -->\n<div>partial",
+    detail: "",
+  });
+
+  const cardPending = page.locator('[data-rich-block="card-pending"]');
+  await expect(cardPending).toBeVisible();
+  await expect(cardPending).toHaveAttribute("aria-live", "polite");
+  await expect(cardPending).toHaveAttribute("aria-busy", "true");
+  await expect(cardPending).not.toHaveAttribute("role", "status");
+
+  // Trigger a global toast ("Workspace path copied") while streaming + loading artifact:
+  // strict-mode page.getByRole("status") must uniquely resolve to the single global toast.
+  const recentRow = page.locator('[data-section="recent"] .task-row').filter({ hasText: runningTask });
+  await recentRow.hover();
+  await recentRow.getByRole("button", { name: `Conversation actions: ${runningTask}` }).click();
+  await page.getByRole("menuitem", { name: "Copy Workspace Path" }).click();
+  await expect(page.getByRole("status")).toContainText("Workspace path copied");
+});
+

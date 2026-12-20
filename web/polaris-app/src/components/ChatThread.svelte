@@ -139,6 +139,7 @@
   const generation = $derived(
     mode !== "group" && agentNode ? session.generations.get(agentNode.id) : undefined,
   );
+  const isStreaming = $derived(Boolean(generation));
   const liveAgentSummary = $derived.by(() => {
     if (generation || !agentNode || agentNode.status !== "running" || session.status !== "running") {
       return null;
@@ -217,6 +218,17 @@
   let sourceAnchor = $state<HTMLElement | null>(null);
   let lastScrollTop = 0;
   let lastScrollEnd = 0;
+  let autoScrollingToBottom = false;
+  let autoScrollGuardTimer: number | null = null;
+  let autoScrollLastTop = 0;
+
+  function clearAutoScrollToBottom(): void {
+    autoScrollingToBottom = false;
+    if (autoScrollGuardTimer !== null) {
+      window.clearTimeout(autoScrollGuardTimer);
+      autoScrollGuardTimer = null;
+    }
+  }
 
   let contextMenu = $state<{
     x: number;
@@ -278,6 +290,7 @@
       if (session.sourceMessage !== id) return;
       const target = document.getElementById(`chat-message-${id}`);
       if (!target || !viewport?.contains(target)) return;
+      clearAutoScrollToBottom();
       follow = false;
       sourceAnchor = target;
       target.focus({ preventScroll: true });
@@ -300,6 +313,7 @@
   }
 
   function pinLatest(): void {
+    clearAutoScrollToBottom();
     sourceAnchor = null;
     viewport.scrollTop = viewport.scrollHeight;
     updateScrollPosition();
@@ -334,12 +348,39 @@
     });
     observer.observe(messageList);
     observer.observe(viewport);
-    return () => observer.disconnect();
+    const onWheel = (event: WheelEvent) => {
+      if (autoScrollingToBottom && event.deltaY < 0) {
+        clearAutoScrollToBottom();
+      }
+    };
+    const onTouchStart = () => {
+      if (autoScrollingToBottom) {
+        clearAutoScrollToBottom();
+      }
+    };
+    const onScrollEnd = () => {
+      if (!autoScrollingToBottom) return;
+      clearAutoScrollToBottom();
+      if (following && viewport) {
+        pinLatest();
+      }
+    };
+    viewport.addEventListener("wheel", onWheel, { passive: true });
+    viewport.addEventListener("touchstart", onTouchStart, { passive: true });
+    viewport.addEventListener("scrollend", onScrollEnd, { passive: true });
+    return () => {
+      observer.disconnect();
+      viewport?.removeEventListener("wheel", onWheel);
+      viewport?.removeEventListener("touchstart", onTouchStart);
+      viewport?.removeEventListener("scrollend", onScrollEnd);
+      clearAutoScrollToBottom();
+    };
   });
 
   function onDisclosure(event: Event): void {
     if (event.target instanceof Element && event.target.closest("summary, [aria-expanded]")) {
       // Opening a section is an explicit request to read it from the start.
+      clearAutoScrollToBottom();
       sourceAnchor = null;
       follow = false;
     }
@@ -435,6 +476,7 @@
   function jumpToOutlineNode(domId: string): void {
     const el = document.getElementById(domId);
     if (!el || !viewport?.contains(el)) return;
+    clearAutoScrollToBottom();
     sourceAnchor = null;
     follow = false;
     activeOutlineDomId = domId;
@@ -474,6 +516,7 @@
       );
       if (shouldScroll && (applied.article || applied.range)) {
         lastAppliedNavNonce = navNonce;
+        clearAutoScrollToBottom();
         follow = false;
         sourceAnchor = null;
         scrollSearchMatchIntoView(viewport, applied.article, applied.range, "auto");
@@ -493,9 +536,24 @@
   function scrollToBottom(): void {
     sourceAnchor = null;
     follow = true;
-    if (viewport) {
-      viewport.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
+    if (!viewport) return;
+    const end = viewport.scrollHeight - viewport.clientHeight;
+    if (end - viewport.scrollTop < followDistance) {
+      pinLatest();
+      return;
     }
+    autoScrollingToBottom = true;
+    autoScrollLastTop = viewport.scrollTop;
+    if (autoScrollGuardTimer !== null) window.clearTimeout(autoScrollGuardTimer);
+    autoScrollGuardTimer = window.setTimeout(() => {
+      autoScrollGuardTimer = null;
+      if (!autoScrollingToBottom || !viewport) return;
+      autoScrollingToBottom = false;
+      if (following) {
+        pinLatest();
+      }
+    }, 1200);
+    viewport.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
   }
 
   function resolveQuoteSender(source: ChatQuoteSource): string {
@@ -515,6 +573,7 @@
           : `chat-message-${source.message_id}`;
     const el = document.getElementById(domId);
     if (!el) return;
+    clearAutoScrollToBottom();
     sourceAnchor = null;
     follow = false;
     revealSource(el, "smooth");
@@ -1241,7 +1300,7 @@
 
       {#if generation}
         <div class="generation">
-          <div class="generation-status" role="status">
+          <div class="generation-status" aria-live="polite" aria-busy="true">
             <span class="status-dot running" aria-hidden="true"></span>
             {generation.status ? tDynamic(generation.status) : t("chat.generating")}
           </div>
@@ -1453,6 +1512,24 @@
           if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
             viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
           if (viewport.scrollTop === lastScrollTop) return;
+          if (autoScrollingToBottom) {
+            // Release guard if the reader scrolls back upward mid-animation.
+            if (viewport.scrollTop < autoScrollLastTop - 2) {
+              clearAutoScrollToBottom();
+              sourceAnchor = null;
+              updateScrollPosition();
+              follow = !moreBelow;
+              return;
+            }
+            autoScrollLastTop = Math.max(autoScrollLastTop, viewport.scrollTop);
+            sourceAnchor = null;
+            updateScrollPosition();
+            follow = true;
+            if (!moreBelow) {
+              clearAutoScrollToBottom();
+            }
+            return;
+          }
           // A loading placeholder can disappear and clamp scrollTop, then an
           // image can grow before that scroll event reaches us. Measure how far
           // the reader moved against the previous end as well as the new one.
@@ -1469,12 +1546,17 @@
         <button
           type="button"
           class="jump-bottom"
+          class:is-streaming={isStreaming}
+          data-streaming={isStreaming ? "true" : undefined}
           bind:this={jumpBottomEl}
           onclick={scrollToBottom}
           aria-label={t("chat.scrollToLatest")}
         >
+          {#if isStreaming}
+            <span class="status-dot running jump-live-dot" aria-hidden="true"></span>
+          {/if}
           <ArrowDown size={13} />
-          <span>{t("chat.latestMessages")}</span>
+          <span>{isStreaming ? t("chat.latestStreaming") : t("chat.latestMessages")}</span>
         </button>
       {/if}
     </div>
@@ -2154,6 +2236,17 @@
     backdrop-filter: blur(10px);
     box-shadow: var(--shadow-md);
     font-size: 12px;
+  }
+
+  .jump-bottom.is-streaming {
+    border-color: var(--border-strong);
+    color: var(--text-primary);
+  }
+
+  .jump-live-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
   }
 
   @media (max-width: 600px) {

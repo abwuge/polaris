@@ -344,6 +344,7 @@ export const enMessages = {
   "chat.discardFailed": "Discard",
   "chat.scrollToLatest": "Scroll to latest message",
   "chat.latestMessages": "Latest",
+  "chat.latestStreaming": "Live output",
   "chat.messageActions": "Message actions",
   "chat.selectionActions": "Selection actions",
   "chat.quote": "Quote",

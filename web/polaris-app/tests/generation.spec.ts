@@ -50,7 +50,7 @@ test('replaces the preview in its own conversation and keeps it out of group cha
   const { preview } = await openTask(page);
   const stream = page.locator('.chat-stream');
   preview(assistant.id, 'Thinking');
-  await expect(stream.getByRole('status')).toHaveText('Thinking');
+  await expect(stream.locator('.generation-status')).toHaveText('Thinking');
   preview(assistant.id, 'Generating reply', 'First draft');
   await expect(stream).toContainText('First draft');
   preview(assistant.id, 'Generating reply', 'New draft <img src="preview">');
@@ -69,7 +69,7 @@ test('replaces the preview in its own conversation and keeps it out of group cha
   await page.getByRole('tab', { name: 'Assistant' }).click();
   await expect(stream).toContainText('New draft');
   preview(assistant.id, 'Retrying after timeout');
-  await expect(stream.getByRole('status')).toHaveText('Retrying after timeout');
+  await expect(stream.locator('.generation-status')).toHaveText('Retrying after timeout');
   await expect(stream).not.toContainText('New draft');
   preview(assistant.id, '');
   await expect(stream.locator('.generation')).toHaveCount(0);
@@ -127,7 +127,7 @@ test('keeps an outputted reply visible during QA and upgrades it in place on del
   await expect(row).toBeVisible();
   await expect(row.locator('.markdown strong')).toHaveText('fix');
   await expect(row.locator('.delivery-box')).toHaveCount(0);
-  await expect(stream.locator('.generation').getByRole('status')).toHaveText('Reviewing delivery');
+  await expect(stream.locator('.generation .generation-status')).toHaveText('Reviewing delivery');
 
   send({
     type: 'task_chat',
@@ -152,7 +152,7 @@ test('shows live tool details alongside streaming assistant text and clears clea
     task,
     '$ npm run check\n\nsvelte-check running...',
   );
-  await expect(stream.getByRole('status')).toHaveText('Preparing command · Verification');
+  await expect(stream.locator('.generation-status')).toHaveText('Preparing command · Verification');
   await expect(stream.locator('.generation .markdown')).toHaveText('I will run the checks first.');
   await expect(stream.locator('.generation-detail')).toContainText('$ npm run check');
   await expect(stream.locator('.generation-detail')).toContainText('svelte-check running...');

@@ -501,3 +501,56 @@ test('supports direct inline reply on preview cards and quick-reply choices on t
     note: 'Add unit tests',
   });
 });
+
+test('Launchpad preview iframe enforces offline CSP, no-referrer, and choice bridge on DOCTYPE-only HTML', async ({ page }) => {
+  const rawPreviewHtml = [
+    '<!DOCTYPE html>',
+    '<main>',
+    '  <button type="button" id="pick-safe" data-polaris-choice="Plan $& Safe">Pick Plan $& Safe</button>',
+    '  <div id="fetch-status">pending</div>',
+    '</main>',
+    '<script>',
+    '  fetch("https://example.invalid/ping").then(',
+    '    function () { document.getElementById("fetch-status").textContent = "allowed"; },',
+    '    function () { document.getElementById("fetch-status").textContent = "blocked"; }',
+    '  );',
+    '</script>',
+  ].join('\n');
+
+  const item = makeItem({
+    id: 'preview-csp-1',
+    title: 'Offline CSP Preview',
+    preview_html: rawPreviewHtml,
+    quick_replies: [],
+  });
+  const { dialog, actions } = await openPreview(page, item);
+
+  const iframe = dialog.locator('iframe.preview-frame');
+  await expect(iframe).toBeVisible();
+  await expect(iframe).toHaveAttribute('sandbox', 'allow-scripts');
+  await expect(iframe).toHaveAttribute('referrerpolicy', 'no-referrer');
+
+  const srcdoc = await iframe.getAttribute('srcdoc');
+  expect(srcdoc).toBeTruthy();
+  expect(srcdoc).toContain('http-equiv="Content-Security-Policy"');
+  expect(srcdoc).toContain("connect-src 'none'");
+  expect(srcdoc).toContain("frame-src 'none'");
+  expect(srcdoc).toContain("object-src 'none'");
+  expect(srcdoc).toContain("base-uri 'none'");
+  expect(srcdoc).toContain("form-action 'none'");
+  expect(srcdoc!.indexOf('http-equiv="Content-Security-Policy"')).toBeGreaterThan(
+    srcdoc!.indexOf('<!DOCTYPE html>'),
+  );
+
+  const frame = dialog.frameLocator('iframe.preview-frame');
+  await expect(frame.locator('#fetch-status')).toHaveText('blocked');
+  await expect(frame.locator('#pick-safe')).toHaveText('Pick Plan $& Safe');
+
+  await frame.locator('#pick-safe').click();
+  await expect(dialog.locator('.selected-choice-pill')).toContainText('Plan $& Safe');
+  await dialog.getByRole('button', { name: 'Accept selected' }).click();
+
+  await expect.poll(() => actions.length).toBe(1);
+  expect(actions[0].note).toBe('Plan $& Safe');
+});
+

@@ -131,7 +131,7 @@
 </script>
 
 {#if pending}
-  <div class="card-pending" data-rich-block="card-pending" role="status">
+  <div class="card-pending" data-rich-block="card-pending" aria-live="polite" aria-busy="true">
     <span class="status-dot running" aria-hidden="true"></span>
     <span>{title || t("rich.cardLoading")}</span>
   </div>
