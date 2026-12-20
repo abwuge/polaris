@@ -5,11 +5,14 @@
     ArrowUp,
     ArrowUpRight,
     Check,
+    ChevronLeft,
+    ChevronRight,
     LoaderCircle,
     RotateCcw,
     X,
   } from "@lucide/svelte";
   import type { AutonomousFeedbackKind, AutonomousItem } from "../lib/protocol/generated";
+  import { isEditableEventTarget } from "../lib/autonomous-triage";
   import { assistantMainMessages, rootAssistant } from "../lib/chat";
   import { t } from "../lib/i18n";
   import {
@@ -31,11 +34,19 @@
   let {
     session,
     target,
+    queueIndex = -1,
+    queueTotal = 0,
+    onStep,
+    onAdvanceAfterDismiss,
     onClose,
     onOpen,
   }: {
     session: Session;
     target: AutonomousModalTarget;
+    queueIndex?: number;
+    queueTotal?: number;
+    onStep?: (delta: -1 | 1) => void;
+    onAdvanceAfterDismiss?: (dismissedId: string) => boolean;
     onClose: () => void;
     onOpen: (id: string) => void;
   } = $props();
@@ -461,7 +472,13 @@
   }
 
   async function finishCard(action: "accept" | "revert" | "dismiss"): Promise<void> {
-    if (await submitCard(action)) onClose();
+    const currentId = liveItem?.id;
+    if (await submitCard(action)) {
+      if (action === "dismiss" && currentId && onAdvanceAfterDismiss?.(currentId)) {
+        return;
+      }
+      onClose();
+    }
   }
 
   function handleWindowKeyDown(event: KeyboardEvent): void {
@@ -469,6 +486,22 @@
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
+      return;
+    }
+    if (
+      (event.key === "ArrowLeft" || event.key === "ArrowRight") &&
+      !event.altKey &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.shiftKey &&
+      !busy &&
+      target.mode === "item" &&
+      queueTotal > 1 &&
+      onStep &&
+      !isEditableEventTarget(event.target)
+    ) {
+      event.preventDefault();
+      onStep(event.key === "ArrowLeft" ? -1 : 1);
     }
   }
 
@@ -511,11 +544,47 @@
       <div class="auto-modal-title-group">
         <span class="kind-dot kind-{dotKind}" aria-hidden="true"></span>
         <h2>{modalTitle}</h2>
+        {#if liveItem?.workspace}
+          <span class="meta-pill">{workspaceShortName(liveItem.workspace)}</span>
+        {/if}
         {#if liveItem?.cost_summary}
           <span class="meta-pill tabular">{liveItem.cost_summary}</span>
         {/if}
       </div>
       <div class="auto-modal-head-actions">
+        {#if target.mode === "item" && queueTotal > 1 && queueIndex >= 0 && onStep}
+          <div
+            class="modal-nav"
+            role="group"
+            aria-label={t("autonomous.modal.queueLabel", { current: queueIndex + 1, total: queueTotal })}
+          >
+            <button
+              type="button"
+              class="icon-btn modal-nav-btn"
+              data-autonomous-modal-prev
+              aria-label={t("autonomous.modal.prev")}
+              title={t("autonomous.modal.prevHint")}
+              disabled={busy}
+              onclick={() => onStep(-1)}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <span class="modal-nav-count tabular" data-autonomous-modal-counter>
+              {queueIndex + 1}/{queueTotal}
+            </span>
+            <button
+              type="button"
+              class="icon-btn modal-nav-btn"
+              data-autonomous-modal-next
+              aria-label={t("autonomous.modal.next")}
+              title={t("autonomous.modal.nextHint")}
+              disabled={busy}
+              onclick={() => onStep(1)}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        {/if}
         {#if activeTaskId}
           <button
             type="button"
@@ -673,13 +742,15 @@
             {:else if artifactError}
               <div class="preview-placeholder is-error">{artifactError}</div>
             {:else if bridgedPreviewHtml}
-              <iframe
-                bind:this={previewFrame}
-                class="preview-frame"
-                sandbox="allow-scripts"
-                title={t("autonomous.preview.frameTitle", { title: liveItem.title })}
-                srcdoc={bridgedPreviewHtml}
-              ></iframe>
+              {#key liveItem.id}
+                <iframe
+                  bind:this={previewFrame}
+                  class="preview-frame"
+                  sandbox="allow-scripts"
+                  title={t("autonomous.preview.frameTitle", { title: liveItem.title })}
+                  srcdoc={bridgedPreviewHtml}
+                ></iframe>
+              {/key}
             {/if}
           </div>
         {/if}
@@ -960,6 +1031,31 @@
     align-items: center;
     gap: 4px;
     flex-shrink: 0;
+  }
+
+  .modal-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+    padding: 2px;
+    margin-right: 4px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+  }
+
+  .modal-nav-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+  }
+
+  .modal-nav-count {
+    font-size: 11.5px;
+    font-weight: 560;
+    color: var(--text-secondary);
+    padding: 0 5px;
+    user-select: none;
   }
 
   .kind-dot {

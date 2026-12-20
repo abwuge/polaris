@@ -1,14 +1,17 @@
 <script lang="ts">
-  import type { Snippet } from "svelte";
+  import { onDestroy, type Snippet } from "svelte";
   import polarisIcon from "../../../../assets/branding/polaris-icon.svg";
   import {
     Check,
+    ChevronLeft,
+    ChevronRight,
     History,
     Layers,
     LoaderCircle,
     MessageCircle,
     Orbit,
     PanelBottom,
+    RotateCcw,
     Square,
     Trash2,
     X,
@@ -19,6 +22,15 @@
     AutonomousLaunchpadStyle,
     TaskRow,
   } from "../lib/protocol/generated";
+  import {
+    computeOrbitCap,
+    filterTriageItems,
+    groupTriageWorkspaces,
+    orderTriageItems,
+    pickNextIdAfterRemoval,
+    resolveQueueIndex,
+    stepQueueId,
+  } from "../lib/autonomous-triage";
   import { t, taskStatusLabel } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
   import {
@@ -51,6 +63,13 @@
     driftY: number;
   }
 
+  interface PendingUndoEntry {
+    item: AutonomousItem;
+    action: "dismiss" | "accept";
+  }
+
+  const UNDO_GRACE_MS = 5000;
+
   let {
     session,
     onOpen,
@@ -67,15 +86,24 @@
   let safeRect = $state<Rect>({ x: 190, y: 170, w: 740, h: 360 });
 
   let modalTarget = $state<AutonomousModalTarget | null>(null);
+  let modalQueueIds = $state<string[]>([]);
   let modalRevision = 0;
+  let activeAskId = $state<string | null>(null);
   let speechBusy = $state(false);
   let dockExpanded = $state(false);
+  let dockWorkspaceFilter = $state<string>("all");
   let trayOpen = $state(false);
+  let trayWorkspaceFilter = $state<string>("all");
+  let trayUnreadOnly = $state(false);
   let trayAnchorEl = $state<HTMLDivElement>();
+  let undoToastEl = $state<HTMLDivElement>();
   let historyOpen = $state(false);
   let historyAnchorEl = $state<HTMLDivElement>();
   let historyBusyId = $state<string | null>(null);
   let nowMs = $state(Date.now());
+  let pendingUndo = $state<PendingUndoEntry[]>([]);
+  let committingIds = $state<string[]>([]);
+  let undoTimer: number | null = null;
 
   $effect(() => {
     if (!historyOpen) return;
@@ -103,19 +131,35 @@
   } | null = null;
   let suppressClickId = "";
 
-  const activeItems = $derived(
+  const rawActiveItems = $derived(
     (session.autonomous?.items ?? []).filter((item) => item.status === "active"),
+  );
+
+  const hiddenItemIds = $derived(
+    new Set([...pendingUndo.map((entry) => entry.item.id), ...committingIds]),
+  );
+
+  const activeItems = $derived(
+    rawActiveItems.filter((item) => !hiddenItemIds.has(item.id)),
+  );
+
+  const activeById = $derived(
+    new Map(activeItems.map((item) => [item.id, item])),
   );
 
   const showOnboardingBubble = $derived(
     Boolean(session.autonomous?.needs_onboarding && session.ready),
   );
 
-  const askItem = $derived(
+  const askItems = $derived(
     showOnboardingBubble
-      ? null
-      : (activeItems.find((item) => item.kind === "ask") ?? null),
+      ? []
+      : activeItems.filter((item) => item.kind === "ask"),
   );
+
+  const askIndex = $derived(resolveQueueIndex(askItems, activeAskId));
+
+  const askItem = $derived(askIndex >= 0 ? askItems[askIndex] : null);
 
   const nonAskItems = $derived(
     activeItems.filter((item) => item.kind !== "ask"),
@@ -133,8 +177,49 @@
     session.autonomous?.settings.launchpad_style ?? "orbit",
   );
 
+  const trayItems = $derived(
+    orderTriageItems(activeItems, !showOnboardingBubble),
+  );
+
+  const trayWorkspaces = $derived(groupTriageWorkspaces(trayItems));
+
+  const effectiveTrayWorkspace = $derived(
+    trayWorkspaceFilter !== "all" && trayWorkspaces.some((ws) => ws.key === trayWorkspaceFilter)
+      ? trayWorkspaceFilter
+      : "all",
+  );
+
+  const trayUnreadCount = $derived(
+    trayItems.filter((item) => item.unread).length,
+  );
+
+  const filteredTrayItems = $derived(
+    filterTriageItems(trayItems, effectiveTrayWorkspace, trayUnreadOnly),
+  );
+
+  const batchDismissableItems = $derived(
+    filteredTrayItems.filter((item) => item.kind === "preview" || item.kind === "topic"),
+  );
+
+  const batchDoneItems = $derived(
+    filteredTrayItems.filter((item) => item.kind === "done"),
+  );
+
+  const orbitCap = $derived(computeOrbitCap(containerSize.w, containerSize.h));
+
+  const orbitVisibleItems = $derived(floatingItems.slice(0, orbitCap));
+
+  const orbitOverflowCount = $derived(
+    Math.max(0, floatingItems.length - orbitCap),
+  );
+
+  const showTrayAnchor = $derived(
+    (layoutStyle === "tray" && trayItems.length > 0) ||
+      (layoutStyle === "orbit" && (orbitOverflowCount > 0 || (trayOpen && trayItems.length > 0))),
+  );
+
   const showSwitcher = $derived(
-    Boolean(session.autonomous?.settings.enabled || nonAskItems.length > 0),
+    Boolean(session.autonomous?.settings.enabled || activeItems.length > 0),
   );
 
   const historyTasks = $derived(buildAutonomousHistoryTasks(session.tasks));
@@ -147,21 +232,67 @@
     Boolean(session.autonomous?.settings.enabled || historyTasks.length > 0),
   );
 
-  const showCorner = $derived(showSwitcher || showHistoryButton);
+  const showCorner = $derived(showTrayAnchor || showSwitcher || showHistoryButton);
 
   const isNarrow = $derived(containerSize.w <= 820);
 
   const hasNarrowOrbit = $derived(
-    layoutStyle === "orbit" && floatingItems.length > 0 && isNarrow,
+    layoutStyle === "orbit" && orbitVisibleItems.length > 0 && isNarrow,
+  );
+
+  const dockWorkspaces = $derived(groupTriageWorkspaces(floatingItems));
+
+  const effectiveDockWorkspace = $derived(
+    dockExpanded && dockWorkspaceFilter !== "all" && dockWorkspaces.some((ws) => ws.key === dockWorkspaceFilter)
+      ? dockWorkspaceFilter
+      : "all",
+  );
+
+  const filteredDockItems = $derived(
+    effectiveDockWorkspace === "all"
+      ? floatingItems
+      : floatingItems.filter((item) => item.workspace === effectiveDockWorkspace),
   );
 
   const visibleDockItems = $derived(
-    dockExpanded ? floatingItems : floatingItems.slice(0, 4),
+    dockExpanded ? filteredDockItems : floatingItems.slice(0, 4),
   );
 
   const hiddenDockCount = $derived(
     Math.max(0, floatingItems.length - 4),
   );
+
+  const modalQueue = $derived.by(() => {
+    if (!modalTarget || modalTarget.mode !== "item") return [] as AutonomousItem[];
+    const resolved: AutonomousItem[] = [];
+    for (const id of modalQueueIds) {
+      const matched = activeById.get(id);
+      if (matched) resolved.push(matched);
+    }
+    return resolved;
+  });
+
+  const modalQueueIndex = $derived.by(() => {
+    const current = modalTarget;
+    if (!current || current.mode !== "item") return -1;
+    return modalQueue.findIndex((item) => item.id === current.item.id);
+  });
+
+  const undoToastLabel = $derived.by(() => {
+    if (pendingUndo.length === 0) return "";
+    const allDismiss = pendingUndo.every((entry) => entry.action === "dismiss");
+    const allAccept = pendingUndo.every((entry) => entry.action === "accept");
+    if (allDismiss && pendingUndo.length === 1) {
+      return t("autonomous.undo.dismissedSingle", { title: pendingUndo[0].item.title });
+    }
+    if (allDismiss) {
+      return t("autonomous.undo.dismissedCount", { count: pendingUndo.length });
+    }
+    if (allAccept) {
+      return t("autonomous.undo.acknowledgedCount", { count: pendingUndo.length });
+    }
+    return t("autonomous.undo.mixedCount", { count: pendingUndo.length });
+  });
 
   function hashString(input: string): number {
     let h = 2166136261 >>> 0;
@@ -220,30 +351,31 @@
   }
 
   const orbitPlacements = $derived.by((): OrbitPlacement[] => {
-    if (layoutStyle !== "orbit" || floatingItems.length === 0) return [];
+    if (layoutStyle !== "orbit" || orbitVisibleItems.length === 0) return [];
     const W = Math.max(320, containerSize.w);
     const H = Math.max(460, containerSize.h);
     const narrow = W <= 820;
 
-    // Safe central hero + composer zone + subtle bottom-right switcher corner.
+    // Safe central hero + composer zone + subtle bottom-right switcher/overflow corner.
     const centerSafe: Rect = {
       x: safeRect.x - (narrow ? 6 : 16),
       y: safeRect.y - (narrow ? 10 : 14),
       w: safeRect.w + (narrow ? 12 : 32),
       h: safeRect.h + (narrow ? 20 : 28),
     };
+    const cornerWidth = showTrayAnchor ? 316 : 216;
     const switcherSafe: Rect = {
-      x: W - 216,
+      x: W - cornerWidth,
       y: H - 56,
-      w: 208,
+      w: cornerWidth - 8,
       h: 48,
     };
 
     const placed: Rect[] = [];
     const results: OrbitPlacement[] = [];
 
-    for (let idx = 0; idx < floatingItems.length; idx++) {
-      const item = floatingItems[idx];
+    for (let idx = 0; idx < orbitVisibleItems.length; idx++) {
+      const item = orbitVisibleItems[idx];
       const rng = makeRng(item.id);
       const { w, h } = bubbleFootprint(item.kind, narrow);
       const sign = rng() < 0.5 ? -1 : 1;
@@ -422,6 +554,7 @@
   $effect(() => {
     showOnboardingBubble;
     askItem?.id;
+    askItems.length;
     nonAskItems.length;
     layoutStyle;
     const frame = requestAnimationFrame(() => measureLayout());
@@ -439,16 +572,131 @@
     return result.taskId;
   }
 
+  function clearUndoTimer(): void {
+    if (undoTimer !== null) {
+      window.clearTimeout(undoTimer);
+      undoTimer = null;
+    }
+  }
+
+  async function flushPendingUndo(): Promise<void> {
+    clearUndoTimer();
+    const entries = pendingUndo;
+    if (entries.length === 0) return;
+    pendingUndo = [];
+    const batchIds = entries.map((entry) => entry.item.id);
+    committingIds = [...committingIds, ...batchIds];
+    try {
+      await Promise.allSettled(
+        entries.map((entry) => actOnItem(entry.item, entry.action)),
+      );
+    } finally {
+      const doneSet = new Set(batchIds);
+      committingIds = committingIds.filter((id) => !doneSet.has(id));
+    }
+  }
+
+  function queueSoftAction(items: AutonomousItem[], action: "dismiss" | "accept"): void {
+    if (items.length === 0) return;
+    const existing = new Set(pendingUndo.map((entry) => entry.item.id));
+    const additions: PendingUndoEntry[] = [];
+    for (const item of items) {
+      if (!existing.has(item.id)) {
+        existing.add(item.id);
+        additions.push({ item, action });
+      }
+    }
+    if (additions.length === 0) return;
+
+    // Advance activeAskId gracefully if the currently visible ask is being dismissed.
+    const currentAsk = askItem;
+    if (currentAsk && additions.some((entry) => entry.item.id === currentAsk.id)) {
+      const removedIds = new Set(additions.map((entry) => entry.item.id));
+      const remainingAskIds = new Set(
+        askItems.filter((item) => !removedIds.has(item.id)).map((item) => item.id),
+      );
+      activeAskId = pickNextIdAfterRemoval(
+        askItems.map((item) => item.id),
+        currentAsk.id,
+        remainingAskIds,
+      );
+    }
+
+    pendingUndo = [...pendingUndo, ...additions];
+    clearUndoTimer();
+    undoTimer = window.setTimeout(() => {
+      void flushPendingUndo();
+    }, UNDO_GRACE_MS);
+  }
+
+  function undoPendingAction(): void {
+    clearUndoTimer();
+    const restoredAsk = pendingUndo.find((entry) => entry.item.kind === "ask")?.item ?? null;
+    pendingUndo = [];
+    if (restoredAsk) {
+      activeAskId = restoredAsk.id;
+    }
+  }
+
+  onDestroy(() => {
+    void flushPendingUndo();
+  });
+
   function showModal(target: AutonomousModalTarget | null): void {
     modalRevision++;
     modalTarget = target;
+    if (!target) modalQueueIds = [];
   }
 
-  function openItemModal(item: AutonomousItem): void {
+  function defaultQueueForItem(item: AutonomousItem): string[] {
+    if (item.kind === "ask") return askItems.map((entry) => entry.id);
+    if (item.kind === "done") return doneItems.map((entry) => entry.id);
+    return floatingItems.map((entry) => entry.id);
+  }
+
+  function openItemModal(item: AutonomousItem, queueIds?: string[]): void {
+    const resolvedQueue = queueIds && queueIds.length > 0 ? queueIds : defaultQueueForItem(item);
+    modalQueueIds = resolvedQueue.includes(item.id) ? resolvedQueue : [item.id, ...resolvedQueue];
+    if (item.kind === "ask") {
+      activeAskId = item.id;
+    }
     showModal({ mode: "item", item });
     if (item.unread) {
       void actOnItem(item, "open");
     }
+  }
+
+  function handleModalStep(delta: -1 | 1): void {
+    if (!modalTarget || modalTarget.mode !== "item" || modalQueue.length <= 1) return;
+    const nextId = stepQueueId(modalQueue, modalTarget.item.id, delta);
+    if (!nextId || nextId === modalTarget.item.id) return;
+    const nextItem = activeById.get(nextId);
+    if (!nextItem) return;
+    openItemModal(nextItem, modalQueue.map((entry) => entry.id));
+  }
+
+  function handleModalAdvanceAfterDismiss(dismissedId: string): boolean {
+    const remainingIds = new Set(
+      activeItems.filter((entry) => entry.id !== dismissedId).map((entry) => entry.id),
+    );
+    const nextId = pickNextIdAfterRemoval(modalQueueIds, dismissedId, remainingIds);
+    if (!nextId) {
+      modalQueueIds = [];
+      return false;
+    }
+    const nextItem = activeById.get(nextId);
+    if (!nextItem) {
+      modalQueueIds = [];
+      return false;
+    }
+    const nextQueueIds = modalQueueIds.filter((id) => id !== dismissedId && remainingIds.has(id));
+    openItemModal(nextItem, nextQueueIds);
+    return true;
+  }
+
+  function stepAsk(delta: -1 | 1): void {
+    if (askItems.length <= 1) return;
+    activeAskId = stepQueueId(askItems, askItem?.id ?? null, delta);
   }
 
   async function handleAcknowledgeDone(item: AutonomousItem, event: MouseEvent): Promise<void> {
@@ -509,14 +757,18 @@
     }
   }
 
-  async function handleDismissAsk(item: AutonomousItem): Promise<void> {
+  function handleDismissAsk(item: AutonomousItem): void {
     if (speechBusy) return;
-    speechBusy = true;
-    try {
-      await actOnItem(item, "dismiss");
-    } finally {
-      speechBusy = false;
-    }
+    queueSoftAction([item], "dismiss");
+  }
+
+  function handleQuickDismissItem(item: AutonomousItem, event: MouseEvent): void {
+    event.stopPropagation();
+    queueSoftAction([item], "dismiss");
+  }
+
+  function handlePageHide(): void {
+    void flushPendingUndo();
   }
 
   function handleBubblePointerDown(placement: OrbitPlacement, event: PointerEvent): void {
@@ -633,6 +885,7 @@
 
   function handleWindowPointerDown(event: PointerEvent): void {
     const target = event.target as Node;
+    if (undoToastEl && undoToastEl.contains(target)) return;
     if (trayOpen && trayAnchorEl && !trayAnchorEl.contains(target)) {
       trayOpen = false;
     }
@@ -642,7 +895,7 @@
   }
 </script>
 
-<svelte:window onkeydown={handleWindowKeyDown} onpointerdown={handleWindowPointerDown} />
+<svelte:window onkeydown={handleWindowKeyDown} onpointerdown={handleWindowPointerDown} onpagehide={handlePageHide} />
 
 <div
   class="launchpad"
@@ -723,10 +976,55 @@
         </div>
       {:else if askItem}
         <div class="speech-bubble" role="region" aria-label={askItem.title}>
+          {#if askItems.length > 1}
+            <div
+              class="speech-queue-bar"
+              role="group"
+              aria-label={t("autonomous.ask.queueLabel", { current: askIndex + 1, total: askItems.length })}
+            >
+              <div class="speech-queue-meta">
+                <span class="speech-queue-pill tabular" data-autonomous-ask-counter>
+                  {askIndex + 1}/{askItems.length}
+                </span>
+                {#if askItem.workspace}
+                  <span class="speech-ws-pill">{workspaceShortName(askItem.workspace)}</span>
+                {/if}
+              </div>
+              <div class="speech-queue-nav">
+                <button
+                  type="button"
+                  class="icon-btn speech-nav-btn"
+                  data-autonomous-ask-prev
+                  aria-label={t("autonomous.ask.prev")}
+                  title={t("autonomous.ask.prev")}
+                  disabled={speechBusy}
+                  onclick={() => stepAsk(-1)}
+                >
+                  <ChevronLeft size={13} />
+                </button>
+                <button
+                  type="button"
+                  class="icon-btn speech-nav-btn"
+                  data-autonomous-ask-next
+                  aria-label={t("autonomous.ask.next")}
+                  title={t("autonomous.ask.next")}
+                  disabled={speechBusy}
+                  onclick={() => stepAsk(1)}
+                >
+                  <ChevronRight size={13} />
+                </button>
+              </div>
+            </div>
+          {/if}
           <div class="speech-head">
             <span class="kind-dot kind-ask speech-dot" aria-hidden="true"></span>
             <div class="speech-copy">
-              <strong class="speech-title">{askItem.title}</strong>
+              <div class="speech-title-row">
+                <strong class="speech-title">{askItem.title}</strong>
+                {#if askItems.length === 1 && askItem.workspace}
+                  <span class="speech-ws-pill">{workspaceShortName(askItem.workspace)}</span>
+                {/if}
+              </div>
               {#if askItem.summary && askItem.summary !== askItem.title}
                 <p class="speech-sub">{askItem.summary}</p>
               {/if}
@@ -738,7 +1036,7 @@
                 aria-label={t("autonomous.ask.expand")}
                 title={t("autonomous.ask.expand")}
                 disabled={speechBusy}
-                onclick={() => openItemModal(askItem)}
+                onclick={() => openItemModal(askItem, askItems.map((entry) => entry.id))}
               >
                 <MessageCircle size={14} />
               </button>
@@ -748,7 +1046,7 @@
                 aria-label={t("autonomous.action.dismiss")}
                 title={t("autonomous.action.dismiss")}
                 disabled={speechBusy}
-                onclick={() => void handleDismissAsk(askItem)}
+                onclick={() => handleDismissAsk(askItem)}
               >
                 <X size={14} />
               </button>
@@ -775,31 +1073,73 @@
     {@render children()}
 
     {#if layoutStyle === "dock" && floatingItems.length > 0}
-      <div class="dock-row" role="group" aria-label={t("autonomous.title")}>
-        {#each visibleDockItems as item (item.id)}
-          <button
-            type="button"
-            class="dock-bubble"
-            class:is-unread={item.unread}
-            title={item.summary ? `${item.title}\n${item.summary}` : item.title}
-            onclick={() => openItemModal(item)}
-          >
-            <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
-            <span class="dock-title">{item.title}</span>
-          </button>
-        {/each}
-        {#if hiddenDockCount > 0}
-          <button
-            type="button"
-            class="dock-more"
-            aria-expanded={dockExpanded}
-            onclick={() => (dockExpanded = !dockExpanded)}
-          >
-            {dockExpanded
-              ? t("autonomous.dock.less")
-              : t("autonomous.dock.more", { count: hiddenDockCount })}
-          </button>
+      <div class="dock-section" role="group" aria-label={t("autonomous.title")}>
+        {#if dockExpanded && dockWorkspaces.length > 1}
+          <div class="dock-filters" role="group" aria-label={t("autonomous.tray.title")}>
+            <button
+              type="button"
+              class="filter-chip"
+              class:active={effectiveDockWorkspace === "all"}
+              aria-pressed={effectiveDockWorkspace === "all"}
+              onclick={() => (dockWorkspaceFilter = "all")}
+            >
+              <span>{t("autonomous.tray.filterAll")}</span>
+              <span class="filter-count tabular">{floatingItems.length}</span>
+            </button>
+            {#each dockWorkspaces as ws (ws.key)}
+              <button
+                type="button"
+                class="filter-chip"
+                class:active={effectiveDockWorkspace === ws.key}
+                aria-pressed={effectiveDockWorkspace === ws.key}
+                onclick={() => (dockWorkspaceFilter = ws.key)}
+              >
+                <span>{ws.label}</span>
+                <span class="filter-count tabular">{ws.count}</span>
+              </button>
+            {/each}
+          </div>
         {/if}
+        <div class="dock-row">
+          {#each visibleDockItems as item (item.id)}
+            <div class="dock-chip" class:is-unread={item.unread} data-autonomous-dock-item={item.id}>
+              <button
+                type="button"
+                class="dock-bubble"
+                title={item.summary ? `${item.title}\n${item.summary}` : item.title}
+                onclick={() => openItemModal(item, visibleDockItems.map((entry) => entry.id))}
+              >
+                <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
+                <span class="dock-title">{item.title}</span>
+              </button>
+              <button
+                type="button"
+                class="icon-btn dock-chip-dismiss"
+                data-autonomous-dock-dismiss={item.id}
+                aria-label={t("autonomous.action.dismiss")}
+                title={t("autonomous.action.dismiss")}
+                onclick={(event) => handleQuickDismissItem(item, event)}
+              >
+                <X size={11} />
+              </button>
+            </div>
+          {/each}
+          {#if hiddenDockCount > 0}
+            <button
+              type="button"
+              class="dock-more"
+              aria-expanded={dockExpanded}
+              onclick={() => {
+                dockExpanded = !dockExpanded;
+                if (!dockExpanded) dockWorkspaceFilter = "all";
+              }}
+            >
+              {dockExpanded
+                ? t("autonomous.dock.less")
+                : t("autonomous.dock.more", { count: hiddenDockCount })}
+            </button>
+          {/if}
+        </div>
       </div>
     {/if}
 
@@ -846,63 +1186,231 @@
 
   {#if showCorner}
     <div class="launchpad-corner">
-      {#if layoutStyle === "tray" && nonAskItems.length > 0}
+      {#if showTrayAnchor}
         <div class="tray-anchor" bind:this={trayAnchorEl}>
           {#if trayOpen}
-            <div class="tray-drawer" role="dialog" aria-label={t("autonomous.title")}>
-              <div class="tray-list">
-                {#each nonAskItems as item (item.id)}
-                  <div class="tray-row" class:is-unread={item.unread}>
+            <div
+              class="tray-drawer"
+              data-autonomous-tray-drawer
+              role="dialog"
+              aria-label={t("autonomous.tray.title")}
+            >
+              <header class="tray-drawer-head">
+                <div class="tray-drawer-title-group">
+                  <Layers size={13} />
+                  <span class="tray-drawer-title">{t("autonomous.tray.title")}</span>
+                  <span class="tray-head-count tabular">{trayItems.length}</span>
+                </div>
+                <button
+                  type="button"
+                  class="icon-btn tray-close-btn"
+                  aria-label={t("common.close")}
+                  title={t("common.close")}
+                  onclick={() => (trayOpen = false)}
+                >
+                  <X size={13} />
+                </button>
+              </header>
+
+              {#if trayWorkspaces.length > 1 || trayUnreadCount > 0 || trayUnreadOnly}
+                <div class="tray-filters" role="group" aria-label={t("autonomous.tray.title")}>
+                  {#if trayWorkspaces.length > 1}
                     <button
                       type="button"
-                      class="tray-item"
-                      class:is-unread={item.unread}
-                      title={item.summary || item.title}
-                      onclick={() => {
-                        trayOpen = false;
-                        openItemModal(item);
-                      }}
+                      class="filter-chip"
+                      class:active={effectiveTrayWorkspace === "all"}
+                      data-autonomous-filter-ws="all"
+                      aria-pressed={effectiveTrayWorkspace === "all"}
+                      onclick={() => (trayWorkspaceFilter = "all")}
                     >
-                      <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
-                      <span class="tray-item-title">{item.title}</span>
-                      {#if item.workspace}
-                        <span class="tray-item-meta">{workspaceShortName(item.workspace)}</span>
-                      {/if}
+                      <span>{t("autonomous.tray.filterAll")}</span>
+                      <span class="filter-count tabular">{trayItems.length}</span>
                     </button>
-                    {#if item.kind === "done"}
+                    {#each trayWorkspaces as ws (ws.key)}
                       <button
                         type="button"
-                        class="icon-btn tray-ack"
-                        data-autonomous-done-ack={item.id}
-                        aria-label={t("autonomous.action.acknowledge")}
-                        title={t("autonomous.action.acknowledge")}
-                        onclick={(event) => void handleAcknowledgeDone(item, event)}
+                        class="filter-chip"
+                        class:active={effectiveTrayWorkspace === ws.key}
+                        data-autonomous-filter-ws={ws.key}
+                        aria-pressed={effectiveTrayWorkspace === ws.key}
+                        onclick={() => (trayWorkspaceFilter = ws.key)}
                       >
-                        <Check size={12} />
+                        <span>{ws.label}</span>
+                        <span class="filter-count tabular">{ws.count}</span>
+                      </button>
+                    {/each}
+                  {/if}
+                  {#if trayUnreadCount > 0 || trayUnreadOnly}
+                    <button
+                      type="button"
+                      class="filter-chip"
+                      class:active={trayUnreadOnly}
+                      data-autonomous-filter-unread
+                      aria-pressed={trayUnreadOnly}
+                      onclick={() => (trayUnreadOnly = !trayUnreadOnly)}
+                    >
+                      <span>{t("autonomous.tray.filterUnread")}</span>
+                      <span class="filter-count tabular">{trayUnreadCount}</span>
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if filteredTrayItems.length === 0}
+                <div class="tray-empty">
+                  <span>{t("autonomous.tray.filteredEmpty")}</span>
+                  {#if effectiveTrayWorkspace !== "all" || trayUnreadOnly}
+                    <button
+                      type="button"
+                      class="ghost sm"
+                      onclick={() => {
+                        trayWorkspaceFilter = "all";
+                        trayUnreadOnly = false;
+                      }}
+                    >
+                      {t("autonomous.tray.clearFilters")}
+                    </button>
+                  {/if}
+                </div>
+              {:else}
+                <div class="tray-list">
+                  {#each filteredTrayItems as item (item.id)}
+                    <div
+                      class="tray-row"
+                      class:is-unread={item.unread}
+                      class:is-ask={item.kind === "ask"}
+                      data-autonomous-tray-row={item.id}
+                    >
+                      <button
+                        type="button"
+                        class="tray-item"
+                        class:is-unread={item.unread}
+                        title={item.summary ? `${item.title}\n${item.summary}` : item.title}
+                        onclick={() => {
+                          trayOpen = false;
+                          openItemModal(item, filteredTrayItems.map((entry) => entry.id));
+                        }}
+                      >
+                        <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
+                        {#if item.kind === "ask"}
+                          <span class="tray-kind-tag">{t("autonomous.kind.ask")}</span>
+                        {/if}
+                        <span class="tray-item-title">{item.title}</span>
+                        {#if item.workspace}
+                          <span class="tray-item-meta">{workspaceShortName(item.workspace)}</span>
+                        {/if}
+                      </button>
+                      {#if item.kind === "done"}
+                        <button
+                          type="button"
+                          class="icon-btn tray-ack"
+                          data-autonomous-done-ack={item.id}
+                          aria-label={t("autonomous.action.acknowledge")}
+                          title={t("autonomous.action.acknowledge")}
+                          onclick={(event) => void handleAcknowledgeDone(item, event)}
+                        >
+                          <Check size={12} />
+                        </button>
+                      {:else}
+                        <button
+                          type="button"
+                          class="icon-btn tray-dismiss"
+                          data-autonomous-tray-dismiss={item.id}
+                          aria-label={t("autonomous.action.dismiss")}
+                          title={t("autonomous.action.dismiss")}
+                          onclick={(event) => handleQuickDismissItem(item, event)}
+                        >
+                          <X size={12} />
+                        </button>
+                      {/if}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if filteredTrayItems.length > 0 && (batchDismissableItems.length > 0 || batchDoneItems.length > 0 || filteredTrayItems.length !== trayItems.length)}
+                <footer class="tray-drawer-foot">
+                  <span class="tray-foot-summary tabular">
+                    {t("autonomous.tray.summary", {
+                      shown: filteredTrayItems.length,
+                      total: trayItems.length,
+                    })}
+                  </span>
+                  <div class="tray-foot-actions">
+                    {#if batchDoneItems.length > 0}
+                      <button
+                        type="button"
+                        class="ghost sm tray-batch-btn"
+                        data-autonomous-batch-ack-done
+                        onclick={() => queueSoftAction(batchDoneItems, "accept")}
+                      >
+                        {t("autonomous.tray.batchAckDone", { count: batchDoneItems.length })}
+                      </button>
+                    {/if}
+                    {#if batchDismissableItems.length > 0}
+                      <button
+                        type="button"
+                        class="ghost sm tray-batch-btn danger-soft"
+                        data-autonomous-batch-dismiss
+                        title={t("autonomous.tray.batchDismissTitle", { count: batchDismissableItems.length })}
+                        onclick={() => queueSoftAction(batchDismissableItems, "dismiss")}
+                      >
+                        {t("autonomous.tray.batchDismiss", { count: batchDismissableItems.length })}
                       </button>
                     {/if}
                   </div>
-                {/each}
-              </div>
+                </footer>
+              {/if}
             </div>
           {/if}
 
-          <button
-            type="button"
-            class="tray-trigger"
-            class:open={trayOpen}
-            aria-label={t("autonomous.tray.open", { count: nonAskItems.length })}
-            title={t("autonomous.tray.open", { count: nonAskItems.length })}
-            aria-expanded={trayOpen}
-            onclick={toggleTray}
-          >
-            <span class="tray-dots" aria-hidden="true">
-              {#each nonAskItems.slice(0, 4) as item (item.id)}
-                <span class="kind-dot kind-{item.kind}"></span>
-              {/each}
-            </span>
-            <span class="tray-count tabular">{nonAskItems.length}</span>
-          </button>
+          {#if layoutStyle === "orbit"}
+            <button
+              type="button"
+              class="tray-trigger orbit-overflow-trigger"
+              class:open={trayOpen}
+              data-autonomous-orbit-overflow
+              aria-label={t("autonomous.orbit.overflowLabel", {
+                count: orbitOverflowCount,
+                total: trayItems.length,
+              })}
+              title={t("autonomous.orbit.overflowLabel", {
+                count: orbitOverflowCount,
+                total: trayItems.length,
+              })}
+              aria-expanded={trayOpen}
+              onclick={toggleTray}
+            >
+              <span class="tray-dots" aria-hidden="true">
+                {#each trayItems.slice(0, 3) as item (item.id)}
+                  <span class="kind-dot kind-{item.kind}"></span>
+                {/each}
+              </span>
+              <span class="orbit-overflow-label tabular">
+                {orbitOverflowCount > 0
+                  ? t("autonomous.orbit.overflow", { count: orbitOverflowCount })
+                  : trayItems.length}
+              </span>
+            </button>
+          {:else}
+            <button
+              type="button"
+              class="tray-trigger"
+              class:open={trayOpen}
+              data-autonomous-tray-trigger
+              aria-label={t("autonomous.tray.open", { count: trayItems.length })}
+              title={t("autonomous.tray.open", { count: trayItems.length })}
+              aria-expanded={trayOpen}
+              onclick={toggleTray}
+            >
+              <span class="tray-dots" aria-hidden="true">
+                {#each trayItems.slice(0, 4) as item (item.id)}
+                  <span class="kind-dot kind-{item.kind}"></span>
+                {/each}
+              </span>
+              <span class="tray-count tabular">{trayItems.length}</span>
+            </button>
+          {/if}
         </div>
       {/if}
 
@@ -1066,12 +1574,47 @@
       {/if}
     </div>
   {/if}
+
+  {#if pendingUndo.length > 0}
+    <div
+      class="undo-toast"
+      bind:this={undoToastEl}
+      role="status"
+      aria-live="polite"
+      data-autonomous-undo-toast
+    >
+      <span class="undo-toast-text">{undoToastLabel}</span>
+      <button
+        type="button"
+        class="undo-toast-action"
+        data-autonomous-undo-btn
+        onclick={undoPendingAction}
+      >
+        <RotateCcw size={12} />
+        <span>{t("autonomous.undo.action")}</span>
+      </button>
+      <button
+        type="button"
+        class="icon-btn undo-toast-close"
+        data-autonomous-undo-commit
+        aria-label={t("common.close")}
+        title={t("common.close")}
+        onclick={() => void flushPendingUndo()}
+      >
+        <X size={12} />
+      </button>
+    </div>
+  {/if}
 </div>
 
 {#if modalTarget}
   <AutonomousModal
     {session}
     target={modalTarget}
+    queueIndex={modalQueueIndex}
+    queueTotal={modalQueue.length}
+    onStep={handleModalStep}
+    onAdvanceAfterDismiss={handleModalAdvanceAfterDismiss}
     onClose={() => showModal(null)}
     {onOpen}
   />
@@ -1173,6 +1716,59 @@
     border-left: 1px solid var(--border);
   }
 
+  .speech-queue-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding-bottom: 6px;
+    border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .speech-queue-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+
+  .speech-queue-pill {
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--status-warn) 16%, transparent);
+    border: 1px solid color-mix(in srgb, var(--status-warn) 35%, transparent);
+    color: var(--status-warn);
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.45;
+  }
+
+  .speech-ws-pill {
+    padding: 1px 7px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-muted);
+    font-size: 11px;
+    line-height: 1.45;
+    max-width: 160px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .speech-queue-nav {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .speech-nav-btn {
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-pill);
+  }
+
   .speech-head {
     display: flex;
     align-items: flex-start;
@@ -1196,6 +1792,13 @@
     display: flex;
     flex-direction: column;
     gap: 3px;
+  }
+
+  .speech-title-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
   }
 
   .speech-title {
@@ -1355,6 +1958,21 @@
   }
 
   /* Layout A · Dock beneath composer */
+  .dock-section {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .dock-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+  }
+
   .dock-row {
     display: flex;
     flex-wrap: wrap;
@@ -1363,28 +1981,64 @@
     gap: 8px;
   }
 
-  .dock-bubble {
+  .dock-chip {
     display: inline-flex;
     align-items: center;
-    gap: 7px;
-    max-width: 240px;
-    padding: 6px 12px;
+    gap: 2px;
+    max-width: 268px;
+    padding: 2px 4px 2px 2px;
     border-radius: var(--radius-pill);
     background: var(--bg-surface);
     border: 1px solid var(--border);
     box-shadow: var(--shadow-sm);
-    font-size: 12.5px;
     color: var(--text-primary);
+    transition: border-color 0.16s ease, background 0.16s ease;
   }
 
-  .dock-bubble.is-unread {
+  .dock-chip.is-unread {
     border-color: var(--border-strong);
+  }
+
+  .dock-chip:hover {
+    border-color: var(--border-strong);
+  }
+
+  .dock-bubble {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    padding: 4px 6px 4px 10px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: transparent;
+    font-size: 12.5px;
+    color: inherit;
+    text-align: left;
+  }
+
+  .dock-bubble:hover:not(:disabled) {
+    background: transparent;
+    border-color: transparent;
   }
 
   .dock-title {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .dock-chip-dismiss {
+    width: 22px;
+    height: 22px;
+    border-radius: var(--radius-pill);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .dock-chip-dismiss:hover {
+    color: var(--status-danger);
+    background: var(--bg-elevated);
   }
 
   .dock-more {
@@ -1394,6 +2048,42 @@
     background: var(--bg-surface-2);
     border: 1px solid var(--border-subtle);
     color: var(--text-secondary);
+  }
+
+  .filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    line-height: 1.45;
+    transition: border-color 0.14s ease, background 0.14s ease, color 0.14s ease;
+  }
+
+  .filter-chip:hover {
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .filter-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+    font-weight: 560;
+  }
+
+  .filter-count {
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+
+  .filter-chip.active .filter-count {
+    color: inherit;
+    opacity: 0.85;
   }
 
   /* Quiet low-profile strip for silent background completions */
@@ -1508,6 +2198,17 @@
     background: var(--bg-surface);
   }
 
+  .orbit-overflow-trigger {
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+  }
+
+  .orbit-overflow-label {
+    font-size: 11.5px;
+    font-weight: 560;
+    color: var(--text-primary);
+  }
+
   .tray-dots {
     display: inline-flex;
     align-items: center;
@@ -1523,20 +2224,85 @@
     position: absolute;
     right: 0;
     bottom: calc(100% + 8px);
-    width: min(300px, 84vw);
-    max-height: min(320px, 50vh);
-    overflow-y: auto;
-    padding: 6px;
+    width: min(370px, 90vw);
+    max-height: min(440px, 60vh);
+    display: flex;
+    flex-direction: column;
     border-radius: var(--radius-lg);
     background: var(--bg-glass);
     border: 1px solid var(--border);
     box-shadow: var(--shadow-lg);
     backdrop-filter: blur(18px);
     -webkit-backdrop-filter: blur(18px);
+    overflow: hidden;
     animation: speech-enter 0.14s ease-out;
   }
 
+  .tray-drawer-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 9px 10px 8px 12px;
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .tray-drawer-title-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+    color: var(--text-primary);
+  }
+
+  .tray-drawer-title {
+    font-size: 12.5px;
+    font-weight: 560;
+    white-space: nowrap;
+  }
+
+  .tray-head-count {
+    padding: 0 6px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    border: 1px solid var(--border-subtle);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    line-height: 1.5;
+  }
+
+  .tray-close-btn {
+    width: 24px;
+    height: 24px;
+  }
+
+  .tray-filters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    flex-shrink: 0;
+  }
+
+  .tray-empty {
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
   .tray-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px;
     display: flex;
     flex-direction: column;
     gap: 2px;
@@ -1547,18 +2313,29 @@
     align-items: center;
     gap: 2px;
     border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .tray-row.is-ask {
+    background: color-mix(in srgb, var(--status-warn) 8%, transparent);
+    border-color: color-mix(in srgb, var(--status-warn) 26%, transparent);
   }
 
   .tray-row:hover {
     background: var(--bg-surface-2);
   }
 
+  .tray-row.is-ask:hover {
+    background: color-mix(in srgb, var(--status-warn) 13%, transparent);
+  }
+
   .tray-item {
     flex: 1;
     min-width: 0;
     justify-content: flex-start;
-    gap: 8px;
-    padding: 8px 10px;
+    gap: 7px;
+    padding: 7px 9px;
     border: 1px solid transparent;
     border-radius: var(--radius-sm);
     background: transparent;
@@ -1571,7 +2348,19 @@
     border-color: transparent;
   }
 
-  .tray-ack {
+  .tray-kind-tag {
+    padding: 0 5px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+    color: var(--status-warn);
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.5;
+    flex-shrink: 0;
+  }
+
+  .tray-ack,
+  .tray-dismiss {
     width: 24px;
     height: 24px;
     margin-right: 4px;
@@ -1581,6 +2370,11 @@
 
   .tray-ack:hover {
     color: var(--text-primary);
+  }
+
+  .tray-dismiss:hover {
+    color: var(--status-danger);
+    background: color-mix(in srgb, var(--status-danger) 12%, transparent);
   }
 
   .tray-item-title {
@@ -1593,6 +2387,101 @@
 
   .tray-item-meta {
     font-size: 11px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    max-width: 108px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .tray-drawer-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    flex-shrink: 0;
+  }
+
+  .tray-foot-summary {
+    font-size: 11px;
+    color: var(--text-muted);
+    white-space: nowrap;
+  }
+
+  .tray-foot-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .tray-batch-btn {
+    padding: 3px 8px;
+    font-size: 11px;
+    border-radius: var(--radius-pill);
+  }
+
+  .tray-batch-btn.danger-soft:hover:not(:disabled) {
+    color: var(--status-danger);
+    border-color: color-mix(in srgb, var(--status-danger) 35%, transparent);
+    background: color-mix(in srgb, var(--status-danger) 10%, transparent);
+  }
+
+  .undo-toast {
+    position: absolute;
+    left: 50%;
+    bottom: 16px;
+    transform: translateX(-50%);
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-width: min(440px, 90vw);
+    padding: 6px 8px 6px 13px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-lg);
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+    animation: speech-enter 0.16s ease-out;
+  }
+
+  .undo-toast-text {
+    font-size: 12px;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .undo-toast-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 9px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--accent-border);
+    background: var(--accent-soft);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 560;
+    flex-shrink: 0;
+  }
+
+  .undo-toast-action:hover {
+    border-color: var(--border-strong);
+  }
+
+  .undo-toast-close {
+    width: 22px;
+    height: 22px;
+    border-radius: 50%;
     color: var(--text-muted);
     flex-shrink: 0;
   }
@@ -1908,7 +2797,8 @@
     .hero-emblem.has-speech,
     .speech-bubble,
     .tray-drawer,
-    .history-drawer {
+    .history-drawer,
+    .undo-toast {
       animation: none;
     }
   }
