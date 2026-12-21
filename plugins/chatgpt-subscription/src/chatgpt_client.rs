@@ -31,6 +31,10 @@ impl ChatGptClient {
             responses_session: None,
         }
     }
+
+    fn image_http(&self) -> &reqwest::Client {
+        self.http.single_attempt(API_ENDPOINT)
+    }
 }
 #[async_trait]
 impl LlmClient for ChatGptClient {
@@ -40,8 +44,14 @@ impl LlmClient for ChatGptClient {
         -> Result<polaris_plugin_sdk::llm::GeneratedImage, LlmError> {
         let token = self.auth.access_token(&self.provider_id).await
             .map_err(|e| LlmError::Provider(e.to_string()))?;
-        polaris_responses::image_generation::generate(self.http.regular(API_ENDPOINT), API_ENDPOINT,
-            Some(&token), request, Some(subscription_error)).await
+        polaris_responses::image_generation::generate(
+            self.image_http(),
+            API_ENDPOINT,
+            Some(&token),
+            request,
+            Some(subscription_error),
+        )
+        .await
     }
     fn uses_remote_compaction(&self, _model: &polaris_plugin_sdk::llm::ModelId) -> bool { true }
     fn execution_identity(&self) -> Option<u64> {
@@ -105,4 +115,26 @@ fn subscription_error(error: &serde_json::Value) -> Option<LlmError> {
         "subscription_sharing_usage_unavailable" => "暂时无法查询 ChatGPT 额度，请稍后重试".into(),
         _ => return None,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn image_generation_uses_single_attempt_http_client() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
+        let transport = polaris_responses::Transport::new(
+            Duration::from_secs(5),
+            Duration::from_secs(30),
+            Default::default(),
+        );
+        let client = ChatGptClient::new(auth, "acct-1".into(), "user@example.com", transport.clone());
+        assert!(std::ptr::eq(
+            client.image_http(),
+            client.http.single_attempt(API_ENDPOINT)
+        ));
+    }
 }

@@ -378,7 +378,11 @@ async fn a_cli_warning_cannot_succeed() {
 
     let session = worker.start("", "caution").await;
     let events = worker.until(&session, "finished").await;
-    assert_eq!(events[0]["text"], "⚠ Note for the user");
+    let text: String = events
+        .iter()
+        .filter_map(|event| event["text"].as_str())
+        .collect();
+    assert_eq!(text, "⚠ Note for the user");
     worker.close(session).await;
 }
 

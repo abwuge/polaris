@@ -10,7 +10,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio::sync::RwLock;
 
-use crate::config::{app_names_match, matches_app_list, ComputerUseConfig, CoordinateSpace};
+use crate::config::{
+    app_names_match, matches_app_list, validate_focus_target_identifier, ComputerUseConfig,
+    CoordinateSpace,
+};
 use crate::coords::{resolve_point, resolve_rect, select_display, LogicalPoint};
 use crate::platform::{
     AppInfo, DesktopBackend, FocusAppRequest, KeyboardRequest, MouseActionKind, MouseRequest,
@@ -92,11 +95,25 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
             .map(|app| app.identity())
     }
 
+    async fn verify_screenshot_safe(&self, cfg: &ComputerUseConfig) -> Result<(), String> {
+        let apps = self.backend.list_apps_and_windows().await.map_err(|err| {
+            format!(
+                "Screenshot blocked: unable to verify frontmost application (list_apps_and_windows failed: {err})."
+            )
+        })?;
+        let frontmost = apps.iter().find(|app| app.frontmost).map(AppInfo::identity);
+        if let Some(reason) = SafetyPolicy::check_screenshot_allowed(cfg, frontmost.as_ref()) {
+            return Err(reason);
+        }
+        Ok(())
+    }
+
     async fn capture_post_action_image(
         &self,
         cfg: &ComputerUseConfig,
         display_id: Option<u32>,
     ) -> Result<ToolImageOutput, String> {
+        self.verify_screenshot_safe(cfg).await?;
         let shot = self
             .backend
             .capture_screenshot(ScreenshotRequest {
@@ -174,6 +191,9 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
             Err(err) => return ToolInvokeResponse::err(format!("Invalid screenshot arguments: {err}")),
         };
         let cfg = self.config.read().await.clone();
+        if let Err(reason) = self.verify_screenshot_safe(&cfg).await {
+            return ToolInvokeResponse::err(reason);
+        }
         let space = match args.coordinate_space.as_deref() {
             Some(raw) => match CoordinateSpace::parse(raw) {
                 Ok(s) => s,
@@ -504,20 +524,38 @@ impl<B: DesktopBackend + ?Sized> ToolService<B> {
                 return ToolInvokeResponse::err(format!("Invalid focus_app arguments: {err}"));
             }
         };
-        let app_name = args
-            .app_name
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
-        let bundle_id = args
-            .bundle_id
-            .map(|s| s.trim().to_owned())
-            .filter(|s| !s.is_empty());
+        let app_name = match args.app_name {
+            Some(raw) => match validate_focus_target_identifier(&raw, "app_name") {
+                Ok(v) => Some(v),
+                Err(err) => return ToolInvokeResponse::err(err.to_string()),
+            },
+            None => None,
+        };
+        let bundle_id = match args.bundle_id {
+            Some(raw) => match validate_focus_target_identifier(&raw, "bundle_id") {
+                Ok(v) => Some(v),
+                Err(err) => return ToolInvokeResponse::err(err.to_string()),
+            },
+            None => None,
+        };
         if app_name.is_none() && bundle_id.is_none() {
             return ToolInvokeResponse::err("focus_app requires either 'app_name' or 'bundle_id'");
         }
+        if app_name.is_some() && bundle_id.is_some() {
+            return ToolInvokeResponse::err(
+                "focus_app accepts either 'app_name' or 'bundle_id', not both",
+            );
+        }
 
         let cfg = self.config.read().await.clone();
-        let apps = self.backend.list_apps_and_windows().await.unwrap_or_default();
+        let apps = match self.backend.list_apps_and_windows().await {
+            Ok(apps) => apps,
+            Err(err) => {
+                return ToolInvokeResponse::err(format!(
+                    "Action blocked: unable to verify frontmost application (list_apps_and_windows failed: {err})."
+                ));
+            }
+        };
         let frontmost = apps.iter().find(|app| app.frontmost).map(AppInfo::identity);
         let (eval_app_name, eval_bundle_id) =
             enrich_focus_target(&apps, app_name.clone(), bundle_id.clone());
@@ -1071,6 +1109,7 @@ pub mod tests {
     #[derive(Default)]
     pub struct MockBackend {
         pub apps: Mutex<Vec<AppInfo>>,
+        pub fail_list_apps: AtomicBool,
         pub mouse_calls: Mutex<Vec<MouseRequest>>,
         pub keyboard_calls: Mutex<Vec<KeyboardRequest>>,
         pub focus_calls: Mutex<Vec<FocusAppRequest>>,
@@ -1138,6 +1177,9 @@ pub mod tests {
         }
 
         async fn list_apps_and_windows(&self) -> Result<Vec<AppInfo>> {
+            if self.fail_list_apps.load(Ordering::Acquire) {
+                anyhow::bail!("mock list_apps_and_windows failure");
+            }
             Ok(self.apps.lock().unwrap().clone())
         }
 
@@ -1461,7 +1503,18 @@ pub mod tests {
         assert!(localized.output.contains("denied-apps"));
         assert!(backend.focus_calls.lock().unwrap().is_empty());
 
-        // Path / .app suffix bypass attempt -> blocked
+        // .app suffix bypass attempt -> blocked by denied-apps
+        let suffix_bypass = service
+            .invoke_tool(req(
+                "focus_app",
+                json!({"app_name": "Keychain Access.app"}),
+                true,
+            ))
+            .await;
+        assert!(suffix_bypass.is_error);
+        assert!(suffix_bypass.output.contains("denied-apps"));
+
+        // Path separator attempt -> rejected outright before backend invocation
         let path_bypass = service
             .invoke_tool(req(
                 "focus_app",
@@ -1470,7 +1523,7 @@ pub mod tests {
             ))
             .await;
         assert!(path_bypass.is_error);
-        assert!(path_bypass.output.contains("denied-apps"));
+        assert!(path_bypass.output.contains("path separator"));
 
         // Custom name-only denied-apps still blocks bundle_id-only request via running app enrichment
         let custom_cfg = ComputerUseConfig {
@@ -1759,5 +1812,125 @@ pub mod tests {
         let no_frontmost = service.invoke_tool(req("ui_tree", json!({}), false)).await;
         assert!(no_frontmost.is_error);
         assert!(no_frontmost.output.contains("denied-apps"));
+    }
+
+    #[tokio::test]
+    async fn focus_app_rejects_mixed_app_name_bundle_id_and_unsafe_identifiers() {
+        let backend = MockBackend::with_frontmost("Safari", "com.apple.Safari");
+        let service = ToolService::new(
+            backend.clone(),
+            ComputerUseConfig {
+                safety_mode: SafetyMode::Auto,
+                allowed_apps: vec!["Safari".into()],
+                ..ComputerUseConfig::default()
+            },
+        );
+
+        // Mixing an allowed app_name with a non-allowed bundle_id must be rejected (no allowlist bypass).
+        let mixed = service
+            .invoke_tool(req(
+                "focus_app",
+                json!({
+                    "app_name": "Safari",
+                    "bundle_id": "com.apple.Terminal",
+                    "capture_after": false
+                }),
+                true,
+            ))
+            .await;
+        assert!(mixed.is_error);
+        assert!(mixed.output.contains("not both"));
+        assert!(backend.focus_calls.lock().unwrap().is_empty());
+
+        // Path separators and leading '-' must be rejected for both app_name and bundle_id.
+        for bad_args in [
+            json!({"app_name": "/Applications/Safari.app"}),
+            json!({"app_name": "dir\\Safari"}),
+            json!({"app_name": "-n"}),
+            json!({"bundle_id": "-a"}),
+            json!({"bundle_id": "com.apple/Safari"}),
+            json!({"bundle_id": "com.apple\\Safari"}),
+        ] {
+            let res = service.invoke_tool(req("focus_app", bad_args, true)).await;
+            assert!(res.is_error, "expected rejection, got ok: {}", res.output);
+        }
+        assert!(backend.focus_calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn screenshot_post_action_and_focus_app_fail_closed_on_denied_frontmost_or_list_failure() {
+        // Case 1: denied app (1Password) is frontmost -> screenshot, post-action capture, and focus_app all fail closed.
+        let denied_backend = MockBackend::with_frontmost("1Password", "com.1password.1password");
+        let denied_service = ToolService::new(
+            denied_backend.clone(),
+            ComputerUseConfig {
+                safety_mode: SafetyMode::Auto,
+                ..ComputerUseConfig::default()
+            },
+        );
+
+        let shot = denied_service
+            .invoke_tool(req("screenshot", json!({}), false))
+            .await;
+        assert!(shot.is_error);
+        assert!(shot.images.is_empty());
+        assert!(shot.output.contains("denied-apps"));
+        assert!(denied_backend.screenshot_calls.lock().unwrap().is_empty());
+
+        let waited = denied_service
+            .invoke_tool(req("wait", json!({"ms": 1, "capture_after": true}), false))
+            .await;
+        assert!(!waited.is_error);
+        assert!(waited.images.is_empty(), "post-action capture must not leak denied frontmost screen");
+        let waited_json: Value = serde_json::from_str(&waited.output).unwrap();
+        assert!(waited_json["capture_warning"]
+            .as_str()
+            .unwrap()
+            .contains("denied-apps"));
+        assert!(denied_backend.screenshot_calls.lock().unwrap().is_empty());
+
+        let focus = denied_service
+            .invoke_tool(req("focus_app", json!({"app_name": "Safari"}), true))
+            .await;
+        assert!(focus.is_error);
+        assert!(focus.output.contains("denied-apps"));
+        assert!(denied_backend.focus_calls.lock().unwrap().is_empty());
+
+        // Case 2: list_apps_and_windows() fails -> screenshot, post-action capture, and focus_app all fail closed.
+        let fail_backend = MockBackend::with_frontmost("Safari", "com.apple.Safari");
+        fail_backend.fail_list_apps.store(true, Ordering::Release);
+        let fail_service = ToolService::new(
+            fail_backend.clone(),
+            ComputerUseConfig {
+                safety_mode: SafetyMode::Auto,
+                ..ComputerUseConfig::default()
+            },
+        );
+
+        let shot_err = fail_service
+            .invoke_tool(req("screenshot", json!({}), false))
+            .await;
+        assert!(shot_err.is_error);
+        assert!(shot_err.images.is_empty());
+        assert!(shot_err.output.contains("list_apps_and_windows failed"));
+        assert!(fail_backend.screenshot_calls.lock().unwrap().is_empty());
+
+        let wait_err = fail_service
+            .invoke_tool(req("wait", json!({"ms": 1, "capture_after": true}), false))
+            .await;
+        assert!(wait_err.images.is_empty());
+        let wait_err_json: Value = serde_json::from_str(&wait_err.output).unwrap();
+        assert!(wait_err_json["capture_warning"]
+            .as_str()
+            .unwrap()
+            .contains("list_apps_and_windows failed"));
+        assert!(fail_backend.screenshot_calls.lock().unwrap().is_empty());
+
+        let focus_err = fail_service
+            .invoke_tool(req("focus_app", json!({"app_name": "Safari"}), true))
+            .await;
+        assert!(focus_err.is_error);
+        assert!(focus_err.output.contains("list_apps_and_windows failed"));
+        assert!(fail_backend.focus_calls.lock().unwrap().is_empty());
     }
 }

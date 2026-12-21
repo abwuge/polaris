@@ -12,13 +12,14 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     path::PathBuf,
-    sync::{Arc, RwLock},
+    sync::{Arc, RwLock, Weak},
     time::Duration,
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
     sync::Mutex,
+    task::JoinSet,
 };
 use uuid::Uuid;
 
@@ -88,7 +89,14 @@ pub struct ChatGptAuth {
     http: Client,
     // One owner for rotating tokens, shared by business and reflection clients.
     registrations: Mutex<Option<HashMap<String, Registration>>>,
+    account_locks: Mutex<HashMap<String, Weak<Mutex<()>>>>,
     login: Arc<Mutex<()>>,
+    #[cfg(test)]
+    token_url_override: Option<String>,
+    #[cfg(test)]
+    discovery_url_override: Option<String>,
+    #[cfg(test)]
+    fail_save: std::sync::atomic::AtomicBool,
 }
 pub struct LoginAttempt {
     pub url: String,
@@ -106,20 +114,61 @@ impl ChatGptAuth {
         Ok(Arc::new(Self {
             root,
             limits: RwLock::new(PluginConfiguration::decode(MANIFEST, &defaults)?),
-            http: Client::builder().build()?,
+            http: Client::builder()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()?,
             registrations: Mutex::new(None),
+            account_locks: Mutex::new(HashMap::new()),
             login: Arc::new(Mutex::new(())),
+            #[cfg(test)]
+            token_url_override: None,
+            #[cfg(test)]
+            discovery_url_override: None,
+            #[cfg(test)]
+            fail_save: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
     pub fn configure(&self, values: &BTreeMap<String, String>) -> Result<()> {
         let limits = PluginConfiguration::decode(MANIFEST, values)?;
-        *self.limits.write().unwrap() = limits;
+        *self.limits.write().unwrap_or_else(|e| e.into_inner()) = limits;
         Ok(())
     }
 
     fn limits(&self) -> AuthLimits {
-        *self.limits.read().unwrap()
+        *self.limits.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn login_timeout(&self) -> Duration {
+        Duration::from_secs(self.limits().login_timeout_secs)
+    }
+
+    async fn account_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.account_locks.lock().await;
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn token_url(&self) -> &str {
+        #[cfg(test)]
+        if let Some(url) = self.token_url_override.as_deref() {
+            return url;
+        }
+        TOKEN_URL
+    }
+
+    fn discovery_url(&self) -> String {
+        #[cfg(test)]
+        if let Some(url) = self.discovery_url_override.as_deref() {
+            return url.to_owned();
+        }
+        format!("{ISSUER}/.well-known/openid-configuration")
     }
 
     fn request(&self, method: Method, url: impl reqwest::IntoUrl) -> reqwest::RequestBuilder {
@@ -139,6 +188,10 @@ impl ChatGptAuth {
         Ok(())
     }
     fn save(&self, records: &HashMap<String, Registration>) -> Result<()> {
+        #[cfg(test)]
+        if self.fail_save.load(std::sync::atomic::Ordering::SeqCst) {
+            bail!("injected credential persistence failure");
+        }
         let secrets = records.values().flat_map(|record| {
             [&record.access_token, &record.refresh_token, &record.id_token]
                 .into_iter().filter_map(|token| token.clone())
@@ -243,63 +296,43 @@ impl ChatGptAuth {
             .context("ChatGPT 登录超时，请重新登录")?
     }
     async fn receive_callback(&self, attempt: LoginAttempt) -> Result<(String, ProviderAccount)> {
+        const MAX_CALLBACK_CONNS: usize = 32;
+        let read_timeout = Duration::from_secs(self.limits().callback_timeout_secs);
+        let mut readers: JoinSet<CallbackConnOutcome> = JoinSet::new();
         loop {
-            let (mut socket, _) = attempt.listener.accept().await?;
-            let mut request = Vec::new();
-            let read = tokio::time::timeout(Duration::from_secs(self.limits().callback_timeout_secs), async {
-                while !request.ends_with(b"\r\n\r\n") && request.len() < 8192 {
-                    let byte = socket.read_u8().await?;
-                    request.push(byte);
+            tokio::select! {
+                accepted = attempt.listener.accept(), if readers.len() < MAX_CALLBACK_CONNS => {
+                    let (socket, _) = accepted?;
+                    let state = attempt.state.clone();
+                    readers.spawn(async move {
+                        handle_callback_connection(socket, &state, read_timeout).await
+                    });
                 }
-                Ok::<_, std::io::Error>(())
-            })
-            .await;
-            if !matches!(read, Ok(Ok(()))) {
-                continue;
+                Some(joined) = readers.join_next() => {
+                    if let Ok(CallbackConnOutcome::Matched { mut socket, params }) = joined {
+                        readers.abort_all();
+                        let result = self.exchange(&attempt, &params).await;
+                        let message = if result
+                            .as_ref()
+                            .is_ok_and(|(_, account)| account.authorized)
+                        {
+                            "ChatGPT 已授权，可以返回 Polaris。"
+                        } else if result.is_ok() {
+                            "已登录，尚未授权使用订阅。请返回 Polaris 授权或配置 API。"
+                        } else {
+                            "登录未完成，请返回 Polaris 查看原因。"
+                        };
+                        let _ = reply(
+                            &mut socket,
+                            if result.is_ok() { 200 } else { 400 },
+                            message,
+                            result.is_ok(),
+                        )
+                        .await;
+                        return result;
+                    }
+                }
             }
-            let Ok(text) = String::from_utf8(request) else {
-                continue;
-            };
-            let line = text.lines().next().unwrap_or("");
-            let mut parts = line.split_whitespace();
-            let (Some("GET"), Some(target), Some(proto)) =
-                (parts.next(), parts.next(), parts.next())
-            else {
-                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
-                continue;
-            };
-            if !proto.starts_with("HTTP/1.") {
-                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
-                continue;
-            }
-            let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
-                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
-                continue;
-            };
-            let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
-            if url.path() != "/auth/callback" || params.get("state") != Some(&attempt.state) {
-                let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
-                continue;
-            }
-            let result = self.exchange(&attempt, &params).await;
-            let message = if result
-                .as_ref()
-                .is_ok_and(|(_, account)| account.authorized)
-            {
-                "ChatGPT 已授权，可以返回 Polaris。"
-            } else if result.is_ok() {
-                "已登录，尚未授权使用订阅。请返回 Polaris 授权或配置 API。"
-            } else {
-                "登录未完成，请返回 Polaris 查看原因。"
-            };
-            let _ = reply(
-                &mut socket,
-                if result.is_ok() { 200 } else { 400 },
-                message,
-                result.is_ok(),
-            )
-            .await;
-            return result;
         }
     }
     async fn exchange(
@@ -316,7 +349,7 @@ impl ChatGptAuth {
         )?;
         let code = params.get("code").context("授权码缺失")?;
         let tokens: TokenSet = self
-            .request(Method::POST, TOKEN_URL)
+            .request(Method::POST, self.token_url())
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("client_id", client_id),
@@ -374,21 +407,21 @@ impl ChatGptAuth {
             })
             .unwrap_or_else(|| format!("chatgpt-{}", Uuid::new_v4()));
         let account = registration.account();
-        records.insert(id.clone(), registration);
-        self.save(records)?;
+        let mut next = records.clone();
+        next.insert(id.clone(), registration);
+        self.save(&next)?;
+        *records = next;
         Ok((id, account))
     }
     async fn discovery(&self) -> Result<Discovery> {
         let discovery: Discovery = self
-            .request(Method::GET, format!("{ISSUER}/.well-known/openid-configuration"))
+            .request(Method::GET, self.discovery_url())
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-        if discovery.issuer != ISSUER {
-            bail!("OpenAI issuer 不匹配");
-        }
+        validate_discovery(&discovery)?;
         Ok(discovery)
     }
     async fn verify_identity(&self, token: &str, client_id: &str, nonce: &str) -> Result<Identity> {
@@ -403,54 +436,95 @@ impl ChatGptAuth {
         validate_identity(token, &jwks, client_id, nonce)
     }
     pub async fn access_token(&self, id: &str) -> Result<String> {
+        // Fast path: return cached fresh token without taking per-account refresh lock.
+        {
+            let mut records = self.registrations.lock().await;
+            self.load(&mut records)?;
+            let records = records.as_ref().unwrap();
+            let registration = records.get(id).context("请登录 ChatGPT")?;
+            if !registration.account().authorized {
+                bail!("请授权 Polaris 使用 ChatGPT 订阅");
+            }
+            if registration.expires_at > Utc::now().timestamp() + self.limits().refresh_margin_secs
+            {
+                return registration.access_token.clone().context("请登录 ChatGPT");
+            }
+        }
+
+        // Single-flight refresh per account; global `registrations` lock is NOT held across network I/O.
+        let lock = self.account_lock(id).await;
+        let _account_guard = lock.lock().await;
+
+        let (client_id, refresh) = {
+            let mut records = self.registrations.lock().await;
+            self.load(&mut records)?;
+            let records = records.as_ref().unwrap();
+            let registration = records.get(id).context("请登录 ChatGPT")?;
+            if !registration.account().authorized {
+                bail!("请授权 Polaris 使用 ChatGPT 订阅");
+            }
+            if registration.expires_at > Utc::now().timestamp() + self.limits().refresh_margin_secs
+            {
+                return registration.access_token.clone().context("请登录 ChatGPT");
+            }
+            let refresh = registration
+                .refresh_token
+                .clone()
+                .context("ChatGPT 登录已过期，请重新登录")?;
+            (registration.client_id.clone(), refresh)
+        };
+
+        let response = self
+            .request(Method::POST, self.token_url())
+            .form(&[
+                ("grant_type", "refresh_token"),
+                ("client_id", client_id.as_str()),
+                ("refresh_token", refresh.as_str()),
+                ("resource", RESOURCE),
+            ])
+            .send()
+            .await?;
+        if !response.status().is_success() {
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            let error = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
+            if error["error"].as_str() == Some("invalid_grant") {
+                let mut records = self.registrations.lock().await;
+                self.load(&mut records)?;
+                let records = records.as_mut().unwrap();
+                let mut next = records.clone();
+                if let Some(registration) = next.get_mut(id) {
+                    registration.access_token = None;
+                    registration.refresh_token = None;
+                }
+                self.save(&next)?;
+                *records = next;
+                bail!("ChatGPT 登录已过期，请重新登录");
+            }
+            bail!("ChatGPT 令牌刷新失败（HTTP {status}），请稍后重试");
+        }
+        let tokens: TokenSet = response.error_for_status()?.json().await?;
+        if !tokens.token_type.eq_ignore_ascii_case("bearer") {
+            bail!("不支持的 OAuth 令牌类型");
+        }
+
         let mut records = self.registrations.lock().await;
         self.load(&mut records)?;
         let records = records.as_mut().unwrap();
-        let registration = records.get_mut(id).context("请登录 ChatGPT")?;
-        if !registration.account().authorized {
-            bail!("请授权 Polaris 使用 ChatGPT 订阅");
+        let mut next = records.clone();
+        let registration = next.get_mut(id).context("请登录 ChatGPT")?;
+        registration.access_token = Some(tokens.access_token);
+        registration.expires_at = Utc::now().timestamp() + tokens.expires_in;
+        if let Some(refresh) = tokens.refresh_token {
+            registration.refresh_token = Some(refresh);
         }
-        if registration.expires_at <= Utc::now().timestamp() + self.limits().refresh_margin_secs {
-            let refresh = registration
-                .refresh_token
-                .as_deref()
-                .context("ChatGPT 登录已过期，请重新登录")?;
-            let response = self
-                .request(Method::POST, TOKEN_URL)
-                .form(&[
-                    ("grant_type", "refresh_token"),
-                    ("client_id", registration.client_id.as_str()),
-                    ("refresh_token", refresh),
-                    ("resource", RESOURCE),
-                ])
-                .send()
-                .await?;
-            if !response.status().is_success() {
-                let status = response.status();
-                let body = response.text().await.unwrap_or_default();
-                let error = serde_json::from_str::<serde_json::Value>(&body).unwrap_or_default();
-                if error["error"].as_str() == Some("invalid_grant") {
-                    registration.access_token = None;
-                    registration.refresh_token = None;
-                    self.save(records)?;
-                    bail!("ChatGPT 登录已过期，请重新登录");
-                }
-                bail!("ChatGPT 令牌刷新失败（HTTP {status}），请稍后重试");
-            }
-            let tokens: TokenSet = response.error_for_status()?.json().await?;
-            if !tokens.token_type.eq_ignore_ascii_case("bearer") {
-                bail!("不支持的 OAuth 令牌类型");
-            }
-            registration.access_token = Some(tokens.access_token);
-            registration.expires_at = Utc::now().timestamp() + tokens.expires_in;
-            if let Some(refresh) = tokens.refresh_token {
-                registration.refresh_token = Some(refresh);
-            }
-            if let Some(scope) = tokens.scope {
-                registration.scopes = scope.split_whitespace().map(str::to_owned).collect();
-            }
-            self.save(records)?;
+        if let Some(scope) = tokens.scope {
+            registration.scopes = scope.split_whitespace().map(str::to_owned).collect();
         }
+        // Persist rotated tokens BEFORE committing to memory so save failures cannot tear state.
+        self.save(&next)?;
+        *records = next;
+
         let registration = &records[id];
         if !registration.account().authorized {
             bail!("ChatGPT 订阅权限已变更，请重新授权");
@@ -505,38 +579,15 @@ impl ChatGptAuth {
             })
             .collect())
     }
-    pub async fn forget(&self, id: &str) -> Result<bool> {
-        let confirmed = self.sign_out(id).await?;
-        let mut records = self.registrations.lock().await;
-        self.load(&mut records)?;
-        let records = records.as_mut().unwrap();
-        records.remove(id);
-        self.save(records)?;
-        Ok(confirmed)
-    }
-    pub async fn sign_out(&self, id: &str) -> Result<bool> {
-        let mut records = self.registrations.lock().await;
-        self.load(&mut records)?;
-        let records = records.as_mut().unwrap();
-        let registration = records.get_mut(id).context("ChatGPT 账号不存在")?;
-        let token = registration
-            .refresh_token
-            .as_deref()
-            .map(|token| (token, "refresh_token"))
-            .or_else(|| {
-                registration
-                    .access_token
-                    .as_deref()
-                    .map(|token| (token, "access_token"))
-            });
-        let confirmed = if let Some((token, hint)) = token {
+    async fn revoke_remote(&self, client_id: &str, token: Option<(&str, &str)>) -> bool {
+        if let Some((token, hint)) = token {
             match self.discovery().await {
                 Ok(d) => self
                     .request(Method::POST, d.revocation_endpoint)
                     .form(&[
                         ("token", token),
                         ("token_type_hint", hint),
-                        ("client_id", registration.client_id.as_str()),
+                        ("client_id", client_id),
                     ])
                     .send()
                     .await
@@ -545,14 +596,176 @@ impl ChatGptAuth {
             }
         } else {
             true
+        }
+    }
+    pub async fn forget(&self, id: &str) -> Result<bool> {
+        let lock = self.account_lock(id).await;
+        let _account_guard = lock.lock().await;
+
+        let target = {
+            let mut records = self.registrations.lock().await;
+            self.load(&mut records)?;
+            let records = records.as_ref().unwrap();
+            let Some(registration) = records.get(id) else {
+                // Idempotent success when local registration is already absent.
+                return Ok(true);
+            };
+            let token = registration
+                .refresh_token
+                .clone()
+                .map(|t| (t, "refresh_token"))
+                .or_else(|| registration.access_token.clone().map(|t| (t, "access_token")));
+            (registration.client_id.clone(), token)
         };
-        registration.access_token = None;
-        registration.refresh_token = None;
-        registration.id_token = None;
-        registration.scopes.clear();
-        self.save(records)?;
+
+        let confirmed = self
+            .revoke_remote(
+                &target.0,
+                target.1.as_ref().map(|(t, h)| (t.as_str(), *h)),
+            )
+            .await;
+
+        let mut records = self.registrations.lock().await;
+        self.load(&mut records)?;
+        let records = records.as_mut().unwrap();
+        let mut next = records.clone();
+        next.remove(id);
+        self.save(&next)?;
+        *records = next;
         Ok(confirmed)
     }
+    pub async fn sign_out(&self, id: &str) -> Result<bool> {
+        let lock = self.account_lock(id).await;
+        let _account_guard = lock.lock().await;
+
+        let target = {
+            let mut records = self.registrations.lock().await;
+            self.load(&mut records)?;
+            let records = records.as_ref().unwrap();
+            let registration = records.get(id).context("ChatGPT 账号不存在")?;
+            let token = registration
+                .refresh_token
+                .clone()
+                .map(|t| (t, "refresh_token"))
+                .or_else(|| registration.access_token.clone().map(|t| (t, "access_token")));
+            (registration.client_id.clone(), token)
+        };
+
+        let confirmed = self
+            .revoke_remote(
+                &target.0,
+                target.1.as_ref().map(|(t, h)| (t.as_str(), *h)),
+            )
+            .await;
+
+        let mut records = self.registrations.lock().await;
+        self.load(&mut records)?;
+        let records = records.as_mut().unwrap();
+        let mut next = records.clone();
+        if let Some(registration) = next.get_mut(id) {
+            registration.access_token = None;
+            registration.refresh_token = None;
+            registration.id_token = None;
+            registration.scopes.clear();
+        }
+        self.save(&next)?;
+        *records = next;
+        Ok(confirmed)
+    }
+}
+
+enum CallbackConnOutcome {
+    Ignored,
+    Matched {
+        socket: TcpStream,
+        params: HashMap<String, String>,
+    },
+}
+
+const MAX_REQUEST_LINE_BYTES: usize = 8192;
+
+async fn read_request_line(socket: &mut TcpStream, read_timeout: Duration) -> Option<String> {
+    let mut buf = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    let res = tokio::time::timeout(read_timeout, async {
+        loop {
+            if let Some(pos) = buf.windows(2).position(|w| w == b"\r\n") {
+                return Ok::<Option<Vec<u8>>, std::io::Error>(Some(buf[..pos].to_vec()));
+            }
+            if buf.len() >= MAX_REQUEST_LINE_BYTES {
+                return Ok(None);
+            }
+            let n = socket.read(&mut chunk).await?;
+            if n == 0 {
+                return Ok(None);
+            }
+            let remaining = MAX_REQUEST_LINE_BYTES - buf.len();
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+        }
+    })
+    .await;
+    match res {
+        Ok(Ok(Some(line))) => String::from_utf8(line).ok(),
+        _ => None,
+    }
+}
+
+async fn handle_callback_connection(
+    mut socket: TcpStream,
+    expected_state: &str,
+    read_timeout: Duration,
+) -> CallbackConnOutcome {
+    let Some(line) = read_request_line(&mut socket, read_timeout).await else {
+        return CallbackConnOutcome::Ignored;
+    };
+    let mut parts = line.split_whitespace();
+    let (Some("GET"), Some(target), Some(proto)) = (parts.next(), parts.next(), parts.next())
+    else {
+        let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+        return CallbackConnOutcome::Ignored;
+    };
+    if !proto.starts_with("HTTP/1.") {
+        let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+        return CallbackConnOutcome::Ignored;
+    }
+    let Ok(url) = Url::parse(&format!("http://127.0.0.1{target}")) else {
+        let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+        return CallbackConnOutcome::Ignored;
+    };
+    let params: HashMap<String, String> = url.query_pairs().into_owned().collect();
+    if url.path() != "/auth/callback" || params.get("state").map(String::as_str) != Some(expected_state) {
+        let _ = reply(&mut socket, 400, "登录请求不匹配，请返回 Polaris。", false).await;
+        return CallbackConnOutcome::Ignored;
+    }
+    CallbackConnOutcome::Matched { socket, params }
+}
+
+fn validate_openai_https_url(raw: &str, field: &str) -> Result<Url> {
+    let url = Url::parse(raw).with_context(|| format!("OpenAI discovery {field} URL 无效"))?;
+    if url.scheme() != "https" {
+        bail!("OpenAI discovery {field} 必须使用 HTTPS");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("OpenAI discovery {field} 不得包含凭据信息");
+    }
+    let Some(domain) = url.host_str() else {
+        bail!("OpenAI discovery {field} 域名不受信任");
+    };
+    let lower = domain.to_ascii_lowercase();
+    if lower != "openai.com" && !lower.ends_with(".openai.com") {
+        bail!("OpenAI discovery {field} 域名不受信任：{domain}");
+    }
+    Ok(url)
+}
+
+fn validate_discovery(discovery: &Discovery) -> Result<()> {
+    if discovery.issuer != ISSUER {
+        bail!("OpenAI issuer 不匹配");
+    }
+    validate_openai_https_url(&discovery.jwks_uri, "jwks_uri")?;
+    validate_openai_https_url(&discovery.revocation_endpoint, "revocation_endpoint")?;
+    Ok(())
 }
 fn validate_identity(token: &str, jwks: &JwkSet, client_id: &str, nonce: &str) -> Result<Identity> {
     let header = decode_header(token)?;
@@ -826,5 +1039,296 @@ mod tests {
         assert!(read_credential(&auth.root, "chatgpt-accounts")
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn validate_discovery_requires_https_and_trusted_openai_domain() {
+        let valid = Discovery {
+            issuer: ISSUER.into(),
+            jwks_uri: "https://auth.openai.com/.well-known/jwks.json".into(),
+            revocation_endpoint: "https://auth.openai.com/oauth/revoke".into(),
+        };
+        assert!(validate_discovery(&valid).is_ok());
+
+        for bad_url in [
+            "http://auth.openai.com/.well-known/jwks.json",
+            "https://evil-openai.com/jwks.json",
+            "https://openai.com.evil.com/jwks.json",
+            "https://user:pass@auth.openai.com/jwks.json",
+            "https://127.0.0.1/jwks.json",
+        ] {
+            let bad_jwks = Discovery {
+                issuer: ISSUER.into(),
+                jwks_uri: bad_url.into(),
+                revocation_endpoint: valid.revocation_endpoint.clone(),
+            };
+            assert!(validate_discovery(&bad_jwks).is_err(), "expected jwks rejection for {bad_url}");
+
+            let bad_revoke = Discovery {
+                issuer: ISSUER.into(),
+                jwks_uri: valid.jwks_uri.clone(),
+                revocation_endpoint: bad_url.into(),
+            };
+            assert!(
+                validate_discovery(&bad_revoke).is_err(),
+                "expected revocation rejection for {bad_url}"
+            );
+        }
+
+        let wrong_issuer = Discovery {
+            issuer: "https://evil.example".into(),
+            jwks_uri: valid.jwks_uri.clone(),
+            revocation_endpoint: valid.revocation_endpoint.clone(),
+        };
+        assert!(validate_discovery(&wrong_issuer).is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_http_client_rejects_plain_http() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
+        let err = auth
+            .request(Method::GET, "http://127.0.0.1:1/never")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("https")
+                || err.is_builder()
+                || err.is_request(),
+            "unexpected error for plain http: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn forget_is_idempotent_when_local_record_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
+        assert!(auth.forget("nonexistent-account").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn receive_callback_handles_idle_preconnect_and_long_multibyte_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = ChatGptAuth::new(dir.path().join("credentials")).unwrap();
+        let attempt = auth.begin(None).await.unwrap();
+        let callback_url = Url::parse(&attempt.redirect_uri).unwrap();
+        let port = callback_url.port().unwrap();
+        let state = attempt.state.clone();
+
+        let owner = auth.clone();
+        let finish = tokio::spawn(async move { owner.finish(attempt).await });
+
+        // Open an idle preconnect socket first and send nothing on it.
+        let _idle_preconnect = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+
+        // Send a real callback with a >10 KiB multi-byte UTF-8 Cookie header that
+        // would previously slice inside a multi-byte character at the 8192-byte cap.
+        let mut real = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let long_cookie = "中".repeat(4000);
+        let raw_request = format!(
+            "GET /auth/callback?state={state}&error=access_denied HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nCookie: pad={long_cookie}\r\n\r\n"
+        );
+        real.write_all(raw_request.as_bytes()).await.unwrap();
+        let mut resp = vec![0u8; 256];
+        let n = tokio::time::timeout(Duration::from_secs(2), real.read(&mut resp))
+            .await
+            .expect("callback must not block on idle preconnect")
+            .unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).starts_with("HTTP/1.1 400"));
+
+        let err = tokio::time::timeout(Duration::from_secs(2), finish)
+            .await
+            .expect("finish must complete promptly despite idle preconnect")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.to_string().contains("access_denied"));
+    }
+
+    fn make_test_registration(token: &str, refresh: &str, expires_at: i64) -> Registration {
+        Registration {
+            email: "user@example.com".into(),
+            subject: "sub-1".into(),
+            client_id: "cid-1".into(),
+            id_token: None,
+            access_token: Some(token.into()),
+            refresh_token: Some(refresh.into()),
+            scopes: vec![PLAN_SCOPE.into()],
+            expires_at,
+        }
+    }
+
+    fn test_auth_with_endpoints(
+        root: PathBuf,
+        token_url: Option<String>,
+        discovery_url: Option<String>,
+    ) -> Arc<ChatGptAuth> {
+        let defaults = PluginConfiguration::defaults(MANIFEST).unwrap();
+        Arc::new(ChatGptAuth {
+            root,
+            limits: RwLock::new(PluginConfiguration::decode(MANIFEST, &defaults).unwrap()),
+            http: Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            registrations: Mutex::new(None),
+            account_locks: Mutex::new(HashMap::new()),
+            login: Arc::new(Mutex::new(())),
+            token_url_override: token_url,
+            discovery_url_override: discovery_url,
+            fail_save: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    #[tokio::test]
+    async fn access_token_single_flight_refresh_releases_global_lock_and_persists_before_commit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_srv = calls.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let n = calls_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    let body = serde_json::json!({
+                        "access_token": format!("rotated-access-{n}"),
+                        "refresh_token": format!("rotated-refresh-{n}"),
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                        "scope": PLAN_SCOPE,
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth = test_auth_with_endpoints(
+            dir.path().join("credentials"),
+            Some(format!("http://{addr}/token")),
+            None,
+        );
+        {
+            let mut records = auth.registrations.lock().await;
+            let mut map = HashMap::new();
+            map.insert(
+                "acct-expired".into(),
+                make_test_registration("old-access", "old-refresh", Utc::now().timestamp() - 60),
+            );
+            map.insert(
+                "acct-fresh".into(),
+                make_test_registration("fresh-access", "fresh-refresh", Utc::now().timestamp() + 3600),
+            );
+            auth.save(&map).unwrap();
+            *records = Some(map);
+        }
+
+        let a1 = auth.clone();
+        let a2 = auth.clone();
+        let t1 = tokio::spawn(async move { a1.access_token("acct-expired").await });
+        let t2 = tokio::spawn(async move { a2.access_token("acct-expired").await });
+
+        // Give the refresh task a moment to enter network I/O; another account must not block.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let fresh = tokio::time::timeout(Duration::from_millis(50), auth.access_token("acct-fresh"))
+            .await
+            .expect("other account must not block on global registrations lock during refresh")
+            .unwrap();
+        assert_eq!(fresh, "fresh-access");
+
+        let r1 = t1.await.unwrap().unwrap();
+        let r2 = t2.await.unwrap().unwrap();
+        assert_eq!(r1, "rotated-access-1");
+        assert_eq!(r2, "rotated-access-1");
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "single-flight refresh must issue only one HTTP request");
+
+        // Now force expiration and inject persistence failure: in-memory token must NOT be torn.
+        {
+            let mut records = auth.registrations.lock().await;
+            records.as_mut().unwrap().get_mut("acct-expired").unwrap().expires_at =
+                Utc::now().timestamp() - 60;
+        }
+        auth.fail_save.store(true, Ordering::SeqCst);
+        assert!(auth.access_token("acct-expired").await.is_err());
+        {
+            let records = auth.registrations.lock().await;
+            let reg = &records.as_ref().unwrap()["acct-expired"];
+            assert_eq!(reg.access_token.as_deref(), Some("rotated-access-1"));
+            assert_eq!(reg.refresh_token.as_deref(), Some("rotated-refresh-1"));
+        }
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn sign_out_releases_registrations_lock_before_network_io() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = entered_tx.send(());
+            let _ = release_rx.await;
+            let resp = "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let auth = test_auth_with_endpoints(
+            dir.path().join("credentials"),
+            None,
+            Some(format!("http://{addr}/discovery")),
+        );
+        {
+            let mut records = auth.registrations.lock().await;
+            let mut map = HashMap::new();
+            map.insert(
+                "acct-1".into(),
+                make_test_registration("tok-1", "ref-1", Utc::now().timestamp() + 3600),
+            );
+            map.insert(
+                "acct-2".into(),
+                make_test_registration("tok-2", "ref-2", Utc::now().timestamp() + 3600),
+            );
+            auth.save(&map).unwrap();
+            *records = Some(map);
+        }
+
+        let auth_sign_out = auth.clone();
+        let task = tokio::spawn(async move { auth_sign_out.sign_out("acct-1").await });
+        entered_rx.await.unwrap();
+
+        // While sign_out is waiting on discovery/revocation network I/O,
+        // global registrations lock must be free for other accounts.
+        let other = tokio::time::timeout(Duration::from_millis(100), auth.account("acct-2"))
+            .await
+            .expect("sign_out must release global registrations lock before network I/O")
+            .unwrap()
+            .unwrap();
+        assert!(other.authorized);
+
+        let _ = release_tx.send(());
+        let confirmed = task.await.unwrap().unwrap();
+        assert!(!confirmed);
+        let signed_out = auth.account("acct-1").await.unwrap().unwrap();
+        assert!(!signed_out.signed_in);
+        server.abort();
     }
 }

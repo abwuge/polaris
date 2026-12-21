@@ -34,7 +34,7 @@ impl LocalConfig {
         PluginConfiguration::decode(PLUGIN, settings).map_err(|error| error.to_string())
     }
 }
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
@@ -152,6 +152,7 @@ pub struct Assets {
     state: Arc<Mutex<State>>,
     next: Arc<AtomicU64>,
     changed: watch::Sender<()>,
+    startup_cleaned: Arc<AtomicBool>,
 }
 #[derive(Deserialize)]
 struct Manifest {
@@ -162,7 +163,13 @@ struct Manifest {
 }
 impl Assets {
     pub fn new(home: PathBuf) -> Self {
-        Self { home, state: Arc::new(Mutex::new(State::default())), next: Arc::new(AtomicU64::new(1)), changed: watch::channel(()).0 }
+        Self {
+            home,
+            state: Arc::new(Mutex::new(State::default())),
+            next: Arc::new(AtomicU64::new(1)),
+            changed: watch::channel(()).0,
+            startup_cleaned: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     pub fn status(&self) -> String {
@@ -251,6 +258,15 @@ impl Assets {
                 .join("models/multilingual-e5-small")
                 .join(&manifest.revision)
         };
+        if !custom && dir.exists() {
+            let sweep_dir = dir.clone();
+            let sweep_parts = !self.startup_cleaned.swap(true, Ordering::SeqCst);
+            let _ = tokio::task::spawn_blocking(move || {
+                cleanup_stale_artifacts(&sweep_dir, sweep_parts);
+            })
+            .await;
+        }
+        let mut download_client: Option<(reqwest::Client, String)> = None;
         // A custom directory uses the same pinned model; do not silently accept different spaces.
         for (file, expected) in &manifest.files {
             let path = dir.join(file);
@@ -260,227 +276,108 @@ impl Assets {
                 .await
                 .map_err(|e| e.to_string())?
             {
+                if !custom {
+                    let cleanup_path = path.clone();
+                    let _ = tokio::task::spawn_blocking(move || cleanup_file_parts(&cleanup_path)).await;
+                }
                 continue;
             }
             if custom {
                 return Err(format!("invalid model file: {file}"));
             }
+            let expected_size = manifest
+                .sizes
+                .get(file)
+                .copied()
+                .ok_or_else(|| format!("missing expected size for {file}"))?;
             {
                 let mut s = self.state.lock().unwrap();
-                if s.generation != generation { return Err("initialization cancelled".into()); }
+                if s.generation != generation {
+                    return Err("initialization cancelled".into());
+                }
                 s.status = format!("local: downloading {file}");
             }
             tokio::fs::create_dir_all(path.parent().unwrap())
                 .await
                 .map_err(|e| e.to_string())?;
-            let tmp = path.with_extension("partial");
-            let partial_check = tmp.clone();
-            let expected_check = expected.clone();
-            if tokio::task::spawn_blocking(move || verify_file(&partial_check, &expected_check))
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                tokio::fs::rename(&tmp, &path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                continue;
-            }
-            let offset = tokio::fs::metadata(&tmp)
-                .await
-                .map(|m| m.len())
-                .unwrap_or(0);
-            if let Some(total) = manifest
-                .sizes
-                .get(file)
-                .filter(|size| **size > settings.large_download_threshold_mib * 1024 * 1024)
-            {
-                self.download_large(&manifest, file, &tmp, offset, *total, generation, settings)
-                    .await?;
-                let verify = tmp.clone();
-                let checksum = expected.clone();
-                if !tokio::task::spawn_blocking(move || verify_file(&verify, &checksum))
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    let _ = tokio::fs::remove_file(&tmp).await;
-                    return Err("model checksum mismatch".into());
+            let (client, endpoint) = match &download_client {
+                Some(pair) => pair,
+                None => {
+                    let endpoint = model_endpoint()?;
+                    let client = build_download_client(settings)?;
+                    download_client.insert((client, endpoint))
                 }
-                tokio::fs::rename(&tmp, &path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                continue;
-            }
-            let download = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(settings.connect_timeout_secs))
-                .timeout(Duration::from_secs(settings.download_timeout_secs))
-                .build()
-                .map_err(|e| e.to_string())?;
-            let mut request = download.get(format!(
-                "{}/{}/resolve/{}/{}",
-                model_endpoint(),
-                manifest.repo,
-                manifest.revision,
-                file
-            ));
-            if offset > 0 {
-                request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
-            }
-            let response = request
-                .send()
+            };
+            let result = if expected_size > settings.large_download_threshold_mib * 1024 * 1024 {
+                self.download_large(
+                    client,
+                    endpoint,
+                    &manifest,
+                    file,
+                    &path,
+                    expected_size,
+                    expected,
+                    settings.download_range_mib * 1024 * 1024,
+                    settings.download_concurrency,
+                    generation,
+                )
                 .await
-                .map_err(|e| e.to_string())?
-                .error_for_status()
-                .map_err(|e| e.to_string())?;
-            let append = offset > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT;
-            use tokio::io::AsyncWriteExt;
-            let mut stream = response.bytes_stream();
-            let mut output = tokio::fs::OpenOptions::new()
-                .create(true)
-                .write(true)
-                .append(append)
-                .truncate(!append)
-                .open(&tmp)
-                .await
-                .map_err(|e| e.to_string())?;
-            while let Some(chunk) = stream.next().await {
-                output
-                    .write_all(&chunk.map_err(|e| e.to_string())?)
-                    .await
-                    .map_err(|e| e.to_string())?;
+            } else {
+                let url = format!(
+                    "{}/{}/resolve/{}/{}",
+                    endpoint, manifest.repo, manifest.revision, file
+                );
+                download_single_stream(client, &url, &path, expected_size, expected).await
+            };
+            if let Err(err) = result {
+                if err.contains("checksum") {
+                    let sweep_dir = dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        cleanup_stale_artifacts(&sweep_dir, true);
+                    })
+                    .await;
+                }
+                return Err(err);
             }
-            output.flush().await.map_err(|e| e.to_string())?;
-            drop(output);
-            let verify = tmp.clone();
-            let expected2 = expected.clone();
-            if !tokio::task::spawn_blocking(move || verify_file(&verify, &expected2))
-                .await
-                .map_err(|e| e.to_string())?
-            {
-                let _ = tokio::fs::remove_file(&tmp).await;
-                return Err("model checksum mismatch".into());
-            }
-            tokio::fs::rename(tmp, path)
-                .await
-                .map_err(|e| e.to_string())?;
         }
         Ok(dir)
     }
     #[allow(clippy::too_many_arguments)]
     async fn download_large(
         &self,
+        client: &reqwest::Client,
+        endpoint: &str,
         manifest: &Manifest,
         file: &str,
-        tmp: &Path,
-        offset: u64,
+        path: &Path,
         total: u64,
+        expected_sha256: &str,
+        part_size: u64,
+        concurrency: usize,
         generation: u64,
-        settings: &LocalConfig,
     ) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
-        if offset > total {
-            tokio::fs::remove_file(tmp)
-                .await
-                .map_err(|e| e.to_string())?;
-            return Err("invalid partial model".into());
-        }
-        let part = settings.download_range_mib * 1024 * 1024;
-        let ranges: Vec<_> = (offset..total)
-            .step_by(part as usize)
-            .map(|start| (start, start.saturating_add(part - 1).min(total - 1)))
-            .collect();
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(settings.connect_timeout_secs))
-            .timeout(Duration::from_secs(settings.download_timeout_secs))
-            .build()
-            .map_err(|e| e.to_string())?;
-        let pieces = futures_util::stream::iter(ranges.iter().copied().map(|(start, end)| {
-            let path = tmp.with_extension(format!("part-{start}"));
-            let client = client.clone();
-            let url = format!(
-                "{}/{}/resolve/{}/{}?download=true&polaris-part={start}",
-                model_endpoint(),
-                manifest.repo,
-                manifest.revision,
-                file
-            );
-            async move {
-                let length = end - start + 1;
-                if tokio::fs::metadata(&path)
-                    .await
-                    .is_ok_and(|m| m.len() == length)
-                {
-                    return Ok::<_, String>((start, path));
-                }
-                let response = client
-                    .get(url)
-                    .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
-                    .send()
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .error_for_status()
-                    .map_err(|e| e.to_string())?;
-                let range = format!("bytes {start}-{end}/{total}");
-                if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
-                    || response
-                        .headers()
-                        .get(reqwest::header::CONTENT_RANGE)
-                        .and_then(|s| s.to_str().ok())
-                        != Some(range.as_str())
-                {
-                    return Err("model server did not honor range request".into());
-                }
-                let mut output = tokio::fs::File::create(&path)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut stream = response.bytes_stream();
-                let mut written = 0;
-                while let Some(chunk) = stream.next().await {
-                    let chunk = chunk.map_err(|e| e.to_string())?;
-                    written += chunk.len() as u64;
-                    output.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                }
-                output.flush().await.map_err(|e| e.to_string())?;
-                if written != length {
-                    return Err("incomplete model range".into());
-                }
-                Ok((start, path))
-            }
-        }))
-        .buffer_unordered(settings.download_concurrency);
-        tokio::pin!(pieces);
-        let mut completed = offset;
-        let mut paths = Vec::new();
-        while let Some(piece) = pieces.next().await {
-            let (start, path) = piece?;
-            completed += tokio::fs::metadata(&path)
-                .await
-                .map_err(|e| e.to_string())?
-                .len();
-            paths.push((start, path));
+        let on_progress = |completed: u64| -> Result<(), String> {
             let mut state = self.state.lock().unwrap();
-            if state.generation != generation { return Err("initialization cancelled".into()); }
+            if state.generation != generation {
+                return Err("initialization cancelled".into());
+            }
             state.status = format!("local: downloading {file} ({completed}/{total} bytes)");
-        }
-        paths.sort_by_key(|(start, _)| *start);
-        let mut output = tokio::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(tmp)
-            .await
-            .map_err(|e| e.to_string())?;
-        for (_, path) in paths {
-            let mut input = tokio::fs::File::open(&path)
-                .await
-                .map_err(|e| e.to_string())?;
-            tokio::io::copy(&mut input, &mut output)
-                .await
-                .map_err(|e| e.to_string())?;
-            output.flush().await.map_err(|e| e.to_string())?;
-            tokio::fs::remove_file(path)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        Ok(())
+            Ok(())
+        };
+        download_large_file(
+            client,
+            endpoint,
+            &manifest.repo,
+            &manifest.revision,
+            file,
+            path,
+            total,
+            expected_sha256,
+            part_size,
+            concurrency,
+            on_progress,
+        )
+        .await
     }
     /// Wait for this exact asset generation. Cancellation/config changes wake
     /// waiters; normal maintenance observes status without loading ONNX.
@@ -721,11 +618,389 @@ fn query_vector(
     polaris_plugin_sdk::embedding::normalize(sum)
 }
 
-fn model_endpoint() -> String {
-    std::env::var("HF_ENDPOINT")
-        .unwrap_or_else(|_| "https://huggingface.co".into())
-        .trim_end_matches('/')
-        .into()
+fn validate_model_endpoint(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(trimmed)
+        .map_err(|e| format!("invalid HF_ENDPOINT URL: {e}"))?;
+    if url.scheme() != "https" {
+        return Err(format!(
+            "HF_ENDPOINT must use https:// scheme (got {})",
+            url.scheme()
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("HF_ENDPOINT must not include credentials".into());
+    }
+    if url.host_str().is_none() {
+        return Err("HF_ENDPOINT is missing host".into());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn model_endpoint() -> Result<String, String> {
+    let raw = std::env::var("HF_ENDPOINT").unwrap_or_else(|_| "https://huggingface.co".into());
+    validate_model_endpoint(&raw)
+}
+
+fn build_download_client(settings: &LocalConfig) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(settings.connect_timeout_secs))
+        .timeout(Duration::from_secs(settings.download_timeout_secs))
+        .build()
+        .map_err(|e| e.to_string())
+}
+
+fn parse_content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start: u64 = start.parse().ok()?;
+    let end: u64 = end.parse().ok()?;
+    let total: u64 = total.parse().ok()?;
+    if start <= end && end < total {
+        Some((start, end, total))
+    } else {
+        None
+    }
+}
+
+fn is_part_artifact(name: &str) -> bool {
+    name.contains(".part-")
+}
+
+fn is_staging_artifact(name: &str) -> bool {
+    name.starts_with(".staging-") && name.ends_with(".tmp")
+}
+
+fn cleanup_file_parts(path: &Path) {
+    let Some(parent) = path.parent() else { return };
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { return };
+    let part_prefix = format!("{stem}.part-");
+    let partial_name = format!("{stem}.partial");
+    if let Ok(entries) = std::fs::read_dir(parent) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(&part_prefix) || name == partial_name {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
+fn cleanup_stale_artifacts(dir: &Path, sweep_parts: bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if meta.is_dir() {
+            if name.starts_with(".encoder-") {
+                let _ = std::fs::remove_dir_all(&path);
+            } else {
+                cleanup_stale_artifacts(&path, sweep_parts);
+            }
+        } else if meta.is_file() {
+            if is_staging_artifact(&name) || (sweep_parts && is_part_artifact(&name)) {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+async fn download_single_stream(
+    client: &reqwest::Client,
+    url: &str,
+    path: &Path,
+    expected_size: u64,
+    expected_sha256: &str,
+) -> Result<(), String> {
+    use tokio::io::AsyncWriteExt;
+    let tmp = path.with_extension("partial");
+    let partial_check = tmp.clone();
+    let expected_check = expected_sha256.to_owned();
+    if tokio::task::spawn_blocking(move || verify_file(&partial_check, &expected_check))
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        tokio::fs::rename(&tmp, path)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    let mut offset = tokio::fs::metadata(&tmp)
+        .await
+        .map(|m| m.len())
+        .unwrap_or(0);
+    // Corrupted partial at or beyond expected size can never resume cleanly; reset immediately.
+    if offset >= expected_size && offset > 0 {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        offset = 0;
+    }
+    for attempt in 0..2 {
+        let mut request = client.get(url);
+        if offset > 0 {
+            request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+        }
+        let response = request.send().await.map_err(|e| e.to_string())?;
+        if response.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE
+            && offset > 0
+            && attempt == 0
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            offset = 0;
+            continue;
+        }
+        if response.status().is_redirection() {
+            return Err("model download redirect refused".into());
+        }
+        let response = response.error_for_status().map_err(|e| e.to_string())?;
+        let append = if offset > 0 && response.status() == reqwest::StatusCode::PARTIAL_CONTENT {
+            let valid_range = response
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|s| s.to_str().ok())
+                .and_then(parse_content_range)
+                .is_some_and(|(start, _end, total)| start == offset && total == expected_size);
+            if !valid_range {
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err("model server returned invalid Content-Range for resume".into());
+            }
+            true
+        } else if response.status() == reqwest::StatusCode::OK {
+            offset = 0;
+            false
+        } else {
+            return Err(format!("unexpected model download HTTP status {}", response.status()));
+        };
+        if response
+            .content_length()
+            .is_some_and(|cl| offset.saturating_add(cl) > expected_size)
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(format!(
+                "model download exceeds expected size ({expected_size} bytes)"
+            ));
+        }
+        let mut stream = response.bytes_stream();
+        let mut output = tokio::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(append)
+            .truncate(!append)
+            .open(&tmp)
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut written = offset;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| e.to_string())?;
+            written = written.saturating_add(chunk.len() as u64);
+            if written > expected_size {
+                drop(output);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                return Err(format!(
+                    "model download exceeded expected size ({expected_size} bytes)"
+                ));
+            }
+            output.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        }
+        output.flush().await.map_err(|e| e.to_string())?;
+        drop(output);
+        let verify = tmp.clone();
+        let expected2 = expected_sha256.to_owned();
+        if !tokio::task::spawn_blocking(move || verify_file(&verify, &expected2))
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err("model checksum mismatch".into());
+        }
+        tokio::fs::rename(&tmp, path)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+    Err("model download failed after range reset".into())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_large_file<F>(
+    client: &reqwest::Client,
+    endpoint: &str,
+    repo: &str,
+    revision: &str,
+    file: &str,
+    path: &Path,
+    total: u64,
+    expected_sha256: &str,
+    part_size: u64,
+    concurrency: usize,
+    mut on_progress: F,
+) -> Result<(), String>
+where
+    F: FnMut(u64) -> Result<(), String>,
+{
+    use tokio::io::AsyncWriteExt;
+    if total == 0 || part_size == 0 {
+        return Err("invalid large model size or range size".into());
+    }
+    // Always use 0-based fixed-offset ranges so parts never drift across retries.
+    let ranges: Vec<_> = (0..total)
+        .step_by(part_size as usize)
+        .map(|start| (start, start.saturating_add(part_size - 1).min(total - 1)))
+        .collect();
+    let pieces = futures_util::stream::iter(ranges.iter().copied().map(|(start, end)| {
+        let part_path = path.with_extension(format!("part-{start}"));
+        let client = client.clone();
+        let url = format!(
+            "{}/{}/resolve/{}/{}?download=true&polaris-part={start}",
+            endpoint, repo, revision, file
+        );
+        async move {
+            let length = end - start + 1;
+            if let Ok(meta) = tokio::fs::metadata(&part_path).await {
+                if meta.len() == length {
+                    return Ok::<_, String>((start, part_path));
+                }
+                let _ = tokio::fs::remove_file(&part_path).await;
+            }
+            let response = client
+                .get(url)
+                .header(reqwest::header::RANGE, format!("bytes={start}-{end}"))
+                .send()
+                .await
+                .map_err(|e| e.to_string())?;
+            if response.status().is_redirection() {
+                return Err("model download redirect refused".into());
+            }
+            let response = response.error_for_status().map_err(|e| e.to_string())?;
+            let expected_range = format!("bytes {start}-{end}/{total}");
+            if response.status() != reqwest::StatusCode::PARTIAL_CONTENT
+                || response
+                    .headers()
+                    .get(reqwest::header::CONTENT_RANGE)
+                    .and_then(|s| s.to_str().ok())
+                    != Some(expected_range.as_str())
+            {
+                return Err("model server did not honor range request".into());
+            }
+            if response.content_length().is_some_and(|cl| cl != length) {
+                return Err("model range content-length mismatch".into());
+            }
+            let mut output = tokio::fs::File::create(&part_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut stream = response.bytes_stream();
+            let mut written = 0u64;
+            while let Some(chunk) = stream.next().await {
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        drop(output);
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        return Err(err.to_string());
+                    }
+                };
+                written = written.saturating_add(chunk.len() as u64);
+                if written > length {
+                    drop(output);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(format!("model range exceeded expected size ({length} bytes)"));
+                }
+                if let Err(err) = output.write_all(&chunk).await {
+                    drop(output);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Err(err.to_string());
+                }
+            }
+            output.flush().await.map_err(|e| e.to_string())?;
+            drop(output);
+            if written != length {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Err("incomplete model range".into());
+            }
+            Ok((start, part_path))
+        }
+    }))
+    .buffer_unordered(concurrency.max(1));
+    tokio::pin!(pieces);
+    let mut completed = 0u64;
+    let mut paths = Vec::with_capacity(ranges.len());
+    while let Some(piece) = pieces.next().await {
+        let (start, part_path) = piece?;
+        completed = completed.saturating_add(
+            tokio::fs::metadata(&part_path)
+                .await
+                .map_err(|e| e.to_string())?
+                .len(),
+        );
+        paths.push((start, part_path));
+        on_progress(completed)?;
+    }
+    paths.sort_by_key(|(start, _)| *start);
+
+    // Assemble all verified 0-based parts into an independent staging file, verify SHA-256,
+    // then atomically persist over the destination path.
+    let target = path.to_path_buf();
+    let expected = expected_sha256.to_owned();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        use std::io::{Read, Write};
+        let parent = target
+            .parent()
+            .ok_or_else(|| "missing target parent directory".to_owned())?;
+        let mut staging = tempfile::Builder::new()
+            .prefix(".staging-")
+            .suffix(".tmp")
+            .tempfile_in(parent)
+            .map_err(|e| e.to_string())?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut assembled = 0u64;
+        for (_, part_path) in &paths {
+            let mut input = std::fs::File::open(part_path).map_err(|e| e.to_string())?;
+            loop {
+                let n = input.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                assembled = assembled.saturating_add(n as u64);
+                if assembled > total {
+                    cleanup_file_parts(&target);
+                    return Err("assembled model exceeded expected size".into());
+                }
+                hasher.update(&buf[..n]);
+                staging.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
+        }
+        staging.flush().map_err(|e| e.to_string())?;
+        let actual_hash = format!("{:x}", hasher.finalize());
+        if assembled != total || actual_hash != expected {
+            drop(staging);
+            cleanup_file_parts(&target);
+            return Err("model checksum mismatch".into());
+        }
+        staging
+            .as_file()
+            .sync_all()
+            .map_err(|e| e.to_string())?;
+        staging
+            .persist(&target)
+            .map_err(|e| e.error.to_string())?;
+        cleanup_file_parts(&target);
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(test)]
@@ -806,5 +1081,371 @@ mod tests {
         assert!(vectors.next().is_none());
         let mut empty = vec![vec![1.,0.],vec![1.,0.]].into_iter();
         assert_eq!(query_vector(&mut empty,[0,0].into_iter()).unwrap(),[1.,0.]);
+    }
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    fn loopback_client() -> reqwest::Client {
+        reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap()
+    }
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> String {
+        use tokio::io::AsyncReadExt;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    }
+
+    #[test]
+    fn validate_model_endpoint_requires_https_without_credentials() {
+        assert_eq!(
+            validate_model_endpoint("https://huggingface.co/").unwrap(),
+            "https://huggingface.co"
+        );
+        assert_eq!(
+            validate_model_endpoint("  https://hf-mirror.com  ").unwrap(),
+            "https://hf-mirror.com"
+        );
+        for bad in [
+            "http://huggingface.co",
+            "http://127.0.0.1:8080",
+            "file:///etc/passwd",
+            "ftp://example.com",
+            "https://user:pass@huggingface.co",
+            "not-a-url",
+        ] {
+            assert!(validate_model_endpoint(bad).is_err(), "expected rejection for {bad}");
+        }
+    }
+
+    #[tokio::test]
+    async fn production_download_client_rejects_plain_http_and_disables_redirects() {
+        let client = build_download_client(&LocalConfig::default()).unwrap();
+        assert!(client.get("http://127.0.0.1:1/test").send().await.is_err());
+
+        // Verify redirects are refused (Policy::none).
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = read_http_request(&mut s).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/other\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("model.bin");
+        let err = download_single_stream(
+            &loopback_client(),
+            &format!("http://{addr}/model.bin"),
+            &target,
+            4,
+            &sha256_hex(b"test"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("redirect"));
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn single_stream_enforces_hard_byte_limit_and_deletes_temp_file() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = read_http_request(&mut s).await;
+                // Chunked transfer without Content-Length streaming more bytes than expected (4).
+                let resp = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n10\r\n0123456789abcdef\r\n0\r\n\r\n";
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("small.bin");
+        let err = download_single_stream(
+            &loopback_client(),
+            &format!("http://{addr}/small.bin"),
+            &target,
+            4,
+            &sha256_hex(b"0123"),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("exceeded expected size"));
+        assert!(!target.exists());
+        assert!(!target.with_extension("partial").exists());
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn single_stream_validates_206_content_range_and_recovers_from_oversized_or_416() {
+        use tokio::io::AsyncWriteExt;
+        let payload = b"0123456789";
+        let expected_hash = sha256_hex(payload);
+
+        // Case 1: oversized corrupted .partial (>= expected_size) is deleted and redownloaded from 0.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await;
+                assert!(!req.to_ascii_lowercase().contains("range:"), "must reset instead of sending Range");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    std::str::from_utf8(payload).unwrap()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("f.bin");
+            std::fs::write(target.with_extension("partial"), b"corrupt-longer-than-expected").unwrap();
+            download_single_stream(
+                &loopback_client(),
+                &format!("http://{addr}/f.bin"),
+                &target,
+                payload.len() as u64,
+                &expected_hash,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            srv.await.unwrap();
+        }
+
+        // Case 2: HTTP 416 triggers deleting corrupt .partial and automatic redownload from 0.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                // Request 1: returns 416
+                let (mut s1, _) = listener.accept().await.unwrap();
+                let req1 = read_http_request(&mut s1).await;
+                assert!(req1.to_ascii_lowercase().contains("range: bytes=4-"));
+                let _ = s1
+                    .write_all(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+                drop(s1);
+                // Request 2: fresh full download without Range
+                let (mut s2, _) = listener.accept().await.unwrap();
+                let req2 = read_http_request(&mut s2).await;
+                assert!(!req2.to_ascii_lowercase().contains("range:"));
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    std::str::from_utf8(payload).unwrap()
+                );
+                let _ = s2.write_all(resp.as_bytes()).await;
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("f.bin");
+            std::fs::write(target.with_extension("partial"), b"bad!").unwrap();
+            download_single_stream(
+                &loopback_client(),
+                &format!("http://{addr}/f.bin"),
+                &target,
+                payload.len() as u64,
+                &expected_hash,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            srv.await.unwrap();
+        }
+
+        // Case 3: 206 with mismatched Content-Range start is rejected and .partial removed.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let _ = read_http_request(&mut s).await;
+                let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-9/10\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789";
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("f.bin");
+            std::fs::write(target.with_extension("partial"), b"0123").unwrap();
+            let err = download_single_stream(
+                &loopback_client(),
+                &format!("http://{addr}/f.bin"),
+                &target,
+                payload.len() as u64,
+                &expected_hash,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("Content-Range"));
+            assert!(!target.with_extension("partial").exists());
+            srv.await.unwrap();
+        }
+
+        // Case 4: 206 with exact matching Content-Range start resumes cleanly.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let req = read_http_request(&mut s).await;
+                assert!(req.to_ascii_lowercase().contains("range: bytes=4-"));
+                let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\nConnection: close\r\n\r\n456789";
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("f.bin");
+            std::fs::write(target.with_extension("partial"), b"0123").unwrap();
+            download_single_stream(
+                &loopback_client(),
+                &format!("http://{addr}/f.bin"),
+                &target,
+                payload.len() as u64,
+                &expected_hash,
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            assert!(!target.with_extension("partial").exists());
+            srv.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn download_large_uses_zero_based_parts_staging_atomic_replace_and_enforces_chunk_cap() {
+        use tokio::io::AsyncWriteExt;
+        let payload = b"abcdefghij"; // 10 bytes, part_size = 4 -> [0..=3], [4..=7], [8..=9]
+        let expected_hash = sha256_hex(payload);
+
+        // Happy path: 0-based fixed ranges assembled via independent staging file and parts cleaned.
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                for _ in 0..3 {
+                    let (mut s, _) = listener.accept().await.unwrap();
+                    let req = read_http_request(&mut s).await;
+                    let range_line = req
+                        .lines()
+                        .find(|l| l.to_ascii_lowercase().starts_with("range:"))
+                        .unwrap();
+                    let spec = range_line.split_once('=').unwrap().1.trim();
+                    let (start_s, end_s) = spec.split_once('-').unwrap();
+                    let start: usize = start_s.parse().unwrap();
+                    let end: usize = end_s.parse().unwrap();
+                    let slice = &payload[start..=end];
+                    let resp = format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        payload.len(),
+                        slice.len(),
+                        std::str::from_utf8(slice).unwrap()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("model.onnx");
+            download_large_file(
+                &loopback_client(),
+                &format!("http://{addr}"),
+                "repo",
+                "rev",
+                "model.onnx",
+                &target,
+                payload.len() as u64,
+                &expected_hash,
+                4,
+                2,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap();
+            assert_eq!(std::fs::read(&target).unwrap(), payload);
+            // No .part-* or .staging-* artifacts remain.
+            let entries: Vec<_> = std::fs::read_dir(tmp.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(entries, vec!["model.onnx"]);
+            srv.await.unwrap();
+        }
+
+        // Chunk hard byte limit: server streams more than range length (chunked without Content-Length).
+        {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let _ = read_http_request(&mut s).await;
+                    let resp = "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-3/10\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n8\r\n12345678\r\n0\r\n\r\n";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                }
+            });
+
+            let tmp = tempfile::tempdir().unwrap();
+            let target = tmp.path().join("model.onnx");
+            let err = download_large_file(
+                &loopback_client(),
+                &format!("http://{addr}"),
+                "repo",
+                "rev",
+                "model.onnx",
+                &target,
+                payload.len() as u64,
+                &expected_hash,
+                4,
+                1,
+                |_| Ok(()),
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("exceeded expected size"));
+            assert!(!target.exists());
+            assert!(!target.with_extension("part-0").exists());
+            srv.abort();
+        }
+    }
+
+    #[test]
+    fn cleanup_stale_artifacts_sweeps_parts_staging_and_encoder_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let onnx_dir = tmp.path().join("onnx");
+        std::fs::create_dir_all(&onnx_dir).unwrap();
+        let model_file = onnx_dir.join("model.onnx");
+        std::fs::write(&model_file, b"verified-model").unwrap();
+        let part_file = onnx_dir.join("model.part-0");
+        std::fs::write(&part_file, b"stale-part").unwrap();
+        let staging_file = onnx_dir.join(".staging-abc.tmp");
+        std::fs::write(&staging_file, b"stale-staging").unwrap();
+        let encoder_dir = tmp.path().join(".encoder-deadbeef");
+        std::fs::create_dir_all(encoder_dir.join("nested")).unwrap();
+        std::fs::hard_link(&model_file, encoder_dir.join("nested/model.onnx")).unwrap();
+
+        cleanup_stale_artifacts(tmp.path(), true);
+
+        assert!(model_file.exists(), "verified model file must be preserved");
+        assert!(!part_file.exists(), "stale .part-* must be removed");
+        assert!(!staging_file.exists(), "stale .staging-*.tmp must be removed");
+        assert!(!encoder_dir.exists(), "stale .encoder-* hard-link dir must be removed");
     }
 }

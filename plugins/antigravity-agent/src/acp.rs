@@ -1,5 +1,9 @@
 //! One unmodified agy ACP process owns one assignment and its follow-ups.
-use std::{collections::HashSet, path::Path};
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use futures_util::StreamExt;
@@ -38,6 +42,50 @@ const MODE: &str = "Antigravity 会话未保持默认权限模式，已停止任
 const PROTOCOL: &str = "当前 agy 未提供所需的 ACP 功能，请更新 Antigravity CLI";
 const MODEL_CATALOG_UNAVAILABLE: &str = "无法获取 Antigravity 模型列表，请检查网络连接";
 pub type Message = (String, Vec<ImageAttachment>);
+
+struct DirRollback {
+    path: Option<PathBuf>,
+}
+
+impl DirRollback {
+    fn arm(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarmed() -> Self {
+        Self { path: None }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for DirRollback {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(path);
+        }
+    }
+}
+
+fn finalize_session_dir(
+    session_dir: Option<&SessionDir>,
+    publisher: Option<std::sync::Arc<crate::store::SharedProfile>>,
+    session_id: &str,
+    closed: bool,
+    result_ok: bool,
+) -> Result<()> {
+    if closed && result_ok {
+        if let Some(dir) = session_dir {
+            let meta = dir.seal(session_id)?;
+            if let Some(source) = publisher {
+                source.publish(meta)?;
+            }
+        }
+    }
+    Ok(())
+}
 
 pub async fn models(config: &Config) -> Result<Vec<ModelOption>> {
     timeout(config.open, async {
@@ -84,8 +132,11 @@ pub async fn run(
             None => (None, Launch::Fresh, None),
         },
     };
+    let mut rollback = match (&launch, &session_dir) {
+        (Launch::Fork(_) | Launch::Fresh, Some(dir)) => DirRollback::arm(dir.root_path().to_owned()),
+        _ => DirRollback::disarmed(),
+    };
     let gather = publisher.is_some();
-    let profile_path = session_dir.as_ref().map(SessionDir::profile_path);
     let config = server.config();
     let opening = timeout(config.open, async {
         cli::verify(email, config).await?;
@@ -93,7 +144,7 @@ pub async fn run(
             config,
             &assignment.instructions,
             Some(server),
-            profile_path,
+            session_dir.as_ref(),
             launch,
         )
         .await?;
@@ -130,6 +181,7 @@ pub async fn run(
                 Err(_) => return Err(TransientFailure::timeout("启动 Antigravity 会话超时").into()),
             },
         };
+        rollback.disarm();
         tokio::select! {
             biased;
             _ = stop => Ok(None),
@@ -147,15 +199,13 @@ pub async fn run(
     if gather {
         ensure!(closed, "公共会话未正常关闭");
     }
-    if let Some(dir) = &session_dir {
-        let sealed = dir.seal(&session_id);
-        if result.is_ok() {
-            let meta = sealed?;
-            if let Some(source) = publisher {
-                source.publish(meta)?;
-            }
-        }
-    }
+    finalize_session_dir(
+        session_dir.as_ref(),
+        publisher,
+        &session_id,
+        closed,
+        result.is_ok(),
+    )?;
     // Publish readiness only after the native process has exited and the
     // read-only checkpoint has a complete, verifiable manifest.
     if let Some(finished) = result? {
@@ -180,9 +230,10 @@ impl<'a> Client<'a> {
         config: &'a Config,
         instructions: &str,
         server: Option<&Server>,
-        profile_dir: Option<&Path>,
+        session_dir: Option<&SessionDir>,
         launch: Launch,
     ) -> Result<(Self, Value)> {
+        let profile_dir = session_dir.map(SessionDir::profile_path);
         let (mut command, dir) = cli::acp(instructions, profile_dir)?;
         let cwd = command
             .as_std()
@@ -190,6 +241,11 @@ impl<'a> Client<'a> {
             .context("会话工作目录缺失")?
             .to_owned();
         let mut child = command.spawn().context("启动 agy acp 失败")?;
+        if let Launch::Resume(sid) = &launch {
+            if let Some(session_dir) = session_dir {
+                session_dir.mark_unclean(sid)?;
+            }
+        }
         let mut client = Self {
             config,
             stdin: child.stdin.take().context(LOST)?,
@@ -412,7 +468,7 @@ impl<'a> Client<'a> {
         let first = self.prompt(assignment.goal, assignment.images).await?;
         let mut prompts = HashSet::from([first]);
         let mut usage: Option<TokenUsage> = None;
-        let mut warning = String::new();
+        let mut warning = WarningBuffer::default();
         let mut progress = Instant::now();
         let mut last_progress_emit = Instant::now();
         let progress_interval = std::time::Duration::from_secs(2);
@@ -455,19 +511,15 @@ impl<'a> Client<'a> {
                         if let Some(text) = update["content"]["text"].as_str() {
                             // agy may place a provider diagnostic (including
                             // raw request details) in a normal text event.
-                            if !warning.is_empty() || text.trim_start().starts_with('⚠') {
-                                warning.push_str(text);
-                                if let Some(problem) = cli_warning(&warning) {
-                                    return Err(problem);
-                                }
-                                continue;
+                            if let Some(flushed) = warning.push(text)? {
+                                events.send(AgentEvent::Text(flushed)).await?;
                             }
-                            events.send(AgentEvent::Text(text.to_owned())).await?;
                         }
                     }
                     Some("tool_call") => {
-                        // A pre-tool warning cannot become the final answer.
-                        warning.clear();
+                        if let Some(flushed) = warning.flush()? {
+                            events.send(AgentEvent::Text(flushed)).await?;
+                        }
                         progress = Instant::now();
                         last_progress_emit = Instant::now();
                     }
@@ -502,14 +554,8 @@ impl<'a> Client<'a> {
                     }
                     _ => bail!("Antigravity 未完成本轮任务"),
                 }
-                if !warning.is_empty() {
-                    ensure!(
-                        usage.is_some(),
-                        "Antigravity 返回警告，未完成本轮任务，请检查额度与登录状态"
-                    );
-                    events
-                        .send(AgentEvent::Text(std::mem::take(&mut warning)))
-                        .await?;
+                if let Some(flushed) = warning.flush()? {
+                    events.send(AgentEvent::Text(flushed)).await?;
                 }
                 let finished = AgentEvent::Finished { usage: usage.take() };
                 if gather {
@@ -535,31 +581,247 @@ impl<'a> Client<'a> {
     }
 }
 
-fn cli_warning(text: &str) -> Option<anyhow::Error> {
-    let message = text
-        .trim_start()
-        .strip_prefix('⚠')?
-        .trim_start_matches(['\u{fe0f}', ' ']);
-    if !(message.starts_with("agent executor error") || message.starts_with("API error")) {
+const GRPC_STATUS_PREFIXES: &[&str] = &[
+    "CANCELLED",
+    "UNKNOWN",
+    "INVALID_ARGUMENT",
+    "DEADLINE_EXCEEDED",
+    "NOT_FOUND",
+    "ALREADY_EXISTS",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "FAILED_PRECONDITION",
+    "ABORTED",
+    "OUT_OF_RANGE",
+    "UNIMPLEMENTED",
+    "INTERNAL",
+    "UNAVAILABLE",
+    "DATA_LOSS",
+    "UNAUTHENTICATED",
+];
+
+const STATIC_DIAGNOSTIC_PREFIXES: &[&str] = &[
+    "agent executor error",
+    "API error",
+    "invalid agent configuration",
+];
+
+const MAX_PENDING_WARNING_BYTES: usize = 96;
+
+enum WarningMatch {
+    Diagnostic(anyhow::Error),
+    Pending,
+    PlainText,
+}
+
+#[derive(Default)]
+struct WarningBuffer {
+    buf: String,
+}
+
+impl WarningBuffer {
+    fn push(&mut self, chunk: &str) -> Result<Option<String>> {
+        if self.buf.is_empty() && !chunk.trim_start().starts_with('⚠') {
+            return Ok(Some(chunk.to_owned()));
+        }
+        self.buf.push_str(chunk);
+        match classify_warning(&self.buf, false) {
+            WarningMatch::Diagnostic(err) => Err(err),
+            WarningMatch::Pending => Ok(None),
+            WarningMatch::PlainText => Ok(Some(std::mem::take(&mut self.buf))),
+        }
+    }
+
+    fn flush(&mut self) -> Result<Option<String>> {
+        if self.buf.is_empty() {
+            return Ok(None);
+        }
+        if let Some(err) = cli_warning(&self.buf) {
+            return Err(err);
+        }
+        Ok(Some(std::mem::take(&mut self.buf)))
+    }
+}
+
+fn has_status_code(text: &str, code: &str) -> bool {
+    let bytes = text.as_bytes();
+    let needle = code.as_bytes();
+    if needle.is_empty() || bytes.len() < needle.len() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(code) {
+        let abs = start + pos;
+        let before_ok = abs == 0 || !bytes[abs - 1].is_ascii_digit();
+        let after = abs + needle.len();
+        let after_ok = after == bytes.len() || !bytes[after].is_ascii_digit();
+        if before_ok && after_ok {
+            return true;
+        }
+        start = abs + 1;
+    }
+    false
+}
+
+fn diagnostic_error(message: &str) -> anyhow::Error {
+    if message.contains("RESOURCE_EXHAUSTED") || has_status_code(message, "429") {
+        TransientFailure::rate_limited(
+            "Antigravity 暂时限流，请在“模型与账号”查看可用额度和恢复时间",
+        )
+        .into()
+    } else if message.contains("UNAUTHENTICATED") || has_status_code(message, "401") {
+        anyhow::anyhow!("Antigravity 登录已失效，请重新连接 Google 账号")
+    } else if message.contains("DEADLINE_EXCEEDED") || has_status_code(message, "504") {
+        TransientFailure::timeout("Antigravity 请求超时，请稍后重试").into()
+    } else if cli::looks_like_connection_error(message)
+        || message.contains("UNAVAILABLE")
+        || has_status_code(message, "502")
+        || has_status_code(message, "503")
+    {
+        TransientFailure::connection("Antigravity 网络连接异常，请检查网络连接").into()
+    } else if message.starts_with("invalid agent configuration") {
+        anyhow::anyhow!("Antigravity 代理配置无效，请检查 agy 配置后重试")
+    } else if message.contains("INVALID_ARGUMENT")
+        || message.contains("FAILED_PRECONDITION")
+        || message.contains("OUT_OF_RANGE")
+        || message.contains("PERMISSION_DENIED")
+        || message.contains("NOT_FOUND")
+        || message.contains("UNIMPLEMENTED")
+        || has_status_code(message, "400")
+        || has_status_code(message, "403")
+        || has_status_code(message, "404")
+    {
+        anyhow::anyhow!("Antigravity 请求被拒绝或参数无效，请检查输入内容、模型与账号状态")
+    } else {
+        TransientFailure::upstream(
+            "Antigravity 未完成本轮任务，请检查额度、登录状态和网络连接",
+        )
+        .into()
+    }
+}
+
+fn classify_http_status(rest: &str, final_flush: bool) -> Option<bool> {
+    if let Some(after) = rest.strip_prefix("HTTP ") {
+        let bytes = after.as_bytes();
+        if bytes.len() >= 3 {
+            if matches!(bytes[0], b'4' | b'5')
+                && bytes[1].is_ascii_digit()
+                && bytes[2].is_ascii_digit()
+            {
+                if bytes.len() == 3 {
+                    return Some(final_flush);
+                }
+                if matches!(bytes[3], b':' | b' ' | b'(' | b'\r' | b'\n') {
+                    return Some(true);
+                }
+            }
+            return None;
+        }
+        if !final_flush && bytes.iter().all(|b| b.is_ascii_digit()) {
+            if bytes.is_empty() || matches!(bytes[0], b'4' | b'5') {
+                return Some(false);
+            }
+        }
         return None;
     }
-    Some(
-        if message.contains("RESOURCE_EXHAUSTED") || message.contains("429") {
-            TransientFailure::rate_limited(
-                "Antigravity 暂时限流，请在“模型与账号”查看可用额度和恢复时间",
-            )
-            .into()
-        } else if message.contains("UNAUTHENTICATED") || message.contains("401") {
-            anyhow::anyhow!("Antigravity 登录已失效，请重新连接 Google 账号")
-        } else if cli::looks_like_connection_error(message) {
-            TransientFailure::connection("Antigravity 网络连接异常，请检查网络连接").into()
+    if !final_flush && "HTTP ".starts_with(rest) {
+        return Some(false);
+    }
+    None
+}
+
+fn classify_grpc_status(rest: &str, final_flush: bool) -> Option<bool> {
+    for status in GRPC_STATUS_PREFIXES {
+        if let Some(after) = rest.strip_prefix(status) {
+            if after.starts_with(':') {
+                return Some(true);
+            }
+            if let Some(code_rest) = after.strip_prefix(" (code ") {
+                if code_rest
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|b| b.is_ascii_digit())
+                {
+                    return Some(true);
+                }
+                if !final_flush && code_rest.is_empty() {
+                    return Some(false);
+                }
+                return None;
+            }
+            if let Some(paren_rest) = after.strip_prefix(" (") {
+                if let Some(close) = paren_rest.find(')') {
+                    let inside = &paren_rest[..close];
+                    if !inside.is_empty() && inside.bytes().all(|b| b.is_ascii_digit()) {
+                        return Some(true);
+                    }
+                    return None;
+                }
+                if !final_flush
+                    && ("code ".starts_with(paren_rest)
+                        || paren_rest.bytes().all(|b| b.is_ascii_digit()))
+                {
+                    return Some(false);
+                }
+                return None;
+            }
+            if !final_flush && (after.is_empty() || after == " ") {
+                return Some(false);
+            }
+            return None;
+        }
+        if !final_flush && status.starts_with(rest) {
+            return Some(false);
+        }
+    }
+    None
+}
+
+fn classify_warning(text: &str, final_flush: bool) -> WarningMatch {
+    let Some(stripped) = text.trim_start().strip_prefix('⚠') else {
+        return WarningMatch::PlainText;
+    };
+    let message = stripped.trim_start_matches(['\u{fe0f}', ' ']);
+    if message.is_empty() {
+        return if final_flush || text.len() > MAX_PENDING_WARNING_BYTES {
+            WarningMatch::PlainText
         } else {
-            TransientFailure::upstream(
-                "Antigravity 未完成本轮任务，请检查额度、登录状态和网络连接",
-            )
-            .into()
-        },
-    )
+            WarningMatch::Pending
+        };
+    }
+
+    let mut pending = false;
+    for prefix in STATIC_DIAGNOSTIC_PREFIXES {
+        if message.starts_with(prefix) {
+            return WarningMatch::Diagnostic(diagnostic_error(message));
+        }
+        if !final_flush && prefix.starts_with(message) {
+            pending = true;
+        }
+    }
+    match classify_grpc_status(message, final_flush) {
+        Some(true) => return WarningMatch::Diagnostic(diagnostic_error(message)),
+        Some(false) => pending = true,
+        None => {}
+    }
+    match classify_http_status(message, final_flush) {
+        Some(true) => return WarningMatch::Diagnostic(diagnostic_error(message)),
+        Some(false) => pending = true,
+        None => {}
+    }
+
+    if pending && !final_flush && text.len() <= MAX_PENDING_WARNING_BYTES {
+        WarningMatch::Pending
+    } else {
+        WarningMatch::PlainText
+    }
+}
+
+fn cli_warning(text: &str) -> Option<anyhow::Error> {
+    match classify_warning(text, true) {
+        WarningMatch::Diagnostic(err) => Some(err),
+        WarningMatch::Pending | WarningMatch::PlainText => None,
+    }
 }
 
 enum ModelSelection<'a> {
@@ -805,5 +1067,141 @@ mod tests {
         let transient = cli::transient_failure(&acp_net_err).unwrap();
         assert_eq!(transient.kind, TransientKind::Connection);
         assert!(!transient.message.contains("private-diagnostic"));
+    }
+
+    #[test]
+    fn cli_warning_detects_grpc_and_http_status_warnings() {
+        use polaris_plugin_sdk::llm::TransientKind;
+
+        let bad_arg = cli_warning(
+            "⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument (secret-payload)",
+        )
+        .expect("must classify INVALID_ARGUMENT as error");
+        assert!(cli::transient_failure(&bad_arg).is_none());
+        assert!(!bad_arg.to_string().contains("secret-payload"));
+
+        let rate_limited =
+            cli_warning("⚠ RESOURCE_EXHAUSTED (code 429): quota exceeded").unwrap();
+        assert_eq!(
+            cli::transient_failure(&rate_limited).unwrap().kind,
+            TransientKind::Http(429)
+        );
+
+        let unauth = cli_warning("⚠ UNAUTHENTICATED (code 401): token expired").unwrap();
+        assert!(cli::transient_failure(&unauth).is_none());
+
+        let unavailable = cli_warning("⚠ UNAVAILABLE (code 503): backend unavailable").unwrap();
+        assert_eq!(
+            cli::transient_failure(&unavailable).unwrap().kind,
+            TransientKind::Connection
+        );
+
+        let deadline = cli_warning("⚠ DEADLINE_EXCEEDED (code 504): upstream timeout").unwrap();
+        assert_eq!(
+            cli::transient_failure(&deadline).unwrap().kind,
+            TransientKind::Timeout
+        );
+
+        let http_502 = cli_warning("⚠ HTTP 502 Bad Gateway").unwrap();
+        assert_eq!(
+            cli::transient_failure(&http_502).unwrap().kind,
+            TransientKind::Connection
+        );
+
+        let http_400 = cli_warning("⚠ HTTP 400: malformed prompt").unwrap();
+        assert!(cli::transient_failure(&http_400).is_none());
+
+        // Ordinary prose starting with warning emoji must not be treated as a diagnostic.
+        assert!(cli_warning("⚠ 注意：修改配置前请先备份").is_none());
+        assert!(cli_warning("⚠ INTERNAL notes for reviewers").is_none());
+        assert!(cli_warning("⚠ 400 元预算上限").is_none());
+    }
+
+    #[test]
+    fn warning_buffer_streams_ordinary_text_and_catches_chunked_diagnostics() {
+        // Immediate flush for ordinary warning-prefixed text.
+        let mut buf = WarningBuffer::default();
+        assert_eq!(
+            buf.push("⚠ 注意：不要直接操作生产库").unwrap().as_deref(),
+            Some("⚠ 注意：不要直接操作生产库")
+        );
+        assert_eq!(buf.flush().unwrap(), None);
+
+        // Partial prefix diverges -> flushes immediately without dropping.
+        let mut buf = WarningBuffer::default();
+        assert_eq!(buf.push("⚠").unwrap(), None);
+        assert_eq!(buf.push(" API").unwrap(), None);
+        assert_eq!(
+            buf.push(" 文档说明").unwrap().as_deref(),
+            Some("⚠ API 文档说明")
+        );
+
+        // Pending ordinary text before tool_call or end_turn (even with no usage) is flushed, not dropped.
+        let mut buf = WarningBuffer::default();
+        assert_eq!(buf.push("⚠").unwrap(), None);
+        assert_eq!(buf.flush().unwrap().as_deref(), Some("⚠"));
+        assert_eq!(buf.flush().unwrap(), None);
+
+        // Chunked gRPC diagnostic is caught as soon as prefix completes.
+        let mut buf = WarningBuffer::default();
+        assert_eq!(buf.push("⚠ ").unwrap(), None);
+        assert_eq!(buf.push("INVALID_").unwrap(), None);
+        assert_eq!(buf.push("ARGUMENT").unwrap(), None);
+        assert!(buf.push(" (code 400): bad request").is_err());
+    }
+
+    #[test]
+    fn finalize_session_dir_seals_only_when_closed_and_result_ok() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::open_new(tmp.path(), "seal-test", "prof", "a@b.com").unwrap();
+        dir.record_opened("sid-1").unwrap();
+        let meta_path = dir.root_path().join("meta.json");
+        let is_clean = || {
+            let meta: crate::store::SessionMeta =
+                serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap();
+            meta.clean
+        };
+
+        // Abnormal exit (result_ok = false) must not seal.
+        finalize_session_dir(Some(&dir), None, "sid-1", true, false).unwrap();
+        assert!(!is_clean());
+
+        // Close timeout (closed = false) must not seal.
+        finalize_session_dir(Some(&dir), None, "sid-1", false, true).unwrap();
+        assert!(!is_clean());
+
+        // Only closed && result_ok seals clean = true.
+        finalize_session_dir(Some(&dir), None, "sid-1", true, true).unwrap();
+        assert!(is_clean());
+    }
+
+    #[test]
+    fn dir_rollback_cleans_fork_dir_unless_disarmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let model = ModelId::new("native");
+        let shared = crate::store::SharedProfile::new(model.clone()).unwrap();
+        let base = shared.create("prof", "a@b.com").unwrap();
+        shared.publish(base.seal("base-sid").unwrap()).unwrap();
+
+        let (forked, _) = shared
+            .fork(tmp.path(), "branch-1", "prof", "a@b.com", &model)
+            .unwrap();
+        let root = forked.root_path().to_owned();
+        assert!(root.exists());
+        {
+            let _guard = DirRollback::arm(root.clone());
+        }
+        assert!(!root.exists(), "dropped rollback guard must remove failed fork dir");
+
+        // Re-forking with the same key succeeds after rollback, and disarming keeps it.
+        let (forked2, _) = shared
+            .fork(tmp.path(), "branch-1", "prof", "a@b.com", &model)
+            .unwrap();
+        let root2 = forked2.root_path().to_owned();
+        {
+            let mut guard = DirRollback::arm(root2.clone());
+            guard.disarm();
+        }
+        assert!(root2.exists(), "disarmed guard must preserve opened fork dir");
     }
 }

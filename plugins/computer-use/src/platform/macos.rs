@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr};
+use std::process::{Output, Stdio};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,7 +11,27 @@ use anyhow::{anyhow, bail, Context, Result};
 use async_trait::async_trait;
 use tokio::process::Command;
 
-use crate::config::EmergencyStopHotkey;
+use crate::config::{validate_focus_target_identifier, EmergencyStopHotkey};
+
+const LSAPPINFO_TIMEOUT: Duration = Duration::from_secs(5);
+const SCREENCAPTURE_TIMEOUT: Duration = Duration::from_secs(15);
+const OPEN_APP_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn run_command_with_timeout(program: &str, args: &[&str], limit: Duration) -> Result<Output> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("Failed to spawn {program}"))?;
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(result) => result.with_context(|| format!("Failed while running {program}")),
+        Err(_) => bail!("{program} timed out after {}ms", limit.as_millis()),
+    }
+}
 use crate::coords::{display_for_point, select_display, DisplayInfo, LogicalRect};
 use crate::platform::{
     encode_resized_jpeg, format_screenshot_summary, AppInfo, DesktopBackend, FocusAppRequest,
@@ -700,15 +721,20 @@ fn collect_onscreen_windows() -> Vec<(i32, String, WindowInfo)> {
     out
 }
 
-async fn query_lsappinfo_map() -> HashMap<i32, LsAppEntry> {
-    let output = Command::new("/usr/bin/lsappinfo").arg("list").output().await;
-    match output {
-        Ok(out) if out.status.success() => {
-            let text = String::from_utf8_lossy(&out.stdout);
-            parse_lsappinfo_list(&text)
-        }
-        _ => HashMap::new(),
+async fn query_lsappinfo_map() -> Result<HashMap<i32, LsAppEntry>> {
+    let output = run_command_with_timeout("/usr/bin/lsappinfo", &["list"], LSAPPINFO_TIMEOUT)
+        .await
+        .context("Failed to execute /usr/bin/lsappinfo")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!(
+            "/usr/bin/lsappinfo failed with status {}: {}",
+            output.status,
+            stderr.trim()
+        );
     }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_lsappinfo_list(&text))
 }
 
 async fn list_apps_and_windows_impl() -> Result<Vec<AppInfo>> {
@@ -716,7 +742,8 @@ async fn list_apps_and_windows_impl() -> Result<Vec<AppInfo>> {
         tokio::task::spawn_blocking(collect_onscreen_windows),
         query_lsappinfo_map()
     );
-    let windows = windows.unwrap_or_default();
+    let windows = windows.context("Failed to join window collection task")?;
+    let ls_map = ls_map?;
     let ax_front_pid = tokio::task::spawn_blocking(focused_application_pid_ax)
         .await
         .ok()
@@ -1625,23 +1652,29 @@ impl DesktopBackend for MacOsBackend {
             .context("Failed to create temporary screenshot file")?;
         let temp_path = temp.path().to_path_buf();
 
-        let mut cmd = Command::new("/usr/sbin/screencapture");
-        cmd.arg("-x").arg("-t").arg("png");
+        let mut args: Vec<String> = vec!["-x".into(), "-t".into(), "png".into()];
         if let Some(region) = request.region {
             let x = region.x.round() as i64;
             let y = region.y.round() as i64;
             let w = region.width.round().max(1.0) as i64;
             let h = region.height.round().max(1.0) as i64;
-            cmd.arg("-R").arg(format!("{x},{y},{w},{h}"));
+            args.push("-R".into());
+            args.push(format!("{x},{y},{w},{h}"));
         } else if displays.len() > 1 || request.display_id.is_some() {
-            cmd.arg("-D").arg(display_index_1based.to_string());
+            args.push("-D".into());
+            args.push(display_index_1based.to_string());
         }
-        cmd.arg(&temp_path);
+        let temp_path_str = temp_path
+            .to_str()
+            .context("Temporary screenshot path is not valid UTF-8")?
+            .to_owned();
+        args.push(temp_path_str);
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
 
-        let output = cmd
-            .output()
-            .await
-            .context("Failed to invoke /usr/sbin/screencapture")?;
+        let output =
+            run_command_with_timeout("/usr/sbin/screencapture", &arg_refs, SCREENCAPTURE_TIMEOUT)
+                .await
+                .context("Failed to invoke /usr/sbin/screencapture")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -1757,28 +1790,27 @@ impl DesktopBackend for MacOsBackend {
     }
 
     async fn focus_app(&self, request: FocusAppRequest) -> Result<String> {
-        let mut cmd = Command::new("/usr/bin/open");
-        let label = if let Some(bundle_id) = request
-            .bundle_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cmd.arg("-b").arg(bundle_id);
-            format!("bundle '{bundle_id}'")
-        } else if let Some(app_name) = request
-            .app_name
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            cmd.arg("-a").arg(app_name);
-            format!("application '{app_name}'")
-        } else {
-            bail!("focus_app requires either app_name or bundle_id");
+        let bundle_id = match request.bundle_id {
+            Some(raw) => Some(validate_focus_target_identifier(&raw, "bundle_id")?),
+            None => None,
+        };
+        let app_name = match request.app_name {
+            Some(raw) => Some(validate_focus_target_identifier(&raw, "app_name")?),
+            None => None,
+        };
+        let (flag, target, label) = match (bundle_id, app_name) {
+            (Some(_), Some(_)) => {
+                bail!("focus_app accepts either app_name or bundle_id, not both");
+            }
+            (Some(bundle_id), None) => ("-b", bundle_id.clone(), format!("bundle '{bundle_id}'")),
+            (None, Some(app_name)) => ("-a", app_name.clone(), format!("application '{app_name}'")),
+            (None, None) => bail!("focus_app requires either app_name or bundle_id"),
         };
 
-        let output = cmd.output().await.context("Failed to execute /usr/bin/open")?;
+        let output =
+            run_command_with_timeout("/usr/bin/open", &[flag, target.as_str()], OPEN_APP_TIMEOUT)
+                .await
+                .context("Failed to execute /usr/bin/open")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             bail!(
@@ -2025,5 +2057,49 @@ mod tests {
         assert_eq!(segs.len(), 2);
         assert_eq!(segs[0], u(&"😀".repeat(10)));
         assert_eq!(segs[1], u(&"😀".repeat(2)));
+    }
+
+    #[tokio::test]
+    async fn run_command_with_timeout_enforces_deadline_and_null_stdin() {
+        // /bin/cat exits immediately when stdin is Stdio::null() instead of hanging.
+        let out = run_command_with_timeout("/bin/cat", &[], Duration::from_secs(2))
+            .await
+            .expect("/bin/cat with null stdin must exit promptly");
+        assert!(out.status.success());
+        assert!(out.stdout.is_empty());
+
+        // /bin/sleep 30 must time out promptly and kill the child on drop.
+        let started = std::time::Instant::now();
+        let err = run_command_with_timeout("/bin/sleep", &["30"], Duration::from_millis(80))
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[tokio::test]
+    async fn macos_focus_app_rejects_mixed_targets_and_unsafe_identifiers() {
+        let backend = MacOsBackend::new();
+        assert!(backend
+            .focus_app(FocusAppRequest {
+                app_name: Some("Safari".into()),
+                bundle_id: Some("com.apple.Safari".into()),
+            })
+            .await
+            .is_err());
+        assert!(backend
+            .focus_app(FocusAppRequest {
+                app_name: Some("/Applications/Safari.app".into()),
+                bundle_id: None,
+            })
+            .await
+            .is_err());
+        assert!(backend
+            .focus_app(FocusAppRequest {
+                app_name: None,
+                bundle_id: Some("-a".into()),
+            })
+            .await
+            .is_err());
     }
 }

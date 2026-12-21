@@ -9,9 +9,9 @@ use polaris_plugin_sdk::agent::{
     AgentAssignment, AgentEvent, AgentInput, AGENT_SESSION_CLOSED, TOOL_CALLBACK_EXPIRED,
 };
 use tokio::{
-    sync::{mpsc, oneshot, Mutex, OwnedMutexGuard},
+    sync::{mpsc, oneshot, Mutex},
     task::JoinHandle,
-    time::timeout,
+    time::{timeout, Duration},
 };
 
 use crate::{acp, mcp::Server, store::SharedProfile, Config};
@@ -24,8 +24,16 @@ pub enum Origin {
 
 pub const CLOSED: &str = AGENT_SESSION_CLOSED;
 
+fn take_expired(expired: &StdMutex<HashSet<String>>, call_id: &str) -> bool {
+    expired
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(call_id)
+}
+
 pub struct Session {
     pub shared: Option<Arc<SharedProfile>>,
+    session_key: Option<String>,
     events: Arc<Events>,
     messages: mpsc::Sender<acp::Message>,
     server: Weak<Server>,
@@ -41,9 +49,9 @@ impl Session {
         email: String,
         data_dir: PathBuf,
         profile_id: String,
-        key_guard: Option<OwnedMutexGuard<()>>,
         config: Arc<Config>,
     ) -> Result<Self> {
+        let session_key = assignment.session_key.clone();
         let (tx, events) = mpsc::channel(config.events);
         let (messages, rx) = mpsc::channel(config.messages);
         let (stop, cancelled) = oneshot::channel();
@@ -63,7 +71,6 @@ impl Session {
             _ => None,
         };
         let task = tokio::spawn(async move {
-            let _guard = key_guard;
             let result = acp::run(
                 assignment,
                 origin,
@@ -91,6 +98,7 @@ impl Session {
         });
         Ok(Self {
             shared,
+            session_key,
             events: Arc::new(Events {
                 queue: Mutex::new(events),
                 config,
@@ -101,6 +109,10 @@ impl Session {
             task,
             messages,
         })
+    }
+
+    pub fn session_key(&self) -> Option<&str> {
+        self.session_key.as_deref()
     }
 
     pub fn events(&self) -> Arc<Events> {
@@ -115,7 +127,7 @@ impl Session {
                 images,
                 is_error,
             } => {
-                if self.expired.lock().unwrap().remove(&call_id) {
+                if take_expired(&self.expired, &call_id) {
                     bail!(TOOL_CALLBACK_EXPIRED);
                 }
                 self.server
@@ -140,6 +152,7 @@ impl Session {
         drop(self.events);
         if timeout(deadline, &mut self.task).await.is_err() {
             self.task.abort();
+            let _ = timeout(Duration::from_secs(1), &mut self.task).await;
         }
     }
 }
@@ -163,5 +176,24 @@ impl Events {
         .await;
         ensure!(!matches!(received, Ok(0)), CLOSED);
         Ok(batch)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn take_expired_recovers_from_poisoned_mutex() {
+        let expired = Arc::new(StdMutex::new(HashSet::from([String::from("call-1")])));
+        let poisoned = expired.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(expired.is_poisoned());
+        assert!(take_expired(&expired, "call-1"));
+        assert!(!take_expired(&expired, "call-1"));
     }
 }

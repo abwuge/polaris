@@ -8,7 +8,7 @@
 use std::{
     collections::BTreeMap,
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::OnceLock,
 };
@@ -143,7 +143,7 @@ impl SessionDir {
             "未找到可恢复的 Antigravity 原生会话上下文"
         );
         let raw = fs::read(&meta_path).context("读取 Antigravity 会话元数据失败")?;
-        let mut meta: SessionMeta =
+        let meta: SessionMeta =
             serde_json::from_slice(&raw).context("Antigravity 会话元数据格式无效")?;
         ensure!(
             !meta.session_id.is_empty(),
@@ -161,8 +161,6 @@ impl SessionDir {
             );
         }
         ensure_private_permissions(&root)?;
-        meta.clean = false;
-        write_meta_atomic(&meta_path, &meta)?;
         write_strict_settings(&profile)?;
         let session_id = meta.session_id;
         Ok((
@@ -176,8 +174,27 @@ impl SessionDir {
         ))
     }
 
+    pub fn root_path(&self) -> &Path {
+        &self.root
+    }
+
     pub fn profile_path(&self) -> &Path {
         &self.profile
+    }
+
+    /// Mark an already-opened resumed session unclean once the agy child
+    /// process has actually spawned and may mutate the native profile tree.
+    pub fn mark_unclean(&self, session_id: &str) -> Result<()> {
+        let meta_path = self.root.join(META_FILE);
+        let raw = fs::read(&meta_path).context("读取 Antigravity 会话元数据失败")?;
+        let mut meta: SessionMeta =
+            serde_json::from_slice(&raw).context("Antigravity 会话元数据格式无效")?;
+        if !meta.clean && meta.session_id == session_id {
+            return Ok(());
+        }
+        meta.session_id = session_id.to_owned();
+        meta.clean = false;
+        write_meta_atomic(&meta_path, &meta)
     }
 
     /// Persist the ACP session ID immediately after `session/new` succeeds so
@@ -260,14 +277,18 @@ fn ensure_private_permissions(path: &Path) -> Result<()> {
 
 fn write_meta_atomic(path: &Path, meta: &SessionMeta) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(meta)?;
-    let tmp = path.with_extension("json.tmp");
-    fs::write(&tmp, bytes)?;
+    let parent = path.parent().context("缺少会话元数据目录")?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix(".meta-").suffix(".tmp");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        builder.permissions(fs::Permissions::from_mode(0o600));
     }
-    fs::rename(&tmp, path)?;
+    let mut tmp = builder.tempfile_in(parent)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|err| err.error)?;
     Ok(())
 }
 
@@ -430,5 +451,50 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         assert!(SessionDir::open_new(tmp.path(), "../escape", "p", "e@x").is_err());
         assert!(SessionDir::open_new(tmp.path(), "", "p", "e@x").is_err());
+    }
+
+    #[test]
+    fn open_resume_keeps_clean_true_until_mark_unclean_and_writes_0600_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = SessionDir::open_new(tmp.path(), "sess-delay", "prof-a", "user@example.com").unwrap();
+        dir.record_opened("sid-delay").unwrap();
+        dir.seal("sid-delay").unwrap();
+
+        let meta_path = dir.root_path().join(META_FILE);
+        let read_meta = || -> SessionMeta {
+            serde_json::from_slice(&fs::read(&meta_path).unwrap()).unwrap()
+        };
+
+        assert!(read_meta().clean);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // Opening for resume must not flip clean=false before child spawn.
+        let (resumed, sid) =
+            SessionDir::open_resume(tmp.path(), "sess-delay", "prof-a", "user@example.com")
+                .unwrap();
+        assert_eq!(sid, "sid-delay");
+        assert!(read_meta().clean);
+
+        // Once child process spawns, mark_unclean atomically flips clean=false.
+        resumed.mark_unclean("sid-delay").unwrap();
+        assert!(!read_meta().clean);
+        assert!(!dir.root_path().join("meta.json.tmp").exists());
+        let leftover_tmp: Vec<_> = fs::read_dir(dir.root_path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftover_tmp.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&meta_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
     }
 }

@@ -184,6 +184,38 @@ impl SafetyPolicy {
         None
     }
 
+    /// Evaluates fail-closed `denied-apps` protection for screenshot and post-action
+    /// image captures. Blocks capture if the frontmost app is protected by `denied-apps`
+    /// or cannot be identified when `denied-apps` is non-empty.
+    pub fn check_screenshot_allowed(
+        config: &ComputerUseConfig,
+        frontmost_app: Option<&AppIdentity>,
+    ) -> Option<String> {
+        if config.denied_apps.is_empty() {
+            return None;
+        }
+        match frontmost_app {
+            Some(front) => {
+                if matches_app_list(
+                    &config.denied_apps,
+                    Some(&front.name),
+                    front.bundle_id.as_deref(),
+                ) {
+                    Some(format!(
+                        "Screenshot blocked: frontmost application '{}' is protected by denied-apps.",
+                        front.display_label()
+                    ))
+                } else {
+                    None
+                }
+            }
+            None => Some(
+                "Screenshot blocked: unable to verify frontmost application against denied-apps."
+                    .into(),
+            ),
+        }
+    }
+
     /// Evaluates `denied-apps` and `allowed-apps` for `ui_tree` inspection with fail-closed
     /// semantics when either list is non-empty and the target application cannot be identified.
     pub fn evaluate_ui_tree(
@@ -262,19 +294,25 @@ fn check_denied_apps(config: &ComputerUseConfig, ctx: &ActionContext) -> Option<
                     "Action blocked: target application '{target}' is protected by denied-apps."
                 ));
             }
-            if let Some(front) = &ctx.frontmost_app {
-                if matches_app_list(
-                    &config.denied_apps,
-                    Some(&front.name),
-                    front.bundle_id.as_deref(),
-                ) {
-                    return Some(format!(
-                        "Action blocked: frontmost application '{}' is protected by denied-apps.",
-                        front.display_label()
-                    ));
+            match &ctx.frontmost_app {
+                Some(front) => {
+                    if matches_app_list(
+                        &config.denied_apps,
+                        Some(&front.name),
+                        front.bundle_id.as_deref(),
+                    ) {
+                        return Some(format!(
+                            "Action blocked: frontmost application '{}' is protected by denied-apps.",
+                            front.display_label()
+                        ));
+                    }
+                    None
                 }
+                None => Some(
+                    "Action blocked: unable to verify frontmost application against denied-apps."
+                        .into(),
+                ),
             }
-            None
         }
         ActionKind::Mouse { .. }
         | ActionKind::KeyboardTypeText { .. }
@@ -1005,5 +1043,46 @@ mod tests {
             "target window"
         )
         .is_some_and(|m| m.contains("denied-apps")));
+    }
+
+    #[test]
+    fn focus_app_and_screenshot_fail_closed_when_frontmost_denied_or_unknown() {
+        let cfg = ComputerUseConfig::default();
+        let flag = EmergencyStopFlag::new();
+
+        // FocusApp must fail closed when frontmost app is unknown and denied-apps is non-empty.
+        let focus_unknown = ActionContext {
+            kind: ActionKind::FocusApp {
+                target_app: Some("Safari".into()),
+                target_bundle_id: None,
+            },
+            frontmost_app: None,
+            confirmed: true,
+        };
+        assert!(matches!(
+            SafetyPolicy::evaluate(&cfg, &flag, &focus_unknown),
+            SafetyDecision::Deny(ref msg) if msg.contains("denied-apps")
+        ));
+
+        // FocusApp must fail closed when a denied app is frontmost.
+        let focus_from_denied = ActionContext {
+            kind: ActionKind::FocusApp {
+                target_app: Some("Safari".into()),
+                target_bundle_id: None,
+            },
+            frontmost_app: one_password(),
+            confirmed: true,
+        };
+        assert!(matches!(
+            SafetyPolicy::evaluate(&cfg, &flag, &focus_from_denied),
+            SafetyDecision::Deny(ref msg) if msg.contains("denied-apps")
+        ));
+
+        // Screenshot protection blocks denied frontmost and unknown frontmost, allows safe frontmost.
+        assert!(SafetyPolicy::check_screenshot_allowed(&cfg, safari().as_ref()).is_none());
+        assert!(SafetyPolicy::check_screenshot_allowed(&cfg, one_password().as_ref())
+            .is_some_and(|m| m.contains("denied-apps")));
+        assert!(SafetyPolicy::check_screenshot_allowed(&cfg, None)
+            .is_some_and(|m| m.contains("denied-apps")));
     }
 }

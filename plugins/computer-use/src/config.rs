@@ -232,6 +232,26 @@ pub fn app_names_match(lhs: &str, rhs: &str) -> bool {
     }
 }
 
+/// Validates an application name or bundle ID passed to `focus_app`.
+/// Rejects empty values, path separators (`/` or `\`), leading `-` (CLI flag injection),
+/// and control characters.
+pub fn validate_focus_target_identifier(raw: &str, field: &str) -> Result<String> {
+    if raw.chars().any(char::is_control) {
+        bail!("focus_app '{field}' must not contain control characters");
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("focus_app '{field}' must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("focus_app '{field}' must not start with '-'");
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        bail!("focus_app '{field}' must not contain path separators ('/' or '\\')");
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Case-insensitive check whether either `app_name` or `bundle_id` appears in `list`.
 /// Preserves raw exact matching (including bundle IDs) while also matching normalized
 /// application names with stripped path prefixes, trailing `/`, and `.app` suffixes.
@@ -408,5 +428,38 @@ mod tests {
             Some("/Applications/Safari.app"),
             None
         ));
+    }
+
+    #[test]
+    fn validate_focus_target_identifier_rejects_paths_leading_dash_and_control_chars() {
+        assert_eq!(
+            validate_focus_target_identifier("  Safari  ", "app_name").unwrap(),
+            "Safari"
+        );
+        assert_eq!(
+            validate_focus_target_identifier("com.apple.Safari", "bundle_id").unwrap(),
+            "com.apple.Safari"
+        );
+        assert_eq!(
+            validate_focus_target_identifier("Visual Studio Code", "app_name").unwrap(),
+            "Visual Studio Code"
+        );
+        for bad in [
+            "",
+            "   ",
+            "-a",
+            "  -n",
+            "/Applications/Safari.app",
+            "dir/app",
+            "dir\\app",
+            "..\\evil",
+            "Safari\0",
+            "Safari\n",
+        ] {
+            assert!(
+                validate_focus_target_identifier(bad, "app_name").is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
     }
 }

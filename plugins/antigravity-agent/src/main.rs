@@ -6,7 +6,11 @@ mod mcp;
 mod session;
 mod store;
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Weak},
+};
 
 use anyhow::{bail, ensure, Context, Result};
 use polaris_core::ProviderProfile;
@@ -51,15 +55,23 @@ struct State {
     pending_login: Option<ActiveLogin>,
     sessions: HashMap<Uuid, Session>,
     active_keys: HashMap<String, Uuid>,
-    key_locks: HashMap<String, Arc<Mutex<()>>>,
+    key_locks: HashMap<String, Weak<Mutex<()>>>,
 }
 
 impl State {
     fn key_lock(&mut self, key: &str) -> Arc<Mutex<()>> {
+        self.prune_key_locks();
+        if let Some(lock) = self.key_locks.get(key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
         self.key_locks
-            .entry(key.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .insert(key.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
+    fn prune_key_locks(&mut self) {
+        self.key_locks.retain(|_, weak| weak.strong_count() > 0);
     }
 
     fn take_by_key(&mut self, key: &str) -> Option<Session> {
@@ -291,20 +303,34 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
         }
         "sign_out" | "forget" => {
             let id = from_value::<String>(data)?;
-            let (sessions, cancelled_login) = {
+            let (session_targets, cancelled_login) = {
                 let mut state = state.lock().await;
                 if state.registration.disconnect(&id, method == "forget")? {
-                    state.active_keys.clear();
-                    (
-                        std::mem::take(&mut state.sessions),
-                        state.pending_login.take(),
-                    )
+                    let targets: Vec<(Uuid, Option<String>)> = state
+                        .sessions
+                        .iter()
+                        .map(|(&sid, s)| (sid, s.session_key().map(str::to_owned)))
+                        .collect();
+                    (targets, state.pending_login.take())
                 } else {
-                    (HashMap::new(), None)
+                    (Vec::new(), None)
                 }
             };
             cancel_active_login(cancelled_login).await;
-            futures_util::future::join_all(sessions.into_values().map(Session::close)).await;
+            futures_util::future::join_all(session_targets.into_iter().map(|(sid, key)| async move {
+                let _key_guard = if let Some(key) = key {
+                    let lock = state.lock().await.key_lock(&key);
+                    Some(lock.lock_owned().await)
+                } else {
+                    None
+                };
+                let session = state.lock().await.remove_session(sid);
+                if let Some(session) = session {
+                    session.close().await;
+                }
+            }))
+            .await;
+            state.lock().await.prune_key_locks();
             // Disconnecting Polaris must never revoke a shared agy login.
             if method == "forget" {
                 Value::Null
@@ -336,39 +362,46 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
             };
             let session_key = assignment.session_key.clone();
             let key_guard = if let Some(key) = &session_key {
-                let (existing, lock) = {
-                    let mut state = state.lock().await;
-                    if matches!(origin, Origin::Branch(_)) {
-                        ensure!(!state.active_keys.contains_key(key), "分叉会话标识已在使用");
-                    }
-                    (state.take_by_key(key), state.key_lock(key))
-                };
-                if let Some(old) = existing {
-                    old.close().await;
-                }
+                let lock = state.lock().await.key_lock(key);
                 Some(lock.lock_owned().await)
             } else {
                 None
             };
-            let mut state = state.lock().await;
-            ensure!(!state.sessions.contains_key(&id), "Antigravity 会话重复");
-            let email = state.registration.email(&profile.id)?;
-            let data_dir = state.data_dir.clone();
-            let session = Session::start(
-                assignment,
-                origin,
-                email,
-                data_dir,
-                profile.id,
-                key_guard,
-                state.config.clone(),
-            )
-            .await?;
-            state.sessions.insert(id, session);
-            if let Some(key) = session_key {
-                state.active_keys.insert(key, id);
+            if let Some(key) = &session_key {
+                let existing = {
+                    let mut state = state.lock().await;
+                    if matches!(origin, Origin::Branch(_)) {
+                        ensure!(!state.active_keys.contains_key(key), "分叉会话标识已在使用");
+                    }
+                    state.take_by_key(key)
+                };
+                if let Some(old) = existing {
+                    old.close().await;
+                }
             }
-            Value::Null
+            let result = {
+                let mut state = state.lock().await;
+                ensure!(!state.sessions.contains_key(&id), "Antigravity 会话重复");
+                let email = state.registration.email(&profile.id)?;
+                let data_dir = state.data_dir.clone();
+                let session = Session::start(
+                    assignment,
+                    origin,
+                    email,
+                    data_dir,
+                    profile.id,
+                    state.config.clone(),
+                )
+                .await?;
+                state.sessions.insert(id, session);
+                if let Some(key) = session_key {
+                    state.active_keys.insert(key, id);
+                }
+                Ok::<_, anyhow::Error>(Value::Null)
+            };
+            drop(key_guard);
+            state.lock().await.prune_key_locks();
+            result?
         }
         "agent_poll" => {
             let id: Uuid = from_value(data)?;
@@ -394,29 +427,118 @@ async fn rpc(state: &Mutex<State>, method: &str, data: Value) -> Result<Value> {
         }
         "agent_close" => {
             let id: Uuid = from_value(data)?;
+            let key = state
+                .lock()
+                .await
+                .sessions
+                .get(&id)
+                .and_then(|s| s.session_key().map(str::to_owned));
+            let key_guard = if let Some(key) = key {
+                let lock = state.lock().await.key_lock(&key);
+                Some(lock.lock_owned().await)
+            } else {
+                None
+            };
             let session = state.lock().await.remove_session(id);
             if let Some(session) = session {
                 session.close().await
             }
+            drop(key_guard);
+            state.lock().await.prune_key_locks();
             Value::Null
         }
         "agent_forget" => {
             let key: String = from_value(data)?;
-            let (existing, lock, data_dir) = {
+            let lock = state.lock().await.key_lock(&key);
+            let key_guard = lock.lock_owned().await;
+            let (existing, data_dir) = {
                 let mut state = state.lock().await;
                 let existing = state.take_by_key(&key);
-                let lock = state.key_lock(&key);
                 let data_dir = state.data_dir.clone();
-                (existing, lock, data_dir)
+                (existing, data_dir)
             };
             if let Some(old) = existing {
                 old.close().await;
             }
-            let _guard = lock.lock_owned().await;
-            store::forget(&data_dir, &key)?;
-            state.lock().await.key_locks.remove(&key);
+            let result = store::forget(&data_dir, &key);
+            drop(key_guard);
+            state.lock().await.prune_key_locks();
+            result?;
             Value::Null
         }
         _ => bail!("Antigravity 不支持此操作"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn test_state(data_dir: PathBuf) -> State {
+        State {
+            config: Arc::new(Config::defaults().unwrap()),
+            data_dir: data_dir.clone(),
+            registration: Registration::load(data_dir).unwrap(),
+            pending_login: None,
+            sessions: HashMap::new(),
+            active_keys: HashMap::new(),
+            key_locks: HashMap::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn key_locks_reclaim_weak_entries_and_serialize_same_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = Arc::new(Mutex::new(test_state(tmp.path().to_path_buf())));
+
+        // Acquiring and dropping a key lock allows Weak reclamation without leaks.
+        {
+            let lock = state.lock().await.key_lock("ephemeral-key");
+            assert_eq!(state.lock().await.key_locks.len(), 1);
+            let same = state.lock().await.key_lock("ephemeral-key");
+            assert!(Arc::ptr_eq(&lock, &same));
+        }
+        state.lock().await.prune_key_locks();
+        assert!(state.lock().await.key_locks.is_empty());
+
+        // Concurrent tasks on the same session_key share the exact same mutex
+        // and serialize active_keys check/replace atomically.
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let state = state.clone();
+            let in_flight = in_flight.clone();
+            let max_concurrent = max_concurrent.clone();
+            handles.push(tokio::spawn(async move {
+                let lock = state.lock().await.key_lock("shared-key");
+                let _guard = lock.lock_owned().await;
+                let now = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                max_concurrent.fetch_max(now, Ordering::SeqCst);
+                let session_id = Uuid::new_v4();
+                {
+                    let mut s = state.lock().await;
+                    s.active_keys.insert("shared-key".to_owned(), session_id);
+                }
+                tokio::task::yield_now().await;
+                {
+                    let mut s = state.lock().await;
+                    // While holding the per-key lock, no other caller may have
+                    // overwritten or removed our active_keys entry.
+                    assert_eq!(s.active_keys.get("shared-key"), Some(&session_id));
+                    if i % 2 == 0 {
+                        s.active_keys.remove("shared-key");
+                    }
+                }
+                in_flight.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.await.unwrap();
+        }
+        assert_eq!(max_concurrent.load(Ordering::SeqCst), 1);
+        state.lock().await.prune_key_locks();
+        assert!(state.lock().await.key_locks.is_empty());
+    }
 }
