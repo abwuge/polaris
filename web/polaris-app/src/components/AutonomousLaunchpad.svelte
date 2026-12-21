@@ -6,6 +6,7 @@
     ChevronLeft,
     ChevronRight,
     History,
+    KeyRound,
     Layers,
     LoaderCircle,
     MessageCircle,
@@ -20,6 +21,7 @@
     AutonomousFeedbackKind,
     AutonomousItem,
     AutonomousLaunchpadStyle,
+    PendingSigningIntegration,
     TaskRow,
   } from "../lib/protocol/generated";
   import {
@@ -100,13 +102,17 @@
   let historyOpen = $state(false);
   let historyAnchorEl = $state<HTMLDivElement>();
   let historyBusyId = $state<string | null>(null);
+  let signingOpen = $state(false);
+  let signingAnchorEl = $state<HTMLDivElement>();
+  let signingBusy = $state(false);
+  let signingBusyId = $state<string | null>(null);
   let nowMs = $state(Date.now());
   let pendingUndo = $state<PendingUndoEntry[]>([]);
   let committingIds = $state<string[]>([]);
   let undoTimer: number | null = null;
 
   $effect(() => {
-    if (!historyOpen) return;
+    if (!historyOpen && !signingOpen) return;
     nowMs = Date.now();
     const timer = window.setInterval(() => {
       nowMs = Date.now();
@@ -228,11 +234,23 @@
     historyTasks.filter((task) => task.autonomous_background && isRunningStatus(task.status)).length,
   );
 
+  const pendingSigning = $derived<PendingSigningIntegration[]>(
+    session.autonomous?.pending_signing ?? [],
+  );
+
+  $effect(() => {
+    if (signingOpen && pendingSigning.length === 0) {
+      signingOpen = false;
+    }
+  });
+
   const showHistoryButton = $derived(
     Boolean(session.autonomous?.settings.enabled || historyTasks.length > 0),
   );
 
-  const showCorner = $derived(showTrayAnchor || showSwitcher || showHistoryButton);
+  const showCorner = $derived(
+    showTrayAnchor || showSwitcher || showHistoryButton || pendingSigning.length > 0,
+  );
 
   const isNarrow = $derived(containerSize.w <= 820);
 
@@ -847,12 +865,46 @@
 
   function toggleTray(): void {
     trayOpen = !trayOpen;
-    if (trayOpen) historyOpen = false;
+    if (trayOpen) {
+      historyOpen = false;
+      signingOpen = false;
+    }
   }
 
   function toggleHistory(): void {
     historyOpen = !historyOpen;
-    if (historyOpen) trayOpen = false;
+    if (historyOpen) {
+      trayOpen = false;
+      signingOpen = false;
+    }
+  }
+
+  function toggleSigning(): void {
+    signingOpen = !signingOpen;
+    if (signingOpen) {
+      trayOpen = false;
+      historyOpen = false;
+    }
+  }
+
+  async function handleRetrySigning(taskIds: string[] = [], event?: MouseEvent): Promise<void> {
+    event?.stopPropagation();
+    if (signingBusy) return;
+    signingBusy = true;
+    signingBusyId = taskIds.length === 1 ? taskIds[0] : null;
+    try {
+      const result = await session.retryPendingIntegrations(taskIds);
+      if ("error" in result) {
+        session.fail(result.error);
+      } else if (result.queued.length > 0) {
+        session.notice = t("autonomous.signing.queued", { count: result.queued.length });
+      } else {
+        session.notice = t("autonomous.signing.noneQueued");
+      }
+    } finally {
+      signingBusy = false;
+      signingBusyId = null;
+    }
   }
 
   async function handleHistoryAction(task: TaskRow, event: MouseEvent): Promise<void> {
@@ -880,6 +932,7 @@
     if (event.key === "Escape" && !modalTarget) {
       if (trayOpen) trayOpen = false;
       if (historyOpen) historyOpen = false;
+      if (signingOpen) signingOpen = false;
     }
   }
 
@@ -891,6 +944,9 @@
     }
     if (historyOpen && historyAnchorEl && !historyAnchorEl.contains(target)) {
       historyOpen = false;
+    }
+    if (signingOpen && signingAnchorEl && !signingAnchorEl.contains(target)) {
+      signingOpen = false;
     }
   }
 </script>
@@ -1411,6 +1467,116 @@
               <span class="tray-count tabular">{trayItems.length}</span>
             </button>
           {/if}
+        </div>
+      {/if}
+
+      {#if pendingSigning.length > 0}
+        <div class="history-anchor" bind:this={signingAnchorEl}>
+          {#if signingOpen}
+            <div
+              class="history-drawer signing-drawer"
+              data-autonomous-signing-drawer
+              role="dialog"
+              aria-label={t("autonomous.signing.title")}
+            >
+              <header class="history-drawer-head">
+                <div class="history-drawer-title-group">
+                  <KeyRound size={13} />
+                  <span class="history-drawer-title">{t("autonomous.signing.title")}</span>
+                </div>
+                <div class="signing-drawer-head-actions">
+                  <button
+                    type="button"
+                    class="primary sm signing-all-btn"
+                    data-autonomous-sign-all
+                    disabled={signingBusy}
+                    onclick={(event) => void handleRetrySigning([], event)}
+                  >
+                    {#if signingBusy && !signingBusyId}
+                      <LoaderCircle size={12} class="spin" />
+                    {/if}
+                    <span>{t("autonomous.signing.signAll", { count: pendingSigning.length })}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn history-close-btn"
+                    aria-label={t("common.close")}
+                    title={t("common.close")}
+                    onclick={() => (signingOpen = false)}
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              </header>
+
+              <div class="history-list" role="list" aria-label={t("autonomous.signing.title")}>
+                {#each pendingSigning as entry (entry.task_id)}
+                  {@const timeText = formatRelativeTime(entry.queued_at, nowMs)}
+                  <div
+                    class="history-row"
+                    data-autonomous-signing-row={entry.task_id}
+                    role="listitem"
+                  >
+                    <button
+                      type="button"
+                      class="history-item"
+                      title={entry.detail ? `${entry.title}\n${entry.detail}` : entry.title}
+                      onclick={() => {
+                        signingOpen = false;
+                        onOpen(entry.task_id);
+                      }}
+                    >
+                      <span class="status-dot halted" aria-hidden="true"></span>
+                      <span class="history-item-copy">
+                        <span class="history-item-title">{entry.title}</span>
+                        <span class="history-item-meta">
+                          <span>{workspaceShortName(entry.workspace)}</span>
+                          {#if entry.target_branch}
+                            <span aria-hidden="true">·</span>
+                            <span>{entry.target_branch}</span>
+                          {/if}
+                          {#if timeText}
+                            <span aria-hidden="true">·</span>
+                            <span class="tabular">{timeText}</span>
+                          {/if}
+                        </span>
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-btn history-row-action"
+                      data-autonomous-sign-one={entry.task_id}
+                      disabled={signingBusy}
+                      aria-label={t("autonomous.signing.signOne")}
+                      title={t("autonomous.signing.signOne")}
+                      onclick={(event) => void handleRetrySigning([entry.task_id], event)}
+                    >
+                      {#if signingBusyId === entry.task_id}
+                        <LoaderCircle size={12} class="spin" />
+                      {:else}
+                        <RotateCcw size={12} />
+                      {/if}
+                    </button>
+                  </div>
+                {/each}
+              </div>
+            </div>
+          {/if}
+
+          <button
+            type="button"
+            class="history-trigger signing-trigger"
+            class:open={signingOpen}
+            data-autonomous-signing-trigger
+            aria-label={t("autonomous.signing.open", { count: pendingSigning.length })}
+            title={t("autonomous.signing.open", { count: pendingSigning.length })}
+            aria-expanded={signingOpen}
+            onclick={toggleSigning}
+          >
+            <span class="status-dot halted history-trigger-dot" aria-hidden="true"></span>
+            <KeyRound size={12} />
+            <span class="history-count tabular">{pendingSigning.length}</span>
+          </button>
         </div>
       {/if}
 
@@ -2519,6 +2685,29 @@
   .history-trigger.open {
     border-color: var(--border-strong);
     background: var(--bg-surface);
+  }
+
+  .signing-trigger {
+    opacity: 0.94;
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .signing-drawer {
+    width: min(380px, 90vw);
+  }
+
+  .signing-drawer-head-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+
+  .signing-all-btn {
+    padding: 3px 9px;
+    font-size: 11.5px;
+    white-space: nowrap;
   }
 
   .history-trigger-dot {

@@ -1963,6 +1963,20 @@ export class Session {
       return false;
     }
   }
+  async retryPendingIntegrations(taskIds: string[] = []): Promise<{ queued: string[] } | { error: string }> {
+    try {
+      const result = await this.request({
+        type: "retry_pending_integrations",
+        task_ids: taskIds,
+      });
+      void this.refreshAutonomous().catch(() => {});
+      return {
+        queued: result.type === "pending_integrations_queued" ? result.task_ids : [],
+      };
+    } catch (error) {
+      return { error: connectionDetailLabel(error instanceof Error ? error.message : String(error)) };
+    }
+  }
   async setAutonomousLaunchpadStyle(style: AutonomousLaunchpadStyle): Promise<boolean> {
     const prevAutonomous = this.autonomous;
     const prevSettings = this.settings;

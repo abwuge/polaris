@@ -296,6 +296,12 @@ pub enum Command {
         request_id: Option<Uuid>,
     },
     TriggerAutonomousCycle,
+    /// Retry commit signing & linear integration for verified pending worktrees
+    /// (all pending-signing worktrees when `task_ids` is empty, or the specified subset).
+    RetryPendingIntegrations {
+        #[serde(default)]
+        task_ids: Vec<TaskId>,
+    },
 
     // ---- Writes ----
     UpsertProvider(ProviderProfile),
@@ -769,6 +775,9 @@ pub enum ServerEvent {
     },
     AutonomousItemUpdated {
         item: Box<polaris_core::AutonomousItem>,
+    },
+    PendingIntegrationsQueued {
+        task_ids: Vec<TaskId>,
     },
     AutonomousChanged,
 

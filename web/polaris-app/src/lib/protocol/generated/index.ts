@@ -85,6 +85,7 @@ export * from "./ModelSwitchTiming";
 export * from "./ModelUsageReceipt";
 export * from "./PendingAccountLogin";
 export * from "./PendingModelSwitch";
+export * from "./PendingSigningIntegration";
 export * from "./PluginInfo";
 export * from "./PluginKind";
 export * from "./PluginManifest";

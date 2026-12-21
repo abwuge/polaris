@@ -10,7 +10,7 @@ use polaris_core::{
     Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, ExecutionKnobOverrides,
     ExecutionKnobs, ExecutionTransport, FileSettings, Goal, GoalId, HostTelemetrySample,
     InterventionLevel, LongTermTaskMeta, ModelBehaviorProfile, ModelSwitchTiming,
-    PendingModelSwitch, ProfileHealth, ProfileScopeKey, ProviderProfile, ProviderUsageFact,
+    PendingModelSwitch, PendingSigningIntegration, ProfileHealth, ProfileScopeKey, ProviderProfile, ProviderUsageFact,
     RoleSettings, RoleStatus, TaskId, TaskState, TaskStatus, ToolCall, ToolStep, ToolStepKind,
     Verification,
 };
@@ -51,6 +51,7 @@ fn main() -> anyhow::Result<()> {
     export::<AutonomousItemStatus>(&cfg)?;
     export::<AutonomousFeedbackKind>(&cfg)?;
     export::<AutonomousDecisionSummary>(&cfg)?;
+    export::<PendingSigningIntegration>(&cfg)?;
     export::<AutonomousSnapshot>(&cfg)?;
     export::<BillingKind>(&cfg)?;
     export::<ProviderUsageFact>(&cfg)?;

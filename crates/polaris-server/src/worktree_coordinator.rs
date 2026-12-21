@@ -200,6 +200,8 @@ async fn process_pending_integrations_detailed(
         return report;
     }
 
+    let mut signing_failed_detail: Option<String> = None;
+
     for (wt, _) in entries {
         if let Some(target_repo) = filter_repo {
             if wt.repo_root.as_path() != target_repo {
@@ -262,6 +264,25 @@ async fn process_pending_integrations_detailed(
             continue;
         }
 
+        // If an earlier item in this batch just hit a signing failure, re-park
+        // remaining signing-required items without prompting the signer again.
+        if pending.signing_required {
+            if let Some(detail) = signing_failed_detail.as_ref() {
+                pending.requires_user = true;
+                pending.detail = detail.clone();
+                pending.files.clear();
+                if let Err(error) = state.store.update_integration_wait(task_id, &pending).await {
+                    warn!(%task_id, %error, "failed to re-park queued signing worktree after batch signing failure");
+                }
+                state.broadcast_global(ServerEvent::TasksChanged);
+                state.broadcast_global(ServerEvent::AutonomousChanged);
+                drop(chat_guard);
+                drop(lock);
+                state.pool.prune_chat_lock(task_id).await;
+                continue;
+            }
+        }
+
         // Observe BEFORE the attempt. If an external checkout clears the
         // blockage during integration, the next tick must see a change.
         let checkout = Checkout {
@@ -303,6 +324,9 @@ async fn process_pending_integrations_detailed(
                     }
                     state.store.publish_status(task_id, TaskStatus::Succeeded);
                     state.broadcast_global(ServerEvent::TasksChanged);
+                    if pending.signing_required {
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
                     crate::ws::emit_task_completion_notifications(
                         state,
                         task_id,
@@ -397,10 +421,20 @@ async fn process_pending_integrations_detailed(
                 }
             }
             IntegrationOutcome::CheckoutBlocked { retry, files, detail, .. } => {
-                let manual = retry == IntegrationRetry::UserRequested;
-                if pending.detail != detail || pending.files != files || pending.approval != approval || manual {
+                let manual = retry.requires_user();
+                let signing = retry == IntegrationRetry::SigningRequired;
+                if signing {
+                    signing_failed_detail = Some(detail.clone());
+                }
+                if pending.detail != detail
+                    || pending.files != files
+                    || pending.approval != approval
+                    || pending.signing_required != signing
+                    || manual
+                {
                     pending.approval = approval;
                     pending.requires_user = manual;
+                    pending.signing_required = signing;
                     pending.detail = detail;
                     pending.files = files;
                     if let Err(error) = state.store.update_integration_wait(task_id, &pending).await {
@@ -409,6 +443,9 @@ async fn process_pending_integrations_detailed(
                 }
                 if manual {
                     state.broadcast_global(ServerEvent::TasksChanged);
+                    if signing {
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
                     crate::ws::emit_task_completion_notifications(state, task_id, TaskStatus::Halted).await;
                 } else {
                     let blocked = report.blocked.entry(repo_root).or_insert(checkout);
@@ -1342,5 +1379,154 @@ mod tests {
         );
         assert!(!wt.worktree_root.exists());
         assert!(!store.has_pending_worktree_integration(task_id).await.unwrap());
+    }
+
+    async fn run_file_task_to_pending(
+        store: &Arc<Store>,
+        repo: &Path,
+        filename: &str,
+        content: &str,
+        subject: &str,
+    ) -> (TaskId, polaris_runtime::worktree::TaskWorktree) {
+        let script: Arc<dyn LlmClient> = Arc::new(ScriptModel {
+            repo: repo.to_path_buf(),
+            turns: Mutex::new(VecDeque::from([
+                json!({
+                    "step": "edit",
+                    "file": filename,
+                    "contents": content,
+                    "intent": "更新测试文件",
+                    "task_title": subject
+                }),
+                json!({
+                    "step": "done",
+                    "summary": format!("已完成：{subject}")
+                }),
+            ])),
+            saw_conflict_notice: Mutex::new(false),
+        });
+        let qa: Arc<dyn LlmClient> = Arc::new(AlwaysPassQa);
+        let rc = |c: Arc<dyn LlmClient>| RoleClient {
+            client: c,
+            model: "mock-model".into(),
+        };
+        let runner = Orchestrator::new(
+            store.clone(),
+            OrchestratorConfig {
+                workspace: repo.to_path_buf(),
+                budget: Budget {
+                    max_steps: Some(30),
+                    max_tokens: Some(20_000),
+                    max_wall_clock_secs: Some(30),
+                },
+                context: ContextSettings::default(),
+                files: FileSettings::default(),
+                preview_formats: Vec::new(),
+                max_revisions: Some(2),
+                roles: RoleClients::static_roles(
+                    rc(script.clone()),
+                    rc(script.clone()),
+                    rc(script),
+                    rc(qa),
+                ),
+            },
+        );
+        let report = runner.run(subject.to_owned()).await.unwrap();
+        assert_eq!(report.status, TaskStatus::Halted);
+        let wt = store.active_task_worktree(report.task_id).await.unwrap().unwrap();
+        (report.task_id, wt)
+    }
+
+    #[tokio::test]
+    async fn batch_signing_retry_lands_multiple_parked_worktrees_linearly_via_ws() {
+        use polaris_protocol::{ClientKind, Command, PROTOCOL_VERSION};
+        use crate::ws::{handle_text_connection, roundtrip};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (state, store) = build_state(dir.path(), None).await;
+        reject_fixture_signature(&repo);
+
+        let (task_a, wt_a) = run_file_task_to_pending(
+            &store, &repo, "alpha.txt", "alpha\n", "feat: alpha",
+        ).await;
+        let (task_b, wt_b) = run_file_task_to_pending(
+            &store, &repo, "beta.txt", "beta\n", "feat: beta",
+        ).await;
+        assert_ne!(wt_a.worktree_root, wt_b.worktree_root);
+
+        let (tx, receiver) = tokio::sync::mpsc::channel(4);
+        let (out, mut rx) = tokio::sync::mpsc::channel(16);
+        let connection = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "batch-sign-test"));
+        assert!(matches!(roundtrip(&tx, &mut rx, 1, Command::Hello {
+            token: state.token.clone(),
+            client_id: Uuid::new_v4(),
+            client_kind: ClientKind::Web,
+            protocol_version: PROTOCOL_VERSION.into(),
+        }).await, ServerEvent::HelloAccepted { .. }));
+
+        let ServerEvent::AutonomousSnapshot { snapshot } =
+            roundtrip(&tx, &mut rx, 2, Command::GetAutonomousSnapshot).await
+        else {
+            panic!("expected AutonomousSnapshot");
+        };
+        assert_eq!(snapshot.pending_signing.len(), 2);
+        assert_eq!(snapshot.pending_signing[0].task_id, task_a);
+        assert_eq!(snapshot.pending_signing[1].task_id, task_b);
+
+        // Unlock signing in the fixture and trigger one-click batch sign & land.
+        git(&repo, &["config", "commit.gpgsign", "false"]);
+        let ServerEvent::PendingIntegrationsQueued { task_ids } =
+            roundtrip(&tx, &mut rx, 3, Command::RetryPendingIntegrations { task_ids: Vec::new() }).await
+        else {
+            panic!("expected PendingIntegrationsQueued");
+        };
+        assert_eq!(task_ids, vec![task_a, task_b]);
+
+        assert_eq!(process_pending_integrations(&state, None).await, 2);
+        assert_eq!(store.get_task(task_a).await.unwrap().0.status, TaskStatus::Succeeded);
+        assert_eq!(store.get_task(task_b).await.unwrap().0.status, TaskStatus::Succeeded);
+        assert_eq!(std::fs::read_to_string(repo.join("alpha.txt")).unwrap(), "alpha\n");
+        assert_eq!(std::fs::read_to_string(repo.join("beta.txt")).unwrap(), "beta\n");
+        assert!(git(&repo, &["rev-list", "--merges", "HEAD"]).is_empty());
+        assert!(!wt_a.worktree_root.exists());
+        assert!(!wt_b.worktree_root.exists());
+        assert!(store.list_pending_signing_integrations().await.unwrap().is_empty());
+
+        drop(tx);
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn batch_signing_retry_short_circuits_remaining_worktrees_when_signer_still_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let (state, store) = build_state(dir.path(), None).await;
+        reject_fixture_signature(&repo);
+
+        let (task_a, wt_a) = run_file_task_to_pending(
+            &store, &repo, "alpha.txt", "alpha\n", "feat: alpha",
+        ).await;
+        let (task_b, wt_b) = run_file_task_to_pending(
+            &store, &repo, "beta.txt", "beta\n", "feat: beta",
+        ).await;
+
+        let queued = store.queue_pending_signing_retries(&[]).await.unwrap();
+        assert_eq!(queued.len(), 2);
+
+        // Signer is still unavailable; first failure must short-circuit and re-park both.
+        let report = process_pending_integrations_detailed(&state, None).await;
+        assert_eq!(report.handled, 0);
+        assert!(store.list_pending_worktree_integrations().await.unwrap().is_empty());
+
+        let (_, pending_a) = store.pending_worktree_integration(task_a).await.unwrap().unwrap();
+        let (_, pending_b) = store.pending_worktree_integration(task_b).await.unwrap().unwrap();
+        assert!(pending_a.requires_user && pending_a.signing_required);
+        assert!(pending_b.requires_user && pending_b.signing_required);
+        assert_eq!(pending_a.detail, pending_b.detail);
+        assert!(wt_a.worktree_root.is_dir());
+        assert!(wt_b.worktree_root.is_dir());
     }
 }

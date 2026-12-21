@@ -126,7 +126,14 @@ pub enum IntegrationOutcome {
 pub enum IntegrationRetry {
     CheckoutChanged,
     WorktreeAvailable,
+    SigningRequired,
     UserRequested,
+}
+
+impl IntegrationRetry {
+    pub fn requires_user(self) -> bool {
+        matches!(self, Self::SigningRequired | Self::UserRequested)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -151,6 +158,8 @@ pub struct PendingWorktreeIntegration {
     pub subject: String,
     pub requires_user: bool,
     #[serde(default)]
+    pub signing_required: bool,
+    #[serde(default)]
     pub files: Vec<String>,
     #[serde(default)]
     pub detail: String,
@@ -168,7 +177,9 @@ pub struct PendingWorktreeIntegration {
 
 impl PendingWorktreeIntegration {
     pub(crate) fn wait_reason(&self) -> String {
-        if self.requires_user {
+        if self.signing_required {
+            format!("已验收，待签名合入：{}", self.detail)
+        } else if self.requires_user {
             format!("任务暂停：{}", self.detail)
         } else {
             format!("等待自动合入：{}", self.detail)
@@ -434,6 +445,153 @@ impl Store {
         Ok(present.is_some())
     }
 
+    pub async fn has_pending_signing_integration(&self, task: TaskId) -> StoreResult<bool> {
+        let present: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM task_worktrees tw
+             JOIN tasks t ON t.id = tw.task_id
+             WHERE tw.task_id = ? AND tw.status = 'active'
+               AND tw.pending_integration_json IS NOT NULL
+               AND t.status = 'halted'
+               AND json_extract(tw.pending_integration_json, '$.signing_required') = 1",
+        )
+        .bind(task.to_string())
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(present.is_some())
+    }
+
+    /// List all verified worktrees currently parked waiting for commit signing
+    /// authorization, ordered FIFO by completion time.
+    pub async fn list_pending_signing_integrations(
+        &self,
+    ) -> StoreResult<Vec<polaris_core::PendingSigningIntegration>> {
+        let rows = sqlx::query(
+            "SELECT tw.task_id, tw.project_workspace, tw.repo_root, tw.base_branch,
+                    tw.pending_integration_json, t.title, COALESCE(t.autonomous, 0) AS autonomous,
+                    COALESCE(g.text, '') AS goal_text
+             FROM task_worktrees tw
+             JOIN tasks t ON t.id = tw.task_id
+             LEFT JOIN goals g ON g.id = t.goal_id
+             WHERE tw.status = 'active'
+               AND tw.pending_integration_json IS NOT NULL
+               AND t.status = 'halted'
+               AND json_extract(tw.pending_integration_json, '$.signing_required') = 1
+             ORDER BY tw.updated_at ASC",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            let id_raw: String = row.try_get("task_id")?;
+            let Ok(uuid) = Uuid::parse_str(&id_raw) else {
+                continue;
+            };
+            let raw_pending: String = row.try_get("pending_integration_json")?;
+            let Ok(pending) = serde_json::from_str::<PendingWorktreeIntegration>(&raw_pending)
+            else {
+                continue;
+            };
+            let task_title: Option<String> = row.try_get("title")?;
+            let goal_text: String = row.try_get("goal_text")?;
+            let title = task_title
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    let s = pending.subject.trim();
+                    (!s.is_empty()).then(|| s.to_owned())
+                })
+                .unwrap_or_else(|| {
+                    let trimmed = goal_text.trim();
+                    if trimmed.starts_with("[AUTONOMOUS_") {
+                        "自主协作改动".into()
+                    } else {
+                        trimmed.chars().take(120).collect()
+                    }
+                });
+            items.push(polaris_core::PendingSigningIntegration {
+                task_id: TaskId(uuid),
+                title,
+                workspace: row.try_get("project_workspace")?,
+                repo_root: row.try_get("repo_root")?,
+                target_branch: row.try_get("base_branch")?,
+                subject: pending.subject,
+                detail: pending.detail,
+                autonomous: row.try_get::<i64, _>("autonomous")? != 0,
+                queued_at: pending.queued_at,
+            });
+        }
+        items.sort_by_key(|item| item.queued_at);
+        Ok(items)
+    }
+
+    /// Re-queue verified pending-signing worktrees for sequential headless
+    /// signing and integration without invoking any model or promoting
+    /// background autonomous tasks. When `task_ids` is empty, all pending-signing
+    /// worktrees are queued in FIFO order.
+    pub async fn queue_pending_signing_retries(
+        &self,
+        task_ids: &[TaskId],
+    ) -> StoreResult<Vec<(TaskId, PathBuf)>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let rows = sqlx::query(
+            "SELECT tw.task_id, tw.repo_root, tw.pending_integration_json
+             FROM task_worktrees tw
+             JOIN tasks t ON t.id = tw.task_id
+             WHERE tw.status = 'active'
+               AND tw.pending_integration_json IS NOT NULL
+               AND t.status = 'halted'
+               AND json_extract(tw.pending_integration_json, '$.signing_required') = 1
+               AND json_extract(tw.pending_integration_json, '$.requires_user') = 1",
+        )
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let filter: Option<std::collections::HashSet<TaskId>> =
+            (!task_ids.is_empty()).then(|| task_ids.iter().copied().collect());
+        let mut entries: Vec<(TaskId, PathBuf, PendingWorktreeIntegration)> = Vec::new();
+        for row in rows {
+            let id_raw: String = row.try_get("task_id")?;
+            let Ok(uuid) = Uuid::parse_str(&id_raw) else {
+                continue;
+            };
+            let task_id = TaskId(uuid);
+            if filter.as_ref().is_some_and(|set| !set.contains(&task_id)) {
+                continue;
+            }
+            let raw_pending: String = row.try_get("pending_integration_json")?;
+            let Ok(pending) = serde_json::from_str::<PendingWorktreeIntegration>(&raw_pending)
+            else {
+                continue;
+            };
+            let repo_root = PathBuf::from(row.try_get::<String, _>("repo_root")?);
+            entries.push((task_id, repo_root, pending));
+        }
+        entries.sort_by_key(|(_, _, pending)| pending.queued_at);
+
+        let now = Utc::now().to_rfc3339();
+        let mut queued = Vec::with_capacity(entries.len());
+        for (task_id, repo_root, mut pending) in entries {
+            pending.requires_user = false;
+            pending.detail.clear();
+            pending.files.clear();
+            sqlx::query(
+                "UPDATE task_worktrees
+                 SET pending_integration_json = ?, updated_at = ?
+                 WHERE task_id = ? AND status = 'active'",
+            )
+            .bind(serde_json::to_string(&pending)?)
+            .bind(&now)
+            .bind(task_id.to_string())
+            .execute(&mut *tx)
+            .await?;
+            queued.push((task_id, repo_root));
+        }
+        tx.commit().await?;
+        Ok(queued)
+    }
+
     pub async fn pending_worktree_integration(
         &self,
         task: TaskId,
@@ -675,6 +833,79 @@ fn needs_attention(wt: &TaskWorktree, operation: &str, detail: &str) -> Integrat
             detail.chars().take(1200).collect::<String>()
         ),
     }
+}
+
+fn signing_needed(wt: &TaskWorktree, operation: &str, detail: &str) -> IntegrationOutcome {
+    let detail = crate::util::scrub(detail);
+    IntegrationOutcome::CheckoutBlocked {
+        target_branch: wt.base_branch.clone(),
+        files: Vec::new(),
+        retry: IntegrationRetry::SigningRequired,
+        detail: format!(
+            "{operation}等待 Git 提交签名授权。已保留通过验收的改动在隔离工作区，不会阻塞其他任务或巡查；确认签名密钥/代理可用后可一键「签名合入」或点「继续」。\n{}",
+            detail.chars().take(1200).collect::<String>()
+        ),
+    }
+}
+
+/// Detect whether a failed `git commit` or `git rebase` was caused by the user's
+/// configured commit signing setup (OpenPGP, SSH/1Password/YubiKey, X.509) being
+/// temporarily locked or unavailable. Never classifies failures when
+/// `commit.gpgsign` is disabled.
+async fn is_commit_signing_failure(dir: &Path, detail: &str) -> bool {
+    let signing_enabled = run_git_stdout(dir, &["config", "--bool", "--get", "commit.gpgsign"])
+        .await
+        .as_deref()
+        == Some("true");
+    if !signing_enabled {
+        return false;
+    }
+    let lower = detail.to_ascii_lowercase();
+    const MARKERS: &[&str] = &[
+        "gpg failed to sign",
+        "failed to sign the data",
+        "failed to write commit object",
+        "could not run gpg",
+        "signing failed",
+        "no secret key",
+        "agent returned an error",
+        "agent refused operation",
+        "failed to fill whole buffer",
+        "pinentry",
+        "user canceled",
+        "user cancelled",
+        "1password",
+        "op-ssh-sign",
+        "ssh-keygen",
+    ];
+    if MARKERS.iter().any(|marker| lower.contains(marker)) {
+        return true;
+    }
+    if lower.contains("cannot run") || lower.contains("unable to run") {
+        for key in [
+            "gpg.program",
+            "gpg.ssh.program",
+            "gpg.openpgp.program",
+            "gpg.x509.program",
+        ] {
+            if let Some(program) = run_git_stdout(dir, &["config", "--get", key]).await {
+                let program_lower = program.trim().to_ascii_lowercase();
+                if !program_lower.is_empty() && lower.contains(&program_lower) {
+                    return true;
+                }
+                if let Some(name) = Path::new(program.trim())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .map(str::to_ascii_lowercase)
+                {
+                    if !name.is_empty() && lower.contains(&name) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 async fn checkout_head(dir: &Path) -> io::Result<(String, Option<String>)> {
@@ -1191,7 +1422,11 @@ async fn integrate_pending_worktree(
                 if after != *approval {
                     return Ok(approval::changed(wt));
                 }
-                return Ok(needs_attention(wt, "提交改动", &combined_output_text(&commit)));
+                let output = combined_output_text(&commit);
+                if is_commit_signing_failure(&wt.worktree_root, &output).await {
+                    return Ok(signing_needed(wt, "提交改动", &output));
+                }
+                return Ok(needs_attention(wt, "提交改动", &output));
             }
             // A hook may change the index, write another commit or leave
             // unstaged edits while an external signer is open.
@@ -1262,6 +1497,9 @@ async fn integrate_pending_worktree(
                 return Ok(needs_attention(wt, "中止变基", &combined_output_text(&abort)));
             }
             if conflicting_files.is_empty() {
+                if is_commit_signing_failure(&wt.worktree_root, &detail).await {
+                    return Ok(signing_needed(wt, "变基", &detail));
+                }
                 return Ok(needs_attention(wt, "变基", &detail));
             }
             return Ok(IntegrationOutcome::RebaseConflict {
@@ -1420,7 +1658,7 @@ pub(crate) fn worktree_context_notice(wt: &TaskWorktree) -> String {
         .map(|b| format!(" (branch `{b}` @ {})", &wt.base_commit[..wt.base_commit.len().min(7)]))
         .unwrap_or_else(|| format!(" (@ {})", &wt.base_commit[..wt.base_commit.len().min(7)]));
     format!(
-        "Isolated task worktree active: work in `{}` for project `{}`{branch_note}. This checkout starts at the committed tree. Uncommitted project files and ignored dependencies are absent. If a required input is missing, check its source or coordinate with the owning task before rebuilding it. Use relative tool paths (`.` for the root). Leave the user's checkout untouched. Polaris integrates verified work on the original branch and waits for overlapping edits. Resolve rebase conflicts here and verify the result.",
+        "Isolated task worktree active: work in `{}` for project `{}`{branch_note}. This checkout starts at the committed tree. Uncommitted project files and ignored dependencies are absent. If a required input is missing, check its source or coordinate with the owning task before rebuilding it. Use relative tool paths (`.` for the root). Leave the user's checkout untouched. Polaris commits and integrates verified work onto the original branch on `done`, waits for overlapping edits, and parks verified changes in the pending-signing queue without blocking other tasks if interactive commit signing is temporarily unavailable. Resolve rebase conflicts here and verify the result.",
         wt.execution_workspace.display(),
         wt.project_workspace.display(),
     )
@@ -1571,6 +1809,7 @@ mod tests {
         let p2 = PendingWorktreeIntegration {
             approval: WorktreeApproval::capture(&wt_2).await.unwrap(),
             requires_user: false,
+            signing_required: false,
             subject: "second".into(),
             files: vec!["base.txt".into()],
             detail: "dirty".into(),
@@ -1585,6 +1824,7 @@ mod tests {
         let p1 = PendingWorktreeIntegration {
             approval: WorktreeApproval::capture(&wt_1).await.unwrap(),
             requires_user: false,
+            signing_required: false,
             subject: "first".into(),
             files: vec!["base.txt".into()],
             detail: "dirty".into(),

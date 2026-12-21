@@ -40,7 +40,7 @@ async fn declined_signing_keeps_approved_changes_and_never_writes_an_unsigned_co
     assert!(matches!(
         outcome,
         IntegrationOutcome::CheckoutBlocked {
-            retry: IntegrationRetry::UserRequested, ref detail, ..
+            retry: IntegrationRetry::SigningRequired, ref detail, ..
         } if detail.contains("签名") && detail.contains("继续")
     ), "{outcome:?}");
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), wt.base_commit);
@@ -69,11 +69,88 @@ async fn failed_rebase_signature_is_not_a_content_conflict() {
     let result = integrate_task_worktree_deferred(&store, &wt, "feat: add feature").await;
     assert!(matches!(
         result,
-        IntegrationOutcome::CheckoutBlocked { retry: IntegrationRetry::UserRequested, .. }
+        IntegrationOutcome::CheckoutBlocked { retry: IntegrationRetry::SigningRequired, .. }
     ), "{result:?}");
     assert_eq!(git(&repo, &["rev-parse", "HEAD"]), main_head);
     assert_eq!(git(&wt.worktree_root, &["rev-parse", "HEAD"]), task_head);
     assert!(!git_in_progress(&wt.worktree_root).await.unwrap());
+}
+
+#[tokio::test]
+async fn multiple_worktrees_park_independently_for_signing_and_queue_fifo_on_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let repo = temp.path().join("repo");
+    init_repo(&repo);
+    let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+    require_unavailable_signer(&repo);
+
+    let task_a = create_task(&store, &repo, TaskStatus::Halted, "Feature A").await;
+    let task_b = create_task(&store, &repo, TaskStatus::Halted, "Feature B").await;
+    let wt_a = prepare_task_workspace(&store, task_a, &repo).await.unwrap().unwrap();
+    let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
+    assert_ne!(wt_a.worktree_root, wt_b.worktree_root);
+
+    std::fs::write(wt_a.worktree_root.join("a.txt"), "alpha\n").unwrap();
+    std::fs::write(wt_b.worktree_root.join("b.txt"), "beta\n").unwrap();
+
+    let mut approval_a = WorktreeApproval::capture(&wt_a).await.unwrap();
+    let mut approval_b = WorktreeApproval::capture(&wt_b).await.unwrap();
+    let out_a = integrate_reviewed_worktree(&store, &wt_a, "feat: alpha", &mut approval_a).await;
+    let out_b = integrate_reviewed_worktree(&store, &wt_b, "feat: beta", &mut approval_b).await;
+    assert!(matches!(
+        out_a,
+        IntegrationOutcome::CheckoutBlocked { retry: IntegrationRetry::SigningRequired, .. }
+    ));
+    assert!(matches!(
+        out_b,
+        IntegrationOutcome::CheckoutBlocked { retry: IntegrationRetry::SigningRequired, .. }
+    ));
+
+    let now = Utc::now();
+    for (task, approval, subject, offset) in [
+        (task_b, approval_b, "feat: beta", 10),
+        (task_a, approval_a, "feat: alpha", 0),
+    ] {
+        let pending = PendingWorktreeIntegration {
+            approval,
+            subject: subject.into(),
+            requires_user: true,
+            signing_required: true,
+            files: Vec::new(),
+            detail: "waiting for commit signature".into(),
+            user_seq: 1,
+            role_id: AgentId::new(),
+            summary: format!("verified {subject}"),
+            artifacts: Vec::new(),
+            published_message: None,
+            supersede_ids: Vec::new(),
+            queued_at: now + chrono::Duration::seconds(offset),
+        };
+        store.mark_worktree_pending_integration(task, &pending).await.unwrap();
+    }
+
+    let listed = store.list_pending_signing_integrations().await.unwrap();
+    assert_eq!(listed.len(), 2);
+    assert_eq!(listed[0].task_id, task_a);
+    assert_eq!(listed[1].task_id, task_b);
+    assert!(store.has_pending_signing_integration(task_a).await.unwrap());
+    // Neither task is eligible for automatic background retries before user triggers batch sign.
+    assert!(store.list_pending_worktree_integrations().await.unwrap().is_empty());
+
+    let queued = store.queue_pending_signing_retries(&[]).await.unwrap();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[0].0, task_a);
+    assert_eq!(queued[1].0, task_b);
+
+    let ready = store.list_pending_worktree_integrations().await.unwrap();
+    assert_eq!(ready.len(), 2);
+    assert_eq!(ready[0].0.task_id, task_a);
+    assert_eq!(ready[1].0.task_id, task_b);
+    assert!(ready[0].1.signing_required);
+    assert!(!ready[0].1.requires_user);
+
+    remove_worktree_best_effort(&wt_a).await;
+    remove_worktree_best_effort(&wt_b).await;
 }
 
 #[tokio::test]

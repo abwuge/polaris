@@ -277,6 +277,21 @@ pub struct HostTelemetrySample {
     pub active_tasks: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct PendingSigningIntegration {
+    pub task_id: TaskId,
+    pub title: String,
+    pub workspace: String,
+    pub repo_root: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub target_branch: Option<String>,
+    pub subject: String,
+    pub detail: String,
+    pub autonomous: bool,
+    pub queued_at: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct AutonomousSnapshot {
     pub settings: AutonomousSettings,
@@ -293,6 +308,8 @@ pub struct AutonomousSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub last_decision: Option<AutonomousDecisionSummary>,
+    #[serde(default)]
+    pub pending_signing: Vec<PendingSigningIntegration>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]

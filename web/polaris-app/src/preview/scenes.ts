@@ -756,6 +756,7 @@ export function createMockResponder(state: MockState) {
             needs_onboarding: false,
             providers: [],
             today_autonomous_tokens: 0,
+            pending_signing: [],
           },
         };
       case "search_conversations": {

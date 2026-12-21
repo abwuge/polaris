@@ -1485,7 +1485,8 @@ impl RunContext {
                                     let pending = crate::worktree::PendingWorktreeIntegration {
                                         approval: revision,
                                         subject: subject.to_owned(),
-                                        requires_user: retry == crate::worktree::IntegrationRetry::UserRequested,
+                                        requires_user: retry.requires_user(),
+                                        signing_required: retry == crate::worktree::IntegrationRetry::SigningRequired,
                                         files,
                                         detail: detail.clone(),
                                         user_seq,

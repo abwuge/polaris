@@ -1216,6 +1216,35 @@ pub async fn handle_text_connection(
                     Err(e) => reply.error(e),
                 }
             }
+            Command::RetryPendingIntegrations { task_ids } => {
+                let admission = state.pool.maintenance.admission().await;
+                if *admission == Phase::Closing {
+                    break;
+                }
+                if *admission != Phase::Open {
+                    reply.error("服务正在更新，暂时无法签名合入");
+                    continue;
+                }
+                drop(admission);
+                match state.store.queue_pending_signing_retries(&task_ids).await {
+                    Ok(queued) => {
+                        let queued_ids: Vec<TaskId> =
+                            queued.iter().map(|(task_id, _)| *task_id).collect();
+                        let mut notified_repos = std::collections::HashSet::new();
+                        for (task_id, repo_root) in queued {
+                            if notified_repos.insert(repo_root) {
+                                state.store.notify_worktree_pending_if_present(task_id).await;
+                            }
+                        }
+                        reply.send(ServerEvent::PendingIntegrationsQueued {
+                            task_ids: queued_ids,
+                        });
+                        state.broadcast_global(ServerEvent::TasksChanged);
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(error) => reply.error(error),
+                }
+            }
             Command::UpsertProvider(profile) => match async {
                 if let Some(url) = &profile.model_catalog_url {
                     polaris_api_models::catalog::validate_url(&profile.endpoint, url)?;
@@ -1850,6 +1879,15 @@ async fn run_task_round(
                 .await
                 .unwrap_or(false);
         if !awaiting_worktree {
+            if row.status == TaskStatus::Halted
+                && state
+                    .store
+                    .has_pending_signing_integration(task)
+                    .await
+                    .unwrap_or(false)
+            {
+                state.broadcast_global(ServerEvent::AutonomousChanged);
+            }
             emit_task_completion_notifications(state, task, row.status).await;
         }
         // Failed/cancelled parents may not leave independent executions running.

@@ -3,7 +3,8 @@ import type { AutonomousDecisionSummary } from "./AutonomousDecisionSummary";
 import type { AutonomousItem } from "./AutonomousItem";
 import type { AutonomousSettings } from "./AutonomousSettings";
 import type { HostTelemetrySample } from "./HostTelemetrySample";
+import type { PendingSigningIntegration } from "./PendingSigningIntegration";
 import type { ProviderUsageFact } from "./ProviderUsageFact";
 import type { TaskId } from "./TaskId";
 
-export type AutonomousSnapshot = { settings: AutonomousSettings, items: Array<AutonomousItem>, needs_onboarding: boolean, onboarding_task_id?: TaskId, host?: HostTelemetrySample, providers: Array<ProviderUsageFact>, today_autonomous_tokens: number, last_decision?: AutonomousDecisionSummary, };
+export type AutonomousSnapshot = { settings: AutonomousSettings, items: Array<AutonomousItem>, needs_onboarding: boolean, onboarding_task_id?: TaskId, host?: HostTelemetrySample, providers: Array<ProviderUsageFact>, today_autonomous_tokens: number, last_decision?: AutonomousDecisionSummary, pending_signing: Array<PendingSigningIntegration>, };

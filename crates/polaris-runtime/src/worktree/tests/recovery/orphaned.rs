@@ -37,6 +37,7 @@ async fn before_halt(
         role_id: assistant.id,
         user_seq: request.seq,
         requires_user,
+        signing_required: false,
         subject: "approved".into(),
         summary: "verified".into(),
         files: vec![],

@@ -449,3 +449,74 @@ test('supports inline quick-dismiss and expanded workspace filtering in Dock mod
 
   expect(pageErrors).toEqual([]);
 });
+
+test('surfaces verified pending-signing worktrees and triggers one-click batch signing', async ({ page }) => {
+  const pageErrors: string[] = [];
+  page.on('pageerror', (err) => pageErrors.push(err.message));
+
+  const retried: string[][] = [];
+  let pendingSigning = [
+    {
+      task_id: 'task-sign-1',
+      title: 'Harden artifact-preview CSP',
+      workspace: '/workspace/polaris',
+      repo_root: '/workspace/polaris',
+      target_branch: 'main',
+      subject: 'fix(preview): harden CSP',
+      detail: 'waiting for commit signature',
+      autonomous: true,
+      queued_at: '2026-12-21T07:30:00Z',
+    },
+    {
+      task_id: 'task-sign-2',
+      title: 'Fix SSE line buffer limit',
+      workspace: '/workspace/polaris',
+      repo_root: '/workspace/polaris',
+      target_branch: 'main',
+      subject: 'fix(responses): bound SSE line buffer',
+      detail: 'waiting for commit signature',
+      autonomous: true,
+      queued_at: '2026-12-21T07:35:00Z',
+    },
+  ];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return {
+          type: 'autonomous_snapshot',
+          snapshot: {
+            ...makeSnapshot([], 'orbit'),
+            pending_signing: pendingSigning,
+          },
+        };
+      }
+      if (command.type === 'retry_pending_integrations') {
+        retried.push(command.task_ids);
+        const queuedIds = command.task_ids.length
+          ? command.task_ids
+          : pendingSigning.map((item) => item.task_id);
+        pendingSigning = pendingSigning.filter((item) => !queuedIds.includes(item.task_id));
+        return {
+          type: 'pending_integrations_queued',
+          task_ids: queuedIds,
+        };
+      }
+    },
+  });
+
+  const trigger = page.locator('[data-autonomous-signing-trigger]');
+  await expect(trigger).toBeVisible();
+  await expect(trigger).toContainText('2');
+  await trigger.click();
+
+  const drawer = page.locator('[data-autonomous-signing-drawer]');
+  await expect(drawer).toBeVisible();
+  await expect(drawer.locator('[data-autonomous-signing-row]')).toHaveCount(2);
+
+  await drawer.locator('[data-autonomous-sign-all]').click();
+  await expect.poll(() => retried.length).toBe(1);
+  expect(retried[0]).toEqual([]);
+  await expect(trigger).toHaveCount(0);
+  expect(pageErrors).toEqual([]);
+});

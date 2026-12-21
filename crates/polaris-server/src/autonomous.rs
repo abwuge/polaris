@@ -11,8 +11,8 @@ use chrono::{DateTime, Utc};
 use polaris_core::{
     AutonomousCollaborationMode, AutonomousDecisionSummary, AutonomousFeedbackKind,
     AutonomousItem, AutonomousItemKind, AutonomousItemStatus, AutonomousSettings,
-    AutonomousSnapshot, BillingKind, HostTelemetrySample, ProviderProfile, ProviderUsageFact,
-    TaskId,
+    AutonomousSnapshot, BillingKind, HostTelemetrySample, PendingSigningIntegration,
+    ProviderProfile, ProviderUsageFact, TaskId,
 };
 use polaris_protocol::{AlertKind, PluginKind, ServerEvent};
 use polaris_runtime::autonomous::{
@@ -288,6 +288,7 @@ pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSna
     let providers = collect_provider_usage_facts(state).await?;
     let today_autonomous_tokens = state.store.today_autonomous_tokens().await?;
     let last_decision = state.pool.last_autonomous_decision().await;
+    let pending_signing = state.store.list_pending_signing_integrations().await?;
 
     Ok(AutonomousSnapshot {
         settings,
@@ -298,6 +299,7 @@ pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSna
         providers,
         today_autonomous_tokens,
         last_decision,
+        pending_signing,
     })
 }
 
@@ -665,6 +667,7 @@ struct AutonomousDossierInput<'a> {
     recent_feedback: &'a [polaris_runtime::autonomous::AutonomousFeedbackRecord],
     active_items: &'a [ActiveAutonomousItemRecord],
     recent_runs: &'a [AutonomousRunRecord],
+    pending_signing: &'a [PendingSigningIntegration],
 }
 
 fn format_relative_age(now: DateTime<Utc>, at: DateTime<Utc>) -> String {
@@ -698,6 +701,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
         recent_feedback,
         active_items,
         recent_runs,
+        pending_signing,
     } = input;
 
     let policy_by_ws: HashMap<&str, &AutonomousWorkspacePolicy> = workspace_policies
@@ -1057,6 +1061,30 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
         mode_summary.to_owned()
     };
 
+    let pending_signing_block = if pending_signing.is_empty() {
+        "None.".into()
+    } else {
+        pending_signing
+            .iter()
+            .take(16)
+            .map(|entry| {
+                let age = format_relative_age(now, entry.queued_at);
+                let branch = entry
+                    .target_branch
+                    .as_deref()
+                    .map(|b| format!(" branch={b}"))
+                    .unwrap_or_default();
+                format!(
+                    "- [{}]{branch} {} ({age}) — {}",
+                    entry.workspace,
+                    compact_snippet(&entry.title, 80),
+                    compact_snippet(&entry.subject, 100)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
     let guidance = include_str!("../../../prompts/autonomous.md");
     let goal = format!(
         "[AUTONOMOUS_CYCLE]\n{guidance}\n\
@@ -1068,6 +1096,8 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
          {ignored_block}\n\n\
          Currently running tasks across workspaces (do NOT duplicate in-flight work):\n\
          {running_tasks_block}\n\n\
+         Verified worktrees already completed and awaiting user commit signing (isolated; do NOT duplicate these changes, and do NOT stop/downgrade to read-only audit or publish signing ask cards because of them):\n\
+         {pending_signing_block}\n\n\
          Active long-term tasks requiring proactive patrol attention (multi-stage work or delayed outcomes):\n\
          {long_term_block}\n\n\
          Open objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n\
@@ -1289,6 +1319,11 @@ impl AutonomousService {
                 } else {
                     String::new()
                 };
+                let pending_signing = self
+                    .state
+                    .store
+                    .list_pending_signing_integrations()
+                    .await?;
                 let dossier = build_autonomous_dossier(AutonomousDossierInput {
                     now,
                     collaboration_mode: settings.collaboration_mode,
@@ -1303,6 +1338,7 @@ impl AutonomousService {
                     recent_feedback: &recent_feedback,
                     active_items: &active_items,
                     recent_runs: &recent_autonomous_runs,
+                    pending_signing: &pending_signing,
                 });
                 let request_id = Uuid::new_v4();
                 let signature = serde_json::to_string(&(
@@ -1776,6 +1812,7 @@ mod tests {
             recent_feedback: &[],
             active_items: &active_items,
             recent_runs: &recent_runs,
+            pending_signing: &[],
         });
         assert_eq!(dossier.todo_ids, [todo_id]);
         let dossier = dossier.goal;
@@ -1849,6 +1886,7 @@ mod tests {
             recent_feedback: &[],
             active_items: &active_items,
             recent_runs: &runs2,
+            pending_signing: &[],
         });
         let dossier2 = dossier2.goal;
         assert!(dossier2.contains("Collaboration mode:\npreview (prepare focused"));
