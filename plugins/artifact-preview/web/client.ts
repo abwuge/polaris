@@ -81,27 +81,138 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
   return Number.isFinite(n) && n > 0 ? n : fallback;
 }
 
-function injectHtmlCsp(html: string, allowScripts: boolean): string {
+export const DEFAULT_CSV_MAX_ROWS = 1000;
+export const DEFAULT_TEXT_MAX_LINES = 2000;
+
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
+}
+
+function isTagNameDelimiter(ch: string | undefined): boolean {
+  return ch === undefined || isAsciiWhitespace(ch) || ch === "/" || ch === ">";
+}
+
+function findStartTagEnd(html: string, start: number): number {
+  const len = html.length;
+  let i = start;
+  let afterEquals = false;
+  while (i < len) {
+    const ch = html[i];
+    if (ch === ">") return i + 1;
+    if (isAsciiWhitespace(ch)) {
+      i++;
+      continue;
+    }
+    if (afterEquals && (ch === '"' || ch === "'")) {
+      const close = html.indexOf(ch, i + 1);
+      if (close === -1) return -1;
+      i = close + 1;
+      afterEquals = false;
+      continue;
+    }
+    if (ch === "=") {
+      afterEquals = true;
+      i++;
+      continue;
+    }
+    if (afterEquals) {
+      while (i < len && !isAsciiWhitespace(html[i]) && html[i] !== ">") {
+        i++;
+      }
+      afterEquals = false;
+      continue;
+    }
+    while (i < len && !isAsciiWhitespace(html[i]) && html[i] !== "=" && html[i] !== ">") {
+      i++;
+    }
+  }
+  return -1;
+}
+
+function findCommentEnd(html: string, i: number): number {
+  if (html[i + 4] === ">") return i + 5;
+  if (html.startsWith("->", i + 4)) return i + 6;
+  const closeNormal = html.indexOf("-->", i + 4);
+  const closeBang = html.indexOf("--!>", i + 4);
+  if (closeNormal === -1 && closeBang === -1) return -1;
+  if (closeNormal !== -1 && (closeBang === -1 || closeNormal < closeBang)) {
+    return closeNormal + 3;
+  }
+  return closeBang + 4;
+}
+
+export function injectHtmlCsp(html: string, allowScripts: boolean): string {
   const policy = allowScripts
     ? "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
     : "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
   const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
-  const headMatch = /<head\b[^>]*>/i.exec(html);
-  if (headMatch) {
-    const at = headMatch.index + headMatch[0].length;
-    return html.slice(0, at) + meta + html.slice(at);
+
+  const len = html.length;
+  const bomOffset = html.startsWith("\uFEFF") ? 1 : 0;
+  let i = bomOffset;
+  let doctypeEnd: number | null = null;
+  let htmlTagEnd: number | null = null;
+
+  while (i < len) {
+    while (i < len && isAsciiWhitespace(html[i])) i++;
+    if (i >= len) break;
+
+    if (html[i] !== "<") {
+      break;
+    }
+
+    if (html.startsWith("<!--", i)) {
+      const end = findCommentEnd(html, i);
+      if (end === -1) break;
+      i = end;
+      continue;
+    }
+
+    if (html.startsWith("<?", i)) {
+      const end = html.indexOf(">", i + 2);
+      if (end === -1) break;
+      i = end + 1;
+      continue;
+    }
+
+    if (html.slice(i, i + 9).toUpperCase() === "<![CDATA[") {
+      break;
+    }
+
+    if (html.slice(i, i + 9).toLowerCase() === "<!doctype" && isTagNameDelimiter(html[i + 9])) {
+      if (doctypeEnd !== null || htmlTagEnd !== null) break;
+      const end = html.indexOf(">", i + 9);
+      if (end === -1) break;
+      doctypeEnd = end + 1;
+      i = end + 1;
+      continue;
+    }
+
+    if (html.slice(i, i + 5).toLowerCase() === "<html" && isTagNameDelimiter(html[i + 5])) {
+      if (htmlTagEnd !== null) break;
+      const end = findStartTagEnd(html, i + 5);
+      if (end === -1) break;
+      htmlTagEnd = end;
+      i = end;
+      continue;
+    }
+
+    if (html.slice(i, i + 5).toLowerCase() === "<head" && isTagNameDelimiter(html[i + 5])) {
+      const end = findStartTagEnd(html, i + 5);
+      if (end === -1) break;
+      return html.slice(0, end) + meta + html.slice(end);
+    }
+
+    break;
   }
-  const htmlMatch = /<html\b[^>]*>/i.exec(html);
-  if (htmlMatch) {
-    const at = htmlMatch.index + htmlMatch[0].length;
-    return html.slice(0, at) + `<head>${meta}</head>` + html.slice(at);
+
+  if (htmlTagEnd !== null) {
+    return html.slice(0, htmlTagEnd) + `<head>${meta}</head>` + html.slice(htmlTagEnd);
   }
-  const doctypeMatch = /^(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
-  if (doctypeMatch) {
-    const at = doctypeMatch.index + doctypeMatch[0].length;
-    return html.slice(0, at) + meta + html.slice(at);
+  if (doctypeEnd !== null) {
+    return html.slice(0, doctypeEnd) + meta + html.slice(doctypeEnd);
   }
-  return meta + html;
+  return html.slice(0, bomOffset) + meta + html.slice(bomOffset);
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -499,6 +610,32 @@ const SHADOW_STYLES = `
   overflow-wrap: anywhere;
 }
 .code-hit { background: var(--pv-accent-soft); border-radius: 2px; }
+.truncation-notice {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--pv-border);
+  background: var(--pv-bg2);
+  color: var(--pv-muted);
+  font-size: 12px;
+  flex-shrink: 0;
+  flex-wrap: wrap;
+}
+.truncation-btn {
+  border: 1px solid var(--pv-border);
+  border-radius: 5px;
+  background: var(--pv-bg);
+  color: var(--pv-text);
+  font-size: 11.5px;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+.truncation-btn:hover {
+  border-color: var(--pv-accent);
+  color: var(--pv-accent);
+}
 .err-box {
   padding: 14px 16px;
   font-size: 13px;
@@ -696,7 +833,48 @@ function mountSvg(root: HTMLElement, ctx: PreviewContext): () => void {
   };
 }
 
-function appendInlineMarkdown(parent: HTMLElement, text: string): void {
+function slugifyHeading(text: string): string {
+  return text
+    .trim()
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s-]/gu, "")
+    .replace(/\s+/g, "-")
+    .replace(/-+/g, "-")
+    .replace(/^-|-$/g, "");
+}
+
+function escapeIdSelector(id: string): string {
+  if (typeof CSS !== "undefined" && typeof CSS.escape === "function") {
+    return CSS.escape(id);
+  }
+  return id.replace(/[^a-zA-Z0-9_-]/g, "\\$&");
+}
+
+function resolveMarkdownAnchor(
+  body: HTMLElement,
+  headings: Array<{ level: number; text: string; id: string }>,
+  fragment: string,
+): HTMLElement | null {
+  let decoded = fragment;
+  try {
+    decoded = decodeURIComponent(fragment);
+  } catch {
+    // Keep raw fragment when percent-encoding is malformed
+  }
+  const candidates = decoded === fragment ? [fragment] : [decoded, fragment];
+  for (const candidate of candidates) {
+    const byId = body.querySelector(`#${escapeIdSelector(candidate)}`);
+    if (byId) return byId as HTMLElement;
+  }
+  const targetSlug = slugifyHeading(decoded);
+  if (!targetSlug) return null;
+  const matched = headings.find((h) => slugifyHeading(h.text) === targetSlug);
+  if (!matched) return null;
+  const byHeadingId = body.querySelector(`#${escapeIdSelector(matched.id)}`);
+  return byHeadingId ? (byHeadingId as HTMLElement) : null;
+}
+
+export function appendInlineMarkdown(parent: HTMLElement, text: string): void {
   const tokenRe = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|\*[^*]+\*|\[([^\]]+)\]\(([^)\s]+)\))/g;
   let last = 0;
   let m: RegExpExecArray | null;
@@ -722,7 +900,10 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
     } else if (token.startsWith("[")) {
       const label = m[2];
       const href = m[3];
-      if (/^(https?:|mailto:|#)/i.test(href)) {
+      if (href.startsWith("#")) {
+        const a = el("a", { href }, label);
+        parent.appendChild(a);
+      } else if (/^(https?:|mailto:)/i.test(href)) {
         const a = el("a", { href, target: "_blank", rel: "noopener noreferrer" }, label);
         parent.appendChild(a);
       } else {
@@ -736,7 +917,7 @@ function appendInlineMarkdown(parent: HTMLElement, text: string): void {
   }
 }
 
-function renderMarkdownDom(source: string): { body: HTMLElement; headings: Array<{ level: number; text: string; id: string }> } {
+export function renderMarkdownDom(source: string): { body: HTMLElement; headings: Array<{ level: number; text: string; id: string }> } {
   const body = el("div", { class: "md-body" });
   const headings: Array<{ level: number; text: string; id: string }> = [];
   const lines = source.replace(/\r\n?/g, "\n").split("\n");
@@ -873,6 +1054,22 @@ function renderMarkdownDom(source: string): { body: HTMLElement; headings: Array
     appendInlineMarkdown(p, para.join(" "));
     body.appendChild(p);
   }
+  body.addEventListener("click", (e) => {
+    const rawTarget = e.target as { closest?: (sel: string) => Element | null; parentElement?: { closest?: (sel: string) => Element | null } | null } | null;
+    const anchor = typeof rawTarget?.closest === "function"
+      ? rawTarget.closest("a[href^='#']")
+      : typeof rawTarget?.parentElement?.closest === "function"
+        ? rawTarget.parentElement.closest("a[href^='#']")
+        : null;
+    if (!anchor) return;
+    const href = anchor.getAttribute("href");
+    if (!href || !href.startsWith("#")) return;
+    e.preventDefault();
+    const fragment = href.slice(1);
+    if (!fragment) return;
+    const targetHeading = resolveMarkdownAnchor(body, headings, fragment);
+    targetHeading?.scrollIntoView({ behavior: "smooth", block: "start" });
+  });
   return { body, headings };
 }
 
@@ -894,13 +1091,17 @@ function mountMarkdown(root: HTMLElement, ctx: PreviewContext, hostWidth = 0): (
     a.style.paddingLeft = `${6 + (h.level - 1) * 12}px`;
     a.addEventListener("click", (e) => {
       e.preventDefault();
-      const target = body.querySelector(`#${CSS.escape(h.id)}`);
+      const target = body.querySelector(`#${escapeIdSelector(h.id)}`);
       target?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
     toc.appendChild(a);
   }
   const rawPre = el("div", { class: "code-wrap" });
-  rawPre.appendChild(buildCodeTable(source, ""));
+  const rawLines = source.replace(/\r\n?/g, "\n").split("\n");
+  if (rawLines.length > DEFAULT_TEXT_MAX_LINES) {
+    rawPre.appendChild(createTruncationNotice(DEFAULT_TEXT_MAX_LINES, rawLines.length, "lines", ctx.onDownload));
+  }
+  rawPre.appendChild(buildCodeTable(rawLines, ""));
 
   const render = () => {
     btnToc.classList.toggle("active", showToc && !showRaw && headings.length > 0);
@@ -1110,6 +1311,31 @@ function parseCsv(text: string): string[][] {
   return rows.filter((r) => !(r.length === 1 && r[0] === ""));
 }
 
+function createTruncationNotice(
+  rendered: number,
+  total: number,
+  unit: "rows" | "lines",
+  onDownload?: () => void,
+): HTMLElement {
+  const notice = el("div", {
+    class: "truncation-notice",
+    role: "status",
+    "data-truncated": "true",
+  });
+  const msg = el(
+    "span",
+    undefined,
+    `Showing first ${rendered.toLocaleString("en-US")} of ${total.toLocaleString("en-US")} ${unit}. Download the full file to view all content.`,
+  );
+  notice.appendChild(msg);
+  if (onDownload) {
+    const btn = el("button", { type: "button", class: "truncation-btn" }, "Download full file");
+    btn.addEventListener("click", onDownload);
+    notice.appendChild(btn);
+  }
+  return notice;
+}
+
 function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
   const source = new TextDecoder("utf-8", { fatal: false }).decode(ctx.bytes);
   const rows = parseCsv(source);
@@ -1118,6 +1344,7 @@ function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
   let sortCol = -1;
   let sortAsc = true;
   let query = "";
+  let noticeEl: HTMLElement | null = null;
 
   const toolbar = el("div", { class: "toolbar" });
   const left = el("div", { class: "tb-group" });
@@ -1128,7 +1355,7 @@ function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
 
   const renderTable = () => {
     const q = query.trim().toLowerCase();
-    let filtered = q
+    const filtered = q
       ? bodyRows.filter((r) => r.some((cell) => cell.toLowerCase().includes(q)))
       : [...bodyRows];
     if (sortCol >= 0) {
@@ -1144,7 +1371,11 @@ function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
         return av.localeCompare(bv) * dir;
       });
     }
-    meta.textContent = `${filtered.length} / ${bodyRows.length} rows · ${headers.length} cols`;
+    const cap = Math.min(filtered.length, DEFAULT_CSV_MAX_ROWS);
+    const truncated = filtered.length > cap;
+    meta.textContent = truncated
+      ? `Showing ${cap} of ${filtered.length} / ${bodyRows.length} rows · ${headers.length} cols`
+      : `${filtered.length} / ${bodyRows.length} rows · ${headers.length} cols`;
     const table = el("table", { class: "csv-table" });
     const thead = el("thead");
     const htr = el("tr");
@@ -1165,7 +1396,6 @@ function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
     thead.appendChild(htr);
 
     const tbody = el("tbody");
-    const cap = Math.min(filtered.length, 2000);
     for (let i = 0; i < cap; i++) {
       const tr = el("tr");
       tr.appendChild(el("td", { class: "csv-idx" }, String(i + 1)));
@@ -1177,6 +1407,15 @@ function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
     }
     table.append(thead, tbody);
     wrap.replaceChildren(table);
+
+    if (noticeEl) {
+      noticeEl.remove();
+      noticeEl = null;
+    }
+    if (truncated) {
+      noticeEl = createTruncationNotice(cap, filtered.length, "rows", ctx.onDownload);
+      root.insertBefore(noticeEl, stage);
+    }
   };
 
   const search = el("input", { class: "tb-input", type: "search", placeholder: "Filter rows…", "aria-label": "Filter CSV rows" });
@@ -1198,12 +1437,14 @@ function mountCsv(root: HTMLElement, ctx: PreviewContext): () => void {
   return () => {};
 }
 
-function buildCodeTable(source: string, query: string): HTMLElement {
-  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+function buildCodeTable(sourceOrLines: string | string[], query: string, maxLines = DEFAULT_TEXT_MAX_LINES): HTMLElement {
+  const lines = typeof sourceOrLines === "string"
+    ? sourceOrLines.replace(/\r\n?/g, "\n").split("\n")
+    : sourceOrLines;
   const table = el("table", { class: "code-table" });
   const tbody = el("tbody");
   const q = query.trim().toLowerCase();
-  const cap = Math.min(lines.length, 5000);
+  const cap = Math.min(lines.length, maxLines);
   for (let i = 0; i < cap; i++) {
     const tr = el("tr");
     tr.appendChild(el("td", { class: "code-ln" }, String(i + 1)));
@@ -1232,7 +1473,10 @@ function buildCodeTable(source: string, query: string): HTMLElement {
 
 function mountText(root: HTMLElement, ctx: PreviewContext): () => void {
   const source = new TextDecoder("utf-8", { fatal: false }).decode(ctx.bytes);
-  const lineCount = source.replace(/\r\n?/g, "\n").split("\n").length;
+  const lines = source.replace(/\r\n?/g, "\n").split("\n");
+  const lineCount = lines.length;
+  const cap = Math.min(lineCount, DEFAULT_TEXT_MAX_LINES);
+  const truncated = lineCount > cap;
   let wrapped = false;
   let query = "";
 
@@ -1245,7 +1489,7 @@ function mountText(root: HTMLElement, ctx: PreviewContext): () => void {
   const render = () => {
     wrap.classList.toggle("wrapped", wrapped);
     btnWrap.classList.toggle("active", wrapped);
-    wrap.replaceChildren(buildCodeTable(source, query));
+    wrap.replaceChildren(buildCodeTable(lines, query, DEFAULT_TEXT_MAX_LINES));
   };
 
   const search = el("input", { class: "tb-input", type: "search", placeholder: "Find in file…", "aria-label": "Find in file" });
@@ -1260,21 +1504,28 @@ function mountText(root: HTMLElement, ctx: PreviewContext): () => void {
   const btnCopy = iconButton(ICONS.copy, "Copy content", () => copyText(source, btnCopy));
 
   left.append(search, btnWrap);
-  right.append(el("span", { class: "tb-meta" }, `${lineCount} lines`), btnCopy);
+  const metaText = truncated ? `Showing ${cap} / ${lineCount} lines` : `${lineCount} lines`;
+  right.append(el("span", { class: "tb-meta" }, metaText), btnCopy);
   if (ctx.mode === "inline" && ctx.onExpand) {
     right.append(iconButton(ICONS.expand, "Open full preview", ctx.onExpand));
   }
   toolbar.append(left, right);
   stage.appendChild(wrap);
-  root.append(toolbar, stage);
+  if (truncated) {
+    root.append(toolbar, createTruncationNotice(cap, lineCount, "lines", ctx.onDownload), stage);
+  } else {
+    root.append(toolbar, stage);
+  }
   render();
   return () => {};
 }
 
+export function createPdfBlob(bytes: Uint8Array): Blob {
+  return new Blob([bytes.slice()], { type: "application/pdf" });
+}
+
 function mountPdf(root: HTMLElement, ctx: PreviewContext): () => void {
-  const blobUrl = URL.createObjectURL(
-    new Blob([ctx.bytes.buffer as ArrayBuffer], { type: "application/pdf" }),
-  );
+  const blobUrl = URL.createObjectURL(createPdfBlob(ctx.bytes));
   const stage = el("div", { class: "stage" });
   const iframe = el("iframe", {
     class: "pdf-frame",
