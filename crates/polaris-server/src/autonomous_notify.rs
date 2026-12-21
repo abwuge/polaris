@@ -1,6 +1,7 @@
 //! Optional outbound webhook delivery for autonomous and task-completion notifications
 //! so remote/mobile clients can still be reached when WebRTC DataChannels are offline or suspended.
 
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use polaris_core::{AutonomousItem, AutonomousItemKind, TaskId, TaskStatus};
@@ -9,6 +10,41 @@ use tracing::{debug, warn};
 use url::Url;
 
 const WEBHOOK_TIMEOUT: Duration = Duration::from_secs(8);
+
+static WEBHOOK_CLIENT: LazyLock<reqwest::Client> = LazyLock::new(|| {
+    reqwest::Client::builder()
+        .timeout(WEBHOOK_TIMEOUT)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .expect("failed to build shared webhook http client")
+});
+
+/// Normalize a candidate HTTP header value to printable single-line ASCII (`0x20..=0x7e`).
+/// Returns `None` when empty or containing any non-ASCII character so callers can safely
+/// fall back to putting UTF-8 titles in the body instead of failing header construction.
+fn sanitize_ascii_header_value(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_space = true;
+    for ch in raw.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else if ch.is_ascii() && (0x20..=0x7e).contains(&(ch as u32)) {
+            out.push(ch);
+            prev_space = false;
+        } else {
+            return None;
+        }
+    }
+    let trimmed = out.trim_end();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskCompletionNotice {
@@ -234,23 +270,40 @@ pub fn build_task_completion_webhook_payload(
 }
 
 async fn send_webhook_payload(webhook_url: &str, payload: WebhookPayload) -> Result<(), String> {
+    send_webhook_payload_with_client(&WEBHOOK_CLIENT, webhook_url, payload).await
+}
+
+async fn send_webhook_payload_with_client(
+    client: &reqwest::Client,
+    webhook_url: &str,
+    payload: WebhookPayload,
+) -> Result<(), String> {
     let normalized = polaris_core::validate_notification_webhook_url(webhook_url)?
         .ok_or_else(|| "empty webhook url".to_string())?;
-    let client = reqwest::Client::builder()
-        .timeout(WEBHOOK_TIMEOUT)
-        .build()
-        .map_err(|e| format!("failed to build webhook http client: {e}"))?;
 
     let req = match payload {
         WebhookPayload::Json(payload) => client.post(&normalized).json(&payload),
         WebhookPayload::NtfyText { title, body, tags } => {
-            // HTTP headers require visible ASCII; keep UTF-8 title inside body if non-ASCII.
-            let mut builder = client.post(&normalized).header("Tags", tags);
-            if title.is_ascii() {
-                builder = builder.header("Title", title);
+            // HTTP headers require printable ASCII without control characters; sanitize
+            // ASCII control/newline characters and fall back to body for non-ASCII titles.
+            let mut builder = client.post(&normalized);
+            if let Some(safe_tags) = sanitize_ascii_header_value(&tags) {
+                builder = builder.header("Tags", safe_tags);
+            }
+            if let Some(safe_title) = sanitize_ascii_header_value(&title) {
+                builder = builder.header("Title", safe_title);
                 builder.body(body)
             } else {
-                builder.body(format!("{title}\n{body}"))
+                let fallback_title: String = title
+                    .chars()
+                    .map(|c| if c.is_control() { ' ' } else { c })
+                    .collect();
+                let fallback_title = fallback_title.trim();
+                if fallback_title.is_empty() {
+                    builder.body(body)
+                } else {
+                    builder.body(format!("{fallback_title}\n{body}"))
+                }
             }
         }
     };
@@ -258,8 +311,14 @@ async fn send_webhook_payload(webhook_url: &str, payload: WebhookPayload) -> Res
     let resp = req
         .send()
         .await
-        .map_err(|e| format!("webhook request failed: {e}"))?;
+        .map_err(|e| format!("webhook request failed: {}", e.without_url()))?;
     let status = resp.status();
+    if status.is_redirection() {
+        return Err(format!(
+            "webhook redirect rejected (HTTP {})",
+            status.as_u16()
+        ));
+    }
     if !status.is_success() {
         return Err(format!("webhook returned HTTP {}", status.as_u16()));
     }
@@ -517,6 +576,151 @@ mod tests {
         assert_eq!(captured[0]["task_id"], notice.task_id.to_string());
         assert_eq!(captured[0]["status"], "succeeded");
         assert_eq!(captured[0]["task_title"], "Ship task notifications");
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn rejects_http_redirects_without_following_target() {
+        use axum::http::{header::LOCATION, HeaderMap, StatusCode};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let target_hits = Arc::new(AtomicUsize::new(0));
+        let target_hits_clone = target_hits.clone();
+        let app = Router::new()
+            .route(
+                "/hook",
+                post(|| async {
+                    let mut headers = HeaderMap::new();
+                    headers.insert(LOCATION, "/redirected".parse().unwrap());
+                    (StatusCode::FOUND, headers)
+                }),
+            )
+            .route(
+                "/redirected",
+                post(move || {
+                    let hits = target_hits_clone.clone();
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let item = sample_item();
+        let url = format!("http://{addr}/hook");
+        let err = deliver_webhook_notification(&url, &item).await.unwrap_err();
+        assert!(err.contains("302"), "unexpected error: {err}");
+        assert_eq!(target_hits.load(Ordering::SeqCst), 0);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn transport_errors_do_not_leak_webhook_secret_url() {
+        // Bind and immediately drop a loopback listener so the port refuses connections locally.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let secret_path = "super-secret-hook-path-9f8e7d";
+        let secret_token = "tok_live_do_not_leak_123456";
+        let url = format!("http://{addr}/{secret_path}?token={secret_token}");
+        let item = sample_item();
+        let payload = build_webhook_payload(&url, &item);
+
+        // Use a direct no-proxy client in the test so host system proxies cannot turn
+        // connection-refused into an HTTP 503 before reqwest produces a transport error.
+        let direct_client = reqwest::Client::builder()
+            .timeout(WEBHOOK_TIMEOUT)
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .build()
+            .unwrap();
+        let err = send_webhook_payload_with_client(&direct_client, &url, payload)
+            .await
+            .unwrap_err();
+        assert!(err.contains("webhook request failed"), "unexpected error: {err}");
+        assert!(
+            !err.contains(secret_path),
+            "error leaked webhook path: {err}"
+        );
+        assert!(
+            !err.contains(secret_token),
+            "error leaked webhook query token: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ntfy_title_with_crlf_and_control_chars_succeeds_safely() {
+        use axum::http::{HeaderMap, StatusCode};
+
+        let captured: Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let app = Router::new().route(
+            "/topic",
+            post(move |headers: HeaderMap, body: String| {
+                let sink = sink.clone();
+                async move {
+                    let title = headers
+                        .get("Title")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    let injected = headers
+                        .get("X-Injected")
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned);
+                    sink.lock().await.push((title, injected, body));
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://{addr}/topic");
+        send_webhook_payload(
+            &url,
+            WebhookPayload::NtfyText {
+                title: "Polaris: Alert\r\nX-Injected: evil\x07\x00done".into(),
+                body: "Build finished".into(),
+                tags: "sparkles,polaris".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        // Control-only title should also succeed cleanly without sending an invalid Title header.
+        send_webhook_payload(
+            &url,
+            WebhookPayload::NtfyText {
+                title: "\r\n\x00\x07".into(),
+                body: "Body only".into(),
+                tags: "polaris".into(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let rows = captured.lock().await;
+        assert_eq!(rows.len(), 2);
+        let first_title = rows[0].0.as_deref().expect("sanitized ASCII title header");
+        assert_eq!(first_title, "Polaris: Alert X-Injected: evil done");
+        assert!(first_title.bytes().all(|b| (0x20..=0x7e).contains(&b)));
+        assert_eq!(rows[0].1, None, "must never inject extra headers");
+        assert_eq!(rows[0].2, "Build finished");
+
+        assert_eq!(rows[1].0, None);
+        assert_eq!(rows[1].2, "Body only");
 
         server.abort();
     }

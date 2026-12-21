@@ -501,6 +501,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS task_request_costs (
                 task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
                 attempt TEXT NOT NULL, state TEXT NOT NULL, tokens INTEGER NOT NULL CHECK(tokens >= 0),
+                recorded_at TEXT,
                 PRIMARY KEY(task_id,attempt)
             )",
             "CREATE TABLE IF NOT EXISTS task_progress (
@@ -549,6 +550,18 @@ impl Store {
             if !exists {
                 sqlx::query(ddl).execute(&self.pool).await?;
             }
+        }
+        let cost_columns = sqlx::query("PRAGMA table_info(task_request_costs)")
+            .fetch_all(&self.pool)
+            .await?;
+        let has_recorded_at = cost_columns.iter().any(|row| {
+            row.try_get::<String, _>("name")
+                .is_ok_and(|name| name == "recorded_at")
+        });
+        if !has_recorded_at {
+            sqlx::query("ALTER TABLE task_request_costs ADD COLUMN recorded_at TEXT")
+                .execute(&self.pool)
+                .await?;
         }
         Ok(())
     }

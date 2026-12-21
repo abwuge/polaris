@@ -38,6 +38,15 @@ fn repo_lock(common_dir: &Path) -> Arc<AsyncMutex<()>> {
     lock
 }
 
+/// Acquire the per-repository serialization lock shared with worktree integration
+/// so direct Git operations on the main checkout never race with worktree landings.
+pub async fn lock_repository(root: &Path) -> io::Result<tokio::sync::OwnedMutexGuard<()>> {
+    let common_dir = git_common_dir(root)
+        .await
+        .ok_or_else(|| io::Error::other("无法定位 Git 仓库目录"))?;
+    Ok(repo_lock(&common_dir).lock_owned().await)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorktreeStatus {

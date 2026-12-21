@@ -64,8 +64,10 @@ impl TaskAllowance {
             .await?;
             let receipts: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(COALESCE(json_extract(body,'$.usage.input_tokens'),0) + COALESCE(json_extract(body,'$.usage.output_tokens'),0) + COALESCE(json_extract(body,'$.usage.embedding_tokens'),0)),0) FROM context_events WHERE task_id=? AND kind='response' AND stream LIKE 'model:%'")
                 .bind(&id).fetch_one(&mut *tx).await?;
-            sqlx::query("INSERT INTO task_request_costs(task_id,attempt,state,tokens) VALUES(?,'prior','billed',?) ON CONFLICT(task_id,attempt) DO UPDATE SET tokens=tokens+excluded.tokens")
-                .bind(&id).bind(progress.max(receipts).saturating_sub(recorded).max(0)).execute(&mut *tx).await?;
+            let delta = progress.max(receipts).saturating_sub(recorded).max(0);
+            let now = chrono::Utc::now().to_rfc3339();
+            sqlx::query("INSERT INTO task_request_costs(task_id,attempt,state,tokens,recorded_at) VALUES(?,'prior','billed',?,?) ON CONFLICT(task_id,attempt) DO UPDATE SET tokens=tokens+excluded.tokens, recorded_at=CASE WHEN excluded.tokens > 0 THEN excluded.recorded_at ELSE task_request_costs.recorded_at END")
+                .bind(&id).bind(delta).bind(&now).execute(&mut *tx).await?;
         }
         let (billed,held):(i64,i64)=sqlx::query_as("SELECT COALESCE(SUM(CASE WHEN state='billed' THEN tokens ELSE 0 END),0),COALESCE(SUM(CASE WHEN state!='billed' THEN tokens ELSE 0 END),0) FROM task_request_costs WHERE task_id=?")
             .bind(&id).fetch_one(&mut *tx).await?;
@@ -189,8 +191,9 @@ impl Reservation {
                 embedding_tokens: 0,
             });
         }
-        sqlx::query("INSERT INTO task_request_costs(task_id,attempt,state,tokens) VALUES(?,?,'sent_or_unknown',?)")
-            .bind(task.to_string()).bind(&attempt).bind(amount).execute(&mut *tx).await.map_err(ledger_error)?;
+        let recorded_at = chrono::Utc::now().to_rfc3339();
+        sqlx::query("INSERT INTO task_request_costs(task_id,attempt,state,tokens,recorded_at) VALUES(?,?,'sent_or_unknown',?,?)")
+            .bind(task.to_string()).bind(&attempt).bind(amount).bind(&recorded_at).execute(&mut *tx).await.map_err(ledger_error)?;
         tx.commit().await.map_err(ledger_error)?;
         self.attempt = Some(attempt);
         Ok(())
@@ -206,8 +209,9 @@ impl Reservation {
         };
         if let Some(usage) = usage.filter(|u| u.input_tokens > 0) {
             if let (Some((store, task)), Some(attempt)) = (&self.owner.persistent, &self.attempt) {
-                let updated=sqlx::query("UPDATE task_request_costs SET tokens=?,state='billed' WHERE task_id=? AND attempt=? AND state='sent_or_unknown'")
-                    .bind(i64::from(usage.total())).bind(task.to_string()).bind(attempt).execute(&store.pool).await.map_err(ledger_error)?;
+                let recorded_at = chrono::Utc::now().to_rfc3339();
+                let updated=sqlx::query("UPDATE task_request_costs SET tokens=?,state='billed',recorded_at=? WHERE task_id=? AND attempt=? AND state='sent_or_unknown'")
+                    .bind(i64::from(usage.total())).bind(&recorded_at).bind(task.to_string()).bind(attempt).execute(&store.pool).await.map_err(ledger_error)?;
                 if updated.rows_affected() != 1 {
                     return Err(LlmError::Provider(
                         "Cannot settle this model request reservation.".into(),
@@ -386,5 +390,46 @@ mod tests {
             limit.reserve(None, 2, 1, None).await,
             Err(LlmError::TaskBudget { remaining: 2, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn persisted_cost_rows_record_utc_rfc3339_timestamps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(crate::Store::open(&dir.path().join("state.db")).await.unwrap());
+        let workspace = dir.path().to_string_lossy().to_string();
+        let task = store
+            .queue_task("metered task".into(), &workspace, true)
+            .await
+            .unwrap();
+
+        let (allowance, _) =
+            TaskAllowance::persisted(10_000, store.clone(), task, Default::default())
+                .await
+                .unwrap();
+        let mut reservation = allowance.reserve(Some(1000), 100, 50, Some(200)).await.unwrap();
+        reservation.mark_sending().await.unwrap();
+        let resp = super::super::LlmResponse {
+            text: String::new(),
+            replay: None,
+            tool_calls: Vec::new(),
+            usage: super::super::TokenUsage {
+                input_tokens: 120,
+                output_tokens: 30,
+                ..Default::default()
+            },
+        };
+        reservation.finish(&Ok(resp)).await.unwrap();
+
+        let timestamps: Vec<Option<String>> =
+            sqlx::query_scalar("SELECT recorded_at FROM task_request_costs WHERE task_id = ?")
+                .bind(task.to_string())
+                .fetch_all(&store.pool)
+                .await
+                .unwrap();
+        assert!(!timestamps.is_empty());
+        for ts in timestamps {
+            let raw = ts.expect("recorded_at should be populated");
+            assert!(chrono::DateTime::parse_from_rfc3339(&raw).is_ok());
+        }
     }
 }

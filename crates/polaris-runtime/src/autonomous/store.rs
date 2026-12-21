@@ -982,7 +982,7 @@ impl Store {
             "SELECT COALESCE(SUM(c.tokens), 0)
              FROM task_request_costs c
              JOIN tasks t ON t.id = c.task_id
-             WHERE t.autonomous = 1 AND t.updated_at >= ?",
+             WHERE t.autonomous = 1 AND COALESCE(c.recorded_at, t.updated_at) >= ?",
         )
         .bind(&today_start)
         .fetch_one(&self.pool)
@@ -2927,5 +2927,66 @@ mod tests {
         assert!(runs.iter().any(|r| {
             r.workspace == target_ws_s && r.category.as_deref() == Some("dispatched")
         }));
+    }
+
+    #[tokio::test]
+    async fn today_autonomous_tokens_attributes_costs_by_recorded_at_not_task_updated_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("polaris.db");
+        let store = Store::open(&db).await.unwrap();
+        let workspace = dir.path().to_string_lossy().to_string();
+
+        let task_id = store
+            .queue_task("long running autonomous task".into(), &workspace, true)
+            .await
+            .unwrap();
+        store.set_task_autonomous(task_id, true).await.unwrap();
+
+        // Task itself was updated today, but a request cost recorded yesterday must not count toward today.
+        let yesterday = (Utc::now() - Duration::days(1)).to_rfc3339();
+        let today = Utc::now().to_rfc3339();
+        sqlx::query("UPDATE tasks SET updated_at = ? WHERE id = ?")
+            .bind(&today)
+            .bind(task_id.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        sqlx::query(
+            "INSERT INTO task_request_costs(task_id, attempt, state, tokens, recorded_at)
+             VALUES (?, 'yesterday-req', 'billed', 5000, ?)",
+        )
+        .bind(task_id.to_string())
+        .bind(&yesterday)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(store.today_autonomous_tokens().await.unwrap(), 0);
+
+        // Today's new cost is counted accurately without dragging in yesterday's 5000 tokens.
+        sqlx::query(
+            "INSERT INTO task_request_costs(task_id, attempt, state, tokens, recorded_at)
+             VALUES (?, 'today-req', 'billed', 750, ?)",
+        )
+        .bind(task_id.to_string())
+        .bind(&today)
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(store.today_autonomous_tokens().await.unwrap(), 750);
+
+        // Legacy rows without recorded_at still fall back to tasks.updated_at for backward compatibility.
+        sqlx::query(
+            "INSERT INTO task_request_costs(task_id, attempt, state, tokens)
+             VALUES (?, 'legacy-req', 'billed', 250)",
+        )
+        .bind(task_id.to_string())
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        assert_eq!(store.today_autonomous_tokens().await.unwrap(), 1000);
     }
 }

@@ -38,17 +38,41 @@ const DEFAULT_TICK_INTERVAL: Duration = Duration::from_secs(300);
 const DEFAULT_TELEMETRY_INTERVAL: Duration = Duration::from_secs(300);
 
 fn is_loopback_endpoint(endpoint: &str) -> bool {
-    let Ok(url) = Url::parse(endpoint) else {
-        let lower = endpoint.to_ascii_lowercase();
-        return lower.contains("localhost") || lower.contains("127.0.0.1") || lower.contains("::1");
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {
+        return is_local_ip(ip);
+    }
+    let parsed = if trimmed.contains("://") {
+        Url::parse(trimmed).ok()
+    } else {
+        Url::parse(&format!("http://{trimmed}")).ok()
     };
-    match url.host_str() {
-        Some(host) => {
-            let h = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
-            matches!(h.as_str(), "localhost" | "127.0.0.1" | "::1" | "0.0.0.0")
-                || h.ends_with(".localhost")
+    let Some(url) = parsed else {
+        return false;
+    };
+    match url.host() {
+        Some(url::Host::Domain(domain)) => {
+            let h = domain.trim_end_matches('.').to_ascii_lowercase();
+            h == "localhost" || h.ends_with(".localhost")
         }
+        Some(url::Host::Ipv4(ip)) => is_local_ip(std::net::IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => is_local_ip(std::net::IpAddr::V6(ip)),
         None => false,
+    }
+}
+
+fn is_local_ip(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    match ip {
+        std::net::IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .is_some_and(|v4| v4.is_loopback() || v4.is_unspecified()),
+        std::net::IpAddr::V4(_) => false,
     }
 }
 
@@ -174,13 +198,23 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
 fn summarize_usage_groups(
     groups: &[polaris_protocol::AgentUsageGroup],
 ) -> (Option<f64>, Option<DateTime<Utc>>) {
+    summarize_usage_groups_at(groups, Utc::now())
+}
+
+fn summarize_usage_groups_at(
+    groups: &[polaris_protocol::AgentUsageGroup],
+    now: DateTime<Utc>,
+) -> (Option<f64>, Option<DateTime<Utc>>) {
     let mut best_remaining: Option<f64> = None;
-    let mut surplus_reset: Option<DateTime<Utc>> = None;
-    let mut fallback_reset: Option<DateTime<Utc>> = None;
+    let mut surplus_future_reset: Option<DateTime<Utc>> = None;
+    let mut fallback_future_reset: Option<DateTime<Utc>> = None;
+    let mut surplus_any_reset: Option<DateTime<Utc>> = None;
+    let mut fallback_any_reset: Option<DateTime<Utc>> = None;
 
     for group in groups {
         let mut group_min: Option<f64> = None;
-        let mut group_reset: Option<DateTime<Utc>> = None;
+        let mut group_future_reset: Option<DateTime<Utc>> = None;
+        let mut group_any_reset: Option<DateTime<Utc>> = None;
         for bucket in &group.buckets {
             if let Some(rem) = bucket.remaining_fraction {
                 if rem.is_finite() {
@@ -189,23 +223,40 @@ fn summarize_usage_groups(
                 }
             }
             if let Some(reset) = bucket.reset_time {
-                group_reset = Some(group_reset.map_or(reset, |cur| cur.min(reset)));
+                group_any_reset = Some(group_any_reset.map_or(reset, |cur| cur.min(reset)));
+                if reset > now {
+                    group_future_reset =
+                        Some(group_future_reset.map_or(reset, |cur| cur.min(reset)));
+                }
             }
         }
-        if let Some(reset) = group_reset {
-            fallback_reset = Some(fallback_reset.map_or(reset, |cur| cur.min(reset)));
+        if let Some(reset) = group_future_reset {
+            fallback_future_reset = Some(fallback_future_reset.map_or(reset, |cur| cur.min(reset)));
+        }
+        if let Some(reset) = group_any_reset {
+            fallback_any_reset = Some(fallback_any_reset.map_or(reset, |cur| cur.min(reset)));
         }
         if let Some(rem) = group_min {
             best_remaining = Some(best_remaining.map_or(rem, |cur| cur.max(rem)));
             if rem > 0.15 {
-                if let Some(reset) = group_reset {
-                    surplus_reset = Some(surplus_reset.map_or(reset, |cur| cur.min(reset)));
+                if let Some(reset) = group_future_reset {
+                    surplus_future_reset =
+                        Some(surplus_future_reset.map_or(reset, |cur| cur.min(reset)));
+                }
+                if let Some(reset) = group_any_reset {
+                    surplus_any_reset = Some(surplus_any_reset.map_or(reset, |cur| cur.min(reset)));
                 }
             }
         }
     }
 
-    (best_remaining, surplus_reset.or(fallback_reset))
+    (
+        best_remaining,
+        surplus_future_reset
+            .or(fallback_future_reset)
+            .or(surplus_any_reset)
+            .or(fallback_any_reset),
+    )
 }
 
 pub async fn build_autonomous_snapshot(state: &AppState) -> Result<AutonomousSnapshot> {
@@ -382,32 +433,57 @@ pub async fn start_autonomous_onboarding(
     .await
 }
 
+fn git_command(dir: &Path) -> tokio::process::Command {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(dir)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    cmd
+}
+
 async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
     let sha = commit_sha.trim();
     ensure!(polaris_runtime::worktree::is_commit_hash(sha), "需要明确的提交哈希");
     let dir = Path::new(workspace);
     ensure!(dir.is_dir(), "项目目录不存在，无法撤销提交");
-    ensure!(!polaris_runtime::worktree::git_in_progress(dir).await?, "项目中已有 Git 操作，请完成后再撤销");
+    let _repo_guard = polaris_runtime::worktree::lock_repository(dir)
+        .await
+        .context("无法锁定 Git 仓库，请确认该项目为有效 Git 仓库")?;
+    ensure!(
+        !polaris_runtime::worktree::git_in_progress(dir).await?,
+        "项目中已有 Git 操作，请完成后再撤销"
+    );
     // Resolve once. A branch name, a tag or a different branch's commit
     // must not retarget a previously displayed card.
-    let resolved = tokio::process::Command::new("git")
-        .arg("-C").arg(dir)
-        .args(["rev-parse", "--verify", "--end-of-options", &format!("{sha}^{{commit}}")])
-        .output().await.context("无法核对要撤销的提交")?;
+    let resolved = git_command(dir)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{sha}^{{commit}}"),
+        ])
+        .output()
+        .await
+        .context("无法核对要撤销的提交")?;
     let full = String::from_utf8_lossy(&resolved.stdout);
     let full = full.trim();
-    ensure!(resolved.status.success() && full.starts_with(&sha.to_ascii_lowercase()),
-        "无法唯一定位卡片中的提交，请在项目中核对");
-    let ancestor = tokio::process::Command::new("git")
-        .arg("-C").arg(dir)
+    ensure!(
+        resolved.status.success() && full.starts_with(&sha.to_ascii_lowercase()),
+        "无法唯一定位卡片中的提交，请在项目中核对"
+    );
+    let ancestor = git_command(dir)
         .args(["merge-base", "--is-ancestor", full, "HEAD"])
-        .output().await.context("无法核对当前分支的历史")?;
-    ensure!(ancestor.status.success(), "该提交不在当前分支历史中，请切回原分支再撤销");
+        .output()
+        .await
+        .context("无法核对当前分支的历史")?;
+    ensure!(
+        ancestor.status.success(),
+        "该提交不在当前分支历史中，请切回原分支再撤销"
+    );
 
     // Mechanical safety guardrail: never clobber uncommitted dirty work.
-    let status = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let status = git_command(dir)
         .args(["status", "--porcelain"])
         .output()
         .await
@@ -423,9 +499,7 @@ async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
         "工作区存在未提交改动，已阻止自动 git revert 以免覆盖当前工作"
     );
 
-    let revert = tokio::process::Command::new("git")
-        .arg("-C")
-        .arg(dir)
+    let revert = git_command(dir)
         .args(["revert", "--no-edit", full])
         .output()
         .await
@@ -433,8 +507,26 @@ async fn run_safe_git_revert(workspace: &str, commit_sha: &str) -> Result<()> {
     if !revert.status.success() {
         let stderr = String::from_utf8_lossy(&revert.stderr);
         let stdout = String::from_utf8_lossy(&revert.stdout);
+        let abort_note = if polaris_runtime::worktree::git_in_progress(dir)
+            .await
+            .unwrap_or(true)
+        {
+            match git_command(dir).args(["revert", "--abort"]).output().await {
+                Ok(abort_out) if abort_out.status.success() => {
+                    "（已自动执行 git revert --abort 清理冲突状态）".to_string()
+                }
+                Ok(abort_out) => format!(
+                    "（自动清理 git revert --abort 失败: {}）",
+                    String::from_utf8_lossy(&abort_out.stderr).trim()
+                ),
+                Err(err) => format!("（自动清理 git revert --abort 失败: {err}）"),
+            }
+        } else {
+            String::new()
+        };
         bail!(
-            "git revert 失败: {} {}",
+            "git revert 失败{}: {} {}",
+            abort_note,
             stderr.trim(),
             stdout.trim()
         );
@@ -1840,5 +1932,175 @@ mod tests {
         let (single_rem, single_reset) = summarize_usage_groups(&single_group);
         assert_eq!(single_rem, Some(0.20));
         assert_eq!(single_reset, reset_soon);
+    }
+
+    #[tokio::test]
+    async fn run_safe_git_revert_aborts_and_leaves_clean_tree_on_merge_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap();
+        let run = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        run(&["config", "commit.gpgsign", "false"]);
+        run(&["config", "core.autocrlf", "false"]);
+
+        std::fs::write(dir.path().join("conflict.txt"), "line1\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "v1"]);
+
+        std::fs::write(dir.path().join("conflict.txt"), "line2\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "v2"]);
+        let v2_sha = run(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        std::fs::write(dir.path().join("conflict.txt"), "line3\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "v3"]);
+        let v3_sha = run(&["rev-parse", "HEAD"]).trim().to_owned();
+
+        // Reverting v2 conflicts with v3; run_safe_git_revert must abort cleanly.
+        let err = run_safe_git_revert(ws, &v2_sha).await.unwrap_err();
+        assert!(err.to_string().contains("git revert 失败"), "unexpected error: {err}");
+        assert!(
+            !polaris_runtime::worktree::git_in_progress(dir.path())
+                .await
+                .unwrap(),
+            "REVERT_HEAD / in-progress git state must be cleaned up"
+        );
+        assert!(
+            run(&["status", "--porcelain"]).trim().is_empty(),
+            "working tree must be clean after failed revert"
+        );
+        assert_eq!(run(&["rev-parse", "HEAD"]).trim(), v3_sha);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("conflict.txt")).unwrap(),
+            "line3\n"
+        );
+    }
+
+    #[test]
+    fn is_loopback_endpoint_rejects_spoofed_substrings_and_accepts_full_loopback_ranges() {
+        // Legitimate loopback/local endpoints (with or without scheme).
+        for local in [
+            "http://localhost:11434/v1",
+            "https://api.localhost/v1",
+            "localhost:11434/v1",
+            "localhost",
+            "http://127.0.0.1:8080/v1",
+            "http://127.0.1.5:11434/v1",
+            "http://127.255.255.254/v1",
+            "127.0.0.2:8080/v1",
+            "http://[::1]:11434/v1",
+            "[::1]:11434/v1",
+            "::1",
+            "http://0.0.0.0:11434/v1",
+            "http://[::]:11434/v1",
+        ] {
+            assert!(
+                is_loopback_endpoint(local),
+                "expected {local:?} to be recognized as loopback/local"
+            );
+        }
+
+        // Spoofed/remote endpoints that merely contain "localhost" or "127.0.0.1" as substrings.
+        for remote in [
+            "",
+            "   ",
+            "my-localhost-proxy.example.com/v1",
+            "https://my-localhost-proxy.example.com/v1",
+            "api.example.com/localhost",
+            "https://api.example.com/localhost/v1",
+            "https://api.example.com/127.0.0.1",
+            "https://localhost.example.com/v1",
+            "https://127.0.0.1.example.com/v1",
+            "https://api.openai.com/v1",
+        ] {
+            assert!(
+                !is_loopback_endpoint(remote),
+                "expected {remote:?} NOT to be recognized as loopback/local"
+            );
+        }
+    }
+
+    #[test]
+    fn summarize_usage_groups_at_prefers_unexpired_reset_windows() {
+        use polaris_protocol::{AgentUsageBucket, AgentUsageGroup};
+
+        let now = DateTime::from_timestamp(1_700_010_000, 0).unwrap();
+        let expired = DateTime::from_timestamp(1_700_005_000, 0);
+        let future_soon = DateTime::from_timestamp(1_700_013_600, 0);
+        let future_later = DateTime::from_timestamp(1_700_030_000, 0);
+
+        // An expired cached bucket in a surplus group must not shadow a future reset window
+        // in the same group or another surplus group.
+        let groups = vec![
+            AgentUsageGroup {
+                name: "StaleGroup".into(),
+                models: None,
+                buckets: vec![
+                    AgentUsageBucket {
+                        name: "5h".into(),
+                        remaining_fraction: Some(0.90),
+                        reset_time: expired,
+                    },
+                    AgentUsageBucket {
+                        name: "7d".into(),
+                        remaining_fraction: Some(0.95),
+                        reset_time: future_later,
+                    },
+                ],
+            },
+            AgentUsageGroup {
+                name: "FreshGroup".into(),
+                models: None,
+                buckets: vec![AgentUsageBucket {
+                    name: "5h".into(),
+                    remaining_fraction: Some(0.80),
+                    reset_time: future_soon,
+                }],
+            },
+        ];
+
+        let (rem, reset) = summarize_usage_groups_at(&groups, now);
+        assert_eq!(rem, Some(0.90));
+        assert_eq!(reset, future_soon);
+
+        // Even when a single group has an expired 5h bucket and a future 7d bucket,
+        // the unexpired 7d reset is chosen instead of the expired 5h timestamp.
+        let single_mixed = vec![AgentUsageGroup {
+            name: "Mixed".into(),
+            models: None,
+            buckets: vec![
+                AgentUsageBucket {
+                    name: "5h".into(),
+                    remaining_fraction: Some(0.50),
+                    reset_time: expired,
+                },
+                AgentUsageBucket {
+                    name: "7d".into(),
+                    remaining_fraction: Some(0.75),
+                    reset_time: future_later,
+                },
+            ],
+        }];
+        let (mixed_rem, mixed_reset) = summarize_usage_groups_at(&single_mixed, now);
+        assert_eq!(mixed_rem, Some(0.50));
+        assert_eq!(mixed_reset, future_later);
     }
 }

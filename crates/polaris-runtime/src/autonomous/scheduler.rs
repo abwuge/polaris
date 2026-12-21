@@ -145,6 +145,34 @@ pub fn max_concurrent_autonomous(providers: &[ProviderUsageFact]) -> u32 {
     if has_abundant { 2 } else { 1 }
 }
 
+fn normalize_workspace_key(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed.trim_end_matches(['/', '\\']);
+    if stripped.is_empty() && !trimmed.is_empty() {
+        trimmed.chars().next().unwrap().to_string()
+    } else {
+        stripped.to_owned()
+    }
+}
+
+fn workspace_match_keys(raw: &str) -> Vec<String> {
+    let normalized = normalize_workspace_key(raw);
+    let mut keys = vec![normalized.clone()];
+    if let Ok(canon) = std::fs::canonicalize(&normalized) {
+        let canon_key = normalize_workspace_key(&canon.to_string_lossy());
+        if canon_key != normalized {
+            keys.push(canon_key);
+        }
+    }
+    keys
+}
+
+fn workspace_in_set(workspace: &str, normalized_set: &HashSet<String>) -> bool {
+    workspace_match_keys(workspace)
+        .iter()
+        .any(|key| normalized_set.contains(key))
+}
+
 /// Evaluate all candidate opportunities using `crate::adaptive::{Signal, independent_support, Opportunity}`.
 pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
     if !input.settings.enabled {
@@ -173,38 +201,31 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
         .workspace_policies
         .iter()
         .filter(|p| p.status == AutonomousWorkspaceStatus::Ignored)
-        .flat_map(|p| {
-            let raw = p.workspace.trim().to_owned();
-            let mut keys = vec![raw.clone()];
-            if let Ok(canon) = std::fs::canonicalize(&raw) {
-                keys.push(canon.to_string_lossy().into_owned());
-            }
-            keys
-        })
+        .flat_map(|p| workspace_match_keys(&p.workspace))
         .collect();
     let non_ignored_candidates: Vec<&CandidateOpportunity> = input
         .candidates
         .iter()
-        .filter(|candidate| {
-            if ignored_workspaces.contains(candidate.workspace.as_str()) {
-                return false;
-            }
-            std::fs::canonicalize(&candidate.workspace)
-                .map(|c| !ignored_workspaces.contains(c.to_string_lossy().as_ref()))
-                .unwrap_or(true)
-        })
+        .filter(|candidate| !workspace_in_set(&candidate.workspace, &ignored_workspaces))
         .collect();
     if non_ignored_candidates.is_empty() {
         return AutonomousDecision::skip("all_workspaces_ignored");
     }
 
     // Hard-avoid non-Git workspaces that currently have an active foreground task.
+    // Normalize both sides (trailing slashes + canonicalize) so symlinked paths
+    // such as macOS /var vs /private/var still protect busy non-Git directories.
     // Git repositories remain eligible because concurrent tasks automatically receive
     // isolated temporary worktrees without touching the foreground checkout.
+    let active_workspaces: HashSet<String> = input
+        .active_workspaces
+        .iter()
+        .flat_map(|ws| workspace_match_keys(ws))
+        .collect();
     let idle_workspace_candidates: Vec<&CandidateOpportunity> = non_ignored_candidates
         .into_iter()
         .filter(|candidate| {
-            !input.active_workspaces.contains(&candidate.workspace)
+            !workspace_in_set(&candidate.workspace, &active_workspaces)
                 || is_git_workspace(&candidate.workspace)
         })
         .collect();
@@ -255,7 +276,7 @@ pub fn evaluate(input: &SchedulerInput) -> AutonomousDecision {
     let mut scored: Vec<(CandidateOpportunity, f64, f64, f64)> = eligible
         .into_iter()
         .map(|candidate| {
-            let (gain, cost) = score_candidate(input, candidate, &signals);
+            let (gain, cost) = score_candidate(input, candidate, &signals, &active_workspaces);
             let intensity = Opportunity { gain, cost }.intensity();
             (candidate.clone(), intensity, gain, cost)
         })
@@ -307,6 +328,7 @@ fn score_candidate(
     input: &SchedulerInput,
     candidate: &CandidateOpportunity,
     signals: &HashMap<String, &CandidateOpportunity>,
+    active_workspaces: &HashSet<String>,
 ) -> (f64, f64) {
     let mut gain_signals: Vec<(String, Signal)> = Vec::new();
     let mut pos_feedback_signals: Vec<(String, Signal)> = Vec::new();
@@ -481,7 +503,7 @@ fn score_candidate(
 
     // Slight tie-break nudge when a Git repo also has a foreground task active
     // (still fully eligible thanks to isolated worktrees).
-    if input.active_workspaces.contains(&candidate.workspace) {
+    if workspace_in_set(&candidate.workspace, active_workspaces) {
         cost += 0.15;
     }
 
@@ -710,8 +732,8 @@ fn provider_surplus_weight(now: i64, providers: &[ProviderUsageFact]) -> Option<
                     let rem = rem.clamp(0.0, 1.0);
                     let base = rem * 1.15;
                     let reset_bonus = match provider.reset_time {
-                        Some(reset) if rem > 0.15 => {
-                            let secs_left = (reset.timestamp() - now).max(0) as f64;
+                        Some(reset) if rem > 0.15 && reset.timestamp() > now => {
+                            let secs_left = (reset.timestamp() - now) as f64;
                             const URGENCY_WINDOW_SECS: f64 = 6.0 * 3600.0;
                             if secs_left <= URGENCY_WINDOW_SECS {
                                 let urgency = (1.0 - secs_left / URGENCY_WINDOW_SECS).clamp(0.0, 1.0);
@@ -1839,5 +1861,84 @@ mod tests {
         assert!(auto_decision.cost > base_decision.cost);
         assert!(balanced_decision.cost > auto_decision.cost);
         assert!(preview_decision.cost > balanced_decision.cost);
+    }
+
+    #[test]
+    fn busy_non_git_workspace_matches_trailing_slashes_and_symlinks() {
+        let now = 1_700_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let real_ws = dir.path().join("plain-dir");
+        std::fs::create_dir_all(&real_ws).unwrap();
+        let real_ws_s = real_ws.to_string_lossy().into_owned();
+
+        // Trailing slash difference must still protect the busy non-Git workspace.
+        let mut slash_input = base_input(now);
+        slash_input.candidates[0].workspace = format!("{real_ws_s}/");
+        slash_input.active_workspaces.insert(real_ws_s.clone());
+        let slash_decision = evaluate(&slash_input);
+        assert!(!slash_decision.should_act);
+        assert_eq!(slash_decision.reason, "active_workspace_busy");
+
+        // Symlinked path pointing to the same directory (e.g. macOS /var vs /private/var).
+        #[cfg(unix)]
+        {
+            let link_ws = dir.path().join("plain-link");
+            std::os::unix::fs::symlink(&real_ws, &link_ws).unwrap();
+            let link_ws_s = link_ws.to_string_lossy().into_owned();
+
+            let mut link_input = base_input(now);
+            link_input.candidates[0].workspace = format!("{link_ws_s}/");
+            link_input.active_workspaces.insert(real_ws_s);
+            let link_decision = evaluate(&link_input);
+            assert!(!link_decision.should_act);
+            assert_eq!(link_decision.reason, "active_workspace_busy");
+        }
+    }
+
+    #[test]
+    fn expired_reset_time_does_not_inflate_provider_surplus_weight() {
+        let now = 1_700_000_000;
+        let make_provider = |reset_time: Option<DateTime<Utc>>| ProviderUsageFact {
+            provider_id: "sub".into(),
+            provider_name: "Sub".into(),
+            billing: BillingKind::Subscription,
+            recent_tokens_24h: 0,
+            recent_tokens_7d: 0,
+            recent_rate_limits_24h: 0,
+            last_rate_limit_at: None,
+            remaining_fraction: Some(0.8),
+            reset_time,
+            cost_description: None,
+        };
+
+        let no_reset = provider_surplus_weight(now, &[make_provider(None)]).unwrap();
+        let expired = provider_surplus_weight(
+            now,
+            &[make_provider(DateTime::from_timestamp(now - 600, 0))],
+        )
+        .unwrap();
+        let exact_now = provider_surplus_weight(
+            now,
+            &[make_provider(DateTime::from_timestamp(now, 0))],
+        )
+        .unwrap();
+        let soon_future = provider_surplus_weight(
+            now,
+            &[make_provider(DateTime::from_timestamp(now + 1800, 0))],
+        )
+        .unwrap();
+
+        assert!(
+            (expired - no_reset).abs() < 1e-9,
+            "expired reset_time ({expired}) must not add urgency bonus over baseline ({no_reset})"
+        );
+        assert!(
+            (exact_now - no_reset).abs() < 1e-9,
+            "reset_time == now ({exact_now}) must not add urgency bonus over baseline ({no_reset})"
+        );
+        assert!(
+            soon_future > no_reset + 0.4,
+            "future reset_time within urgency window ({soon_future}) should boost surplus weight over ({no_reset})"
+        );
     }
 }

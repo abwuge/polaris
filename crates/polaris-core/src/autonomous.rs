@@ -80,9 +80,13 @@ impl Default for AutonomousSettings {
 }
 
 /// Validate an optional autonomous notification webhook URL.
-/// Returns `Ok(None)` for empty/whitespace-only input, `Ok(Some(trimmed))` for valid `http(s)`
-/// URLs with a non-empty host, or `Err(reason)` for malformed or unsupported schemes.
+/// Returns `Ok(None)` for empty/whitespace-only input, `Ok(Some(normalized))` for valid `http(s)`
+/// URLs with a non-empty host (and valid IPv6 literal / port when present), or `Err(reason)` for
+/// malformed or unsupported URLs.
 pub fn validate_notification_webhook_url(raw: &str) -> Result<Option<String>, &'static str> {
+    if raw.chars().any(char::is_control) {
+        return Err("Notification webhook URL cannot contain control characters");
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
@@ -93,24 +97,62 @@ pub fn validate_notification_webhook_url(raw: &str) -> Result<Option<String>, &'
     if trimmed.chars().any(char::is_whitespace) {
         return Err("Notification webhook URL cannot contain whitespace");
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or("Notification webhook URL must start with http:// or https://")?;
+    let (scheme, rest) = if trimmed
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        ("https://", &trimmed[8..])
+    } else if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        ("http://", &trimmed[7..])
+    } else {
+        return Err("Notification webhook URL must start with http:// or https://");
+    };
     let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
     let host_port = authority.rsplit('@').next().unwrap_or("");
-    let host = if host_port.starts_with('[') {
-        host_port
-            .strip_prefix('[')
-            .and_then(|s| s.split(']').next())
-            .unwrap_or("")
+    let port_str = if host_port.starts_with('[') {
+        let Some(end_bracket) = host_port.find(']') else {
+            return Err("Notification webhook URL has an unclosed IPv6 host bracket");
+        };
+        let ipv6_host = &host_port[1..end_bracket];
+        if ipv6_host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("Notification webhook URL has an invalid IPv6 host");
+        }
+        let remainder = &host_port[end_bracket + 1..];
+        if remainder.is_empty() {
+            None
+        } else if let Some(port) = remainder.strip_prefix(':') {
+            Some(port)
+        } else {
+            return Err("Notification webhook URL has invalid characters after IPv6 host");
+        }
     } else {
-        host_port.split(':').next().unwrap_or("")
+        if host_port.contains('[') || host_port.contains(']') {
+            return Err("Notification webhook URL has invalid host brackets");
+        }
+        let (host, port) = match host_port.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (host_port, None),
+        };
+        if host.is_empty() || host.contains('\\') {
+            return Err("Notification webhook URL must include a valid host");
+        }
+        port
     };
-    if host.is_empty() {
-        return Err("Notification webhook URL must include a valid host");
+    if let Some(port_raw) = port_str {
+        if port_raw.is_empty() || !port_raw.bytes().all(|b| b.is_ascii_digit()) {
+            return Err("Notification webhook URL has an invalid port");
+        }
+        let port: u16 = port_raw
+            .parse()
+            .map_err(|_| "Notification webhook URL has an invalid port")?;
+        if port == 0 {
+            return Err("Notification webhook URL port must be between 1 and 65535");
+        }
     }
-    Ok(Some(trimmed.to_string()))
+    Ok(Some(format!("{scheme}{rest}")))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -295,8 +337,33 @@ mod tests {
             validate_notification_webhook_url("http://127.0.0.1:8080/hook"),
             Ok(Some("http://127.0.0.1:8080/hook".to_string()))
         );
+        assert_eq!(
+            validate_notification_webhook_url("HTTPS://api.day.app/abc/"),
+            Ok(Some("https://api.day.app/abc/".to_string()))
+        );
+        assert_eq!(
+            validate_notification_webhook_url("HTTP://[::1]:8080/hook"),
+            Ok(Some("http://[::1]:8080/hook".to_string()))
+        );
+        assert_eq!(
+            validate_notification_webhook_url("https://[2001:db8::1]/hook"),
+            Ok(Some("https://[2001:db8::1]/hook".to_string()))
+        );
         assert!(validate_notification_webhook_url("ftp://example.com/hook").is_err());
         assert!(validate_notification_webhook_url("https://").is_err());
         assert!(validate_notification_webhook_url("https://example.com/has space").is_err());
+        assert!(validate_notification_webhook_url("https://example.com/hook\r\nX-Test: 1").is_err());
+        assert!(validate_notification_webhook_url("https://example.com/hook\x00").is_err());
+        assert!(validate_notification_webhook_url("https://example.com/hook\x1f").is_err());
+        assert!(validate_notification_webhook_url("https://[::1/hook").is_err());
+        assert!(validate_notification_webhook_url("https://[]/hook").is_err());
+        assert!(validate_notification_webhook_url("https://[not-an-ip]/hook").is_err());
+        assert!(validate_notification_webhook_url("https://[::1]extra/hook").is_err());
+        assert!(validate_notification_webhook_url("https://example.com:abc/hook").is_err());
+        assert!(validate_notification_webhook_url("https://example.com:0/hook").is_err());
+        assert!(validate_notification_webhook_url("https://example.com:99999/hook").is_err());
+        assert!(validate_notification_webhook_url("https://example.com:/hook").is_err());
+        assert!(validate_notification_webhook_url("https://[::1]:0/hook").is_err());
+        assert!(validate_notification_webhook_url("https://[::1]:99999/hook").is_err());
     }
 }
