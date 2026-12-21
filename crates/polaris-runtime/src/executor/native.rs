@@ -147,8 +147,12 @@ fn catalog(
         json!({"summary":string()}),
         &["summary"],
     );
-    add("blocked", "Pause only if all remaining necessary work depends on an external action. Explain how to proceed.",
-        json!({"reason":string()}), &["reason"]);
+    add(
+        "blocked",
+        "Last resort: pause ONLY when an external human action (credentials, login/2FA/CAPTCHA, or explicit risky-action approval) blocks all remaining work. Never pause for peer tasks, worktree integration, deferred restarts, or unsupported capabilities—finish with done instead. Keep reason concise (1-2 plain sentences: blocker and action needed; never put a full report or markdown summary here).",
+        json!({"reason":string()}),
+        &["reason"],
+    );
 
     if root && images {
         add(

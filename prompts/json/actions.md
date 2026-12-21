@@ -7,6 +7,6 @@ Return exactly one JSON decision object without prose or fences. Use one operati
 {"step":"run","command":"test command","required":true,"intent":"property to verify"}
 {"step":"report","current_action":"current work","completed":[],"self_assessment":"status"}
 {"step":"done","summary":"result and evidence"}
-{"step":"blocked","reason":"blocker, evidence and required action"}
+{"step":"blocked","reason":"concise 1-2 plain-sentence blocker and required human action (last resort only; never use for peer contention, deferred restarts, or capability limits)"}
 
 For read and inspect, max_bytes and offset are optional. Use the file's next_offset for UTF-8 byte ranges. For inspect, pattern is a literal or null and offset counts prior matches. review_criteria is an array of strings.

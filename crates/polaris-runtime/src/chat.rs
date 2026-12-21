@@ -511,6 +511,41 @@ impl Store {
         Ok(message)
     }
 
+    /// Publish a full assistant explanation for a blocked/paused task to the
+    /// normal conversation thread so multi-line Markdown reports render cleanly
+    /// in chat instead of being crammed into the compact top pause banner.
+    pub(crate) async fn publish_blocked_explanation(
+        &self,
+        task: TaskId,
+        role: AgentId,
+        content: &str,
+    ) -> Result<ChatMessage> {
+        let content = self.redact(content).await;
+        let draft = ChatMessage {
+            id: Uuid::new_v4(),
+            seq: 0,
+            task_id: task,
+            timestamp: Utc::now(),
+            sender: ChatSender::Role(role),
+            recipients: vec![],
+            kind: ChatKind::Reply,
+            content,
+            tool: None,
+            reply_to: None,
+            quote: None,
+            images: vec![],
+            private: false,
+            artifacts: vec![],
+            review_status: None,
+            deliveries: vec![],
+        };
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let message = insert_message(&mut tx, draft).await?;
+        tx.commit().await?;
+        self.publish_chat(task, vec![message.id]);
+        Ok(message)
+    }
+
     /// Update the lightweight review status badge on existing messages.
     pub(crate) async fn set_message_review_status(
         &self,

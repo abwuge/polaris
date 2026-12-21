@@ -870,6 +870,21 @@ impl RunContext {
                 if let Some(summary) = completion {
                     if executor.last_step_blocked() {
                         executor.clear_preview();
+                        if is_root {
+                            let trimmed = summary.trim();
+                            let concise = summarize_pause_reason(trimmed);
+                            if !trimmed.is_empty() && (trimmed.contains('\n') || trimmed != concise) {
+                                if let Err(error) = self
+                                    .runner
+                                    .store
+                                    .publish_blocked_explanation(self.task, node.id, trimmed)
+                                    .await
+                                {
+                                    tracing::warn!(%error, "could not publish blocked explanation to chat");
+                                }
+                            }
+                            return Err(OrchestratorError::Blocked(concise));
+                        }
                         return Err(OrchestratorError::Blocked(summary));
                     }
                     // The executor has exited. Time spent waiting for independent
@@ -2919,6 +2934,226 @@ fn summarize_review_evidence(
     evidence
 }
 
+const MAX_PAUSE_REASON_CHARS: usize = 140;
+
+fn strip_pause_prefix(text: &str) -> &str {
+    let trimmed = text.trim();
+    for prefix in ["任务暂停：", "任务暂停:", "Paused:", "paused:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            return rest.trim();
+        }
+    }
+    trimmed
+}
+
+fn extract_polaris_summary_headline(raw: &str) -> Option<String> {
+    let mut in_summary = false;
+    let mut fallback_summary: Option<String> = None;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if !in_summary {
+            if trimmed.starts_with("```polaris-summary") {
+                in_summary = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with("```") {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("title:") {
+            let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            if !value.is_empty() {
+                return Some(value.to_owned());
+            }
+        } else if fallback_summary.is_none() {
+            if let Some(rest) = trimmed.strip_prefix("summary:") {
+                let value = rest.trim().trim_matches('"').trim_matches('\'').trim();
+                if !value.is_empty() {
+                    fallback_summary = Some(value.to_owned());
+                }
+            }
+        }
+    }
+    fallback_summary
+}
+
+fn strip_markdown_links(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open_bracket) = rest.find('[') {
+        out.push_str(&rest[..open_bracket]);
+        let after_bracket = &rest[open_bracket + 1..];
+        let Some(close_bracket) = after_bracket.find("](") else {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        };
+        let label = &after_bracket[..close_bracket];
+        let after_paren = &after_bracket[close_bracket + 2..];
+        let Some(close_paren) = after_paren.find(')') else {
+            out.push('[');
+            rest = after_bracket;
+            continue;
+        };
+        out.push_str(label);
+        rest = &after_paren[close_paren + 1..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn clean_markdown_line(line: &str) -> String {
+    let mut s = line.trim();
+    // Strip leading heading hashes and blockquotes.
+    while let Some(rest) = s
+        .strip_prefix('#')
+        .or_else(|| s.strip_prefix('>'))
+    {
+        s = rest.trim_start();
+    }
+    // Strip unordered or simple ordered list markers.
+    if let Some(rest) = s
+        .strip_prefix("- ")
+        .or_else(|| s.strip_prefix("* "))
+        .or_else(|| s.strip_prefix("• "))
+    {
+        s = rest.trim_start();
+    } else if let Some(dot) = s.find(". ") {
+        if dot > 0 && dot <= 3 && s[..dot].bytes().all(|b| b.is_ascii_digit()) {
+            s = s[dot + 2..].trim_start();
+        }
+    }
+    let linked = strip_markdown_links(s);
+    let cleaned = linked
+        .replace("**", "")
+        .replace("__", "")
+        .replace('`', "");
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_structural_noise(trimmed: &str) -> bool {
+    if trimmed.is_empty() || trimmed.starts_with("```") {
+        return true;
+    }
+    if trimmed.starts_with('<') && trimmed.ends_with('>') {
+        return true;
+    }
+    trimmed.len() >= 3
+        && (trimmed.bytes().all(|b| b == b'-')
+            || trimmed.bytes().all(|b| b == b'*')
+            || trimmed.bytes().all(|b| b == b'_'))
+}
+
+fn contains_blocker_keyword(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    text.contains("阻塞")
+        || text.contains("卡住")
+        || text.contains("暂停原因")
+        || lower.contains("blocker")
+        || lower.contains("blocked")
+        || lower.contains("blocking")
+}
+
+fn has_substantive_after_colon(text: &str) -> bool {
+    for sep in ['：', ':'] {
+        if let Some((_, after)) = text.split_once(sep) {
+            if after.trim().chars().count() >= 4 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn truncate_pause_headline(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= MAX_PAUSE_REASON_CHARS {
+        text.to_owned()
+    } else {
+        let mut out: String = text.chars().take(MAX_PAUSE_REASON_CHARS - 1).collect();
+        out.push('…');
+        out
+    }
+}
+
+/// Condense a potentially long Markdown `blocked` explanation into a clean,
+/// readable single-line headline suitable for the compact pause banner.
+pub(crate) fn summarize_pause_reason(raw: &str) -> String {
+    let stripped = strip_pause_prefix(raw);
+    if stripped.is_empty() {
+        return "请查看对话中的详细说明".into();
+    }
+    if let Some(headline) = extract_polaris_summary_headline(stripped) {
+        let clean = clean_markdown_line(&headline);
+        if !clean.is_empty() {
+            return truncate_pause_headline(&clean);
+        }
+    }
+
+    let lines: Vec<&str> = stripped.lines().collect();
+    if lines.len() > 1 {
+        let mut in_fence = false;
+        let mut in_details = false;
+        let mut pending_blocker_heading = false;
+        for line in &lines {
+            let trimmed = line.trim();
+            if trimmed.starts_with("```") {
+                in_fence = !in_fence;
+                continue;
+            }
+            if in_fence {
+                continue;
+            }
+            let lower_trim = trimmed.to_ascii_lowercase();
+            if lower_trim.starts_with("<details") {
+                in_details = true;
+                continue;
+            }
+            if lower_trim.starts_with("</details") {
+                in_details = false;
+                continue;
+            }
+            if in_details || is_structural_noise(trimmed) {
+                continue;
+            }
+            let cleaned = clean_markdown_line(trimmed);
+            if cleaned.is_empty() {
+                continue;
+            }
+            if pending_blocker_heading {
+                return truncate_pause_headline(&cleaned);
+            }
+            let is_heading_or_bold_lead = trimmed.starts_with('#')
+                || trimmed.starts_with("**")
+                || trimmed.starts_with("- **")
+                || trimmed.starts_with("* **");
+            if is_heading_or_bold_lead && contains_blocker_keyword(&cleaned) {
+                if has_substantive_after_colon(&cleaned) {
+                    return truncate_pause_headline(&cleaned);
+                }
+                pending_blocker_heading = true;
+            }
+        }
+    }
+
+    let mut in_fence = false;
+    for line in &lines {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || is_structural_noise(trimmed) {
+            continue;
+        }
+        let cleaned = clean_markdown_line(trimmed);
+        if !cleaned.is_empty() {
+            return truncate_pause_headline(&cleaned);
+        }
+    }
+    "请查看对话中的详细说明".into()
+}
+
 #[cfg(test)]
 mod wait_target_tests {
     use super::*;
@@ -3075,5 +3310,76 @@ mod wait_target_tests {
                 false, false, false, false, &dod, &passing, &[reason.to_owned()]
             ));
         }
+    }
+
+    #[test]
+    fn summarize_pause_reason_prefers_polaris_summary_title_and_blocker_heading() {
+        let with_summary = "```polaris-summary\ntitle: 仅平滑重启切流被僵死任务阻塞\nstatus: warn\nsummary: 详细摘要\n```\n\n正文内容";
+        assert_eq!(
+            summarize_pause_reason(with_summary),
+            "仅平滑重启切流被僵死任务阻塞"
+        );
+
+        let apology_then_blocker = "\
+补充修正说明：上一条回复中我跳过了构建步骤。
+
+### 本次已补齐的交付步骤
+- **已完成 Release 构建**：产出新版 `Polaris.app`。
+
+### 当前唯一阻塞：平滑重启排空被单个无响应并发任务卡住
+- 请先处理并发任务 [任务 A](polaris://conversation/1234)。";
+        assert_eq!(
+            summarize_pause_reason(apology_then_blocker),
+            "当前唯一阻塞：平滑重启排空被单个无响应并发任务卡住"
+        );
+
+        let bare_blocker_heading = "\
+已完成所有测试。
+
+### 阻塞原因
+请先完成 **GitHub OAuth** 登录授权后再点击继续。";
+        assert_eq!(
+            summarize_pause_reason(bare_blocker_heading),
+            "请先完成 GitHub OAuth 登录授权后再点击继续。"
+        );
+    }
+
+    #[test]
+    fn summarize_pause_reason_preserves_plain_single_line_and_strips_markdown() {
+        assert_eq!(
+            summarize_pause_reason("请先解锁 1Password 后点击继续。"),
+            "请先解锁 1Password 后点击继续。"
+        );
+        assert_eq!(
+            summarize_pause_reason("任务暂停：**需要 [管理员](https://example.com) 审批 `deploy`**"),
+            "需要 管理员 审批 deploy"
+        );
+        let long_text = "这是一条非常长的暂停说明".repeat(20);
+        let condensed = summarize_pause_reason(&long_text);
+        assert_eq!(condensed.chars().count(), MAX_PAUSE_REASON_CHARS);
+        assert!(condensed.ends_with('…'));
+    }
+
+    #[tokio::test]
+    async fn publish_blocked_explanation_appends_public_reply_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::open(dir.path().join("polaris.db"))
+            .await
+            .unwrap();
+        let task = store
+            .queue_task("test blocked".into(), "/tmp/ws", true)
+            .await
+            .unwrap();
+        let root_id = store.agents(task).await.unwrap()[0].id;
+        let explanation = "### 当前阻塞\n请先完成外部认证后再继续。";
+        let msg = store
+            .publish_blocked_explanation(task, root_id, explanation)
+            .await
+            .unwrap();
+        assert_eq!(msg.kind, ChatKind::Reply);
+        assert_eq!(msg.content, explanation);
+        assert_eq!(msg.review_status, None);
+        let messages = store.chat_messages(task).await.unwrap();
+        assert!(messages.iter().any(|m| m.id == msg.id && m.content == explanation));
     }
 }

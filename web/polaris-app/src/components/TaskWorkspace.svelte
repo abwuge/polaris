@@ -81,6 +81,8 @@
   import ArtifactWorkbench from "./ArtifactWorkbench.svelte";
   import ArtifactImageLightbox from "./ArtifactImageLightbox.svelte";
   import ArtifactDiffView from "./ArtifactDiffView.svelte";
+  import Markdown from "./Markdown.svelte";
+  import { parsePauseReason } from "../lib/pause-reason";
 
   let {
     session,
@@ -486,10 +488,21 @@
   });
 
   const assistant = $derived(rootAssistant(session.agents));
+  const latestAssistantReply = $derived(
+    assistant
+      ? session.messages
+          .filter(
+            (message) =>
+              message.sender.type === "role" &&
+              message.sender.role === assistant.id &&
+              (message.kind === "reply" || message.kind === "delivery"),
+          )
+          .at(-1)?.content
+      : undefined,
+  );
   const pauseReason = $derived.by(() => {
     if (session.status !== "halted" || assistant?.status !== "failed") return null;
-    const [reason, ...details] = assistant.result.trim().split(/\r?\n/);
-    return reason ? { reason: tDynamic(reason), details: details.join("\n").trim() } : null;
+    return parsePauseReason(assistant.result, tDynamic, latestAssistantReply);
   });
   const hasTeam = $derived(session.agents.length > 1 || ownedTasks.length > 0);
   const result = $derived(assistant?.status === "succeeded" ? assistant.result : "");
@@ -1390,11 +1403,25 @@
     <p class="ws-notice ws-retry-error" role="alert">{t("ws.resumeError", { error: retryError })}</p>
   {:else if pauseReason}
     {#key pauseReason.reason}
-      <aside class="ws-notice ws-pause-reason" role="status">
+      <aside
+        class="ws-notice ws-pause-reason"
+        class:is-auto-waiting={pauseReason.autoWaiting}
+        role="status"
+      >
         {#if pauseReason.details}
           <details>
             <summary>{pauseReason.reason}</summary>
-            <pre>{pauseReason.details}</pre>
+            {#if pauseReason.detailsFormat === "markdown"}
+              <div class="ws-pause-markdown">
+                <Markdown
+                  text={pauseReason.details}
+                  rich
+                  workspace={session.selectedRoot?.workspace}
+                />
+              </div>
+            {:else}
+              <pre>{pauseReason.details}</pre>
+            {/if}
           </details>
         {:else}
           {pauseReason.reason}
@@ -1972,6 +1999,14 @@
     color: var(--text-primary);
   }
 
+  .ws-pause-reason.is-auto-waiting {
+    background: var(--surface-subtle, var(--bg-subtle));
+  }
+
+  .ws-pause-reason:has(details[open]) {
+    max-height: min(38vh, 280px);
+  }
+
   .ws-pause-reason summary {
     cursor: pointer;
   }
@@ -1979,6 +2014,12 @@
   .ws-pause-reason pre {
     margin: 5px 0 0;
     white-space: pre-wrap;
+  }
+
+  .ws-pause-markdown {
+    margin-top: 6px;
+    font-size: 12.5px;
+    line-height: 1.55;
   }
 
   .ws-retry-error {

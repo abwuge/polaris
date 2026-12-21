@@ -159,6 +159,78 @@ struct PendingUpdate {
     binary: PathBuf,
     restart_ui: bool,
     admitted_at: Instant,
+    idle_retries: u8,
+}
+
+struct DeferredUpdate {
+    binary: PathBuf,
+    restart_ui: bool,
+    idle_retries: u8,
+}
+
+const MAX_IDLE_UPDATE_RETRIES: u8 = 3;
+const IDLE_UPDATE_RETRY_BACKOFF: Duration = Duration::from_secs(15);
+
+async fn next_update_request(
+    requested: &mut mpsc::UnboundedReceiver<PendingUpdate>,
+    deferred: &mut Option<DeferredUpdate>,
+    gate: &Maintenance,
+    global_tx: &tokio::sync::broadcast::Sender<polaris_protocol::ServerEvent>,
+    idle_backoff: Duration,
+) -> Option<PendingUpdate> {
+    let mut active_rx = gate.active_signal();
+    loop {
+        let Some(pending_retries) = deferred.as_ref().map(|d| d.idle_retries) else {
+            return requested.recv().await;
+        };
+        let wait_idle = async {
+            if pending_retries > 0 {
+                tokio::time::sleep(idle_backoff).await;
+            }
+            let _ = active_rx.wait_for(|count| *count == 0).await;
+        };
+        tokio::select! {
+            maybe = requested.recv() => {
+                *deferred = None;
+                return maybe;
+            }
+            () = wait_idle => {
+                let mut admission = gate.admission().await;
+                if *admission != Phase::Open {
+                    continue;
+                }
+                if gate.active_count() > 0 {
+                    continue;
+                }
+                let Some(armed) = deferred.take() else {
+                    continue;
+                };
+                if !canonical_executable(&armed.binary)
+                    .is_ok_and(|path| path.as_os_str() == armed.binary.as_os_str())
+                {
+                    tracing::warn!(
+                        binary = %armed.binary.display(),
+                        "dropping deferred server update because replacement binary changed or disappeared"
+                    );
+                    continue;
+                }
+                gate.set_draining(&mut admission, true);
+                let _ = global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: true });
+                drop(admission);
+                info!(
+                    binary = %armed.binary.display(),
+                    restart_ui = armed.restart_ui,
+                    "active work became idle; executing deferred server update"
+                );
+                return Some(PendingUpdate {
+                    binary: armed.binary,
+                    restart_ui: armed.restart_ui,
+                    admitted_at: Instant::now(),
+                    idle_retries: armed.idle_retries,
+                });
+            }
+        }
+    }
 }
 
 fn main() -> Result<()> {
@@ -417,11 +489,20 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
             let update_shutdown = async {
+                let mut deferred: Option<DeferredUpdate> = None;
                 while let Some(PendingUpdate {
                     binary,
                     restart_ui,
                     admitted_at,
-                }) = requested.recv().await
+                    idle_retries,
+                }) = next_update_request(
+                    &mut requested,
+                    &mut deferred,
+                    &gate,
+                    &state.global_tx,
+                    IDLE_UPDATE_RETRY_BACKOFF,
+                )
+                .await
                 {
                     info!(binary = %binary.display(), restart_ui, "draining for server update");
                     let background_stop_at = Instant::now();
@@ -472,6 +553,35 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
                         drop(admission);
                         if let Err(error) = restore_queued_work(&state).await {
                             tracing::error!(%error, "could not restore work after update timeout");
+                        }
+                        if !drained.work_drained {
+                            info!(
+                                binary = %binary.display(),
+                                restart_ui,
+                                "armed deferred server update; will apply automatically once active work finishes"
+                            );
+                            deferred = Some(DeferredUpdate {
+                                binary,
+                                restart_ui,
+                                idle_retries: 0,
+                            });
+                        } else if idle_retries < MAX_IDLE_UPDATE_RETRIES {
+                            info!(
+                                binary = %binary.display(),
+                                restart_ui,
+                                next_attempt = idle_retries + 1,
+                                "background worker still draining; retrying deferred server update shortly"
+                            );
+                            deferred = Some(DeferredUpdate {
+                                binary,
+                                restart_ui,
+                                idle_retries: idle_retries + 1,
+                            });
+                        } else {
+                            tracing::warn!(
+                                binary = %binary.display(),
+                                "giving up deferred server update after repeated background drain timeouts"
+                            );
                         }
                         continue;
                     }
@@ -639,6 +749,7 @@ async fn request_update(
             binary: request.binary,
             restart_ui: request.restart_ui,
             admitted_at: Instant::now(),
+            idle_retries: 0,
         })
         .is_err()
     {
@@ -1655,6 +1766,94 @@ mod tests {
         assert!(warning.contains("Antigravity"));
         assert!(warning.contains("antigravity-agent"));
         assert!(warning.contains("替换更新"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn deferred_update_fires_automatically_when_active_work_finishes() -> Result<()> {
+        let gate = Arc::new(Maintenance::default());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (global_tx, mut global_rx) = tokio::sync::broadcast::channel(8);
+        let binary = canonical_executable(&std::env::current_exe()?)?;
+
+        let activity = gate.activity();
+        let mut deferred = Some(DeferredUpdate {
+            binary: binary.clone(),
+            restart_ui: true,
+            idle_retries: 0,
+        });
+
+        let gate_clone = gate.clone();
+        let handle = tokio::spawn(async move {
+            let next = next_update_request(
+                &mut rx,
+                &mut deferred,
+                &gate_clone,
+                &global_tx,
+                Duration::from_millis(5),
+            )
+            .await;
+            (next, deferred)
+        });
+
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(!handle.is_finished(), "deferred update must wait while active work exists");
+        assert_eq!(*gate.admission().await, Phase::Open);
+
+        drop(activity);
+        let (next, remaining) = tokio::time::timeout(Duration::from_secs(2), handle)
+            .await
+            .expect("deferred update must trigger once active work finishes")?;
+        let next = next.expect("should yield deferred PendingUpdate");
+        assert_eq!(next.binary, binary);
+        assert!(next.restart_ui);
+        assert!(remaining.is_none());
+        assert_eq!(*gate.admission().await, Phase::Draining);
+        let event = global_rx.try_recv().expect("should broadcast UpdateStatus");
+        assert!(matches!(
+            event,
+            polaris_protocol::ServerEvent::UpdateStatus { updating: true }
+        ));
+        drop(tx);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn explicit_update_request_supersedes_deferred_update() -> Result<()> {
+        let gate = Maintenance::default();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (global_tx, _global_rx) = tokio::sync::broadcast::channel(8);
+        let binary = canonical_executable(&std::env::current_exe()?)?;
+
+        let _activity = gate.activity();
+        let mut deferred = Some(DeferredUpdate {
+            binary: binary.clone(),
+            restart_ui: false,
+            idle_retries: 0,
+        });
+        tx.send(PendingUpdate {
+            binary: binary.clone(),
+            restart_ui: true,
+            admitted_at: Instant::now(),
+            idle_retries: 0,
+        })
+        .unwrap();
+
+        let next = tokio::time::timeout(
+            Duration::from_secs(1),
+            next_update_request(
+                &mut rx,
+                &mut deferred,
+                &gate,
+                &global_tx,
+                Duration::from_millis(5),
+            ),
+        )
+        .await
+        .expect("explicit request must wake immediately")
+        .expect("should receive explicit PendingUpdate");
+        assert!(next.restart_ui);
+        assert!(deferred.is_none());
         Ok(())
     }
 }

@@ -139,3 +139,104 @@ test('paused work retains interrupted messages, lifetime metering and same-task 
   await expect.poll(() => sent.map(({ type }) => type)).toEqual(['resume_task']);
   expect(sent[0]).toMatchObject({task_id:'layout-task-0'});
 });
+
+test('markdown pause reason extracts blocker headline and renders markdown instead of raw pre', async ({ page }) => {
+  const legacyMarkdownResult = [
+    '任务暂停：补充修正说明：上一条回复中我跳过了构建步骤。',
+    '',
+    '### 本次已补齐的交付步骤',
+    '- **已完成 Release 构建**：产出新版 `Polaris.app`。',
+    '',
+    '### 当前唯一阻塞：平滑重启排空被单个无响应并发任务卡住',
+    '- 请先等待该任务完成后再重试。',
+  ].join('\n');
+
+  await openFixtureApp(page, {
+    command(command, _attempt, _ws, frameSeq) {
+      if (command.type === 'subscribe_task') {
+        const task = respond(command, frameSeq);
+        if (task.type === 'task_snapshot') {
+          return {
+            ...task,
+            status: 'halted',
+            agents: [{
+              id: 'root',
+              task_id: command.task_id,
+              role: 'assistant',
+              parent_id: null,
+              title: 'Assistant',
+              model_binding: null,
+              instruction: '',
+              status: 'failed',
+              verification: null,
+              result: legacyMarkdownResult,
+            }],
+          };
+        }
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  const banner = page.locator('.ws-pause-reason');
+  await expect(banner.locator('summary')).toHaveText('任务暂停：当前唯一阻塞：平滑重启排空被单个无响应并发任务卡住');
+  await expect(banner.locator('pre')).toHaveCount(0);
+  await banner.locator('summary').click();
+  const md = banner.locator('.ws-pause-markdown');
+  await expect(md).toBeVisible();
+  await expect(md.locator('h3').first()).toHaveText('本次已补齐的交付步骤');
+  await expect(md.locator('strong').first()).toHaveText('已完成 Release 构建');
+});
+
+test('auto-waiting integration banner uses calm styling and omits duplicate chat body', async ({ page }) => {
+  const body = '### 阻塞详情\n请先完成外部认证后再继续。';
+  await openFixtureApp(page, {
+    command(command, _attempt, _ws, frameSeq) {
+      if (command.type === 'subscribe_task') {
+        const task = respond(command, frameSeq);
+        if (task.type === 'task_snapshot') {
+          return {
+            ...task,
+            status: 'halted',
+            agents: [{
+              id: 'root',
+              task_id: command.task_id,
+              role: 'assistant',
+              parent_id: null,
+              title: 'Assistant',
+              model_binding: null,
+              instruction: '',
+              status: 'failed',
+              verification: null,
+              result: `等待自动合入：${body}`,
+            }],
+            messages: [{
+              id: 'blocked-reply-1',
+              seq: 99,
+              task_id: command.task_id,
+              timestamp: new Date().toISOString(),
+              sender: { type: 'role', role: 'root' },
+              recipients: [],
+              kind: 'reply',
+              content: body,
+              tool: null,
+              reply_to: null,
+              quote: null,
+              images: [],
+              private: false,
+              artifacts: [],
+              review_status: null,
+              deliveries: [],
+            }],
+          };
+        }
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: runningTask }).click();
+  const banner = page.locator('.ws-pause-reason');
+  await expect(banner).toHaveClass(/is-auto-waiting/);
+  await expect(banner).toHaveText('等待自动合入：请先完成外部认证后再继续。');
+  await expect(banner.locator('details')).toHaveCount(0);
+});

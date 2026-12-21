@@ -57,6 +57,14 @@ impl Maintenance {
         self.updating.subscribe()
     }
 
+    pub fn active_count(&self) -> usize {
+        *self.active.borrow()
+    }
+
+    pub fn active_signal(&self) -> watch::Receiver<usize> {
+        self.active.subscribe()
+    }
+
     pub fn set_draining(&self, guard: &mut MutexGuard<'_, Phase>, draining: bool) {
         self.updating.send_replace(draining);
         **guard = if draining { Phase::Draining } else { Phase::Open };
