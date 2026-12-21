@@ -135,10 +135,11 @@ pub(crate) async fn probe_workspace_for_store(
         if policy.status == crate::autonomous::AutonomousWorkspaceStatus::Ignored {
             push_with_canonical(&mut ignored_roots, p);
         } else if let Ok(canon) = tokio::fs::canonicalize(&p).await {
-            if canon.is_dir() && reject_sensitive_path(&canon, &extra_blocked).is_ok() {
-                if !allowed_roots.contains(&canon) {
-                    allowed_roots.push(canon);
-                }
+            if canon.is_dir()
+                && reject_sensitive_path(&canon, &extra_blocked).is_ok()
+                && !allowed_roots.contains(&canon)
+            {
+                allowed_roots.push(canon);
             }
         }
     }

@@ -1204,9 +1204,16 @@ pub(crate) async fn prepare_task_workspace(
     let _guard = lock.lock().await;
 
     // 3. Proactively isolate whenever the main checkout is clean (so a slow
-    //    first task never dirties `main` and blocks a faster task), or when
-    //    another task already contends for this repository checkout.
-    if !is_repo_working_tree_clean(&info.repo_root).await
+    //    first task never dirties `main` and blocks a faster task), when
+    //    another task already contends for this repository checkout, or when
+    //    the task is an unpromoted background autonomous task (which must
+    //    always stay isolated from the user's dirty working tree).
+    let force_background_isolation = store
+        .is_task_autonomous_background(task)
+        .await
+        .map_err(io::Error::other)?;
+    if !force_background_isolation
+        && !is_repo_working_tree_clean(&info.repo_root).await
         && !has_workspace_contention(store, task, &info).await.map_err(io::Error::other)?
     {
         return Ok(None);
@@ -2390,5 +2397,101 @@ mod tests {
         drop(guard);
         remover.await.unwrap();
         assert!(!wt_b.worktree_root.exists());
+    }
+
+    #[tokio::test]
+    async fn background_autonomous_patrol_forces_worktree_on_dirty_repo_and_cleans_up_when_unchanged() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+
+        // Dirty the user's main checkout with uncommitted edits.
+        std::fs::write(repo.join("base.txt"), "user dirty uncommitted draft\n").unwrap();
+        std::fs::write(repo.join("untracked.txt"), "local scratch\n").unwrap();
+
+        // A solo unpromoted background autonomous patrol must STILL get an isolated worktree
+        // even with zero peer contention and a dirty main checkout.
+        let patrol_done = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "patrol-dirty-done",
+                "[AUTONOMOUS_CYCLE]\nRead-only patrol ending via done".into(),
+                &repo.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let wt_done = prepare_task_workspace(&store, patrol_done, &repo)
+            .await
+            .unwrap()
+            .expect("background patrol on dirty repo must allocate an isolated worktree");
+        assert_ne!(wt_done.execution_workspace, std::fs::canonicalize(&repo).unwrap());
+        assert!(wt_done.worktree_root.is_dir());
+        assert_eq!(
+            std::fs::read_to_string(wt_done.worktree_root.join("base.txt")).unwrap(),
+            "line1\nline2\n",
+            "isolated worktree starts from committed HEAD, not user's dirty draft"
+        );
+        assert!(!wt_done.worktree_root.join("untracked.txt").exists());
+
+        // Zero-change integration (`done` path) cleans up the worktree without touching dirty main.
+        let outcome = integrate_task_worktree(&store, &wt_done, "docs: read-only check")
+            .await
+            .unwrap();
+        assert!(matches!(outcome, IntegrationOutcome::NoChanges));
+        assert!(!wt_done.worktree_root.exists());
+        assert_eq!(
+            store.task_worktree(patrol_done).await.unwrap().unwrap().status,
+            WorktreeStatus::Cleaned
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "user dirty uncommitted draft\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("untracked.txt")).unwrap(),
+            "local scratch\n"
+        );
+        store.set_task_status(patrol_done, TaskStatus::Succeeded).await.unwrap();
+
+        // A second solo read-only patrol ending via plain reply (`cleanup_if_unchanged` path)
+        // also isolates on the dirty repo and cleans up automatically.
+        let patrol_reply = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "patrol-dirty-reply",
+                "[AUTONOMOUS_CYCLE]\nRead-only patrol ending quietly".into(),
+                &repo.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let wt_reply = prepare_task_workspace(&store, patrol_reply, &repo)
+            .await
+            .unwrap()
+            .expect("background patrol on dirty repo must isolate");
+        assert!(wt_reply.worktree_root.is_dir());
+
+        cleanup_if_unchanged(&store, &wt_reply).await;
+        assert!(!wt_reply.worktree_root.exists());
+        assert_eq!(
+            store.task_worktree(patrol_reply).await.unwrap().unwrap().status,
+            WorktreeStatus::Cleaned
+        );
+        assert_eq!(
+            std::fs::read_to_string(repo.join("base.txt")).unwrap(),
+            "user dirty uncommitted draft\n"
+        );
     }
 }

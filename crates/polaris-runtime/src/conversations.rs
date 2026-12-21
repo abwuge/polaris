@@ -374,11 +374,9 @@ impl ConversationAccess<'_> {
                 if let Some(todo) = self.store.scoped_project_todo(&workspace, *id).await? {
                     return Ok(json!({"todo":todo}));
                 }
-                if self.store.is_autonomous_hub_workspace(&workspace) {
-                    if let Some(todo) = self.store.patrol_todo(self.current, self.agent, *id).await? {
-                        // This grant belongs to the calling role, not the public activity log.
-                        return Ok(json!({"todo":todo,"patrol_read_only":true}));
-                    }
+                if let Some(todo) = self.store.patrol_todo(self.current, self.agent, *id).await? {
+                    // This grant belongs to the calling role, not the public activity log.
+                    return Ok(json!({"todo":todo,"patrol_read_only":true}));
                 }
                 Err(StoreError::Invalid("待办不属于当前项目或已不在本轮巡检范围".into()))
             }
@@ -700,6 +698,18 @@ impl ConversationAccess<'_> {
                         return Err(StoreError::Invalid(
                             "目标工作区已标记为 ignored，不允许启动独立子任务".into(),
                         ));
+                    }
+                }
+                if self.is_autonomous_patrol().await? {
+                    let (_, current_ws) = self.store.get_task(self.current).await?;
+                    if !self.store.is_autonomous_hub_workspace(&current_ws) {
+                        let current_canon = std::fs::canonicalize(&current_ws)
+                            .unwrap_or_else(|_| std::path::PathBuf::from(&current_ws));
+                        if path == current_canon {
+                            return Err(StoreError::Invalid(
+                                "当前后台巡查已直接运行在目标项目工作区（Git 仓库已自动隔离到独立 worktree），无需再对同一工作区调用 conversation_start_task；请直接在当前工作区读取、修改、验证并完成任务".into(),
+                            ));
+                        }
                     }
                 }
                 let owner = TaskOwner { task_id: self.current, agent_id: self.agent };
@@ -3048,5 +3058,253 @@ mod offset_wire_tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_task_blocks_same_workspace_nesting_for_background_patrol_but_allows_other_projects_and_hub() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("patrol-start-guard.db")).await.unwrap();
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+        let project_a = dir.path().join("project-a");
+        let project_b = dir.path().join("project-b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        let project_a_canon = std::fs::canonicalize(&project_a).unwrap();
+        let project_b_canon = std::fs::canonicalize(&project_b).unwrap();
+
+        #[cfg(unix)]
+        let project_a_alias = {
+            let link = dir.path().join("project-a-link");
+            std::os::unix::fs::symlink(&project_a_canon, &link).unwrap();
+            link
+        };
+
+        // 1. Unpromoted background patrol running directly in project A.
+        let direct_patrol = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "patrol-direct-a",
+                "[AUTONOMOUS_CYCLE]\nDirect patrol in project A".into(),
+                &project_a_canon.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let mut root_a = store.agents(direct_patrol).await.unwrap().remove(0);
+        root_a.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&root_a).await.unwrap();
+        let dispatch = |_: TaskId, _: TaskDispatch| {};
+        let direct_access = ConversationAccess {
+            store: &store,
+            current: direct_patrol,
+            agent: root_a.id,
+            dispatch: Some(&dispatch),
+        };
+
+        // Same canonical workspace rejected with clear direct-execution guidance.
+        let same_err = direct_access
+            .execute(&ConversationAction::StartTask {
+                request_id: TaskId::new(),
+                goal: "redundant nested task in project A".into(),
+                workspace: project_a.to_string_lossy().into_owned(),
+                use_memory: true,
+            })
+            .await
+            .unwrap_err();
+        assert!(same_err.to_string().contains("conversation_start_task"));
+        assert!(same_err.to_string().contains("当前工作区"));
+
+        #[cfg(unix)]
+        {
+            let alias_err = direct_access
+                .execute(&ConversationAction::StartTask {
+                    request_id: TaskId::new(),
+                    goal: "redundant nested task via symlink".into(),
+                    workspace: project_a_alias.to_string_lossy().into_owned(),
+                    use_memory: true,
+                })
+                .await
+                .unwrap_err();
+            assert!(alias_err.to_string().contains("conversation_start_task"));
+        }
+
+        // Different project workspace is still allowed.
+        let cross_ok = direct_access
+            .execute(&ConversationAction::StartTask {
+                request_id: TaskId::new(),
+                goal: "cross-project follow-up in project B".into(),
+                workspace: project_b_canon.to_string_lossy().into_owned(),
+                use_memory: true,
+            })
+            .await
+            .unwrap();
+        assert!(cross_ok["task_id"].as_str().is_some());
+
+        // 2. Neutral hub fallback patrol is still allowed to dispatch into project A.
+        let hub_patrol = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "patrol-hub-fallback",
+                "[AUTONOMOUS_CYCLE]\nHub fallback patrol".into(),
+                &hub_dir.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let mut hub_root = store.agents(hub_patrol).await.unwrap().remove(0);
+        hub_root.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&hub_root).await.unwrap();
+        let hub_access = ConversationAccess {
+            store: &store,
+            current: hub_patrol,
+            agent: hub_root.id,
+            dispatch: Some(&dispatch),
+        };
+        let hub_dispatch = hub_access
+            .execute(&ConversationAction::StartTask {
+                request_id: TaskId::new(),
+                goal: "dispatch from neutral hub".into(),
+                workspace: project_a_canon.to_string_lossy().into_owned(),
+                use_memory: true,
+            })
+            .await
+            .unwrap();
+        assert!(hub_dispatch["task_id"].as_str().is_some());
+
+        // 3. Once promoted into a regular user conversation, same-workspace StartTask is allowed again.
+        store.promote_autonomous_task(direct_patrol).await.unwrap();
+        let promoted_ok = direct_access
+            .execute(&ConversationAction::StartTask {
+                request_id: TaskId::new(),
+                goal: "user-requested parallel task in project A".into(),
+                workspace: project_a_canon.to_string_lossy().into_owned(),
+                use_memory: false,
+            })
+            .await
+            .unwrap();
+        assert!(promoted_ok["task_id"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn direct_project_patrol_reads_cross_project_shortlist_todos_readonly_and_edits_own_project_todos() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("patrol-direct-todos.db")).await.unwrap();
+        let project_a = dir.path().join("project-a");
+        let project_b = dir.path().join("project-b");
+        std::fs::create_dir_all(&project_a).unwrap();
+        std::fs::create_dir_all(&project_b).unwrap();
+        let project_a_s = std::fs::canonicalize(&project_a).unwrap().to_string_lossy().into_owned();
+        let project_b_s = std::fs::canonicalize(&project_b).unwrap().to_string_lossy().into_owned();
+
+        let own_todo = store
+            .create_project_todo(polaris_core::ProjectTodo {
+                id: uuid::Uuid::new_v4(),
+                title: "Project A todo".into(),
+                description: "Editable in current project".into(),
+                workspace: project_a_s.clone(),
+                source: None,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let shortlisted_b = store
+            .create_project_todo(polaris_core::ProjectTodo {
+                id: uuid::Uuid::new_v4(),
+                title: "Project B shortlisted todo".into(),
+                description: "Cross-project details".into(),
+                workspace: project_b_s.clone(),
+                source: None,
+                closed: false,
+            })
+            .await
+            .unwrap();
+        let unlisted_b = store
+            .create_project_todo(polaris_core::ProjectTodo {
+                id: uuid::Uuid::new_v4(),
+                title: "Project B unlisted todo".into(),
+                description: "Should stay inaccessible".into(),
+                workspace: project_b_s,
+                source: None,
+                closed: false,
+            })
+            .await
+            .unwrap();
+
+        let patrol = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "direct-patrol-todos",
+                "[AUTONOMOUS_CYCLE]\nDirect patrol in project A".into(),
+                &project_a_s,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions {
+                    patrol_todos: &[own_todo.id, shortlisted_b.id],
+                    ..crate::autonomous::AutonomousTaskOptions::global_patrol(None)
+                },
+            )
+            .await
+            .unwrap();
+        let root = store.agents(patrol).await.unwrap().remove(0);
+        let access = ConversationAccess {
+            store: &store,
+            current: patrol,
+            agent: root.id,
+            dispatch: None,
+        };
+
+        // Own project todo: full read + write (no patrol_read_only flag).
+        let own_read = access
+            .execute(&ConversationAction::GetTodo { id: own_todo.id })
+            .await
+            .unwrap();
+        assert_eq!(own_read["todo"]["description"], "Editable in current project");
+        assert!(own_read.get("patrol_read_only").is_none());
+        let own_updated = access
+            .execute(&ConversationAction::UpdateTodo {
+                id: own_todo.id,
+                title: "Project A todo".into(),
+                description: "Completed directly".into(),
+                closed: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(own_updated["todo"]["closed"], true);
+
+        // Cross-project shortlisted todo: readable as patrol_read_only, NOT writable.
+        let cross_read = access
+            .execute(&ConversationAction::GetTodo { id: shortlisted_b.id })
+            .await
+            .unwrap();
+        assert_eq!(cross_read["todo"]["description"], "Cross-project details");
+        assert_eq!(cross_read["patrol_read_only"], true);
+        assert!(access
+            .execute(&ConversationAction::UpdateTodo {
+                id: shortlisted_b.id,
+                title: "Project B shortlisted todo".into(),
+                description: "Cannot mutate cross-project".into(),
+                closed: true,
+            })
+            .await
+            .is_err());
+
+        // Cross-project unlisted todo: denied.
+        assert!(access
+            .execute(&ConversationAction::GetTodo { id: unlisted_b.id })
+            .await
+            .is_err());
     }
 }

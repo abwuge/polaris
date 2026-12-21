@@ -727,10 +727,10 @@ fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io:
             if current.entries.get(path) == entry && !replaced_dirs.contains(path) {
                 continue;
             }
-            if entry.is_none() {
-                deletions.push(path);
+            if let Some(entry) = entry {
+                upserts.push((path, entry));
             } else {
-                upserts.push((path, entry.unwrap()));
+                deletions.push(path);
             }
         }
 

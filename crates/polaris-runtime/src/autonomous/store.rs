@@ -1494,18 +1494,34 @@ impl Store {
     pub async fn list_known_workspaces(&self) -> Result<Vec<KnownWorkspace>> {
         let mut map: HashMap<String, KnownWorkspace> = HashMap::new();
 
-        let task_rows = sqlx::query(
-            "SELECT t.workspace, MAX(t.updated_at) AS last_at, COUNT(*) AS cnt,
+        const NON_BACKGROUND_AUTONOMOUS_SQL: &str = "NOT (
+            COALESCE(t.autonomous, 0) = 1
+            AND COALESCE(t.autonomous_promoted, 0) = 0
+            AND (
+                trim(COALESCE(t.autonomous_kind, '')) = 'cycle'
+                OR (
+                    trim(COALESCE(t.autonomous_kind, '')) NOT IN ('onboarding', 'cycle')
+                    AND instr(ltrim(COALESCE(g.text, ''), char(9, 10, 11, 12, 13, 32)), '[AUTONOMOUS_CYCLE]') = 1
+                )
+            )
+        )";
+        let query = format!(
+            "SELECT t.workspace,
+                    MAX(CASE WHEN {NON_BACKGROUND_AUTONOMOUS_SQL} THEN t.updated_at END) AS last_at,
+                    SUM(CASE WHEN {NON_BACKGROUND_AUTONOMOUS_SQL} THEN 1 ELSE 0 END) AS cnt,
                     SUM(CASE WHEN COALESCE(t.long_term, 0) != 0 AND a.archived_at IS NULL THEN 1 ELSE 0 END) AS long_term_cnt
              FROM tasks t
+             LEFT JOIN goals g ON g.id = t.goal_id
              LEFT JOIN task_archives a ON a.task_id = t.id
              WHERE t.workspace IS NOT NULL
                AND TRIM(t.workspace) != ''
                AND (COALESCE(a.temporary, 0) = 0 OR COALESCE(t.long_term, 0) != 0)
-             GROUP BY t.workspace",
-        )
-        .fetch_all(&self.pool)
-        .await?;
+               AND ({NON_BACKGROUND_AUTONOMOUS_SQL} OR (COALESCE(t.long_term, 0) != 0 AND a.archived_at IS NULL))
+             GROUP BY t.workspace"
+        );
+        let task_rows = sqlx::query(&query)
+            .fetch_all(&self.pool)
+            .await?;
         for row in task_rows {
             let workspace: String = row.try_get("workspace")?;
             if self.is_autonomous_hub_workspace(&workspace) {
@@ -3171,5 +3187,100 @@ mod tests {
             .unwrap()
             .is_none());
         assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn list_known_workspaces_excludes_unpromoted_background_patrol_cycles_from_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("known-ws-bg.db")).await.unwrap();
+        let dormant_ws = dir.path().join("dormant-repo");
+        let patrol_only_ws = dir.path().join("patrol-only");
+        std::fs::create_dir_all(&dormant_ws).unwrap();
+        std::fs::create_dir_all(&patrol_only_ws).unwrap();
+        let dormant_s = dormant_ws.to_string_lossy().into_owned();
+        let patrol_only_s = patrol_only_ws.to_string_lossy().into_owned();
+
+        // 1. Dormant repo has 1 user task from 90 days ago.
+        let old_time = Utc::now() - Duration::days(90);
+        let old_task = store
+            .queue_task("old user task".into(), &dormant_s, true)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tasks SET created_at = ?, updated_at = ? WHERE id = ?")
+            .bind(old_time.to_rfc3339())
+            .bind(old_time.to_rfc3339())
+            .bind(old_task.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+
+        // 2. Run an unpromoted background patrol cycle directly inside the dormant repo today,
+        //    plus a patrol-only workspace that has no user tasks.
+        let bg_patrol = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "bg-patrol-dormant",
+                "[AUTONOMOUS_CYCLE]\nDirect patrol on dormant repo".into(),
+                &dormant_s,
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let mut bg_root = store.agents(bg_patrol).await.unwrap().remove(0);
+        bg_root.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&bg_root).await.unwrap();
+        // Unpromoted dispatched child inside another workspace should also not inflate activity.
+        let _dispatched_child = store
+            .queue_owned_task(
+                TaskId::new(),
+                polaris_core::TaskOwner {
+                    task_id: bg_patrol,
+                    agent_id: bg_root.id,
+                },
+                "Dispatched autonomous check".into(),
+                &patrol_only_s,
+                true,
+            )
+            .await
+            .unwrap();
+        store
+            .set_task_status(bg_patrol, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+
+        let known = store.list_known_workspaces().await.unwrap();
+        assert!(
+            known.iter().all(|w| w.workspace != patrol_only_s),
+            "workspace with only unpromoted background autonomous tasks should not appear as user-active"
+        );
+        let dormant = known
+            .iter()
+            .find(|w| w.workspace == dormant_s)
+            .expect("dormant repo still discovered from old user task");
+        assert_eq!(dormant.total_tasks, 1);
+        let last_at = dormant.last_activity_at.expect("old activity timestamp preserved");
+        assert!(
+            (Utc::now() - last_at).num_days() >= 89,
+            "unpromoted background patrol must not refresh dormant repo's last_activity_at (got {last_at})"
+        );
+
+        // 3. Once the patrol is promoted to a user conversation, it DOES count as recent activity.
+        store.promote_autonomous_task(bg_patrol).await.unwrap();
+        let known_after_promote = store.list_known_workspaces().await.unwrap();
+        let dormant_after = known_after_promote
+            .iter()
+            .find(|w| w.workspace == dormant_s)
+            .unwrap();
+        assert_eq!(dormant_after.total_tasks, 2);
+        let promoted_at = dormant_after.last_activity_at.unwrap();
+        assert!(
+            (Utc::now() - promoted_at).num_days() == 0,
+            "promoted autonomous task should update last_activity_at"
+        );
     }
 }

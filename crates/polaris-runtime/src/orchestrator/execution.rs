@@ -691,6 +691,16 @@ impl RunContext {
         } else {
             false
         };
+        if is_autonomous_cycle
+            && self
+                .runner
+                .store
+                .is_task_autonomous_background(self.task)
+                .await
+                .unwrap_or(false)
+        {
+            executor.set_autonomous_patrol(true);
+        }
         let mut title = if node.id == self.root {
             self.runner.store.task_title(self.task).await.unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not read task title");

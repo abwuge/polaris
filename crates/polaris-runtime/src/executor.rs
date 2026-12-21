@@ -1276,6 +1276,10 @@ impl Executor {
         self
     }
 
+    pub(crate) fn set_autonomous_patrol(&mut self, enabled: bool) {
+        self.autonomous_patrol = enabled;
+    }
+
     pub(crate) fn is_autonomous_patrol(&self) -> bool {
         self.role == AgentRole::Assistant
             && (self.autonomous_patrol

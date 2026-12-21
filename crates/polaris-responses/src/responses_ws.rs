@@ -96,7 +96,7 @@ enum ExchangeError {
 }
 
 enum OpenOutcome {
-    Connected(Connection),
+    Connected(Box<Connection>),
     Failed { permanent_hint: bool },
     UnsupportedProxy,
 }
@@ -173,7 +173,7 @@ impl Session {
                 let mut connection = match existing.take() {
                     Some(connection) => connection,
                     None => match Connection::open(&identity, endpoint, http).await {
-                        OpenOutcome::Connected(connection) => connection,
+                        OpenOutcome::Connected(connection) => *connection,
                         OpenOutcome::Failed { permanent_hint } => {
                             open_failure = Some(permanent_hint);
                             break;
@@ -508,7 +508,7 @@ impl Connection {
             .get("x-codex-turn-state")
             .and_then(|state| state.to_str().ok())
             .map(str::to_owned);
-        OpenOutcome::Connected(Self {
+        OpenOutcome::Connected(Box::new(Self {
             socket,
             identity: identity.clone(),
             connect: transport.connect,
@@ -516,7 +516,7 @@ impl Connection {
             turn_state,
             previous_id: None,
             committed: None,
-        })
+        }))
     }
 
     async fn exchange(

@@ -624,6 +624,125 @@ pub async fn resolve_autonomous_item(
     Ok(item)
 }
 
+fn canonicalize_or_raw(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_workspace_path(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    let b = b.trim();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    canonicalize_or_raw(Path::new(a)) == canonicalize_or_raw(Path::new(b))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PatrolWorkspace {
+    workspace: PathBuf,
+    /// `true` when executing directly in a target project workspace;
+    /// `false` when falling back to the neutral autonomous hub directory.
+    is_direct_project: bool,
+}
+
+/// Resolve the launch workspace for an autonomous patrol cycle:
+/// 1. Scheduler-selected candidate workspace
+/// 2. Ranked candidates in scheduler order
+/// 3. Most recently active eligible known workspace
+/// 4. Neutral autonomous hub fallback when no eligible project workspace exists
+///
+/// Automatically skips missing paths, the hub directory itself, ignored workspaces
+/// (and their subdirectories), and busy non-Git directories.
+fn resolve_patrol_workspace(
+    decision: &AutonomousDecision,
+    known_workspaces: &[KnownWorkspace],
+    workspace_policies: &[AutonomousWorkspacePolicy],
+    active_workspaces: &HashSet<String>,
+    hub_dir: &Path,
+) -> PatrolWorkspace {
+    let hub_canon = canonicalize_or_raw(hub_dir);
+    let ignored_roots: Vec<PathBuf> = workspace_policies
+        .iter()
+        .filter(|p| p.status == AutonomousWorkspaceStatus::Ignored)
+        .flat_map(|p| {
+            let raw = PathBuf::from(p.workspace.trim());
+            let canon = canonicalize_or_raw(&raw);
+            if canon == raw {
+                vec![raw]
+            } else {
+                vec![raw, canon]
+            }
+        })
+        .collect();
+    let active_canon: HashSet<PathBuf> = active_workspaces
+        .iter()
+        .map(|w| canonicalize_or_raw(Path::new(w.trim())))
+        .collect();
+
+    let try_candidate = |raw: &str| -> Option<PatrolWorkspace> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let path = Path::new(trimmed);
+        if !path.is_absolute() || !path.is_dir() {
+            return None;
+        }
+        let canon = canonicalize_or_raw(path);
+        if canon == hub_canon || canon.starts_with(&hub_canon) {
+            return None;
+        }
+        if ignored_roots
+            .iter()
+            .any(|ignored| canon == *ignored || canon.starts_with(ignored))
+        {
+            return None;
+        }
+        let is_busy = active_workspaces.contains(trimmed) || active_canon.contains(&canon);
+        if is_busy && !is_git_workspace(canon.to_string_lossy().as_ref()) {
+            return None;
+        }
+        Some(PatrolWorkspace {
+            workspace: canon,
+            is_direct_project: true,
+        })
+    };
+
+    if let Some(selected) = decision.selected.as_ref() {
+        if let Some(target) = try_candidate(&selected.workspace) {
+            return target;
+        }
+    }
+
+    for (candidate, _) in &decision.ranked_candidates {
+        if let Some(target) = try_candidate(&candidate.workspace) {
+            return target;
+        }
+    }
+
+    let mut sorted_known: Vec<&KnownWorkspace> = known_workspaces.iter().collect();
+    sorted_known.sort_by(|a, b| {
+        b.last_activity_at
+            .cmp(&a.last_activity_at)
+            .then_with(|| b.total_tasks.cmp(&a.total_tasks))
+            .then_with(|| b.open_todos.cmp(&a.open_todos))
+            .then_with(|| a.workspace.cmp(&b.workspace))
+    });
+    for ws in sorted_known {
+        if let Some(target) = try_candidate(&ws.workspace) {
+            return target;
+        }
+    }
+
+    PatrolWorkspace {
+        workspace: hub_dir.to_path_buf(),
+        is_direct_project: false,
+    }
+}
+
 async fn submit_card_response(
     state: &AppState,
     item: &AutonomousItem,
@@ -635,9 +754,11 @@ async fn submit_card_response(
     let preview = matches!(response, CardResponse::Accept(_)) && item.kind == AutonomousItemKind::Preview;
     if let Some(task) = item.task_id {
         let (_, task_ws) = state.store.get_task(task).await?;
-        let project_preview = preview && state.store.is_autonomous_hub_workspace(&task_ws)
-            && workspace.is_some_and(|w| !state.store.is_autonomous_hub_workspace(w));
-        if !project_preview {
+        let cross_workspace_preview = preview
+            && workspace.is_some_and(|w| {
+                !state.store.is_autonomous_hub_workspace(w) && !same_workspace_path(&task_ws, w)
+            });
+        if !cross_workspace_preview {
             let admission = state.pool.maintenance.admission().await;
             ensure!(*admission == Phase::Open, "Polaris 正在更新，请在更新完成后发送消息");
             state.store.submit_card_message(response, task, request, text).await?;
@@ -688,6 +809,7 @@ fn compact_snippet(raw: &str, max_chars: usize) -> String {
 struct AutonomousDossierInput<'a> {
     now: DateTime<Utc>,
     collaboration_mode: AutonomousCollaborationMode,
+    patrol_workspace: &'a PatrolWorkspace,
     known_workspaces: &'a [KnownWorkspace],
     workspace_policies: &'a [AutonomousWorkspacePolicy],
     active_workspaces: &'a HashSet<String>,
@@ -722,6 +844,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
     let AutonomousDossierInput {
         now,
         collaboration_mode,
+        patrol_workspace,
         known_workspaces,
         workspace_policies,
         active_workspaces,
@@ -1165,9 +1288,25 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
             .join("\n")
     };
 
+    let execution_context_block = if patrol_workspace.is_direct_project {
+        format!(
+            "Direct target project workspace: {}\n\
+             You are already executing directly inside this target project (automatically isolated in its own Git worktree when this is a Git repository). Read, edit, verify, and finish work for this project directly here with standard workspace tools (`inspect`, `read`, `replace`, `edit`, `run`, `done`). Do NOT call `conversation_start_task` for this same workspace; only use `conversation_start_task` when you deliberately choose higher-value work in a DIFFERENT project workspace.",
+            patrol_workspace.workspace.display()
+        )
+    } else {
+        format!(
+            "Neutral hub fallback: {}\n\
+             No eligible project workspace was available for direct launch (all known workspaces are missing, ignored, or busy non-Git directories). Use `autonomous_probe_workspace` for read-only cross-project checks and `conversation_start_task` to dispatch implementation work to an eligible project workspace.",
+            patrol_workspace.workspace.display()
+        )
+    };
+
     let guidance = include_str!("../../../prompts/autonomous.md");
     let goal = format!(
         "[AUTONOMOUS_CYCLE]\n{guidance}\n\
+         Execution context:\n\
+         {execution_context_block}\n\n\
          Collaboration mode:\n\
          {collaboration_block}\n\n\
          Known active workspaces (global overview):\n\
@@ -1394,7 +1533,18 @@ impl AutonomousService {
 
         if decision.should_act {
             let launch: Result<_> = async {
-                let hub_dir = self.state.store.ensure_autonomous_hub_dir().await?;
+                let hub_dir = self.state.store.autonomous_hub_dir();
+                let mut patrol_workspace = resolve_patrol_workspace(
+                    &decision,
+                    &known_workspaces,
+                    &workspace_policies,
+                    &active_workspaces,
+                    &hub_dir,
+                );
+                if !patrol_workspace.is_direct_project {
+                    patrol_workspace.workspace =
+                        self.state.store.ensure_autonomous_hub_dir().await?;
+                }
                 let host_patterns = if let Some(current) = host.as_ref() {
                     let patterns = self.state.store.host_telemetry_patterns(current).await?;
                     format_host_telemetry_patterns(&patterns)
@@ -1409,6 +1559,7 @@ impl AutonomousService {
                 let dossier = build_autonomous_dossier(AutonomousDossierInput {
                     now,
                     collaboration_mode: settings.collaboration_mode,
+                    patrol_workspace: &patrol_workspace,
                     known_workspaces: &known_workspaces,
                     workspace_policies: &workspace_policies,
                     active_workspaces: &active_workspaces,
@@ -1433,7 +1584,7 @@ impl AutonomousService {
                     &self.state,
                     (TaskId(request_id), &signature),
                     dossier.goal,
-                    hub_dir.clone(),
+                    patrol_workspace.workspace.clone(),
                     true,
                     false,
                     polaris_runtime::autonomous::AutonomousTaskOptions {
@@ -1442,18 +1593,19 @@ impl AutonomousService {
                     },
                 )
                 .await?;
-                Ok((task_id, hub_dir))
+                Ok((task_id, patrol_workspace))
             }.await;
             match launch {
-                Ok((task_id, hub_dir)) => {
+                Ok((task_id, patrol_workspace)) => {
                     self.record_decision(&decision, force).await;
                     info!(
                         %task_id,
-                        hub = %hub_dir.display(),
+                        workspace = %patrol_workspace.workspace.display(),
+                        direct_project = patrol_workspace.is_direct_project,
                         forced = force,
                         trigger_reason = %decision.reason,
                         candidates = decision.ranked_candidates.len(),
-                        "started global patrol"
+                        "started autonomous patrol"
                     );
                     self.state.broadcast_global(ServerEvent::TasksChanged);
                     self.state.broadcast_global(ServerEvent::AutonomousChanged);
@@ -1880,9 +2032,14 @@ mod tests {
         };
         decision.ranked_candidates.push((cooling, 0.0));
 
+        let direct_target = PatrolWorkspace {
+            workspace: ws_polaris.clone(),
+            is_direct_project: true,
+        };
         let dossier = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
             collaboration_mode: AutonomousCollaborationMode::Auto,
+            patrol_workspace: &direct_target,
             known_workspaces: &known_workspaces,
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
@@ -1900,6 +2057,11 @@ mod tests {
         let dossier = dossier.goal;
         assert!(dossier.starts_with("[AUTONOMOUS_CYCLE]"));
         assert!(dossier.contains(include_str!("../../../prompts/autonomous.md")));
+        assert!(dossier.contains(&format!(
+            "Execution context:\nDirect target project workspace: {}",
+            ws_polaris.display()
+        )));
+        assert!(dossier.contains("Do NOT call `conversation_start_task` for this same workspace"));
         assert!(dossier.contains("Collaboration mode:\nauto (low-interruption default"));
         assert!(dossier.contains("Pending unresolved decision cards (ask/preview/topic) already on Launchpad: 2"));
         assert!(dossier.contains("conflicting memories"));
@@ -1954,9 +2116,14 @@ mod tests {
         decision2.ranked_candidates.push((stale, 0.3));
         decision2.ranked_candidates.push((fresh, 0.3));
         let runs2 = vec![checked_run.clone(), checked_run, fresh_run];
+        let hub_target = PatrolWorkspace {
+            workspace: dir.path().join("autonomous-hub"),
+            is_direct_project: false,
+        };
         let dossier2 = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
             collaboration_mode: AutonomousCollaborationMode::Preview,
+            patrol_workspace: &hub_target,
             known_workspaces: &known_workspaces,
             workspace_policies: &policies,
             active_workspaces: &active_workspaces,
@@ -1971,6 +2138,10 @@ mod tests {
             pending_signing: &[],
         });
         let dossier2 = dossier2.goal;
+        assert!(dossier2.contains(&format!(
+            "Execution context:\nNeutral hub fallback: {}",
+            hub_target.workspace.display()
+        )));
         assert!(dossier2.contains("Collaboration mode:\npreview (prepare focused"));
         let line_of = |needle: &str| {
             dossier2.lines().find(|l| l.contains(needle)).unwrap().to_owned()
@@ -2320,9 +2491,14 @@ mod tests {
             ranked_candidates: ranked,
         };
 
+        let target = PatrolWorkspace {
+            workspace: PathBuf::from(&decision.ranked_candidates[0].0.workspace),
+            is_direct_project: true,
+        };
         let dossier = build_autonomous_dossier(AutonomousDossierInput {
             now: Utc::now(),
             collaboration_mode: AutonomousCollaborationMode::Auto,
+            patrol_workspace: &target,
             known_workspaces: &[],
             workspace_policies: &[],
             active_workspaces: &HashSet::new(),
@@ -2409,9 +2585,14 @@ mod tests {
             selected: None,
             ranked_candidates: vec![],
         };
+        let patrol_workspace = PatrolWorkspace {
+            workspace: PathBuf::from("/repo/polaris"),
+            is_direct_project: true,
+        };
         let dossier = build_autonomous_dossier(AutonomousDossierInput {
             now,
             collaboration_mode: AutonomousCollaborationMode::Auto,
+            patrol_workspace: &patrol_workspace,
             decision: &decision,
             known_workspaces: &[],
             workspace_policies: &[],
@@ -2427,5 +2608,185 @@ mod tests {
         });
         assert!(dossier.goal.contains(&format!("item={card_id}")));
         assert!(dossier.goal.contains("autonomous_resolve_item"));
+    }
+
+    #[test]
+    fn resolve_patrol_workspace_prioritizes_selected_ranked_recent_and_skips_ignored_or_busy_non_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub_dir = dir.path().join("autonomous-hub");
+        let proj_selected = dir.path().join("proj-selected");
+        let proj_ranked = dir.path().join("proj-ranked");
+        let proj_ignored = dir.path().join("proj-ignored");
+        let proj_ignored_sub = proj_ignored.join("nested");
+        let proj_busy_nongit = dir.path().join("proj-busy-nongit");
+        let proj_busy_git = dir.path().join("proj-busy-git");
+        let proj_recent = dir.path().join("proj-recent");
+        let proj_older = dir.path().join("proj-older");
+        for p in [
+            &hub_dir,
+            &proj_selected,
+            &proj_ranked,
+            &proj_ignored_sub,
+            &proj_busy_nongit,
+            &proj_busy_git,
+            &proj_recent,
+            &proj_older,
+        ] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        // Mark proj_busy_git as a Git repo so it stays eligible even when busy.
+        std::fs::create_dir_all(proj_busy_git.join(".git")).unwrap();
+
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap();
+        let mk_cand = |p: &Path| CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout { last_activity_days: 5 },
+            category: "project_scout".into(),
+            workspace: p.to_string_lossy().into_owned(),
+            observed_at: 1_700_000_000,
+            summary: "scout".into(),
+            is_dormant: false,
+        };
+
+        let policies = vec![AutonomousWorkspacePolicy {
+            workspace: proj_ignored.to_string_lossy().into_owned(),
+            status: AutonomousWorkspaceStatus::Ignored,
+            note: "fixture".into(),
+            updated_by: "user".into(),
+            updated_at: 1_700_000_000,
+        }];
+        let mut active = HashSet::new();
+        active.insert(proj_busy_nongit.to_string_lossy().into_owned());
+        active.insert(proj_busy_git.to_string_lossy().into_owned());
+
+        let now = Utc::now();
+        let known = vec![
+            KnownWorkspace {
+                workspace: proj_older.to_string_lossy().into_owned(),
+                last_activity_at: Some(now - chrono::Duration::days(10)),
+                total_tasks: 20,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+            KnownWorkspace {
+                workspace: proj_recent.to_string_lossy().into_owned(),
+                last_activity_at: Some(now - chrono::Duration::hours(2)),
+                total_tasks: 2,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+            KnownWorkspace {
+                workspace: proj_ignored.to_string_lossy().into_owned(),
+                last_activity_at: Some(now),
+                total_tasks: 50,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+            KnownWorkspace {
+                workspace: proj_busy_nongit.to_string_lossy().into_owned(),
+                last_activity_at: Some(now),
+                total_tasks: 50,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+        ];
+
+        // 1. Selected candidate wins when eligible.
+        let decision_selected = AutonomousDecision {
+            should_act: true,
+            intensity: 0.8,
+            gain: 2.0,
+            cost: 0.5,
+            reason: "selected".into(),
+            selected: Some(mk_cand(&proj_selected)),
+            ranked_candidates: vec![(mk_cand(&proj_ranked), 0.7)],
+        };
+        assert_eq!(
+            resolve_patrol_workspace(&decision_selected, &known, &policies, &active, &hub_dir),
+            PatrolWorkspace {
+                workspace: canon(&proj_selected),
+                is_direct_project: true,
+            }
+        );
+
+        // 2. When selected is ignored/busy non-git, falls back to first eligible ranked candidate
+        //    (skipping ignored subdirectory and busy non-git, accepting busy Git repo).
+        let decision_ranked = AutonomousDecision {
+            should_act: true,
+            intensity: 0.8,
+            gain: 2.0,
+            cost: 0.5,
+            reason: "selected".into(),
+            selected: Some(mk_cand(&proj_ignored_sub)),
+            ranked_candidates: vec![
+                (mk_cand(&proj_busy_nongit), 0.9),
+                (mk_cand(&proj_busy_git), 0.7),
+                (mk_cand(&proj_ranked), 0.5),
+            ],
+        };
+        assert_eq!(
+            resolve_patrol_workspace(&decision_ranked, &known, &policies, &active, &hub_dir),
+            PatrolWorkspace {
+                workspace: canon(&proj_busy_git),
+                is_direct_project: true,
+            }
+        );
+
+        // 3. When no candidate is eligible, picks most recently active eligible known workspace
+        //    (skipping newer ignored / busy non-git entries).
+        let decision_empty = AutonomousDecision {
+            should_act: true,
+            intensity: 0.2,
+            gain: 0.5,
+            cost: 0.3,
+            reason: "manual_trigger".into(),
+            selected: None,
+            ranked_candidates: vec![(mk_cand(&hub_dir), 0.5)],
+        };
+        assert_eq!(
+            resolve_patrol_workspace(&decision_empty, &known, &policies, &active, &hub_dir),
+            PatrolWorkspace {
+                workspace: canon(&proj_recent),
+                is_direct_project: true,
+            }
+        );
+
+        // 4. When all known workspaces are ignored, busy non-git, or missing, falls back to neutral hub.
+        let ineligible_known = vec![
+            KnownWorkspace {
+                workspace: proj_ignored.to_string_lossy().into_owned(),
+                last_activity_at: Some(now),
+                total_tasks: 5,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+            KnownWorkspace {
+                workspace: proj_busy_nongit.to_string_lossy().into_owned(),
+                last_activity_at: Some(now),
+                total_tasks: 5,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+            KnownWorkspace {
+                workspace: dir.path().join("does-not-exist").to_string_lossy().into_owned(),
+                last_activity_at: Some(now),
+                total_tasks: 5,
+                open_todos: 0,
+                uncertain_memories: 0,
+                long_term_tasks: 0,
+            },
+        ];
+        assert_eq!(
+            resolve_patrol_workspace(&decision_empty, &ineligible_known, &policies, &active, &hub_dir),
+            PatrolWorkspace {
+                workspace: hub_dir.clone(),
+                is_direct_project: false,
+            }
+        );
     }
 }

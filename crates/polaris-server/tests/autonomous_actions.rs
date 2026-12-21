@@ -626,3 +626,186 @@ async fn resolve_autonomous_item_closes_card_without_feedback_and_blocks_later_a
         .unwrap()
         .is_empty());
 }
+
+#[tokio::test]
+async fn accepting_preview_reuses_same_project_patrol_and_dispatches_cross_project_preview() {
+    use polaris_core::ProviderProfile;
+    use polaris_runtime::llm::{
+        models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse,
+    };
+
+    #[derive(Clone, Default)]
+    struct StubModel;
+
+    #[async_trait::async_trait]
+    impl ModelProvider for StubModel {
+        fn protocols(&self) -> Vec<&str> {
+            vec!["test"]
+        }
+        async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
+            Ok(Arc::new(Self))
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl LlmClient for StubModel {
+        async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+            Ok(LlmResponse {
+                text: r#"{"step":"done","summary":"Done."}"#.into(),
+                tool_calls: Vec::new(),
+                usage: Default::default(),
+                replay: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let project_a = dir.path().join("project-a");
+    let project_b = dir.path().join("project-b");
+    std::fs::create_dir_all(&project_a).unwrap();
+    std::fs::create_dir_all(&project_b).unwrap();
+    let project_a_canon = std::fs::canonicalize(&project_a).unwrap();
+    let project_b_canon = std::fs::canonicalize(&project_b).unwrap();
+
+    #[cfg(unix)]
+    let project_a_alias = {
+        let link = dir.path().join("project-a-alias");
+        std::os::unix::fs::symlink(&project_a_canon, &link).unwrap();
+        link
+    };
+    #[cfg(not(unix))]
+    let project_a_alias = project_a_canon.clone();
+
+    let store = Arc::new(Store::open(dir.path().join("state.db")).await.unwrap());
+    store
+        .put_provider(&ProviderProfile {
+            id: "test".into(),
+            name: "Test".into(),
+            protocol: "test".into(),
+            model_catalog_url: None,
+            endpoint: String::new(),
+            default_model: "main".into(),
+        })
+        .await
+        .unwrap();
+
+    // Direct-project patrol running in project A.
+    let patrol_a = store
+        .create_submitted_autonomous_task_with_options(
+            TaskId::new(),
+            "patrol-a",
+            "[AUTONOMOUS_CYCLE]\nDirect patrol in project A".into(),
+            &project_a_canon.to_string_lossy(),
+            true,
+            false,
+            TaskStatus::Running,
+            InitialImages::Pasted(&[]),
+            None,
+            AutonomousTaskOptions::global_patrol(None),
+        )
+        .await
+        .unwrap();
+    let mut root_a = store.agents(patrol_a).await.unwrap().remove(0);
+    root_a.status = AgentStatus::Succeeded;
+    store.put_agent(&root_a).await.unwrap();
+    store
+        .set_task_status(patrol_a, TaskStatus::Succeeded)
+        .await
+        .unwrap();
+
+    let state = AppState {
+        models: Arc::new(Models::new(store.clone(), vec![Arc::new(StubModel)])),
+        memory: MemoryService::new(store.clone(), dir.path().into()),
+        tools: polaris_runtime::ToolRegistry::new(),
+        store: store.clone(),
+        plugins: None,
+        login: Default::default(),
+        pool: Default::default(),
+        git_commits: Default::default(),
+        global_tx: tokio::sync::broadcast::channel(16).0,
+        token: "test".into(),
+        server_id: Uuid::new_v4(),
+        server_version: "test".into(),
+    };
+
+    let now = Utc::now();
+    // 1. Preview targeting the SAME project (via symlink alias) continues in patrol_a without nesting.
+    let same_card = AutonomousItem {
+        id: Uuid::new_v4(),
+        kind: Kind::Preview,
+        status: Status::Active,
+        workspace: Some(project_a_alias.to_string_lossy().into_owned()),
+        task_id: Some(patrol_a),
+        title: "Same-project preview".into(),
+        summary: "Apply directly in project A".into(),
+        cost_summary: None,
+        preview_artifact_id: None,
+        preview_html: None,
+        quick_replies: Vec::new(),
+        commit_sha: None,
+        resolution: None,
+        unread: true,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .put_autonomous_item_with_opportunity(&same_card, Some("same-proj-preview"))
+        .await
+        .unwrap();
+
+    let _hold_chat = state.pool.chat_lock(patrol_a).await.lock_owned().await;
+    let (_, started_same) = act_on_autonomous_item(
+        &state,
+        same_card.id,
+        Action::Accept,
+        Some("Use option A".into()),
+        Some(Uuid::new_v4()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started_same, Some(patrol_a));
+    assert_eq!(store.list_tasks().await.unwrap().len(), 1);
+    assert_eq!(store.chat_messages(patrol_a).await.unwrap().len(), 1);
+
+    // 2. Preview targeting a DIFFERENT project (project B) dispatches a new task in project B.
+    let cross_card = AutonomousItem {
+        id: Uuid::new_v4(),
+        kind: Kind::Preview,
+        status: Status::Active,
+        workspace: Some(project_b_canon.to_string_lossy().into_owned()),
+        task_id: Some(patrol_a),
+        title: "Cross-project preview".into(),
+        summary: "Apply in project B".into(),
+        cost_summary: None,
+        preview_artifact_id: None,
+        preview_html: None,
+        quick_replies: Vec::new(),
+        commit_sha: None,
+        resolution: None,
+        unread: true,
+        created_at: now,
+        updated_at: now,
+    };
+    store
+        .put_autonomous_item_with_opportunity(&cross_card, Some("cross-proj-preview"))
+        .await
+        .unwrap();
+
+    let (_, started_cross) = act_on_autonomous_item(
+        &state,
+        cross_card.id,
+        Action::Accept,
+        Some("Use option B".into()),
+        Some(Uuid::new_v4()),
+    )
+    .await
+    .unwrap();
+    let cross_task_id = started_cross.expect("cross-project preview should start a task");
+    assert_ne!(cross_task_id, patrol_a);
+    let (_, cross_ws) = store.get_task(cross_task_id).await.unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&cross_ws).unwrap(),
+        project_b_canon
+    );
+    assert_eq!(store.list_tasks().await.unwrap().len(), 2);
+}

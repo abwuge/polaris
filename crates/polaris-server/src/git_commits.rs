@@ -163,11 +163,9 @@ impl GitCommitCache {
         if normalized.is_empty() {
             return BTreeMap::new();
         }
-        match tokio::time::timeout(RESOLVE_TIMEOUT, self.resolve_inner(&workspace, &normalized)).await
-        {
-            Ok(map) => map,
-            Err(_) => BTreeMap::new(),
-        }
+        tokio::time::timeout(RESOLVE_TIMEOUT, self.resolve_inner(&workspace, &normalized))
+            .await
+            .unwrap_or_default()
     }
 
     async fn resolve_inner(
