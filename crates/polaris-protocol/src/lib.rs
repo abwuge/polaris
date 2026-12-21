@@ -295,6 +295,21 @@ pub enum Command {
         #[ts(optional)]
         request_id: Option<Uuid>,
     },
+    /// Controlled resolution of an active obsolete/already-landed Launchpad card
+    /// into `superseded` without recording negative dismissal feedback.
+    ResolveAutonomousItem {
+        id: Uuid,
+        reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        evidence: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        commit_sha: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        superseded_by_task_id: Option<TaskId>,
+    },
     TriggerAutonomousCycle,
     /// Retry commit signing & linear integration for verified pending worktrees
     /// (all pending-signing worktrees when `task_ids` is empty, or the specified subset).

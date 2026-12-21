@@ -1652,6 +1652,12 @@ export class Session {
   #reconcileAutonomousSnapshot(snapshot: AutonomousSnapshot): void {
     this.#ensureSeenAutonomousLoaded();
     const active = snapshot.items.filter((item) => item.status === "active");
+    if (
+      this.autonomousAlert?.itemId &&
+      !active.some((item) => item.id === this.autonomousAlert?.itemId)
+    ) {
+      this.autonomousAlert = null;
+    }
     const unread = active.filter((item) => item.unread);
     const isReconnect = this.#reconnectPendingCatchup;
     this.#reconnectPendingCatchup = false;
@@ -2055,6 +2061,49 @@ export class Session {
       }
       void this.refreshAutonomous().catch(() => {});
       return { taskId: result.type === "task_started" ? result.task_id : null };
+    } catch (error) {
+      return { error: connectionDetailLabel(error instanceof Error ? error.message : String(error)) };
+    }
+  }
+  async resolveAutonomousItem(
+    id: string,
+    params: {
+      reason: string;
+      evidence?: string;
+      commit_sha?: string;
+      superseded_by_task_id?: string;
+    },
+  ): Promise<{ item: AutonomousItem | null } | { error: string }> {
+    try {
+      const result = await this.request({
+        type: "resolve_autonomous_item",
+        id,
+        reason: params.reason,
+        ...(params.evidence !== undefined ? { evidence: params.evidence } : {}),
+        ...(params.commit_sha !== undefined ? { commit_sha: params.commit_sha } : {}),
+        ...(params.superseded_by_task_id !== undefined
+          ? { superseded_by_task_id: params.superseded_by_task_id }
+          : {}),
+      });
+      let updated: AutonomousItem | null = null;
+      if (result.type === "autonomous_item_updated") {
+        updated = result.item;
+        if (this.autonomous) {
+          const idx = this.autonomous.items.findIndex((item) => item.id === updated!.id);
+          const nextItems = idx >= 0
+            ? this.autonomous.items.map((item, i) => (i === idx ? updated! : item))
+            : this.autonomous.items;
+          this.autonomous = { ...this.autonomous, items: nextItems };
+        }
+        if (
+          this.autonomousAlert?.itemId === updated.id &&
+          (updated.status !== "active" || !updated.unread)
+        ) {
+          this.autonomousAlert = null;
+        }
+      }
+      void this.refreshAutonomous().catch(() => {});
+      return { item: updated };
     } catch (error) {
       return { error: connectionDetailLabel(error instanceof Error ? error.message : String(error)) };
     }

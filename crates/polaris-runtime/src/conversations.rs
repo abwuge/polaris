@@ -144,6 +144,16 @@ pub enum ConversationAction {
         #[serde(default)]
         task_id: Option<TaskId>,
     },
+    AutonomousResolveItem {
+        item_id: uuid::Uuid,
+        reason: String,
+        #[serde(default)]
+        evidence: Option<String>,
+        #[serde(default)]
+        commit_sha: Option<String>,
+        #[serde(default)]
+        superseded_by_task_id: Option<TaskId>,
+    },
     StartTask {
         request_id: TaskId,
         goal: String,
@@ -239,8 +249,7 @@ impl ConversationAccess<'_> {
         Ok(())
     }
 
-    async fn require_autonomous_patrol(&self, action_label: &str) -> Result<()> {
-        self.require_root_assistant(action_label).await?;
+    async fn is_autonomous_patrol(&self) -> Result<bool> {
         let row = sqlx::query(
             "SELECT COALESCE(t.autonomous, 0) AS autonomous,
                     COALESCE(t.autonomous_promoted, 0) AS promoted,
@@ -260,12 +269,17 @@ impl ConversationAccess<'_> {
         let promoted = row.try_get::<i64, _>("promoted")? != 0;
         let kind: Option<String> = row.try_get("autonomous_kind")?;
         let raw_goal: String = row.try_get("raw_goal")?;
-        if !crate::autonomous::is_background_autonomous(
+        Ok(crate::autonomous::is_background_autonomous(
             autonomous,
             promoted,
             kind.as_deref(),
             &raw_goal,
-        ) {
+        ))
+    }
+
+    async fn require_autonomous_patrol(&self, action_label: &str) -> Result<()> {
+        self.require_root_assistant(action_label).await?;
+        if !self.is_autonomous_patrol().await? {
             return Err(StoreError::Invalid(format!(
                 "{action_label}仅在自主巡检上下文中可用"
             )));
@@ -463,6 +477,7 @@ impl ConversationAccess<'_> {
                     preview_html,
                     quick_replies: clean_replies,
                     commit_sha,
+                    resolution: None,
                     unread: true,
                     created_at: now,
                     updated_at: now,
@@ -601,6 +616,57 @@ impl ConversationAccess<'_> {
                     "task_id": target,
                     "enabled": *enabled,
                     "long_term": readback,
+                    "verified": true,
+                }))
+            }
+            ConversationAction::AutonomousResolveItem {
+                item_id,
+                reason,
+                evidence,
+                commit_sha,
+                superseded_by_task_id,
+            } => {
+                self.require_root_assistant("收口过时自主协作卡片").await?;
+                if !self.is_autonomous_patrol().await? {
+                    let (_, current_ws) = self.store.get_task(self.current).await?;
+                    let target_item = self
+                        .store
+                        .get_autonomous_item(*item_id)
+                        .await?
+                        .ok_or_else(|| StoreError::NotFound("找不到该自主协作卡片".into()))?;
+                    let same_task = target_item.task_id == Some(self.current);
+                    let same_workspace = match target_item
+                        .workspace
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|w| !w.is_empty())
+                    {
+                        Some(item_ws) => same_project_workspace(&current_ws, item_ws).await,
+                        None => same_task || self.store.is_autonomous_hub_workspace(&current_ws),
+                    };
+                    if !same_task && !same_workspace {
+                        return Err(StoreError::Invalid(
+                            "非自主巡检的根助理只能收口当前项目或当前会话的 Launchpad 卡片"
+                                .into(),
+                        ));
+                    }
+                }
+                let updated = self
+                    .store
+                    .resolve_autonomous_item(
+                        *item_id,
+                        crate::autonomous::ResolveAutonomousItemInput {
+                            reason: reason.clone(),
+                            evidence: evidence.clone(),
+                            commit_sha: commit_sha.clone(),
+                            superseded_by_task_id: *superseded_by_task_id,
+                            resolved_by_task_id: Some(self.current),
+                        },
+                    )
+                    .await?;
+                Ok(json!({
+                    "status": "superseded",
+                    "item": updated,
                     "verified": true,
                 }))
             }
@@ -2813,5 +2879,174 @@ mod offset_wire_tests {
             })
             .await
             .is_err());
+    }
+
+    #[tokio::test]
+    async fn autonomous_resolve_item_enforces_root_workspace_and_patrol_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("project-a");
+        let ws_b = dir.path().join("project-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let ws_a_s = ws_a.canonicalize().unwrap().to_string_lossy().into_owned();
+        let ws_b_s = ws_b.canonicalize().unwrap().to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("resolve-guard.db")).await.unwrap();
+
+        let task_a = store.queue_task("task a".into(), &ws_a_s, false).await.unwrap();
+        let root_a = store.agents(task_a).await.unwrap().remove(0);
+
+        let now = chrono::Utc::now();
+        let card_a = polaris_core::AutonomousItem {
+            id: uuid::Uuid::new_v4(),
+            kind: polaris_core::AutonomousItemKind::Preview,
+            status: polaris_core::AutonomousItemStatus::Active,
+            workspace: Some(ws_a_s.clone()),
+            task_id: None,
+            title: "Project A stale preview".into(),
+            summary: "Already implemented".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: None,
+            quick_replies: vec![],
+            commit_sha: None,
+            resolution: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        let card_b = polaris_core::AutonomousItem {
+            id: uuid::Uuid::new_v4(),
+            workspace: Some(ws_b_s.clone()),
+            title: "Project B stale preview".into(),
+            ..card_a.clone()
+        };
+        store.put_autonomous_item(&card_a).await.unwrap();
+        store.put_autonomous_item(&card_b).await.unwrap();
+
+        // Subagent (non-root Executor) is rejected even in the same project.
+        let worker = AgentId::new();
+        store
+            .put_agent(&polaris_core::AgentNode {
+                id: worker,
+                parent_id: Some(root_a.id),
+                role: polaris_core::AgentRole::Executor,
+                ..root_a.clone()
+            })
+            .await
+            .unwrap();
+        let worker_access = ConversationAccess {
+            store: &store,
+            current: task_a,
+            agent: worker,
+            dispatch: None,
+        };
+        let err = worker_access
+            .execute(&ConversationAction::AutonomousResolveItem {
+                item_id: card_a.id,
+                reason: "worker trying to close".into(),
+                evidence: Some("source verified".into()),
+                commit_sha: None,
+                superseded_by_task_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("根助理"));
+
+        let root_a_access = ConversationAccess {
+            store: &store,
+            current: task_a,
+            agent: root_a.id,
+            dispatch: None,
+        };
+
+        // Non-patrol root assistant cannot close another project's card.
+        let cross_err = root_a_access
+            .execute(&ConversationAction::AutonomousResolveItem {
+                item_id: card_b.id,
+                reason: "cross project attempt".into(),
+                evidence: Some("verified".into()),
+                commit_sha: None,
+                superseded_by_task_id: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(cross_err.to_string().contains("当前项目"));
+
+        // Non-patrol root assistant CAN close its own project's card with reason + evidence.
+        let res_a = root_a_access
+            .execute(&ConversationAction::AutonomousResolveItem {
+                item_id: card_a.id,
+                reason: "用户确认该建议已在主线落地".into(),
+                evidence: Some("经核验主线提交已覆盖此改动".into()),
+                commit_sha: Some("1234567".into()),
+                superseded_by_task_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_a["status"], "superseded");
+        assert_eq!(res_a["verified"], true);
+        let stored_a = store.get_autonomous_item(card_a.id).await.unwrap().unwrap();
+        assert_eq!(stored_a.status, polaris_core::AutonomousItemStatus::Superseded);
+        assert_eq!(
+            stored_a.resolution.as_ref().unwrap().resolved_by_task_id,
+            Some(task_a)
+        );
+        assert!(store
+            .list_recent_autonomous_feedback(0, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Autonomous patrol root assistant CAN close cards across workspaces.
+        let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+        let patrol_task = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "patrol-resolve-digest",
+                "[AUTONOMOUS_CYCLE]\npatrol".into(),
+                hub.to_str().unwrap(),
+                false,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let patrol_root = store.agents(patrol_task).await.unwrap().remove(0);
+        let patrol_access = ConversationAccess {
+            store: &store,
+            current: patrol_task,
+            agent: patrol_root.id,
+            dispatch: None,
+        };
+        let res_b = patrol_access
+            .execute(&ConversationAction::AutonomousResolveItem {
+                item_id: card_b.id,
+                reason: "巡查核验到该提案已被新任务实现".into(),
+                evidence: None,
+                commit_sha: None,
+                superseded_by_task_id: Some(task_a),
+            })
+            .await
+            .unwrap();
+        assert_eq!(res_b["status"], "superseded");
+        assert_eq!(res_b["verified"], true);
+        let stored_b = store.get_autonomous_item(card_b.id).await.unwrap().unwrap();
+        assert_eq!(stored_b.status, polaris_core::AutonomousItemStatus::Superseded);
+        assert_eq!(
+            stored_b.resolution.as_ref().unwrap().superseded_by_task_id,
+            Some(task_a)
+        );
+        assert_eq!(
+            stored_b.resolution.as_ref().unwrap().resolved_by_task_id,
+            Some(patrol_task)
+        );
+        assert!(store
+            .list_recent_autonomous_feedback(0, 10)
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

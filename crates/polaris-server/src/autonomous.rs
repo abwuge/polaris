@@ -592,6 +592,38 @@ pub async fn act_on_autonomous_item(
     Ok((state.store.act_on_card(id, action).await?, None))
 }
 
+/// Resolve an active obsolete/already-landed Launchpad card into `Superseded`
+/// with auditable reason and evidence, without recording negative dismissal feedback.
+pub async fn resolve_autonomous_item(
+    state: &AppState,
+    id: Uuid,
+    reason: String,
+    evidence: Option<String>,
+    commit_sha: Option<String>,
+    superseded_by_task_id: Option<TaskId>,
+) -> Result<AutonomousItem> {
+    let _guard = state.pool.lock_card(id).await;
+    let admission = state.pool.maintenance.admission().await;
+    ensure!(
+        *admission == Phase::Open,
+        "Polaris 正在更新，请在更新完成后重试"
+    );
+    let item = state
+        .store
+        .resolve_autonomous_item(
+            id,
+            polaris_runtime::autonomous::ResolveAutonomousItemInput {
+                reason,
+                evidence,
+                commit_sha,
+                superseded_by_task_id,
+                resolved_by_task_id: None,
+            },
+        )
+        .await?;
+    Ok(item)
+}
+
 async fn submit_card_response(
     state: &AppState,
     item: &AutonomousItem,
@@ -946,7 +978,7 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
             .iter()
             .take(16)
             .map(|item| {
-                let mut ids = Vec::new();
+                let mut ids = vec![format!("item={}", item.item_id)];
                 if let Some(t) = item.task_id {
                     ids.push(format!("task={t}"));
                 }
@@ -2352,5 +2384,48 @@ mod tests {
             signals_section.contains("Product & UX value scout"),
             "project_scout should not be crowded out by uncertain memories"
         );
+    }
+
+    #[test]
+    fn patrol_dossier_includes_active_card_item_ids_and_resolve_guidance() {
+        let now = Utc::now();
+        let card_id = Uuid::new_v4();
+        let card = ActiveAutonomousItemRecord {
+            item_id: card_id,
+            kind: AutonomousItemKind::Preview,
+            workspace: Some("/repo/polaris".into()),
+            task_id: None,
+            opportunity_key: Some("open_todo:demo".into()),
+            title: "Stale Launchpad preview".into(),
+            summary: "Superseded proposal".into(),
+            created_at: now.timestamp() - 3600,
+        };
+        let decision = AutonomousDecision {
+            should_act: true,
+            intensity: 0.70,
+            reason: "manual_trigger".into(),
+            gain: 1.0,
+            cost: 0.1,
+            selected: None,
+            ranked_candidates: vec![],
+        };
+        let dossier = build_autonomous_dossier(AutonomousDossierInput {
+            now,
+            collaboration_mode: AutonomousCollaborationMode::Auto,
+            decision: &decision,
+            known_workspaces: &[],
+            workspace_policies: &[],
+            active_workspaces: &HashSet::new(),
+            running_tasks: &[],
+            providers: &[],
+            host: None,
+            host_patterns: "",
+            recent_feedback: &[],
+            active_items: &[card],
+            recent_runs: &[],
+            pending_signing: &[],
+        });
+        assert!(dossier.goal.contains(&format!("item={card_id}")));
+        assert!(dossier.goal.contains("autonomous_resolve_item"));
     }
 }

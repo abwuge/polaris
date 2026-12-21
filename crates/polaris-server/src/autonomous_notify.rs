@@ -395,6 +395,7 @@ mod tests {
             preview_html: None,
             quick_replies: vec![],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,

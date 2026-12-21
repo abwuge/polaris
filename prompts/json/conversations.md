@@ -9,5 +9,6 @@ Use {"step":"conversation","action":"search","query":"literal or empty","intent"
 {"action":"get_todo","id":"UUID"}
 {"action":"update_todo","id":"UUID","title":"title","description":"current details","closed":false}
 {"action":"autonomous_set_long_term_task","enabled":true,"focus":"remaining stages or delayed outcome to check during patrol","task_id":null}
+{"action":"autonomous_resolve_item","item_id":"UUID","reason":"why this active card is obsolete or already landed","evidence":"verified source/commit/authorization basis","commit_sha":null,"superseded_by_task_id":null}
 
 Use recipient null for the assistant or a member UUID for that member. A read cursor is optional. Reuse an exact returned cursor for a located message or observation.

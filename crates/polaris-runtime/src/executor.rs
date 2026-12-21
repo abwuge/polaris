@@ -1982,7 +1982,8 @@ impl Executor {
                 | ConversationAction::AutonomousPublishItem { .. }
                 | ConversationAction::AutonomousUpdateSettings { .. }
                 | ConversationAction::AutonomousSetWorkspacePolicy { .. }
-                | ConversationAction::AutonomousSetLongTermTask { .. }, .. })
+                | ConversationAction::AutonomousSetLongTermTask { .. }
+                | ConversationAction::AutonomousResolveItem { .. }, .. })
             && serde_json::from_str::<serde_json::Value>(&entry.observation)
                 .is_ok_and(|receipt|receipt["verified"] == true))
     }
@@ -2158,6 +2159,9 @@ impl Executor {
                     if *enabled { "标记为长期任务并记录巡查关注点" } else { "结束长期任务巡查关注" },
                     h.observation
                 ),
+                ConversationAction::AutonomousResolveItem { .. } => {
+                    format!("收口过时自主协作卡片\n{}", h.observation)
+                }
                 ConversationAction::Read { task_id, .. } => format!("读取对话 {task_id}"),
                 ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
                 ConversationAction::StartTask { .. } => format!("创建独立子任务\n{}", h.observation),
@@ -2579,6 +2583,23 @@ impl Executor {
                         .is_none_or(|(_, current, _)| current != target) =>
                 {
                     return Err("cross-task autonomous_set_long_term_task is only available in autonomous patrol context".into());
+                }
+                ConversationAction::AutonomousResolveItem {
+                    reason,
+                    evidence,
+                    commit_sha,
+                    superseded_by_task_id,
+                    ..
+                } => {
+                    if self.role != AgentRole::Assistant {
+                        return Err("autonomous_resolve_item is only available to the root assistant".into());
+                    }
+                    let has_basis = evidence.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || commit_sha.as_deref().is_some_and(|s| !s.trim().is_empty())
+                        || superseded_by_task_id.is_some();
+                    if reason.trim().is_empty() || !has_basis {
+                        return Err("autonomous_resolve_item requires a nonempty reason and at least one basis (evidence, commit_sha, or superseded_by_task_id)".into());
+                    }
                 }
                 _ => {}
             },
@@ -3027,6 +3048,7 @@ impl Executor {
                                 | ConversationAction::AutonomousProbeWorkspace { .. }
                                 | ConversationAction::AutonomousSetWorkspacePolicy { .. }
                                 | ConversationAction::AutonomousSetLongTermTask { .. }
+                                | ConversationAction::AutonomousResolveItem { .. }
                         ) =>
                         Err("只有根助理可以执行自主协作操作".into()),
                     _ if !self.is_autonomous_patrol()
@@ -3713,6 +3735,7 @@ fn conversation_step_label(action: &ConversationAction) -> String {
                 "长期任务 · 结束关注".into()
             }
         }
+        ConversationAction::AutonomousResolveItem { .. } => "自主卡片 · 收口过时卡片".into(),
         ConversationAction::Read { task_id, .. } => format!("对话 {task_id}"),
         ConversationAction::Send { task_id, .. } => format!("投递 {task_id}"),
         ConversationAction::StartTask { goal, .. } => format!("子任务 · {}", truncate(goal, 32)),
@@ -5676,5 +5699,40 @@ mod tests {
                 .unwrap();
             assert!(matches!(self_ev.kind, EventKind::ToolCall(ref c) if c.error.is_none()));
         }
+
+        // AutonomousResolveItem rejects missing basis at validate_step.
+        let missing_basis = ExecutorStep::Conversation {
+            action: ConversationAction::AutonomousResolveItem {
+                item_id: uuid::Uuid::new_v4(),
+                reason: "obsolete".into(),
+                evidence: None,
+                commit_sha: None,
+                superseded_by_task_id: None,
+            },
+            intent: "resolve".into(),
+        };
+        assert!(ex.validate_step(&missing_basis).is_err());
+
+        // Non-root role (Executor) is rejected for AutonomousResolveItem even with valid basis.
+        let worker_ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test-model"),
+            ws.clone(),
+            "worker".into(),
+            vec![],
+        )
+        .with_role(AgentRole::Executor)
+        .with_conversations();
+        let valid_resolve = ExecutorStep::Conversation {
+            action: ConversationAction::AutonomousResolveItem {
+                item_id: uuid::Uuid::new_v4(),
+                reason: "obsolete".into(),
+                evidence: Some("verified".into()),
+                commit_sha: None,
+                superseded_by_task_id: None,
+            },
+            intent: "resolve".into(),
+        };
+        assert!(worker_ex.validate_step(&valid_resolve).is_err());
     }
 }

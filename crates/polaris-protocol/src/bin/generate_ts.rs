@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use polaris_core::{
     AgentRole, AgentWaitReason, AppSettings, AutonomousCollaborationMode,
     AutonomousDecisionSummary, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
-    AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings, AutonomousSnapshot,
+    AutonomousItemResolution, AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings,
+    AutonomousSnapshot,
     BehaviorProfileSnapshot, BillingKind, Budget, BudgetUsage, CalibrationMetricsSnapshot,
     CalibrationRecommendation, CalibrationRevision, CalibrationRevisionStatus, ChatReviewStatus,
     Decision, DecisionId, DeviationLevel, Event, EventKind, EventSeq, ExecutionKnobOverrides,
@@ -49,6 +50,7 @@ fn main() -> anyhow::Result<()> {
     export::<AutonomousItem>(&cfg)?;
     export::<AutonomousItemKind>(&cfg)?;
     export::<AutonomousItemStatus>(&cfg)?;
+    export::<AutonomousItemResolution>(&cfg)?;
     export::<AutonomousFeedbackKind>(&cfg)?;
     export::<AutonomousDecisionSummary>(&cfg)?;
     export::<PendingSigningIntegration>(&cfg)?;

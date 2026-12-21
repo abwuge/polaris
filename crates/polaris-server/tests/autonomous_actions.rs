@@ -14,7 +14,11 @@ use polaris_runtime::{
     store::InitialImages,
     Store,
 };
-use polaris_server::{app::AppState, autonomous::act_on_autonomous_item, maintenance::Phase};
+use polaris_server::{
+    app::AppState,
+    autonomous::{act_on_autonomous_item, resolve_autonomous_item},
+    maintenance::Phase,
+};
 use uuid::Uuid;
 
 struct Fixture {
@@ -93,6 +97,7 @@ impl Fixture {
             preview_html: None,
             quick_replies: Vec::new(),
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -550,4 +555,74 @@ async fn a_feedback_write_failure_rolls_back_the_task_ledger_and_message() {
             .status,
         Status::Accepted
     );
+}
+
+#[tokio::test]
+async fn resolve_autonomous_item_closes_card_without_feedback_and_blocks_later_actions() {
+    let f = Fixture::new().await;
+    let card = f.card(Kind::Preview, Some(f.task), "obsolete-proposal").await;
+    let mut rx = f.state.store.subscribe_autonomous_changed();
+
+    let updated = resolve_autonomous_item(
+        &f.state,
+        card,
+        "主线已落地相同改动".into(),
+        Some("核对源码与提交记录确认完成".into()),
+        Some("abcdef1".into()),
+        Some(f.task),
+    )
+    .await
+    .unwrap();
+
+    tokio::time::timeout(std::time::Duration::from_secs(1), rx.changed())
+        .await
+        .expect("resolve_autonomous_item should notify autonomous changes")
+        .unwrap();
+
+    assert_eq!(updated.status, Status::Superseded);
+    assert!(!updated.unread);
+    assert_eq!(
+        updated.resolution.as_ref().unwrap().commit_sha.as_deref(),
+        Some("abcdef1")
+    );
+    assert!(f
+        .state
+        .store
+        .list_active_autonomous_items()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(f
+        .state
+        .store
+        .list_recent_autonomous_feedback(0, 10)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // Subsequent user actions or duplicate resolution are rejected cleanly.
+    assert!(f
+        .act(card, Action::Dismiss, "", Uuid::new_v4())
+        .await
+        .is_err());
+    assert!(resolve_autonomous_item(
+        &f.state,
+        card,
+        "重复收口".into(),
+        Some("证据".into()),
+        None,
+        None,
+    )
+    .await
+    .is_err());
+
+    let reopened = f.reopen().await;
+    let persisted = reopened.get_autonomous_item(card).await.unwrap().unwrap();
+    assert_eq!(persisted.status, Status::Superseded);
+    assert_eq!(persisted.resolution, updated.resolution);
+    assert!(reopened
+        .list_recent_autonomous_feedback(0, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }

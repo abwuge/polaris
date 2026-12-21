@@ -1334,6 +1334,33 @@ async fn handle_inbound_connection(
                     Err(error) => reply.error(error),
                 }
             }
+            Command::ResolveAutonomousItem {
+                id,
+                reason,
+                evidence,
+                commit_sha,
+                superseded_by_task_id,
+            } => {
+                match crate::autonomous::resolve_autonomous_item(
+                    &state,
+                    id,
+                    reason,
+                    evidence,
+                    commit_sha,
+                    superseded_by_task_id,
+                )
+                .await
+                {
+                    Ok(item) => {
+                        reply.send(ServerEvent::AutonomousItemUpdated {
+                            item: Box::new(item),
+                        });
+                        state.broadcast_global(ServerEvent::AutonomousChanged);
+                    }
+                    Err(error) if error.is::<Cutover>() => break,
+                    Err(error) => reply.error(error),
+                }
+            }
             Command::TriggerAutonomousCycle => {
                 let service = crate::autonomous::AutonomousService::new(state.clone());
                 match service.run_cycle_with_options(true).await {
@@ -6046,6 +6073,7 @@ mod memory_protocol_tests {
             preview_html: Some("<p>Preview</p>".into()),
             quick_replies: vec!["Accept".into(), "Dismiss".into()],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6135,6 +6163,7 @@ mod memory_protocol_tests {
             preview_html: None,
             quick_replies: vec![],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6173,6 +6202,7 @@ mod memory_protocol_tests {
             preview_html: None,
             quick_replies: vec!["Build and commit".into()],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6224,6 +6254,7 @@ mod memory_protocol_tests {
             preview_html: Some("<p>Plan B</p>".into()),
             quick_replies: vec![],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6624,6 +6655,7 @@ mod memory_protocol_tests {
             preview_html: Some("<div data-polaris-choice='Plan B'>Plan B</div>".into()),
             quick_replies: vec!["Plan A: Minimal".into(), "Plan B: Full self-healing".into()],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6682,6 +6714,7 @@ mod memory_protocol_tests {
             preview_html: None,
             quick_replies: vec!["Add tests first".into(), "Audit code only".into()],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6831,6 +6864,7 @@ mod memory_protocol_tests {
             preview_html: None,
             quick_replies: vec![],
             commit_sha: Some("deadbeef".into()),
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -6861,6 +6895,124 @@ mod memory_protocol_tests {
         let feedback = store.list_recent_autonomous_feedback(0, 10).await.unwrap();
         assert_eq!(feedback.len(), 1);
         assert_eq!(feedback[0].kind, AutonomousFeedbackKind::Accept);
+
+        drop(tx);
+        connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn resolve_autonomous_item_ws_command_supersedes_broadcasts_and_avoids_feedback() {
+        use polaris_core::{AutonomousItem, AutonomousItemKind, AutonomousItemStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("repo");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let ws_str = workspace.to_string_lossy().into_owned();
+        let state = test_state(dir.path()).await;
+        let store = state.store.clone();
+        let mut global_rx = state.global_tx.subscribe();
+
+        let (tx, mut rx, connection) = connect_test_client(state.clone()).await;
+
+        let now = chrono::Utc::now();
+        let obsolete = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(ws_str),
+            task_id: None,
+            title: "Stale preview".into(),
+            summary: "Already landed on mainline".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: Some("<p>stale</p>".into()),
+            quick_replies: vec![],
+            commit_sha: None,
+            resolution: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store.put_autonomous_item(&obsolete).await.unwrap();
+
+        // Missing basis must fail cleanly over WebSocket.
+        let err_event = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::ResolveAutonomousItem {
+                id: obsolete.id,
+                reason: "already done".into(),
+                evidence: None,
+                commit_sha: None,
+                superseded_by_task_id: None,
+            },
+        )
+        .await;
+        assert!(matches!(err_event, ServerEvent::Err { .. }));
+
+        // Valid controlled resolution returns AutonomousItemUpdated and broadcasts AutonomousChanged.
+        let ServerEvent::AutonomousItemUpdated { item: updated } = roundtrip(
+            &tx,
+            &mut rx,
+            3,
+            Command::ResolveAutonomousItem {
+                id: obsolete.id,
+                reason: "主线提交已覆盖此预览改动".into(),
+                evidence: Some("核验提交记录确认已落地".into()),
+                commit_sha: Some("abcdef1".into()),
+                superseded_by_task_id: None,
+            },
+        )
+        .await
+        else {
+            panic!("expected AutonomousItemUpdated for ResolveAutonomousItem");
+        };
+
+        assert_eq!(updated.status, AutonomousItemStatus::Superseded);
+        assert!(!updated.unread);
+        let audit = updated.resolution.as_ref().expect("resolution audit record");
+        assert_eq!(audit.reason, "主线提交已覆盖此预览改动");
+        assert_eq!(audit.commit_sha.as_deref(), Some("abcdef1"));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if matches!(global_rx.recv().await, Ok(ServerEvent::AutonomousChanged)) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("AutonomousChanged should be broadcast");
+
+        // Snapshot immediately excludes the superseded card, and zero feedback was recorded.
+        let ServerEvent::AutonomousSnapshot { snapshot } =
+            roundtrip(&tx, &mut rx, 4, Command::GetAutonomousSnapshot).await
+        else {
+            panic!("expected AutonomousSnapshot");
+        };
+        assert!(snapshot.items.is_empty());
+        assert!(store
+            .list_recent_autonomous_feedback(0, 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Second resolve attempt returns an error without mutating stored audit.
+        let repeat_event = roundtrip(
+            &tx,
+            &mut rx,
+            5,
+            Command::ResolveAutonomousItem {
+                id: obsolete.id,
+                reason: "repeat".into(),
+                evidence: Some("again".into()),
+                commit_sha: None,
+                superseded_by_task_id: None,
+            },
+        )
+        .await;
+        assert!(matches!(repeat_event, ServerEvent::Err { .. }));
 
         drop(tx);
         connection.await.unwrap();

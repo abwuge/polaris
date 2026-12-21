@@ -113,6 +113,16 @@ fn advertised_calls_match_executor_operations() {
             }),
         ),
         (
+            "autonomous_resolve_item",
+            json!({
+                "item_id":id,
+                "reason":"Proposal already landed on mainline",
+                "evidence":"Verified implementation in crates/polaris-runtime",
+                "commit_sha":"abcdef1",
+                "superseded_by_task_id":id
+            }),
+        ),
+        (
             "autonomous_probe_workspace",
             json!({
                 "workspace":"/tmp",
@@ -308,6 +318,7 @@ fn native_tools_are_scoped_to_available_capabilities() {
         assert_ne!(tool["name"], "generate_image");
         assert_ne!(tool["name"], "autonomous_publish_item");
         assert_ne!(tool["name"], "autonomous_update_settings");
+        assert_ne!(tool["name"], "autonomous_resolve_item");
         assert_ne!(tool["name"], "autonomous_probe_workspace");
         assert_ne!(tool["name"], "autonomous_set_workspace_policy");
         assert_ne!(tool["name"], "autonomous_set_long_term_task");

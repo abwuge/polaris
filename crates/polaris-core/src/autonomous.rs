@@ -176,6 +176,29 @@ pub enum AutonomousItemStatus {
     Dismissed,
     Reverted,
     Expired,
+    /// Closed via controlled resolution because the proposal already landed on mainline,
+    /// was superseded by newer work, or was authorized to close as obsolete (never records
+    /// negative user dismissal feedback).
+    Superseded,
+}
+
+/// Auditable record attached when an active Launchpad item is closed as `Superseded`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct AutonomousItemResolution {
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub evidence: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub superseded_by_task_id: Option<TaskId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolved_by_task_id: Option<TaskId>,
+    pub resolved_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -205,6 +228,9 @@ pub struct AutonomousItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub commit_sha: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub resolution: Option<AutonomousItemResolution>,
     pub unread: bool,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
@@ -382,5 +408,56 @@ mod tests {
         assert!(validate_notification_webhook_url("https://example.com:/hook").is_err());
         assert!(validate_notification_webhook_url("https://[::1]:0/hook").is_err());
         assert!(validate_notification_webhook_url("https://[::1]:99999/hook").is_err());
+    }
+
+    #[test]
+    fn superseded_status_and_resolution_preserve_legacy_deserialization() {
+        assert_eq!(
+            serde_json::to_string(&AutonomousItemStatus::Superseded).unwrap(),
+            "\"superseded\""
+        );
+        assert_eq!(
+            serde_json::from_str::<AutonomousItemStatus>("\"superseded\"").unwrap(),
+            AutonomousItemStatus::Superseded
+        );
+
+        let now = Utc::now();
+        let id = Uuid::new_v4();
+        let legacy_json = serde_json::json!({
+            "id": id,
+            "kind": "preview",
+            "status": "active",
+            "title": "Legacy card",
+            "summary": "Serialized before resolution existed",
+            "quick_replies": [],
+            "unread": true,
+            "created_at": now,
+            "updated_at": now,
+        });
+        let legacy: AutonomousItem = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(legacy.resolution, None);
+        assert!(
+            serde_json::to_value(&legacy).unwrap().get("resolution").is_none(),
+            "active items without resolution should omit the field"
+        );
+
+        let resolution = AutonomousItemResolution {
+            reason: "Already landed on mainline".into(),
+            evidence: Some("Verified in crates/polaris-runtime".into()),
+            commit_sha: Some("abcdef1".into()),
+            superseded_by_task_id: Some(TaskId::new()),
+            resolved_by_task_id: Some(TaskId::new()),
+            resolved_at: now,
+        };
+        let superseded = AutonomousItem {
+            status: AutonomousItemStatus::Superseded,
+            resolution: Some(resolution.clone()),
+            unread: false,
+            ..legacy
+        };
+        let roundtrip: AutonomousItem =
+            serde_json::from_str(&serde_json::to_string(&superseded).unwrap()).unwrap();
+        assert_eq!(roundtrip.status, AutonomousItemStatus::Superseded);
+        assert_eq!(roundtrip.resolution, Some(resolution));
     }
 }

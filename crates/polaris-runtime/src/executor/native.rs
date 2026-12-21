@@ -353,6 +353,18 @@ fn catalog(
                 }),
                 &[],
             );
+            add(
+                "autonomous_resolve_item",
+                "Resolve a single active, obsolete Launchpad card as `superseded` without recording negative dismissal feedback. Call ONLY when the user explicitly authorizes closing it or after verifying via source, commit, or task evidence that the work has already landed on mainline. Never batch-close unverified cards. Requires a non-empty reason and at least one verifiable basis (evidence, commit_sha, or superseded_by_task_id).",
+                json!({
+                    "item_id":string(),
+                    "reason":string(),
+                    "evidence":optional_string(),
+                    "commit_sha":optional_string(),
+                    "superseded_by_task_id":optional_string()
+                }),
+                &["item_id", "reason"],
+            );
             if autonomous_patrol {
                 let mut probe = json!({
                     "mode":{"type":"string","enum":["list","search","read"]},

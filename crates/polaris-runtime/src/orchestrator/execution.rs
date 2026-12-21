@@ -48,6 +48,7 @@ fn pending_effect(step: &crate::executor::ExecutorStep) -> Option<String> {
                 | crate::conversations::ConversationAction::AutonomousUpdateSettings { .. }
                 | crate::conversations::ConversationAction::AutonomousSetWorkspacePolicy { .. }
                 | crate::conversations::ConversationAction::AutonomousSetLongTermTask { .. }
+                | crate::conversations::ConversationAction::AutonomousResolveItem { .. }
                 | crate::conversations::ConversationAction::StartTask { .. }
                 | crate::conversations::ConversationAction::StopTask { .. },
             intent,
@@ -2010,7 +2011,8 @@ impl RunContext {
                                     | ConversationAction::AutonomousPublishItem { .. }
                                     | ConversationAction::AutonomousUpdateSettings { .. }
                                     | ConversationAction::AutonomousSetWorkspacePolicy { .. }
-                                    | ConversationAction::AutonomousSetLongTermTask { .. }, .. }]);
+                                    | ConversationAction::AutonomousSetLongTermTask { .. }
+                                    | ConversationAction::AutonomousResolveItem { .. }, .. }]);
                             let read_only = plan.steps.iter().all(|step| matches!(step,
                                 ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
                                 ExecutorStep::Recall { .. } | ExecutorStep::Report { .. } |

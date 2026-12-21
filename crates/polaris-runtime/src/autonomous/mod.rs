@@ -18,6 +18,7 @@ pub use store::{
     detect_autonomous_kind, fallback_autonomous_title, is_background_autonomous,
     user_visible_goal_text, ActiveAutonomousItemRecord, AutonomousFeedbackRecord,
     AutonomousRunRecord, AutonomousSettingsPatch, AutonomousTaskOptions, CardResponse,
+    ResolveAutonomousItemInput,
     AutonomousWorkspacePolicy, AutonomousWorkspaceStatus, HostTelemetrySlotPattern, KnownWorkspace,
     LongTermTaskRecord, ProviderUsageWindowStats, RunningTaskBrief, UncertainMemoryCandidate,
     AUTONOMOUS_CYCLE_MARKER,

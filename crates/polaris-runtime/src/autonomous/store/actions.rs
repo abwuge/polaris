@@ -4,13 +4,25 @@
 use chrono::Utc;
 use polaris_core::{
     AutonomousFeedbackKind as Action, AutonomousItem, AutonomousItemKind,
-    AutonomousItemStatus as Status, ChatQuote, ChatQuoteSource, TaskId,
+    AutonomousItemResolution, AutonomousItemStatus as Status, ChatQuote, ChatQuoteSource, TaskId,
 };
 use sqlx::{Sqlite, Transaction};
 use uuid::Uuid;
 
 use super::{feedback_str, status_str};
 use crate::store::{Result, Store, StoreError};
+
+const MAX_RESOLUTION_REASON_CHARS: usize = 500;
+const MAX_RESOLUTION_EVIDENCE_BYTES: usize = 4 * 1024;
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolveAutonomousItemInput {
+    pub reason: String,
+    pub evidence: Option<String>,
+    pub commit_sha: Option<String>,
+    pub superseded_by_task_id: Option<TaskId>,
+    pub resolved_by_task_id: Option<TaskId>,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub enum CardResponse {
@@ -122,6 +134,127 @@ impl Store {
         if promoted {
             self.notify_task_metadata();
         }
+        self.notify_autonomous_changed();
+        Ok(item)
+    }
+
+    /// Close an active Launchpad item as `Superseded` with auditable reason and evidence,
+    /// without recording negative dismissal feedback into `autonomous_feedback`.
+    pub async fn resolve_autonomous_item(
+        &self,
+        id: Uuid,
+        input: ResolveAutonomousItemInput,
+    ) -> Result<AutonomousItem> {
+        let reason = self.redact(&input.reason).await.trim().to_owned();
+        if reason.is_empty()
+            || reason.chars().count() > MAX_RESOLUTION_REASON_CHARS
+            || reason.chars().any(|c| c.is_control() && c != '\n')
+        {
+            return Err(StoreError::Invalid(
+                "收口原因须为 1–500 字的有效文本".into(),
+            ));
+        }
+
+        let evidence = match input.evidence {
+            Some(raw) => {
+                let clean = self.redact(&raw).await.trim().to_owned();
+                if clean.is_empty() {
+                    None
+                } else if clean.len() > MAX_RESOLUTION_EVIDENCE_BYTES
+                    || clean
+                        .chars()
+                        .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return Err(StoreError::Invalid(
+                        "核验依据不能超过 4 KB 且不能包含非法控制字符".into(),
+                    ));
+                } else {
+                    Some(clean)
+                }
+            }
+            None => None,
+        };
+
+        let commit_sha = input
+            .commit_sha
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if commit_sha
+            .as_deref()
+            .is_some_and(|sha| !crate::worktree::is_commit_hash(sha))
+        {
+            return Err(StoreError::Invalid(
+                "收口卡片只能关联明确的提交哈希，请勿填写分支名或 HEAD".into(),
+            ));
+        }
+
+        if evidence.is_none() && commit_sha.is_none() && input.superseded_by_task_id.is_none() {
+            return Err(StoreError::Invalid(
+                "收口过时卡片需至少提供一项核验依据（evidence、commit_sha 或 superseded_by_task_id）".into(),
+            ));
+        }
+
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let raw: String = sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
+            .bind(id.to_string())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| StoreError::NotFound("找不到该自主协作卡片".into()))?;
+        let mut item: AutonomousItem = serde_json::from_str(&raw)?;
+        match item.status {
+            Status::Active => {}
+            Status::Superseded => {
+                return Err(StoreError::Invalid(
+                    "该卡片已被收口（superseded），无需重复关闭".into(),
+                ));
+            }
+            other => {
+                return Err(StoreError::Invalid(format!(
+                    "该卡片已处理（当前状态：{}），仅允许收口 active 状态卡片",
+                    status_str(other)
+                )));
+            }
+        }
+
+        let now = Utc::now();
+        item.status = Status::Superseded;
+        item.unread = false;
+        item.updated_at = now;
+        item.resolution = Some(AutonomousItemResolution {
+            reason,
+            evidence,
+            commit_sha,
+            superseded_by_task_id: input.superseded_by_task_id,
+            resolved_by_task_id: input.resolved_by_task_id,
+            resolved_at: now,
+        });
+        let encoded = serde_json::to_string(&item)?;
+        sqlx::query(
+            "UPDATE autonomous_items SET status = ?, unread = 0, updated_at = ?, body = ? WHERE id = ?",
+        )
+        .bind(status_str(Status::Superseded))
+        .bind(item.updated_at.to_rfc3339())
+        .bind(&encoded)
+        .bind(item.id.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+        let readback_raw: Option<String> =
+            sqlx::query_scalar("SELECT body FROM autonomous_items WHERE id = ?")
+                .bind(item.id.to_string())
+                .fetch_optional(&mut *tx)
+                .await?;
+        let readback = readback_raw
+            .as_deref()
+            .map(serde_json::from_str::<AutonomousItem>)
+            .transpose()?;
+        if readback.as_ref() != Some(&item) {
+            return Err(StoreError::Invalid("自主协作卡片收口回读不一致".into()));
+        }
+
+        tx.commit().await?;
         self.notify_autonomous_changed();
         Ok(item)
     }

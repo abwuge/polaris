@@ -47,6 +47,7 @@ impl OperationVerification {
                 | ConversationAction::AutonomousUpdateSettings { .. }
                 | ConversationAction::AutonomousSetWorkspacePolicy { .. }
                 | ConversationAction::AutonomousSetLongTermTask { .. }
+                | ConversationAction::AutonomousResolveItem { .. }
                 | ConversationAction::StartTask { .. }
                 | ConversationAction::StopTask { .. }, .. } => self.require("external state change"),
             _ => {}

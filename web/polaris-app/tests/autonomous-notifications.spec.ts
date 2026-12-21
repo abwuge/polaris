@@ -422,3 +422,69 @@ test('reconnects webrtc-direct transport after foreground health check closes de
   await expect(page.locator('.new-task-cta [data-autonomous-unread-badge]')).toHaveText('2');
   await expect(page).toHaveTitle('(2) Polaris');
 });
+
+test('superseded card update removes Launchpad item and clears its active alert banner without dismiss feedback', async ({ page }) => {
+  let socket!: WebSocketRoute;
+  let seq = 900;
+  const now = new Date().toISOString();
+  const staleItem: AutonomousItem = {
+    id: 'item-superseded-live-1',
+    kind: 'preview',
+    status: 'active',
+    workspace: '/repo/polaris',
+    title: 'Obsolete preview card',
+    summary: 'Waiting before mainline landed',
+    quick_replies: ['Accept', 'Dismiss'],
+    unread: true,
+    created_at: now,
+    updated_at: now,
+  };
+  let items: AutonomousItem[] = [staleItem];
+
+  await openFixtureApp(page, {
+    connect(ws) {
+      socket = ws;
+    },
+    command(command) {
+      if (command.type === 'get_autonomous_snapshot') {
+        return { type: 'autonomous_snapshot', snapshot: makeSnapshot(items) };
+      }
+    },
+  });
+
+  // Launchpad shows the active preview bubble initially.
+  await expect(page.getByText('Obsolete preview card')).toBeVisible();
+
+  // Server pushes a controlled `superseded` update followed by `autonomous_changed`.
+  const supersededItem: AutonomousItem = {
+    ...staleItem,
+    status: 'superseded',
+    unread: false,
+    resolution: {
+      reason: 'Already landed on mainline',
+      evidence: 'Verified commit on main',
+      commit_sha: 'abcdef1',
+      resolved_at: now,
+    },
+    updated_at: now,
+  };
+  items = [];
+  socket.send(
+    JSON.stringify({
+      seq: seq++,
+      correlation: null,
+      payload: { type: 'autonomous_item_updated', item: supersededItem },
+    }),
+  );
+  socket.send(
+    JSON.stringify({
+      seq: seq++,
+      correlation: null,
+      payload: { type: 'autonomous_changed' },
+    }),
+  );
+
+  // Card disappears immediately from Launchpad and unread title clears.
+  await expect(page.getByText('Obsolete preview card')).toHaveCount(0);
+  await expect(page).toHaveTitle('Polaris');
+});

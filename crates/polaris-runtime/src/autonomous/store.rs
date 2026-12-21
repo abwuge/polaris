@@ -2,7 +2,7 @@
 //! routines, usage metrics, and cross-workspace candidate discovery.
 
 mod actions;
-pub use actions::CardResponse;
+pub use actions::{CardResponse, ResolveAutonomousItemInput};
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -297,6 +297,7 @@ fn status_str(status: AutonomousItemStatus) -> &'static str {
         AutonomousItemStatus::Dismissed => "dismissed",
         AutonomousItemStatus::Reverted => "reverted",
         AutonomousItemStatus::Expired => "expired",
+        AutonomousItemStatus::Superseded => "superseded",
     }
 }
 
@@ -2030,6 +2031,7 @@ mod tests {
             preview_html: Some("<p>Preview</p>".into()),
             quick_replies: vec!["Ship it".into(), "Skip".into()],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -2340,6 +2342,7 @@ mod tests {
             preview_html: None,
             quick_replies: Vec::new(),
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at,
             updated_at: created_at,
@@ -2645,6 +2648,7 @@ mod tests {
             preview_html: None,
             quick_replies: vec![],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -2732,6 +2736,7 @@ mod tests {
             preview_html: None,
             quick_replies: vec![],
             commit_sha: None,
+            resolution: None,
             unread: true,
             created_at: now,
             updated_at: now,
@@ -2988,5 +2993,183 @@ mod tests {
         .unwrap();
 
         assert_eq!(store.today_autonomous_tokens().await.unwrap(), 1000);
+    }
+
+    #[tokio::test]
+    async fn resolve_autonomous_item_marks_superseded_with_audit_without_negative_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("polaris.db");
+        let store = Store::open(&db).await.unwrap();
+        let workspace = dir.path().to_string_lossy().to_string();
+        let task_id = store
+            .queue_task("origin task".into(), &workspace, true)
+            .await
+            .unwrap();
+        let landed_task = store
+            .queue_task("landed task".into(), &workspace, true)
+            .await
+            .unwrap();
+        let now = Utc::now();
+        let opp_key = "open_todo:resolve-test";
+        let item = AutonomousItem {
+            id: Uuid::new_v4(),
+            kind: AutonomousItemKind::Preview,
+            status: AutonomousItemStatus::Active,
+            workspace: Some(workspace.clone()),
+            task_id: Some(task_id),
+            title: "Outdated preview card".into(),
+            summary: "Superseded by mainline work".into(),
+            cost_summary: None,
+            preview_artifact_id: None,
+            preview_html: Some("<div>preview</div>".into()),
+            quick_replies: vec!["Accept".into(), "Dismiss".into()],
+            commit_sha: None,
+            resolution: None,
+            unread: true,
+            created_at: now,
+            updated_at: now,
+        };
+        store
+            .put_autonomous_item_with_opportunity(&item, Some(opp_key))
+            .await
+            .unwrap();
+
+        // Validation guards: empty reason, missing basis, and non-commit-hash commit_sha are rejected.
+        assert!(store
+            .resolve_autonomous_item(
+                item.id,
+                ResolveAutonomousItemInput {
+                    reason: "   ".into(),
+                    evidence: Some("verified".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err());
+        assert!(store
+            .resolve_autonomous_item(
+                item.id,
+                ResolveAutonomousItemInput {
+                    reason: "already done".into(),
+                    evidence: None,
+                    commit_sha: None,
+                    superseded_by_task_id: None,
+                    resolved_by_task_id: None,
+                },
+            )
+            .await
+            .is_err());
+        assert!(store
+            .resolve_autonomous_item(
+                item.id,
+                ResolveAutonomousItemInput {
+                    reason: "already done".into(),
+                    commit_sha: Some("HEAD".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .is_err());
+
+        // Subscribe to autonomous change notifications before resolving.
+        let mut autonomous_rx = store.subscribe_autonomous_changed();
+        let resolved = store
+            .resolve_autonomous_item(
+                item.id,
+                ResolveAutonomousItemInput {
+                    reason: "该预览建议已在主线落地".into(),
+                    evidence: Some("核验 crates/polaris-runtime 源码与提交记录确认已实现".into()),
+                    commit_sha: Some("abcdef1234".into()),
+                    superseded_by_task_id: Some(landed_task),
+                    resolved_by_task_id: Some(task_id),
+                },
+            )
+            .await
+            .unwrap();
+
+        // Must notify autonomous change channel for real-time Launchpad sync.
+        tokio::time::timeout(std::time::Duration::from_secs(1), autonomous_rx.changed())
+            .await
+            .expect("notify_autonomous_changed should fire")
+            .unwrap();
+
+        assert_eq!(resolved.status, AutonomousItemStatus::Superseded);
+        assert!(!resolved.unread);
+        assert!(resolved.updated_at >= item.updated_at);
+        let audit = resolved.resolution.as_ref().expect("resolution metadata");
+        assert_eq!(audit.reason, "该预览建议已在主线落地");
+        assert_eq!(
+            audit.evidence.as_deref(),
+            Some("核验 crates/polaris-runtime 源码与提交记录确认已实现")
+        );
+        assert_eq!(audit.commit_sha.as_deref(), Some("abcdef1234"));
+        assert_eq!(audit.superseded_by_task_id, Some(landed_task));
+        assert_eq!(audit.resolved_by_task_id, Some(task_id));
+
+        // Persisted DB columns & JSON body match.
+        let (db_status, db_unread): (String, i64) =
+            sqlx::query_as("SELECT status, unread FROM autonomous_items WHERE id = ?")
+                .bind(item.id.to_string())
+                .fetch_one(&store.pool)
+                .await
+                .unwrap();
+        assert_eq!(db_status, "superseded");
+        assert_eq!(db_unread, 0);
+        assert_eq!(
+            store.get_autonomous_item(item.id).await.unwrap(),
+            Some(resolved.clone())
+        );
+
+        // Must NEVER pollute autonomous_feedback with dismiss or any other feedback.
+        assert!(store
+            .list_recent_autonomous_feedback(0, 20)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Excluded from active/unread/record listings.
+        assert!(store.list_active_autonomous_items().await.unwrap().is_empty());
+        assert!(store.list_unread_autonomous_items().await.unwrap().is_empty());
+        assert!(store
+            .list_active_autonomous_item_records()
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Subsequent act_on_card or repeated resolve_autonomous_item is cleanly rejected
+        // and preserves the original resolution record.
+        assert!(store
+            .act_on_card(item.id, AutonomousFeedbackKind::Dismiss)
+            .await
+            .is_err());
+        let repeat_err = store
+            .resolve_autonomous_item(
+                item.id,
+                ResolveAutonomousItemInput {
+                    reason: "second attempt".into(),
+                    evidence: Some("other evidence".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(repeat_err.to_string().contains("superseded"));
+        assert_eq!(
+            store.get_autonomous_item(item.id).await.unwrap().unwrap().resolution,
+            resolved.resolution
+        );
+
+        // Once superseded, publishing a fresh card for the same opportunity_key is not blocked.
+        let replacement = AutonomousItem {
+            id: Uuid::new_v4(),
+            title: "Fresh follow-up card".into(),
+            ..item.clone()
+        };
+        assert!(store
+            .publish_autonomous_item(&replacement, Some(opp_key))
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(store.list_active_autonomous_items().await.unwrap().len(), 1);
     }
 }

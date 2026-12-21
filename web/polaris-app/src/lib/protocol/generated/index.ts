@@ -17,6 +17,7 @@ export * from "./AutonomousDecisionSummary";
 export * from "./AutonomousFeedbackKind";
 export * from "./AutonomousItem";
 export * from "./AutonomousItemKind";
+export * from "./AutonomousItemResolution";
 export * from "./AutonomousItemStatus";
 export * from "./AutonomousLaunchpadStyle";
 export * from "./AutonomousSettings";
