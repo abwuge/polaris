@@ -312,3 +312,161 @@ test('attaches arbitrary files via quiet icon button and drag-and-drop in both c
   await expect(page.locator('.chat-stream')).toContainText('notes.md');
 });
 
+test('image thumbnails tightly hug wide/tall images and message focus stays inside bounds', async ({ page }) => {
+  const taskId = 'layout-task-0';
+  let initialImages: ImageAttachment[] = [];
+  const messages: ChatMessage[] = [
+    {
+      id: 'msg-user-reply',
+      seq: 1,
+      task_id: taskId,
+      timestamp: new Date().toISOString(),
+      sender: { type: 'user' },
+      recipients: [],
+      kind: 'message',
+      content: 'Follow-up message for focus boundary check',
+      reply_to: null,
+      quote: null,
+      private: false,
+      images: [],
+      deliveries: [],
+    },
+  ];
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'start_task') {
+        initialImages = command.images ?? [];
+        return { type: 'task_started', task_id: taskId };
+      }
+      if (command.type === 'subscribe_task') {
+        return {
+          type: 'task_snapshot',
+          title: null,
+          task_id: command.task_id,
+          recent_events: [],
+          models: [],
+          agents: [],
+          messages,
+          use_memory: true,
+          decisions: [],
+          can_resume: false,
+          status: 'running',
+          goal_text: 'Check thumbnail fit and message focus ring bounds',
+          initial_images: initialImages,
+          progress: {
+            steps: 0,
+            tokens_used: 0,
+            wall_clock_secs: 0,
+            pct_used: 0,
+            recorded_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+            subtree_usage: { metered_events: 0, input_tokens: 0, output_tokens: 0, cached_input_tokens: 0, input_tokens_without_cache_breakdown: 0 },
+          },
+        };
+      }
+      if (command.type === 'get_task_chat') return { type: 'task_chat', task_id: command.task_id, messages };
+    },
+  });
+
+  // Generate real PNGs with wide (1600x300), landscape (800x600), and portrait (400x800) aspect ratios.
+  const pngs = await page.evaluate(() =>
+    [
+      [1600, 300],
+      [800, 600],
+      [400, 800],
+    ].map(([w, h], idx) => {
+      const canvas = document.createElement('canvas');
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext('2d')!;
+      ctx.fillStyle = idx === 0 ? '#2563eb' : idx === 1 ? '#16a34a' : '#dc2626';
+      ctx.fillRect(0, 0, w, h);
+      return {
+        name: `sample-${w}x${h}.png`,
+        base64: canvas.toDataURL('image/png').split(',')[1],
+      };
+    }),
+  );
+
+  const fileInput = page.locator('form.composer-card input[type="file"]');
+  await fileInput.setInputFiles(
+    pngs.map((item) => ({
+      name: item.name,
+      mimeType: 'image/png',
+      buffer: Buffer.from(item.base64, 'base64'),
+    })),
+  );
+
+  // Verify compact composer thumbnails tightly wrap their images (no extra grey borders).
+  const pendingThumbs = page.getByLabel('Images to send').locator('button.thumb');
+  await expect(pendingThumbs).toHaveCount(3);
+  for (let i = 0; i < 3; i++) {
+    const metrics = await pendingThumbs.nth(i).evaluate((btn) => {
+      const img = btn.querySelector('img')!;
+      const br = btn.getBoundingClientRect();
+      const ir = img.getBoundingClientRect();
+      return { bw: br.width, bh: br.height, iw: ir.width, ih: ir.height };
+    });
+    expect(metrics.bw).toBeLessThanOrEqual(112.5);
+    expect(Math.abs(metrics.bw - metrics.iw)).toBeLessThanOrEqual(3);
+    expect(Math.abs(metrics.bh - metrics.ih)).toBeLessThanOrEqual(3);
+  }
+
+  await page.getByRole('button', { name: 'Start Task' }).click();
+
+  // Verify attached chat thumbnails tightly wrap their images (especially the 1600x300 wide image).
+  const attachedThumbs = page.getByLabel('Attached images').locator('button.thumb');
+  await expect(attachedThumbs).toHaveCount(3);
+  for (let i = 0; i < 3; i++) {
+    const metrics = await attachedThumbs.nth(i).evaluate((btn) => {
+      const img = btn.querySelector('img')!;
+      const br = btn.getBoundingClientRect();
+      const ir = img.getBoundingClientRect();
+      return { bw: br.width, bh: br.height, iw: ir.width, ih: ir.height };
+    });
+    expect(metrics.bw).toBeLessThanOrEqual(224.5);
+    expect(metrics.bh).toBeLessThanOrEqual(158.5);
+    expect(Math.abs(metrics.bw - metrics.iw)).toBeLessThanOrEqual(3);
+    expect(Math.abs(metrics.bh - metrics.ih)).toBeLessThanOrEqual(3);
+  }
+
+  // Clicking a message row must not show a clipped default browser focus outline.
+  const goalArticle = page.locator('#chat-message-goal');
+  await goalArticle.click({ position: { x: 10, y: 10 } });
+  const goalFocusOnClick = await goalArticle.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      active: document.activeElement === el,
+      outlineStyle: style.outlineStyle,
+    };
+  });
+  expect(goalFocusOnClick.active).toBe(true);
+  expect(goalFocusOnClick.outlineStyle).toBe('none');
+
+  // Same for regular chat message rows; keyboard focus uses an inset outline inside the row.
+  const msgArticle = page.locator('#chat-message-msg-user-reply');
+  await msgArticle.click({ position: { x: 10, y: 10 } });
+  const msgFocusOnClick = await msgArticle.evaluate((el) => ({
+    active: document.activeElement === el,
+    outlineStyle: getComputedStyle(el).outlineStyle,
+  }));
+  expect(msgFocusOnClick.active).toBe(true);
+  expect(msgFocusOnClick.outlineStyle).toBe('none');
+
+  // Verify keyboard-triggered :focus-visible uses an inset outline so left/right sides are never clipped.
+  await page.keyboard.press('Tab');
+  await goalArticle.evaluate((el) => (el as HTMLElement).focus({ preventScroll: true }));
+  const goalKeyboardFocus = await goalArticle.evaluate((el) => {
+    const style = getComputedStyle(el);
+    return {
+      matchesFocusVisible: el.matches(':focus-visible'),
+      outlineStyle: style.outlineStyle,
+      outlineOffset: parseFloat(style.outlineOffset),
+    };
+  });
+  if (goalKeyboardFocus.matchesFocusVisible) {
+    expect(goalKeyboardFocus.outlineStyle).toBe('solid');
+    expect(goalKeyboardFocus.outlineOffset).toBeLessThanOrEqual(-2);
+  }
+});
+
+

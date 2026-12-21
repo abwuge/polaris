@@ -779,6 +779,18 @@
     min-width: 0;
   }
 
+  .tool-group-row:focus,
+  .msg.is-tool:focus {
+    outline: none;
+  }
+
+  .tool-group-row:focus-visible,
+  .msg.is-tool:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -3px;
+    border-radius: var(--radius-sm);
+  }
+
   .single-rail,
   .phase-rail-root {
     min-width: 0;

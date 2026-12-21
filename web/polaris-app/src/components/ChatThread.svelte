@@ -1968,6 +1968,15 @@
     background: var(--msg-hover-bg);
   }
 
+  .static-msg:focus {
+    outline: none;
+  }
+
+  .static-msg:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -3px;
+  }
+
   .static-msg:global(.msg-flash) {
     animation: static-flash 1.4s ease;
   }
@@ -1994,6 +2003,10 @@
     border: 1px solid var(--border-strong);
     box-shadow: var(--shadow-lg);
     animation: selection-bar-in-above 0.14s cubic-bezier(0.22, 1, 0.36, 1);
+  }
+
+  .selection-quote-bar:focus {
+    outline: none;
   }
 
   .selection-quote-bar[data-placement="below"] {

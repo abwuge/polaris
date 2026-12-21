@@ -176,11 +176,24 @@
 {/if}
 
 <style>
-  .images { display: flex; flex-wrap: wrap; gap: 8px; margin: 6px 0; }
-  .preview { position: relative; max-width: 100%; }
+  .images {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 8px;
+    margin: 6px 0;
+  }
+  .preview {
+    position: relative;
+    max-width: min(100%, 224px);
+  }
+  .preview.compact {
+    max-width: min(100%, 112px);
+  }
   .thumb {
     display: block;
     position: relative;
+    max-width: 100%;
     padding: 0;
     border: 1px solid var(--border);
     border-radius: 6px;
@@ -189,27 +202,24 @@
     cursor: zoom-in;
     transition: border-color 120ms ease;
   }
-  .thumb:hover,
+  .thumb:hover:not(:disabled),
   .thumb:focus-visible {
+    background: transparent;
     border-color: var(--accent, var(--border));
   }
   .thumb img {
     display: block;
     width: auto;
     height: auto;
-    max-width: min(100%, 224px);
+    max-width: 100%;
     max-height: 156px;
   }
-  .preview.compact .thumb {
-    min-width: 64px;
-    min-height: 64px;
-    display: grid;
-    place-items: center;
-    background: var(--bg-surface-2);
-  }
   .preview.compact .thumb img {
-    max-width: 112px;
+    min-width: 56px;
+    min-height: 56px;
+    max-width: 100%;
     max-height: 88px;
+    object-fit: cover;
   }
   .expand {
     position: absolute;

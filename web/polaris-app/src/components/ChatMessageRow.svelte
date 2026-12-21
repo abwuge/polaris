@@ -479,6 +479,15 @@
     background: var(--msg-hover-bg);
   }
 
+  .msg:focus {
+    outline: none;
+  }
+
+  .msg:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -3px;
+  }
+
   .msg:global(.msg-flash) {
     animation: msg-flash 1.4s ease;
   }
