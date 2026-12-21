@@ -4,11 +4,11 @@ use std::{
     future::Future,
     path::Path,
     process::Stdio,
-    time::Duration,
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc,
     },
+    time::Duration,
 };
 
 use anyhow::{Context, Result};
@@ -16,7 +16,7 @@ use polaris_core::{PluginSetting, RuntimeTuning};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::Value;
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
+    io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader},
     process::Command,
     sync::{mpsc, watch, Semaphore},
 };
@@ -234,10 +234,99 @@ enum Payload {
     Result(Result<Value, String>),
 }
 
+/// Maximum JSON-line frame size accepted on host and plugin stdio pipes.
+pub(crate) const MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+const STREAM_CHANNEL_CAPACITY: usize = 256;
+const OUTGOING_CHANNEL_CAPACITY: usize = 64;
+
+#[cfg(unix)]
+fn kill_process_group(pid: u32) {
+    if pid == 0 {
+        return;
+    }
+    if let Ok(pgid) = i32::try_from(pid) {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        const SIGKILL: i32 = 9;
+        // SAFETY: `pgid > 0`, targeting only the child's own process group
+        // created via `Command::process_group(0)`.
+        unsafe {
+            let _ = kill(-pgid, SIGKILL);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
+struct ProcessGroupGuard(Arc<AtomicU32>);
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        let pid = self.0.swap(0, Ordering::AcqRel);
+        kill_process_group(pid);
+    }
+}
+
+/// Cancellation-safe line reader enforcing a strict maximum byte limit per line.
+struct BoundedLines<R> {
+    reader: R,
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl<R: AsyncBufRead + Unpin> BoundedLines<R> {
+    fn new(reader: R, max_bytes: usize) -> Self {
+        Self {
+            reader,
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+
+    async fn next_line(&mut self) -> Result<Option<String>> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.buf.is_empty() {
+                    return Ok(None);
+                }
+                break;
+            }
+            if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+                if self.buf.len().saturating_add(pos) > self.max_bytes {
+                    self.buf.clear();
+                    self.reader.consume(pos + 1);
+                    anyhow::bail!("插件通信单帧超出上限（>{} 字节）", self.max_bytes);
+                }
+                self.buf.extend_from_slice(&available[..pos]);
+                self.reader.consume(pos + 1);
+                break;
+            }
+            if self.buf.len().saturating_add(available.len()) > self.max_bytes {
+                let len = available.len();
+                self.buf.clear();
+                self.reader.consume(len);
+                anyhow::bail!("插件通信单帧超出上限（>{} 字节）", self.max_bytes);
+            }
+            self.buf.extend_from_slice(available);
+            let len = available.len();
+            self.reader.consume(len);
+        }
+        let mut raw = std::mem::take(&mut self.buf);
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        let line = String::from_utf8(raw).context("插件通信帧不是有效 UTF-8")?;
+        Ok(Some(line))
+    }
+}
+
 enum Job {
     Request {
         message: Message,
-        reply: mpsc::UnboundedSender<Payload>,
+        reply: mpsc::Sender<Payload>,
     },
     Cancel(u64),
 }
@@ -247,9 +336,16 @@ pub struct Worker {
     jobs: mpsc::UnboundedSender<Job>,
     next: AtomicU64,
     task: tokio::task::AbortHandle,
+    child_pid: Arc<AtomicU32>,
     capacity: Semaphore,
     alive: Arc<AtomicBool>,
     closed: watch::Sender<bool>,
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 struct Cancel<'a> {
@@ -279,8 +375,8 @@ impl Worker {
     ) -> Result<Arc<Self>> {
         anyhow::ensure!(policy.max_in_flight > 0, "worker concurrency must be positive");
         std::fs::create_dir_all(data_dir)?;
-        let mut child = Command::new(executable)
-            .args(args)
+        let mut cmd = Command::new(executable);
+        cmd.args(args)
             .env(POLICY, serde_json::to_string(&policy)?)
             .env_remove("POLARIS_HOME")
             .env("POLARIS_PLUGIN_DATA", data_dir)
@@ -288,20 +384,27 @@ impl Worker {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
-            .kill_on_drop(true)
-            .spawn()
-            .context("启动插件进程")?;
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+        let mut child = cmd.spawn().context("启动插件进程")?;
+        let child_pid = Arc::new(AtomicU32::new(child.id().unwrap_or(0)));
+        let task_pid = child_pid.clone();
         let mut input = child.stdin.take().context("plugin stdin")?;
-        let mut output = BufReader::new(child.stdout.take().context("plugin stdout")?).lines();
+        let mut output = BoundedLines::new(
+            BufReader::new(child.stdout.take().context("plugin stdout")?),
+            MAX_FRAME_BYTES,
+        );
         let (jobs, mut queue) = mpsc::unbounded_channel();
         let alive = Arc::new(AtomicBool::new(true));
         let running = alive.clone();
         let (closed, _) = watch::channel(false);
         let closed_tx = closed.clone();
         let task = tokio::spawn(async move {
+            let _pg_guard = ProcessGroupGuard(task_pid.clone());
             // Reading and writing must be independently polled. Large requests
             // and responses can each exceed an OS pipe's capacity.
-            let (outgoing, mut frames) = mpsc::unbounded_channel();
+            let (outgoing, mut frames) = mpsc::channel::<Message>(OUTGOING_CHANNEL_CAPACITY);
             let writer = async {
                 while let Some(message) = frames.recv().await {
                     if write_frame(&mut input, &message, policy.frame_write).await.is_err() {
@@ -311,11 +414,12 @@ impl Worker {
             };
             // Keep pending replies outside the read future so their receivers
             // cannot observe a disconnect before the worker is marked dead.
-            let mut pending = HashMap::<u64, mpsc::UnboundedSender<Payload>>::new();
+            let mut pending = HashMap::<u64, mpsc::Sender<Payload>>::new();
+            let mut next_outgoing: Option<Message> = None;
             let reader = async {
                 loop {
                     tokio::select! {
-                        job = queue.recv() => {
+                        job = queue.recv(), if next_outgoing.is_none() => {
                             let message = match job {
                                 Some(Job::Request { message: message @ Message::Request { id, .. }, reply }) => {
                                     if reply.is_closed() { continue; }
@@ -328,15 +432,27 @@ impl Worker {
                                 }
                                 _ => break,
                             };
-                            if outgoing.send(message).is_err() { break; }
+                            next_outgoing = Some(message);
+                        }
+                        permit = outgoing.reserve(), if next_outgoing.is_some() => {
+                            let Ok(permit) = permit else { break };
+                            permit.send(next_outgoing.take().unwrap());
                         }
                         line = output.next_line() => {
                             let Ok(Some(line)) = line else { break };
                             let Ok(reply) = serde_json::from_str::<Response>(&line) else { break };
-                            if let Some(sender) = pending.get(&reply.id) {
+                            if let Some(sender) = pending.get(&reply.id).cloned() {
                                 let done = matches!(reply.payload, Payload::Result(_));
-                                let _ = sender.send(reply.payload);
-                                if done { pending.remove(&reply.id); }
+                                let send_res = match sender.try_send(reply.payload) {
+                                    Ok(()) => Ok(()),
+                                    Err(mpsc::error::TrySendError::Full(payload)) => {
+                                        sender.send(payload).await.map_err(|_| ())
+                                    }
+                                    Err(mpsc::error::TrySendError::Closed(_)) => Err(()),
+                                };
+                                if done || send_res.is_err() {
+                                    pending.remove(&reply.id);
+                                }
                             }
                         }
                     }
@@ -352,12 +468,16 @@ impl Worker {
             queue.close();
             drop(pending);
             drop(queue);
+            let pid = task_pid.swap(0, Ordering::AcqRel);
+            kill_process_group(pid);
             let _ = child.kill().await;
+            let _ = child.wait().await;
         });
         Ok(Arc::new(Self {
             jobs,
             next: AtomicU64::new(1),
             task: task.abort_handle(),
+            child_pid,
             capacity: Semaphore::new(policy.max_in_flight as usize),
             policy,
             alive,
@@ -380,7 +500,16 @@ impl Worker {
     pub fn stop(&self) {
         self.alive.store(false, Ordering::Release);
         self.closed.send_replace(true);
+        let pid = self.child_pid.swap(0, Ordering::AcqRel);
+        kill_process_group(pid);
         self.task.abort();
+    }
+
+    fn streaming_idle_timeout(&self) -> Duration {
+        self.policy
+            .model_idle
+            .saturating_add(self.policy.model_connect)
+            .max(Duration::from_millis(50))
     }
 
     pub async fn call<T: DeserializeOwned>(&self, method: &str, data: impl Serialize) -> Result<T> {
@@ -388,7 +517,8 @@ impl Worker {
     }
 
     /// Provider transports enforce stream idle limits. A progressing completion
-    /// may outlive a normal RPC, so only bound its admission to the worker.
+    /// may outlive a normal RPC, so the host enforces a per-event idle watchdog
+    /// while bounding admission to the worker.
     pub async fn complete<T: DeserializeOwned>(&self, data: impl Serialize) -> Result<T> {
         self.request(
             "complete",
@@ -423,7 +553,7 @@ impl Worker {
             .context(DEAD)?;
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let streaming = model.is_some();
-        let (reply, mut answer) = mpsc::unbounded_channel();
+        let (reply, mut answer) = mpsc::channel(STREAM_CHANNEL_CAPACITY);
         self.jobs
             .send(Job::Request {
                 message: Message::Request {
@@ -440,11 +570,15 @@ impl Worker {
             id,
             received: false,
         };
+        let stream_idle = self.streaming_idle_timeout();
+        let mut stream_deadline = tokio::time::Instant::now() + stream_idle;
         loop {
             // Deliver events on the caller's task, in order, before returning
             // its final result. The worker reader has no per-request task locals.
             let payload = if streaming {
-                answer.recv().await
+                tokio::time::timeout_at(stream_deadline, answer.recv())
+                    .await
+                    .context("插件流式生成空闲超时")?
             } else {
                 tokio::time::timeout_at(deadline, answer.recv())
                     .await
@@ -453,6 +587,7 @@ impl Worker {
             match payload {
                 Some(Payload::Event(event)) => {
                     anyhow::ensure!(streaming, "非模型请求收到了生成事件");
+                    stream_deadline = tokio::time::Instant::now() + stream_idle;
                     stream_event(event);
                 }
                 Some(Payload::Result(result)) => {
@@ -478,8 +613,21 @@ where
 
 async fn serve_io<F, Fut>(
     input: impl AsyncRead + Unpin,
+    stdout: impl AsyncWrite + Unpin,
+    handle: F,
+) -> Result<()>
+where
+    F: Fn(String, Value) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<Value>> + Send + 'static,
+{
+    serve_io_with_limit(input, stdout, handle, MAX_FRAME_BYTES).await
+}
+
+async fn serve_io_with_limit<F, Fut>(
+    input: impl AsyncRead + Unpin,
     mut stdout: impl AsyncWrite + Unpin,
     handle: F,
+    max_frame_bytes: usize,
 ) -> Result<()>
 where
     F: Fn(String, Value) -> Fut + Send + Sync + 'static,
@@ -487,9 +635,9 @@ where
 {
     use futures_util::FutureExt;
     let frame_write = WorkerPolicy::from_host()?.frame_write;
-    let mut lines = BufReader::new(input).lines();
-    let (completed, mut responses) = mpsc::unbounded_channel::<Response>();
-    let (outgoing, mut frames) = mpsc::unbounded_channel::<Response>();
+    let mut lines = BoundedLines::new(BufReader::new(input), max_frame_bytes);
+    let (completed, mut responses) = mpsc::channel::<Response>(STREAM_CHANNEL_CAPACITY);
+    let (outgoing, mut frames) = mpsc::channel::<Response>(OUTGOING_CHANNEL_CAPACITY);
     let mut running = HashMap::<u64, tokio::task::JoinHandle<()>>::new();
 
     let writer = async {
@@ -499,6 +647,7 @@ where
         Ok(())
     };
     let reader = async {
+        let mut next_response: Option<Response> = None;
         loop {
             tokio::select! {
                 line = lines.next_line() => {
@@ -514,8 +663,10 @@ where
                                 let task = async {
                                     if let Some(model) = model {
                                         let tx = reply.clone();
+                                        // Bounded backpressure on synchronous UI progress events
+                                        // prevents runaway streams from exhausting memory.
                                         let sink = Arc::new(move |event| {
-                                            let _ = tx.send(Response { id, payload: Payload::Event(event) });
+                                            let _ = tx.try_send(Response { id, payload: Payload::Event(event) });
                                         });
                                         model.scope(sink, task).await
                                     } else {
@@ -525,7 +676,7 @@ where
                                 let result = std::panic::AssertUnwindSafe(task).catch_unwind().await
                                     .map_err(|_| "插件请求处理程序异常终止".to_owned())
                                     .and_then(|r| r.map_err(|error| error.to_string()));
-                                let _ = reply.send(Response { id, payload: Payload::Result(result) });
+                                let _ = reply.send(Response { id, payload: Payload::Result(result) }).await;
                             }));
                         }
                         Message::Cancel { id } => {
@@ -533,13 +684,19 @@ where
                         }
                     }
                 }
-                Some(response) = responses.recv() => {
+                Some(response) = responses.recv(), if next_response.is_none() => {
                     if running.contains_key(&response.id) {
                         if matches!(response.payload, Payload::Result(_)) {
                             running.remove(&response.id);
                         }
-                        outgoing.send(response).map_err(|_| anyhow::anyhow!(DEAD))?;
+                        next_response = Some(response);
                     }
+                }
+                permit = outgoing.reserve(), if next_response.is_some() => {
+                    let Ok(permit) = permit else {
+                        break Err(anyhow::anyhow!(DEAD));
+                    };
+                    permit.send(next_response.take().unwrap());
                 }
             }
         }
@@ -729,5 +886,174 @@ mod tests {
         }).await.expect("full duplex communication stalled");
         drop(host_input);
         plugin.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn bounded_lines_enforces_limit_across_chunks_and_serve_io_rejects_oversized_frame() {
+        let (mut writer, reader) = tokio::io::duplex(64);
+        let mut lines = BoundedLines::new(BufReader::new(reader), 16);
+        writer.write_all(b"hello\r\n").await.unwrap();
+        assert_eq!(lines.next_line().await.unwrap().as_deref(), Some("hello"));
+        writer.write_all(b"0123456789abcdefX").await.unwrap();
+        let err = lines.next_line().await.unwrap_err();
+        assert!(err.to_string().contains("超出上限"), "{err}");
+
+        // Plugin side `serve_io_with_limit` also rejects an oversized request line.
+        let (mut host_in, plugin_in) = tokio::io::duplex(256);
+        let (plugin_out, _host_out) = tokio::io::duplex(256);
+        let plugin = tokio::spawn(serve_io_with_limit(
+            plugin_in,
+            plugin_out,
+            |_m, d| async move { Ok(d) },
+            32,
+        ));
+        host_in.write_all(&vec![b'x'; 64]).await.unwrap();
+        let err = plugin.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("超出上限"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn bounded_stream_channel_handles_event_burst_and_delivers_final_result() {
+        let (mut host_in, plugin_in) = tokio::io::duplex(4096);
+        let (plugin_out, host_out) = tokio::io::duplex(4096);
+        let mut host_out = BoundedLines::new(BufReader::new(host_out), MAX_FRAME_BYTES);
+        let plugin = tokio::spawn(serve_io(plugin_in, plugin_out, |_m, _d| async move {
+            // Burst more events than STREAM_CHANNEL_CAPACITY without deadlocking or OOMing.
+            for _ in 0..(STREAM_CHANNEL_CAPACITY * 4) {
+                stream_event(StreamEvent::Reasoning);
+            }
+            Ok(Value::String("done".into()))
+        }));
+        write_line(
+            &mut host_in,
+            &Message::Request {
+                id: 1,
+                method: "complete".into(),
+                data: Value::Null,
+                model: Some(ModelContext {
+                    single_send: false,
+                    http_fallback: false,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        let mut got_result = false;
+        while let Some(line) = host_out.next_line().await.unwrap() {
+            let resp: Response = serde_json::from_str(&line).unwrap();
+            if let Payload::Result(Ok(val)) = resp.payload {
+                assert_eq!(val, Value::String("done".into()));
+                got_result = true;
+                break;
+            }
+        }
+        assert!(got_result);
+        drop(host_in);
+        plugin.await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_drop_kills_entire_process_group_including_grandchildren() {
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("grandchild.pid");
+        let script = format!(
+            "sleep 60 & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let worker = Worker::start_with_args(
+            Path::new("/bin/sh"),
+            &["-c", &script],
+            &dir.path().join("data"),
+            &dir.path().join("creds"),
+            WorkerPolicy::default(),
+        )
+        .unwrap();
+
+        // Wait for grandchild PID to be written.
+        let mut grandchild_pid = None;
+        for _ in 0..50 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    grandchild_pid = Some(pid);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let grandchild_pid = grandchild_pid.expect("grandchild process should have started");
+        assert_eq!(unsafe { kill(grandchild_pid, 0) }, 0);
+
+        // Dropping Worker must automatically stop and kill the entire process group.
+        drop(worker);
+
+        let mut exited = false;
+        for _ in 0..50 {
+            if unsafe { kill(grandchild_pid, 0) } != 0 {
+                exited = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(exited, "grandchild pid {grandchild_pid} survived Worker drop");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_streaming_idle_watchdog_resets_on_events_and_releases_semaphore() {
+        let dir = tempfile::tempdir().unwrap();
+        // A tiny shell worker:
+        // - Request 1 ("complete"): emits two Reasoning events 90ms apart (total 180ms > 150ms idle),
+        //   then hangs silently until cancelled/next line.
+        // - Request 2 ("ping"): immediately returns {"id":2,"result":{"Ok":"pong"}}.
+        let script = r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"complete"'*)
+      sleep 0.08
+      printf '{"id":1,"event":"Reasoning"}\n'
+      sleep 0.08
+      printf '{"id":1,"event":"Reasoning"}\n'
+      ;;
+    *'"method":"ping"'*)
+      printf '{"id":2,"result":{"Ok":"pong"}}\n'
+      ;;
+  esac
+done
+"#;
+        let mut policy = WorkerPolicy::default();
+        policy.max_in_flight = 1;
+        policy.request = Duration::from_secs(2);
+        policy.model_connect = Duration::from_millis(20);
+        policy.model_idle = Duration::from_millis(130); // total watchdog = 150ms
+
+        let worker = Worker::start_with_args(
+            Path::new("/bin/sh"),
+            &["-c", script],
+            &dir.path().join("data"),
+            &dir.path().join("creds"),
+            policy,
+        )
+        .unwrap();
+
+        let started = tokio::time::Instant::now();
+        let err = worker.complete::<Value>(Value::Null).await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("空闲超时"),
+            "expected streaming idle watchdog error, got: {err}"
+        );
+        // Must have survived past the first 150ms because events at 80ms & 160ms reset the watchdog.
+        assert!(
+            elapsed >= Duration::from_millis(240),
+            "watchdog should reset on each event (elapsed: {elapsed:?})"
+        );
+        // Semaphore permit (max_in_flight=1) must be released so a subsequent RPC succeeds.
+        let pong: String = worker.call("ping", Value::Null).await.unwrap();
+        assert_eq!(pong, "pong");
+        worker.stop();
     }
 }

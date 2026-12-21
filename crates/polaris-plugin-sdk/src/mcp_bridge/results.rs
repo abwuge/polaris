@@ -3,7 +3,7 @@
 //! outside the scoped sandbox. Keeping redacted outputs inside the disposable
 //! endpoint lets the model read additional pages without repeating the operation.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
@@ -72,16 +72,79 @@ struct Read {
     pattern: Option<String>,
 }
 
+const DEFAULT_MAX_ENTRIES: usize = 128;
+const DEFAULT_MAX_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+const MAX_EVICTED_HISTORY: usize = 1024;
+
+#[derive(Default)]
+struct PageStore {
+    entries: HashMap<String, Arc<String>>,
+    order: VecDeque<String>,
+    total_bytes: usize,
+    evicted: HashSet<String>,
+    evicted_order: VecDeque<String>,
+}
+
+impl PageStore {
+    fn remove_entry(&mut self, id: &str) {
+        if let Some(prev) = self.entries.remove(id) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+            if let Some(pos) = self.order.iter().position(|item| item == id) {
+                self.order.remove(pos);
+            }
+        }
+    }
+
+    fn touch(&mut self, id: &str) {
+        if let Some(pos) = self.order.iter().position(|item| item == id) {
+            if let Some(key) = self.order.remove(pos) {
+                self.order.push_back(key);
+            }
+        }
+    }
+
+    fn record_evicted(&mut self, id: String) {
+        if self.evicted.insert(id.clone()) {
+            self.evicted_order.push_back(id);
+            while self.evicted_order.len() > MAX_EVICTED_HISTORY {
+                if let Some(oldest) = self.evicted_order.pop_front() {
+                    self.evicted.remove(&oldest);
+                }
+            }
+        }
+    }
+
+    fn clear_evicted(&mut self, id: &str) {
+        if self.evicted.remove(id) {
+            if let Some(pos) = self.evicted_order.iter().position(|item| item == id) {
+                self.evicted_order.remove(pos);
+            }
+        }
+    }
+}
+
 pub(crate) struct Pages {
-    data: Mutex<HashMap<String, Arc<String>>>,
+    store: Mutex<PageStore>,
     limits: PageLimits,
+    max_entries: usize,
+    max_total_bytes: usize,
 }
 
 impl Pages {
     pub(crate) fn new(limits: PageLimits) -> Self {
+        Self::with_capacity(limits, DEFAULT_MAX_ENTRIES, DEFAULT_MAX_TOTAL_BYTES)
+    }
+
+    pub(crate) fn with_capacity(
+        limits: PageLimits,
+        max_entries: usize,
+        max_total_bytes: usize,
+    ) -> Self {
         Self {
-            data: Mutex::default(),
+            store: Mutex::default(),
             limits,
+            max_entries: max_entries.max(1),
+            max_total_bytes: max_total_bytes.max(1),
         }
     }
 
@@ -90,15 +153,35 @@ impl Pages {
             return Ok(text);
         }
         let first = self.page(id, &text, 0, None)?;
-        self.data
-            .lock()
-            .unwrap()
-            .insert(id.to_owned(), Arc::new(text));
+        let mut store = self.store.lock().unwrap();
+        store.remove_entry(id);
+        store.clear_evicted(id);
+        let size = text.len();
+        if size > self.max_total_bytes {
+            store.record_evicted(id.to_owned());
+            return Ok(first);
+        }
+        while store.entries.len() >= self.max_entries
+            || store.total_bytes.saturating_add(size) > self.max_total_bytes
+        {
+            let Some(victim_id) = store.order.pop_front() else {
+                break;
+            };
+            if let Some(victim) = store.entries.remove(&victim_id) {
+                store.total_bytes = store.total_bytes.saturating_sub(victim.len());
+            }
+            store.record_evicted(victim_id);
+        }
+        store.entries.insert(id.to_owned(), Arc::new(text));
+        store.order.push_back(id.to_owned());
+        store.total_bytes = store.total_bytes.saturating_add(size);
         Ok(first)
     }
 
     pub(crate) fn forget(&self, id: &str) {
-        self.data.lock().unwrap().remove(id);
+        let mut store = self.store.lock().unwrap();
+        store.remove_entry(id);
+        store.clear_evicted(id);
     }
 
     pub(crate) fn read(&self, arguments: &Value) -> Value {
@@ -114,8 +197,20 @@ impl Pages {
                 true,
             );
         };
-        let Some(text) = self.data.lock().unwrap().get(&result_id).cloned() else {
-            return response("Result unavailable in this session.".into(), Vec::new(), true);
+        let lookup = {
+            let mut store = self.store.lock().unwrap();
+            if let Some(text) = store.entries.get(&result_id).cloned() {
+                store.touch(&result_id);
+                Ok(text)
+            } else if store.evicted.contains(&result_id) {
+                Err("Result was evicted from the in-session cache due to capacity limits; re-run the operation if needed.")
+            } else {
+                Err("Result unavailable in this session.")
+            }
+        };
+        let text = match lookup {
+            Ok(text) => text,
+            Err(message) => return response(message.into(), Vec::new(), true),
         };
         if !text.is_char_boundary(offset) || pattern.as_deref() == Some("") {
             return response(
@@ -350,5 +445,68 @@ mod tests {
             .as_str()
             .unwrap()
             .ends_with("[byte 1003] 乙\n"));
+    }
+
+    #[test]
+    fn lru_evicts_by_entry_count_and_reports_evicted_cursor() {
+        let limits = PageLimits {
+            inline: 512,
+            before: 32,
+            after: 32,
+        };
+        let pages = Pages::with_capacity(limits, 2, 100_000);
+        pages.first("a", "a".repeat(1000)).unwrap();
+        pages.first("b", "b".repeat(1000)).unwrap();
+        // Touch "a" so "b" becomes least recently used.
+        assert_eq!(pages.read(&json!({"result_id": "a"}))["isError"], false);
+        pages.first("c", "c".repeat(1000)).unwrap();
+
+        assert_eq!(pages.read(&json!({"result_id": "a"}))["isError"], false);
+        assert_eq!(pages.read(&json!({"result_id": "c"}))["isError"], false);
+        let evicted = pages.read(&json!({"result_id": "b"}));
+        assert_eq!(evicted["isError"], true);
+        let msg = evicted["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("evicted"), "expected eviction hint, got: {msg}");
+
+        let unknown = pages.read(&json!({"result_id": "never-existed"}));
+        assert_eq!(unknown["isError"], true);
+        assert!(unknown["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unavailable"));
+    }
+
+    #[test]
+    fn total_byte_budget_evicts_old_entries_and_handles_oversized_single_entry() {
+        let limits = PageLimits {
+            inline: 512,
+            before: 32,
+            after: 32,
+        };
+        let pages = Pages::with_capacity(limits, 16, 2500);
+        pages.first("first", "1".repeat(1000)).unwrap();
+        pages.first("second", "2".repeat(1000)).unwrap();
+        pages.first("third", "3".repeat(1000)).unwrap();
+
+        // "first" must have been evicted to keep total_bytes <= 2500.
+        let evicted = pages.read(&json!({"result_id": "first"}));
+        assert_eq!(evicted["isError"], true);
+        assert!(evicted["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("evicted"));
+        assert_eq!(pages.read(&json!({"result_id": "second"}))["isError"], false);
+        assert_eq!(pages.read(&json!({"result_id": "third"}))["isError"], false);
+
+        // Single entry larger than total budget still returns first page without OOM,
+        // and subsequent reads clearly report eviction.
+        let first_page = pages.first("huge", "h".repeat(3000)).unwrap();
+        assert!(first_page.len() <= limits.inline);
+        let huge_read = pages.read(&json!({"result_id": "huge", "offset": 512}));
+        assert_eq!(huge_read["isError"], true);
+        assert!(huge_read["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("evicted"));
     }
 }

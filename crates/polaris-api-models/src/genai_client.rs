@@ -148,8 +148,15 @@ impl LlmClient for GenaiClient {
             AdapterKind::OpenAIResp, request.model.id.clone(),
         )).await.map_err(provider_error)?;
         let token = target.auth.single_key_value().ok();
-        polaris_responses::image_generation::generate(self.http.regular(target.endpoint.base_url()), target.endpoint.base_url(),
-            token.as_deref(), request, None).await
+        polaris_responses::image_generation::generate_with_idle(
+            self.http.single_attempt(target.endpoint.base_url()),
+            target.endpoint.base_url(),
+            token.as_deref(),
+            request,
+            None,
+            self.http.idle_timeout(),
+        )
+        .await
     }
 
     fn uses_remote_compaction(&self, model: &polaris_plugin_sdk::llm::ModelId) -> bool {
@@ -246,7 +253,14 @@ impl LlmClient for GenaiClient {
             let target = client.resolve_service_target(ModelIden::new(AdapterKind::Ollama, request.model.id.clone()))
                 .await.map_err(provider_error)?;
             let http = if bounded { self.http.single_attempt(target.endpoint.base_url()) } else { self.http.regular(target.endpoint.base_url()) };
-            return ollama::complete(http, target, request).await;
+            return ollama::complete(
+                http,
+                target,
+                request,
+                self.http.idle_timeout(),
+                self.http.repetition,
+            )
+            .await;
         }
 
         let messages: Vec<ChatMessage> =
@@ -284,18 +298,111 @@ impl LlmClient for GenaiClient {
         let response = client.exec_chat_stream(model, chat_req, Some(&options))
             .await
             .map_err(|error| visual_provider_error(error, has_images))?;
-        let mut stream = response.stream;
-        let mut text = String::new();
-        while let Some(event) = stream.next().await {
-            match event.map_err(|error| visual_provider_error(error, has_images))? {
-                ChatStreamEvent::Chunk(chunk) => text.push_str(&chunk.content),
-                ChatStreamEvent::ToolCallChunk(_) => return Err(unexpected_tool()),
-                ChatStreamEvent::End(end) => return finish_genai(&self.protocol, text, end),
-                _ => {}
-            }
-        }
-        Err(LlmError::transient(TransientKind::InterruptedStream))
+        consume_genai_stream(
+            &self.protocol,
+            response.stream,
+            has_images,
+            self.http.idle_timeout(),
+            self.http.repetition,
+            MAX_STREAM_TEXT_BYTES,
+        )
+        .await
     }
+}
+
+/// Cumulative UTF-8 byte cap for non-Responses text inference streams.
+pub(super) const MAX_STREAM_TEXT_BYTES: usize = 8 * 1024 * 1024;
+
+pub(super) struct TextStreamGuard {
+    text: String,
+    max_text_bytes: usize,
+    policy: polaris_plugin_sdk::plugin_io::RepetitionPolicy,
+    text_watch: polaris_responses::RepetitionWatch,
+    reasoning_watch: polaris_responses::RepetitionWatch,
+}
+
+impl TextStreamGuard {
+    pub(super) fn new(
+        policy: polaris_plugin_sdk::plugin_io::RepetitionPolicy,
+        max_text_bytes: usize,
+    ) -> Self {
+        Self {
+            text: String::new(),
+            max_text_bytes,
+            policy,
+            text_watch: polaris_responses::RepetitionWatch::default(),
+            reasoning_watch: polaris_responses::RepetitionWatch::default(),
+        }
+    }
+
+    pub(super) fn push_text(&mut self, delta: &str) -> Result<(), LlmError> {
+        if self.text.len().saturating_add(delta.len()) > self.max_text_bytes {
+            return Err(LlmError::Parse(format!(
+                "模型输出文本超出上限（>{} 字节）",
+                self.max_text_bytes
+            )));
+        }
+        if self.text_watch.repeated(delta, false, &self.policy) {
+            return Err(LlmError::Repetition);
+        }
+        self.text.push_str(delta);
+        Ok(())
+    }
+
+    pub(super) fn push_reasoning(&mut self, delta: &str) -> Result<(), LlmError> {
+        if self.reasoning_watch.repeated(delta, false, &self.policy) {
+            return Err(LlmError::Repetition);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_text(&mut self) -> String {
+        std::mem::take(&mut self.text)
+    }
+
+    pub(super) fn into_text(self) -> String {
+        self.text
+    }
+}
+
+async fn consume_genai_stream<S>(
+    protocol: &str,
+    mut stream: S,
+    has_images: bool,
+    idle: Duration,
+    repetition: polaris_plugin_sdk::plugin_io::RepetitionPolicy,
+    max_text_bytes: usize,
+) -> Result<LlmResponse, LlmError>
+where
+    S: futures_util::Stream<Item = genai::Result<ChatStreamEvent>> + Unpin,
+{
+    let mut guard = TextStreamGuard::new(repetition, max_text_bytes);
+    let mut deadline = tokio::time::Instant::now() + idle;
+    loop {
+        let next = match tokio::time::timeout_at(deadline, stream.next()).await {
+            Ok(Some(event)) => event.map_err(|error| visual_provider_error(error, has_images))?,
+            Ok(None) => break,
+            Err(_) => return Err(LlmError::transient(TransientKind::Timeout)),
+        };
+        match next {
+            ChatStreamEvent::Chunk(chunk) => {
+                if !chunk.content.is_empty() {
+                    guard.push_text(&chunk.content)?;
+                    deadline = tokio::time::Instant::now() + idle;
+                }
+            }
+            ChatStreamEvent::ReasoningChunk(chunk) => {
+                if !chunk.content.is_empty() {
+                    guard.push_reasoning(&chunk.content)?;
+                    deadline = tokio::time::Instant::now() + idle;
+                }
+            }
+            ChatStreamEvent::ToolCallChunk(_) => return Err(unexpected_tool()),
+            ChatStreamEvent::End(end) => return finish_genai(protocol, guard.into_text(), end),
+            _ => {}
+        }
+    }
+    Err(LlmError::transient(TransientKind::InterruptedStream))
 }
 
 fn unexpected_tool() -> LlmError {
@@ -701,5 +808,145 @@ mod tests {
     #[test]
     fn openai_cc_protocol_uses_chat_completions() {
         assert_eq!(adapter_for("openai_cc").unwrap(), AdapterKind::OpenAI);
+    }
+
+    #[tokio::test]
+    async fn generate_image_uses_single_attempt_and_refuses_redirects() {
+        use super::LlmError;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let endpoint = format!("http://{addr}/v1");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = hits.clone();
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+            let mut reader = BufReader::new(socket);
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            let mut len = 0usize;
+            loop {
+                line.clear();
+                reader.read_line(&mut line).await.unwrap();
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(n) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    len = n.trim().parse().unwrap();
+                }
+            }
+            reader.read_exact(&mut vec![0; len]).await.unwrap();
+            let mut sock = reader.into_inner();
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: http://{addr}/v1/responses\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        });
+
+        let profile = ProviderProfile {
+            id: "img-test".into(),
+            name: "Img".into(),
+            protocol: "openai".into(),
+            endpoint,
+            model_catalog_url: None,
+            default_model: "gpt-test".into(),
+        };
+        let client = GenaiClient::from_profile_with_key(&profile, "k".into()).unwrap();
+        let err = client
+            .generate_image(polaris_plugin_sdk::llm::ImageGenerationRequest {
+                model: "gpt-test".into(),
+                prompt: "a red apple".into(),
+                size: "1024x1024".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LlmError::Provider(_)), "{err:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn genai_stream_enforces_text_limit_repetition_and_idle_timeout() {
+        use super::{consume_genai_stream, ChatStreamEvent, Duration, LlmError, TransientKind};
+        use genai::chat::StreamChunk;
+        let policy = polaris_plugin_sdk::plugin_io::RepetitionPolicy::default();
+
+        // 1. Cumulative text byte limit.
+        let chunks = vec![
+            Ok(ChatStreamEvent::Chunk(StreamChunk {
+                content: "0123456789abcdefghij".into(),
+            })),
+            Ok(ChatStreamEvent::Chunk(StreamChunk {
+                content: "klmnopqrstuvwxyz".into(),
+            })),
+        ];
+        let err = consume_genai_stream(
+            "openai_cc",
+            futures_util::stream::iter(chunks),
+            false,
+            Duration::from_secs(5),
+            policy,
+            24,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LlmError::Parse(_)), "{err:?}");
+
+        // 2. Repetition guard.
+        let repeated = "repeat-segment! ".repeat(80);
+        let rep_chunks = vec![Ok(ChatStreamEvent::Chunk(StreamChunk {
+            content: repeated,
+        }))];
+        let err = consume_genai_stream(
+            "openai_cc",
+            futures_util::stream::iter(rep_chunks),
+            false,
+            Duration::from_secs(5),
+            policy,
+            64 * 1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, LlmError::Repetition), "{err:?}");
+
+        // 3. Empty chunks do not reset idle deadline -> Timeout.
+        let empty_keepalive = futures_util::stream::unfold((), |_| async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            Some((
+                Ok(ChatStreamEvent::Chunk(StreamChunk {
+                    content: String::new(),
+                })),
+                (),
+            ))
+        });
+        let err = consume_genai_stream(
+            "openai_cc",
+            Box::pin(empty_keepalive),
+            false,
+            Duration::from_millis(120),
+            policy,
+            4096,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                LlmError::Transient {
+                    kind: TransientKind::Timeout,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
     }
 }

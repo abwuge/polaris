@@ -1,6 +1,12 @@
 //! Responses /compact retains the complete opaque output window for continuation.
-use super::{transport_error, CompactResponse, LlmError, LlmRequest};
+use super::{
+    read_bounded_bytes, read_bounded_error_body, transport_error, CompactResponse, LlmError,
+    LlmRequest, MAX_ERROR_BODY_BYTES,
+};
 use serde_json::{json, Value};
+
+/// Maximum bytes read from a successful `/responses/compact` response.
+pub(crate) const MAX_COMPACT_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 pub async fn compact(
     http: &reqwest::Client,
@@ -9,6 +15,27 @@ pub async fn compact(
     scope: &str,
     request: LlmRequest,
     error_mapper: super::responses::ErrorMapper,
+) -> Result<CompactResponse, LlmError> {
+    compact_with_limit(
+        http,
+        endpoint,
+        token,
+        scope,
+        request,
+        error_mapper,
+        MAX_COMPACT_BODY_BYTES,
+    )
+    .await
+}
+
+async fn compact_with_limit(
+    http: &reqwest::Client,
+    endpoint: &str,
+    token: &str,
+    scope: &str,
+    request: LlmRequest,
+    error_mapper: super::responses::ErrorMapper,
+    max_body_bytes: usize,
 ) -> Result<CompactResponse, LlmError> {
     let previous = request.replay.ok_or_else(|| {
         LlmError::Parse("远程压缩需要原始 provider replay，拒绝重构历史".into())
@@ -32,25 +59,25 @@ pub async fn compact(
             body[key] = value.clone();
         }
     }
-    let response = http
+    let mut outbound = http
         .post(format!(
             "{}/responses/compact",
             endpoint.trim_end_matches('/')
         ))
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await
-        .map_err(transport_error::reqwest)?;
+        .json(&body);
+    if !token.is_empty() {
+        outbound = outbound.bearer_auth(token);
+    }
+    let response = outbound.send().await.map_err(transport_error::reqwest)?;
     let status = response.status();
     let retry_after = transport_error::retry_after(response.headers());
-    let raw = response.text().await;
     if !status.is_success() {
-        let parsed = serde_json::from_str::<Value>(raw.as_deref().unwrap_or_default()).unwrap_or_default();
+        let raw = read_bounded_error_body(response, MAX_ERROR_BODY_BYTES).await;
+        let parsed = serde_json::from_str::<Value>(&raw).unwrap_or_default();
         if let Some(error) = error_mapper.and_then(|map| map(parsed.get("error").unwrap_or(&parsed))) {
             return Err(error);
         }
-        if let Some(error) = transport_error::http(status.as_u16(), raw.as_deref().unwrap_or_default(), retry_after) {
+        if let Some(error) = transport_error::http(status.as_u16(), &raw, retry_after) {
             return Err(error);
         }
         let message = match status.as_u16() {
@@ -67,9 +94,9 @@ pub async fn compact(
         };
         return Err(LlmError::Provider(message));
     }
-    let raw = raw.map_err(transport_error::reqwest)?;
+    let raw = read_bounded_bytes(response, max_body_bytes).await?;
     let data: Value =
-        serde_json::from_str(&raw).map_err(|_| LlmError::Parse("远程压缩接口返回格式错误".into()))?;
+        serde_json::from_slice(&raw).map_err(|_| LlmError::Parse("远程压缩接口返回格式错误".into()))?;
     parse(data)
 }
 
@@ -111,5 +138,85 @@ mod tests {
         ] {
             assert!(parse(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn compact_omits_auth_when_token_empty_and_enforces_body_limit() {
+        use polaris_plugin_sdk::llm::ReplayHistory;
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for (expect_auth, body) in [
+                (
+                    false,
+                    json!({"output":[{"type":"compaction","encrypted_content":"ok"}],"usage":{"input_tokens":5,"output_tokens":2}}).to_string(),
+                ),
+                (
+                    true,
+                    json!({"output":[{"type":"compaction","encrypted_content":"x".repeat(256)}]}).to_string(),
+                ),
+            ] {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut socket = BufReader::new(socket);
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let mut content_length = 0usize;
+                let mut has_auth = false;
+                loop {
+                    line.clear();
+                    assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("authorization:") {
+                        has_auth = true;
+                    }
+                    if let Some(len) = lower.strip_prefix("content-length:") {
+                        content_length = len.trim().parse::<usize>().unwrap();
+                    }
+                }
+                assert_eq!(has_auth, expect_auth);
+                socket.read_exact(&mut vec![0; content_length]).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let make_req = || LlmRequest {
+            tools: vec![],
+            replay: Some(ReplayHistory {
+                scope: format!("{endpoint}:scope"),
+                parameters: json!({"model": "gpt-test"}),
+                input: vec![json!({"type":"message","role":"user","content":"hi"})],
+                sent_len: 1,
+            }),
+            model: "gpt-test".into(),
+            system: None,
+            messages: vec![],
+            temperature: None,
+            max_tokens: None,
+            context_items: vec![],
+            prompt_cache_key: None,
+        };
+        let ok = compact_with_limit(&http, &endpoint, "", "scope", make_req(), None, 4096)
+            .await
+            .unwrap();
+        assert_eq!(ok.usage.total(), 7);
+        let err = compact_with_limit(&http, &endpoint, "secret", "scope", make_req(), None, 64)
+            .await;
+        assert!(matches!(err, Err(LlmError::Parse(_))));
+        server.await.unwrap();
     }
 }

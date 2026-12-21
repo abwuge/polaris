@@ -1,12 +1,21 @@
-mod repetition;
+pub(crate) mod repetition;
 mod stream;
 
-use super::{transport_error, LlmError, LlmRequest, LlmResponse, TransientKind};
+use super::{
+    read_bounded_bytes, read_bounded_error_body, transport_error, LlmError, LlmRequest,
+    LlmResponse, TransientKind, MAX_ERROR_BODY_BYTES,
+};
 use futures_util::StreamExt;
 use polaris_plugin_sdk::llm::ReplayHistory;
 pub(crate) use stream::ResponseStream;
 use serde_json::{json, Value};
 use tokio::time::{timeout_at, Instant};
+
+/// Maximum bytes read from `/responses/input_tokens`.
+pub(crate) const MAX_INPUT_TOKENS_BODY_BYTES: usize = 256 * 1024;
+/// Maximum bytes buffered for a single SSE line in `feed_sse`.
+pub(crate) const MAX_SSE_LINE_BYTES: usize = 8 * 1024 * 1024;
+const SHRINK_LINE_THRESHOLD: usize = 64 * 1024;
 
 /// Optional provider-specific classification, before generic transport handling.
 pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
@@ -18,6 +27,18 @@ pub type ErrorMapper = Option<fn(&Value) -> Option<LlmError>>;
 pub async fn input_token_bound(
     http: &reqwest::Client, endpoint: &str, token: Option<&str>, scope: &str, request: &LlmRequest,
 ) -> Option<u64> {
+    input_token_bound_with_limit(http, endpoint, token, scope, request, MAX_INPUT_TOKENS_BODY_BYTES)
+        .await
+}
+
+async fn input_token_bound_with_limit(
+    http: &reqwest::Client,
+    endpoint: &str,
+    token: Option<&str>,
+    scope: &str,
+    request: &LlmRequest,
+    max_body_bytes: usize,
+) -> Option<u64> {
     let (history, _) = prepare_replay(endpoint, scope, request.clone()).ok()?;
     let mut body = json!({"model": request.model.id, "reasoning": {"effort": request.model.effort}});
     body["input"] = Value::Array(history.input);
@@ -27,8 +48,12 @@ pub async fn input_token_bound(
         }
     }
     let mut outbound = http.post(format!("{}/responses/input_tokens", endpoint.trim_end_matches('/'))).json(&body);
-    if let Some(token) = token { outbound = outbound.bearer_auth(token); }
-    let response = outbound.send().await.ok()?.error_for_status().ok()?.json::<Value>().await.ok()?;
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
+        outbound = outbound.bearer_auth(token);
+    }
+    let response = outbound.send().await.ok()?.error_for_status().ok()?;
+    let raw = read_bounded_bytes(response, max_body_bytes).await.ok()?;
+    let response = serde_json::from_slice::<Value>(&raw).ok()?;
     if response["object"] != "response.input_tokens" { return None; }
     let count = response["input_tokens"].as_u64()?;
     // The completion cap itself is added only after admission. Reserve enough
@@ -70,14 +95,14 @@ pub(crate) async fn send_http(
     let mut outbound = http
         .post(format!("{}/responses", endpoint.trim_end_matches('/')))
         .json(&body);
-    if let Some(token) = token {
+    if let Some(token) = token.filter(|t| !t.is_empty()) {
         outbound = outbound.bearer_auth(token);
     }
     let response = outbound.send().await.map_err(transport_error::reqwest)?;
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = transport_error::retry_after(response.headers());
-        let body = response.text().await.unwrap_or_default();
+        let body = read_bounded_error_body(response, MAX_ERROR_BODY_BYTES).await;
         let error = serde_json::from_str::<Value>(&body).unwrap_or_default();
         if let Some(error) = error_mapper.and_then(|map| map(error.get("error").unwrap_or(&error))) {
             return Err(error);
@@ -144,8 +169,26 @@ fn feed_sse(
     pending: &mut Vec<u8>,
     chunk: &[u8],
 ) -> Result<bool, LlmError> {
+    feed_sse_with_limit(stream, pending, chunk, MAX_SSE_LINE_BYTES)
+}
+
+fn feed_sse_with_limit(
+    stream: &mut ResponseStream<'_>,
+    pending: &mut Vec<u8>,
+    chunk: &[u8],
+    max_line_bytes: usize,
+) -> Result<bool, LlmError> {
     let mut progress = false;
     for part in chunk.split_inclusive(|&b| b == b'\n') {
+        if pending.len().saturating_add(part.len()) > max_line_bytes {
+            pending.clear();
+            if pending.capacity() > SHRINK_LINE_THRESHOLD {
+                pending.shrink_to(SHRINK_LINE_THRESHOLD);
+            }
+            return Err(LlmError::Parse(format!(
+                "SSE 单行数据超出上限（>{max_line_bytes} 字节）"
+            )));
+        }
         if !part.ends_with(b"\n") {
             pending.extend_from_slice(part);
             break;
@@ -157,8 +200,12 @@ fn feed_sse(
             pending.as_slice()
         };
         let line = std::str::from_utf8(line).map_err(|error| LlmError::Parse(error.to_string()))?;
-        progress |= stream.line(line.trim_end_matches(['\r', '\n']))?;
+        let res = stream.line(line.trim_end_matches(['\r', '\n']));
         pending.clear();
+        if pending.capacity() > SHRINK_LINE_THRESHOLD {
+            pending.shrink_to(SHRINK_LINE_THRESHOLD);
+        }
+        progress |= res?;
         if stream.completed() {
             break;
         }
@@ -359,6 +406,165 @@ mod tests {
         let result = stream.finish().unwrap();
         assert_eq!(result.text, "ok");
         assert_eq!(result.usage.total(), 7);
+    }
+
+    #[test]
+    fn feed_sse_rejects_oversized_pending_and_single_lines() {
+        let mut stream = ResponseStream::default();
+        let mut pending = Vec::new();
+        assert!(matches!(
+            feed_sse_with_limit(&mut stream, &mut pending, b"data: 12345", 16),
+            Ok(false)
+        ));
+        assert!(matches!(
+            feed_sse_with_limit(&mut stream, &mut pending, b"67890abcdef", 16),
+            Err(LlmError::Parse(_))
+        ));
+        assert!(pending.is_empty());
+        assert!(matches!(
+            feed_sse_with_limit(&mut stream, &mut pending, b"data: 0123456789abcdef\n", 16),
+            Err(LlmError::Parse(_))
+        ));
+    }
+
+    #[test]
+    fn response_stream_rejects_oversized_multiline_event_buffer() {
+        let mut stream = ResponseStream::default().with_max_event_bytes(24);
+        assert!(matches!(stream.line("data: 1234567890"), Ok(false)));
+        assert!(matches!(stream.line("data: 1234567890"), Ok(false)));
+        assert!(matches!(
+            stream.line("data: 1234567890"),
+            Err(LlmError::Parse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn input_token_bound_rejects_oversized_response_body() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let mut content_length = 0usize;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = len.trim().parse::<usize>().unwrap();
+                }
+            }
+            socket.read_exact(&mut vec![0; content_length]).await.unwrap();
+            let padding = " ".repeat(256);
+            let body = format!(
+                "{{\"object\":\"response.input_tokens\",\"input_tokens\":42,\"pad\":\"{padding}\"}}"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        });
+        let http = crate::Transport::default();
+        let req = LlmRequest {
+            tools: vec![],
+            replay: None,
+            model: "gpt-test".into(),
+            system: None,
+            messages: vec![],
+            temperature: None,
+            max_tokens: None,
+            context_items: vec![],
+            prompt_cache_key: None,
+        };
+        let result = input_token_bound_with_limit(
+            http.regular(&endpoint),
+            &endpoint,
+            Some(""),
+            "fixture",
+            &req,
+            64,
+        )
+        .await;
+        server.await.unwrap();
+        assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn error_response_body_is_bounded_without_unbounded_read() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            let mut line = String::new();
+            socket.read_line(&mut line).await.unwrap();
+            let mut content_length = 0usize;
+            loop {
+                line.clear();
+                assert_ne!(socket.read_line(&mut line).await.unwrap(), 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_length = len.trim().parse::<usize>().unwrap();
+                }
+            }
+            socket.read_exact(&mut vec![0; content_length]).await.unwrap();
+            let prefix = r#"{"error":{"code":"rate_limit_exceeded","pad":""#;
+            let body_len = prefix.len() + MAX_ERROR_BODY_BYTES + 128 * 1024;
+            let header = format!(
+                "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {body_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = socket.write_all(header.as_bytes()).await;
+            let _ = socket.write_all(prefix.as_bytes()).await;
+            let chunk = vec![b'x'; 64 * 1024];
+            for _ in 0..((MAX_ERROR_BODY_BYTES + 128 * 1024) / chunk.len()) {
+                if socket.write_all(&chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let http = crate::Transport::default();
+        let result = complete(
+            &http,
+            &endpoint,
+            None,
+            "fixture",
+            LlmRequest {
+                tools: vec![],
+                replay: None,
+                model: "gpt-test".into(),
+                system: None,
+                messages: vec![],
+                temperature: None,
+                max_tokens: None,
+                context_items: vec![],
+                prompt_cache_key: None,
+            },
+            None,
+        )
+        .await;
+        let _ = server.await;
+        assert!(matches!(
+            result,
+            Err(LlmError::Transient {
+                kind: TransientKind::Http(429),
+                ..
+            })
+        ));
     }
 }
 

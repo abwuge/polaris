@@ -4,7 +4,52 @@ pub mod remote_compaction;
 pub mod responses;
 pub mod responses_ws;
 pub mod transport_error;
+pub use responses::repetition::Watch as RepetitionWatch;
+use futures_util::StreamExt;
 use polaris_plugin_sdk::{llm::*, plugin_io::RepetitionPolicy};
+
+/// Maximum bytes read from a non-2xx HTTP error response body for diagnostics.
+pub const MAX_ERROR_BODY_BYTES: usize = 256 * 1024;
+
+/// Read a response body up to `max_bytes`, rejecting oversized payloads before
+/// unbounded allocation.
+pub async fn read_bounded_bytes(
+    response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, LlmError> {
+    if response.content_length().is_some_and(|len| len > max_bytes as u64) {
+        return Err(LlmError::Parse(format!("响应体大小超出上限（>{max_bytes} 字节）")));
+    }
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(transport_error::reqwest)?;
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LlmError::Parse(format!("响应体大小超出上限（>{max_bytes} 字节）")));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+/// Read at most `max_bytes` from an error response body, truncating cleanly so
+/// an oversized upstream error payload cannot exhaust memory.
+pub async fn read_bounded_error_body(response: reqwest::Response, max_bytes: usize) -> String {
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(Ok(chunk)) = stream.next().await {
+        let remaining = max_bytes.saturating_sub(body.len());
+        if remaining == 0 {
+            break;
+        }
+        if chunk.len() >= remaining {
+            body.extend_from_slice(&chunk[..remaining]);
+            break;
+        }
+        body.extend_from_slice(&chunk);
+    }
+    String::from_utf8_lossy(&body).into_owned()
+}
 
 fn responses_usage(value: &serde_json::Value) -> TokenUsage {
     let count = |value: &serde_json::Value| value.as_u64().and_then(|n| u32::try_from(n).ok());
@@ -74,6 +119,14 @@ impl Transport {
         } else {
             &self.bounded
         }
+    }
+
+    pub fn idle_timeout(&self) -> std::time::Duration {
+        self.idle
+    }
+
+    pub fn connect_timeout(&self) -> std::time::Duration {
+        self.connect
     }
 
     fn local_client(&self) -> &reqwest::Client {

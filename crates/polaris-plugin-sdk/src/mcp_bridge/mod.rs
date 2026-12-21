@@ -397,6 +397,18 @@ fn status(code: StatusCode) -> HttpResponse {
     res
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let len_diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    let mut diff: u8 = 0;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= std::hint::black_box(x ^ y);
+    }
+    std::hint::black_box(diff) == 0 && std::hint::black_box(len_diff) == 0
+}
+
 impl Endpoint {
     fn matches_session(&self, id: &Value) -> bool {
         self.session
@@ -415,7 +427,7 @@ impl Endpoint {
                 .get(AUTHORIZATION)
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.strip_prefix("Bearer "))
-                .is_some_and(|presented| presented == token),
+                .is_some_and(|presented| constant_time_eq(presented.as_bytes(), token.as_bytes())),
             None => true,
         }
     }
@@ -811,5 +823,16 @@ mod tests {
         assert!(handler.await.unwrap_err().is_cancelled());
         drop(server);
         assert!(expired.lock().unwrap().remove(&call.call_id));
+    }
+
+    #[test]
+    fn constant_time_eq_compares_bytes_without_short_circuit_bugs() {
+        assert!(constant_time_eq(b"", b""));
+        assert!(constant_time_eq(b"secret-token-123", b"secret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-124"));
+        assert!(!constant_time_eq(b"secret-token-123", b"xecret-token-123"));
+        assert!(!constant_time_eq(b"secret-token-123", b"secret-token-12"));
+        assert!(!constant_time_eq(b"secret", b"secret-token-123"));
+        assert!(!constant_time_eq(b"", b"a"));
     }
 }

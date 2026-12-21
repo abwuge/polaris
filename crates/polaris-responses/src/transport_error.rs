@@ -8,13 +8,17 @@ use crate::{LlmError, TransientKind};
 use reqwest::header::{HeaderMap, RETRY_AFTER};
 use serde_json::Value;
 
+/// Maximum retry delay accepted from an upstream `Retry-After` header.
+pub const MAX_RETRY_AFTER: Duration = Duration::from_secs(300);
+
 pub fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let value = headers.get(RETRY_AFTER)?.to_str().ok()?.trim();
     if let Ok(seconds) = value.parse::<u64>() {
-        return Some(Duration::from_secs(seconds));
+        return Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER));
     }
     let date = httpdate::parse_http_date(value).ok()?;
-    Some(date.duration_since(SystemTime::now()).unwrap_or_default())
+    let delta = date.duration_since(SystemTime::now()).unwrap_or_default();
+    Some(delta.min(MAX_RETRY_AFTER))
 }
 
 pub fn http(status: u16, body: &str, retry_after: Option<Duration>) -> Option<LlmError> {
@@ -162,6 +166,21 @@ mod tests {
         assert_eq!(retry_after(&headers), Some(Duration::ZERO));
         headers.insert(RETRY_AFTER, "not a date".parse().unwrap());
         assert_eq!(retry_after(&headers), None);
+    }
+
+    #[test]
+    fn retry_after_caps_oversized_seconds_and_far_future_http_dates() {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, "999999999".parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(MAX_RETRY_AFTER));
+        headers.insert(RETRY_AFTER, u64::MAX.to_string().parse().unwrap());
+        assert_eq!(retry_after(&headers), Some(MAX_RETRY_AFTER));
+        let far_future = SystemTime::now() + Duration::from_secs(86_400);
+        headers.insert(
+            RETRY_AFTER,
+            httpdate::fmt_http_date(far_future).parse().unwrap(),
+        );
+        assert_eq!(retry_after(&headers), Some(MAX_RETRY_AFTER));
     }
 
     #[test]

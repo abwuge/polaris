@@ -1,7 +1,10 @@
 use anyhow::{anyhow, ensure, Result};
+use futures_util::StreamExt;
 use polaris_core::{ModelOption, ProviderProfile};
 use reqwest::Url;
 use std::time::Duration;
+
+const MAX_CATALOG_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn validate_url(base: &str, raw: &str) -> Result<Url> {
     let base = Url::parse(base).map_err(|_| anyhow!("API 地址无效"))?;
@@ -24,6 +27,17 @@ pub(crate) async fn fetch(
     client: &reqwest::Client,
     tuning: &polaris_core::RuntimeTuning,
 ) -> Result<Vec<ModelOption>> {
+    fetch_with_limit(profile, base, key, client, tuning, MAX_CATALOG_BYTES).await
+}
+
+async fn fetch_with_limit(
+    profile: &ProviderProfile,
+    base: &str,
+    key: Option<&str>,
+    client: &reqwest::Client,
+    tuning: &polaris_core::RuntimeTuning,
+    max_bytes: usize,
+) -> Result<Vec<ModelOption>> {
     let (url, seconds) = if let Some(raw) = &profile.model_catalog_url {
         (validate_url(base, raw)?, tuning.external_catalog_timeout_secs)
     } else {
@@ -39,7 +53,7 @@ pub(crate) async fn fetch(
         )
     };
     let mut request = client.get(url).timeout(Duration::from_secs(seconds.into()));
-    if let Some(key) = key {
+    if let Some(key) = key.filter(|k| !k.is_empty()) {
         request = match profile.protocol.as_str() {
             "anthropic" => request
                 .header("x-api-key", key)
@@ -59,7 +73,22 @@ pub(crate) async fn fetch(
         "模型目录请求失败（HTTP {}）",
         status.as_u16()
     );
-    let data = response.json().await.map_err(request_error)?;
+    ensure!(
+        response.content_length().is_none_or(|len| len <= max_bytes as u64),
+        "模型目录响应过大"
+    );
+    let mut stream = response.bytes_stream();
+    let mut body = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(request_error)?;
+        ensure!(
+            body.len().saturating_add(chunk.len()) <= max_bytes,
+            "模型目录响应过大"
+        );
+        body.extend_from_slice(&chunk);
+    }
+    let data: serde_json::Value =
+        serde_json::from_slice(&body).map_err(|_| anyhow!("模型目录未返回有效 JSON"))?;
     parse(&profile.protocol, &data)
 }
 
@@ -214,5 +243,73 @@ mod tests {
         );
         assert_eq!(parse("gemini",&json!({"models":[{"name":"models/a"},{"name":"models/b","supportedGenerationMethods":["generateContent"]}]})).unwrap()[0].id,"b");
         assert!(parse("openai", &json!({"models":[{"unexpected":"invalid"}]})).is_err());
+    }
+
+    #[tokio::test]
+    async fn fetch_enforces_response_size_limit_for_chunked_and_sized_bodies() {
+        use tokio::{
+            io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            // 1. Valid response within limit.
+            {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                }
+                let body = r#"{"data":[{"id":"gpt-ok"}]}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.into_inner().write_all(resp.as_bytes()).await.unwrap();
+            }
+            // 2. Oversized chunked response without Content-Length.
+            {
+                let (socket, _) = listener.accept().await.unwrap();
+                let mut reader = BufReader::new(socket);
+                let mut line = String::new();
+                while line != "\r\n" {
+                    line.clear();
+                    reader.read_line(&mut line).await.unwrap();
+                }
+                let mut sock = reader.into_inner();
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(header.as_bytes()).await;
+                let part = format!("{{\"data\":[{{\"id\":\"{}\"}}]}}", "x".repeat(256));
+                let chunk = format!("{:x}\r\n{part}\r\n0\r\n\r\n", part.len());
+                let _ = sock.write_all(chunk.as_bytes()).await;
+            }
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let profile = ProviderProfile {
+            id: "test".into(),
+            name: "Test".into(),
+            protocol: "openai".into(),
+            endpoint: base.clone(),
+            model_catalog_url: None,
+            default_model: "gpt-ok".into(),
+        };
+        let tuning = polaris_core::RuntimeTuning::default();
+
+        let ok = fetch_with_limit(&profile, &base, None, &client, &tuning, 128)
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].id, "gpt-ok");
+
+        let err = fetch_with_limit(&profile, &base, None, &client, &tuning, 128)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("响应过大"), "{err}");
+
+        server.await.unwrap();
     }
 }

@@ -8,6 +8,10 @@ use crate::{responses_usage, LlmError, LlmResponse, TokenUsage, TransientKind};
 use polaris_plugin_sdk::llm::{stream_event, FunctionCall, StreamEvent};
 use serde_json::{json, Value};
 
+/// Maximum bytes accumulated for a single SSE event's `data:` payload.
+pub(crate) const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
+const SHRINK_BUFFER_THRESHOLD: usize = 64 * 1024;
+
 #[derive(Default)]
 pub(crate) struct ResponseStream<'a> {
     error_mapper: ErrorMapper,
@@ -15,6 +19,7 @@ pub(crate) struct ResponseStream<'a> {
     tools: &'a [Value],
     input: &'a [Value],
     data: String,
+    max_event_bytes: usize,
     text: String,
     usage: TokenUsage,
     completed: bool,
@@ -44,7 +49,21 @@ impl<'a> ResponseStream<'a> {
             repetition,
             tools: parameters["tools"].as_array().map_or(&[], Vec::as_slice),
             input,
+            max_event_bytes: MAX_SSE_EVENT_BYTES,
             ..Self::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_max_event_bytes(mut self, max_event_bytes: usize) -> Self {
+        self.max_event_bytes = max_event_bytes;
+        self
+    }
+
+    fn clear_data(&mut self) {
+        self.data.clear();
+        if self.data.capacity() > SHRINK_BUFFER_THRESHOLD {
+            self.data.shrink_to(SHRINK_BUFFER_THRESHOLD);
         }
     }
 
@@ -55,19 +74,32 @@ impl<'a> ResponseStream<'a> {
                 return Ok(false);
             }
             if self.data.trim() == "[DONE]" {
-                self.data.clear();
+                self.clear_data();
                 return Ok(false);
             }
-            let event =
-                serde_json::from_str(&self.data).map_err(|e| LlmError::Parse(e.to_string()))?;
-            self.data.clear();
+            let event = serde_json::from_str(&self.data);
+            self.clear_data();
+            let event = event.map_err(|e| LlmError::Parse(e.to_string()))?;
             self.event(&event)?;
             return Ok(true);
         } else if let Some(data) = line.strip_prefix("data:") {
+            let trimmed = data.trim_start();
+            let limit = if self.max_event_bytes == 0 {
+                MAX_SSE_EVENT_BYTES
+            } else {
+                self.max_event_bytes
+            };
+            let extra = trimmed.len().saturating_add(usize::from(!self.data.is_empty()));
+            if self.data.len().saturating_add(extra) > limit {
+                self.clear_data();
+                return Err(LlmError::Parse(format!(
+                    "SSE 单事件数据超出上限（>{limit} 字节）"
+                )));
+            }
             if !self.data.is_empty() {
                 self.data.push('\n');
             }
-            self.data.push_str(data.trim_start());
+            self.data.push_str(trimmed);
         }
         Ok(false)
     }

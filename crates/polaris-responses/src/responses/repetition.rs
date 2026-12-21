@@ -5,7 +5,7 @@ use std::collections::VecDeque;
 use crate::RepetitionPolicy;
 
 #[derive(Default)]
-pub(super) struct Watch {
+pub struct Watch {
     recent: VecDeque<char>,
     until_check: usize,
     fill: usize,
