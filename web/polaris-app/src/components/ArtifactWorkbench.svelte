@@ -1,10 +1,17 @@
 <script lang="ts">
   import { untrack } from "svelte";
   import {
+    Archive,
     ArrowLeft,
     ArrowUpRight,
+    Check,
+    ChevronLeft,
+    ChevronRight,
+    Code2,
+    Copy,
     Crosshair,
     Download,
+    Eye,
     File,
     FileCode2,
     FileImage,
@@ -26,11 +33,17 @@
   } from "../lib/artifact-workbench";
   import {
     artifactExtension,
+    copyImageBytesToClipboard,
+    copyTextToClipboard,
+    decodeArtifactText,
     downloadArtifactBytes,
+    downloadArtifactsZip,
     formatArtifactSize,
     getCachedArtifactBytes,
     isDiffableArtifact,
+    isJsonArtifact,
     readArtifactBytes,
+    tryPrettyJson,
   } from "../lib/artifacts";
   import { activeTheme } from "../lib/active-theme.svelte";
   import { t, tDynamic } from "../lib/i18n";
@@ -44,6 +57,7 @@
   } from "../lib/preview-choice-bridge";
   import { prepareInlineCardDocument } from "../lib/rich-markdown";
   import ArtifactDiffView from "./ArtifactDiffView.svelte";
+  import ArtifactSourceView from "./ArtifactSourceView.svelte";
 
   let {
     session,
@@ -111,12 +125,32 @@
       ? findPreviewPlugin(activeEntry.artifact, session.plugins)
       : null,
   );
+  const activeGroupIndex = $derived(
+    activeEntry ? index.groups.findIndex((group) => group.key === activeEntry.groupKey) : -1,
+  );
+  const isTextArtifact = $derived(
+    Boolean(activeEntry && !activeEntry.isImage && isDiffableArtifact(activeEntry.artifact)),
+  );
+  const canToggleSource = $derived(Boolean(isTextArtifact && previewMatch));
+
+  let sourceMode = $state(false);
+  let sourceFormatJson = $state(true);
+  const showSourceView = $derived(Boolean(isTextArtifact && (!previewMatch || sourceMode)));
 
   let activeBytes = $state<Uint8Array | null>(null);
   let activeLoading = $state(false);
   let activeError = $state("");
   let activeImageUrl = $state("");
   let imageActualSize = $state(false);
+  let imageDimensions = $state<{ width: number; height: number } | null>(null);
+
+  let copyFeedback = $state<"idle" | "copied" | "error">("idle");
+  let copyTimer: number | undefined;
+  let imageCopyFeedback = $state<"idle" | "copied" | "error">("idle");
+  let imageCopyTimer: number | undefined;
+
+  let zipBusy = $state(false);
+  let zipNotice = $state("");
 
   let baseBytes = $state<Uint8Array | null>(null);
   let baseLoading = $state(false);
@@ -125,6 +159,99 @@
   let previewHost = $state<HTMLElement>();
   let mountedPlugin: ArtifactPreviewPlugin | null = null;
   let mountedHost: HTMLElement | null = null;
+
+  function clearCopyTimers() {
+    if (copyTimer !== undefined) {
+      window.clearTimeout(copyTimer);
+      copyTimer = undefined;
+    }
+    if (imageCopyTimer !== undefined) {
+      window.clearTimeout(imageCopyTimer);
+      imageCopyTimer = undefined;
+    }
+  }
+
+  // Reset per-artifact transient UI state when switching active artifact
+  let prevActiveArtifactId = "";
+  $effect(() => {
+    const id = activeEntry?.artifact.id ?? "";
+    if (id !== prevActiveArtifactId) {
+      prevActiveArtifactId = id;
+      sourceMode = false;
+      sourceFormatJson = true;
+      copyFeedback = "idle";
+      imageCopyFeedback = "idle";
+      imageDimensions = null;
+      clearCopyTimers();
+    }
+    return () => clearCopyTimers();
+  });
+
+  // Clear stale ZIP notice when filter changes
+  $effect(() => {
+    void filterQuery;
+    void filterKind;
+    zipNotice = "";
+  });
+
+  function stepArtifact(delta: number) {
+    if (activeGroupIndex < 0 || index.groups.length <= 1) return;
+    const nextIndex = (activeGroupIndex + delta + index.groups.length) % index.groups.length;
+    if (diffMode) onToggleDiff(false);
+    onSelectArtifact(index.groups[nextIndex].latest.artifact.id);
+  }
+
+  async function copyActiveText() {
+    if (!activeEntry || !activeBytes || !isTextArtifact) return;
+    const raw = decodeArtifactText(activeBytes);
+    const shouldFormatJson =
+      isJsonArtifact(activeEntry.artifact) && (!showSourceView || sourceFormatJson);
+    const content = shouldFormatJson ? (tryPrettyJson(raw) ?? raw) : raw;
+    const ok = await copyTextToClipboard(content);
+    if (copyTimer !== undefined) window.clearTimeout(copyTimer);
+    copyFeedback = ok ? "copied" : "error";
+    copyTimer = window.setTimeout(() => {
+      copyFeedback = "idle";
+    }, ok ? 1600 : 2400);
+  }
+
+  async function copyActiveImage() {
+    if (!activeEntry || !activeBytes || !activeEntry.isImage) return;
+    const ok = await copyImageBytesToClipboard(activeBytes, activeEntry.artifact.mime);
+    if (imageCopyTimer !== undefined) window.clearTimeout(imageCopyTimer);
+    imageCopyFeedback = ok ? "copied" : "error";
+    imageCopyTimer = window.setTimeout(() => {
+      imageCopyFeedback = "idle";
+    }, ok ? 1600 : 2400);
+  }
+
+  function handlePreviewImageLoad(event: Event) {
+    const img = event.currentTarget as HTMLImageElement;
+    if (img.naturalWidth > 0 && img.naturalHeight > 0) {
+      imageDimensions = { width: img.naturalWidth, height: img.naturalHeight };
+    }
+  }
+
+  async function downloadFilteredZip() {
+    if (zipBusy || filteredGroups.length === 0) return;
+    zipBusy = true;
+    zipNotice = "";
+    try {
+      const items = filteredGroups.map((group) => ({
+        artifact: group.latest.artifact,
+        taskId: group.latest.taskId,
+      }));
+      const result = await downloadArtifactsZip(session, items, "artifacts.zip");
+      if (result.failedNames.length > 0) {
+        zipNotice = t("artifact.zipPartialFailed", { count: result.failedNames.length });
+      }
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      zipNotice = t("artifact.zipFailed", { error: tDynamic(message) });
+    } finally {
+      zipBusy = false;
+    }
+  }
 
   // Docked polaris-card state
   let cardFrame = $state<HTMLIFrameElement>();
@@ -323,7 +450,7 @@
 
   // Mount preview plugin in panel mode without tearing down on theme switches when plugin supports setTheme
   $effect(() => {
-    if (viewMode !== "preview" || diffMode || !activeEntry || activeEntry.isImage) return;
+    if (viewMode !== "preview" || diffMode || showSourceView || !activeEntry || activeEntry.isImage) return;
     const host = previewHost;
     const bytes = activeBytes;
     const match = previewMatch;
@@ -393,10 +520,17 @@
     if (entry.isImage) return "image";
     const ext = artifactExtension(entry.artifact.name);
     if (ext === "csv") return "sheet";
-    if (["html", "htm", "js", "ts", "tsx", "jsx", "svelte", "rs", "py", "json", "yaml", "yml", "css", "sql", "sh"].includes(ext)) {
+    if (
+      [
+        "html", "htm", "js", "mjs", "cjs", "ts", "tsx", "jsx", "svelte",
+        "rs", "py", "json", "yaml", "yml", "toml", "ini", "conf", "css",
+        "sql", "sh", "bash", "zsh", "go", "java", "c", "cpp", "h", "hpp",
+        "xml", "diff", "patch",
+      ].includes(ext)
+    ) {
       return "code";
     }
-    if (["md", "markdown", "txt", "pdf"].includes(ext)) return "doc";
+    if (["md", "markdown", "txt", "log", "pdf"].includes(ext)) return "doc";
     return "file";
   }
 
@@ -433,6 +567,30 @@
           <ArrowLeft size={14} />
           <span class="tabular">{index.groups.length}</span>
         </button>
+        {#if index.groups.length > 1}
+          <div class="wb-nav-group">
+            <button
+              type="button"
+              class="icon-btn sm-btn"
+              aria-label={t("artifact.prevArtifact")}
+              title={t("artifact.prevArtifact")}
+              data-artifact-prev
+              onclick={() => stepArtifact(-1)}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm-btn"
+              aria-label={t("artifact.nextArtifact")}
+              title={t("artifact.nextArtifact")}
+              data-artifact-next
+              onclick={() => stepArtifact(1)}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        {/if}
         <div class="wb-title-block">
           <strong class="wb-filename" title={activeEntry.artifact.name}>
             {activeEntry.artifact.name}
@@ -461,6 +619,39 @@
       </div>
 
       <div class="wb-bar-actions">
+        {#if canToggleSource}
+          <div
+            class="segmented wb-mode-switch"
+            role="group"
+            aria-label={t("artifact.viewMode")}
+            data-view-mode-toggle
+          >
+            <button
+              type="button"
+              class:active={!showSourceView && !diffMode}
+              aria-pressed={!showSourceView && !diffMode}
+              onclick={() => {
+                if (diffMode) onToggleDiff(false);
+                sourceMode = false;
+              }}
+            >
+              <Eye size={12} />
+              <span>{t("artifact.preview")}</span>
+            </button>
+            <button
+              type="button"
+              class:active={showSourceView && !diffMode}
+              aria-pressed={showSourceView && !diffMode}
+              onclick={() => {
+                if (diffMode) onToggleDiff(false);
+                sourceMode = true;
+              }}
+            >
+              <Code2 size={12} />
+              <span>{t("artifact.source")}</span>
+            </button>
+          </div>
+        {/if}
         {#if canCompare}
           <button
             type="button"
@@ -472,6 +663,32 @@
           >
             <GitCompare size={14} />
             <span>{t("artifact.compare")}</span>
+          </button>
+        {/if}
+        {#if isTextArtifact}
+          <button
+            type="button"
+            class="icon-btn sm-btn"
+            class:copied={copyFeedback === "copied"}
+            aria-label={copyFeedback === "copied"
+              ? t("artifact.copied")
+              : copyFeedback === "error"
+                ? t("artifact.copyFailed")
+                : t("artifact.copyContent")}
+            title={copyFeedback === "copied"
+              ? t("artifact.copied")
+              : copyFeedback === "error"
+                ? t("artifact.copyFailed")
+                : t("artifact.copyContent")}
+            data-copy-content
+            disabled={activeLoading || !activeBytes}
+            onclick={() => void copyActiveText()}
+          >
+            {#if copyFeedback === "copied"}
+              <Check size={14} />
+            {:else}
+              <Copy size={14} />
+            {/if}
           </button>
         {/if}
         <button
@@ -493,23 +710,31 @@
         >
           <Download size={14} />
         </button>
-        <button
-          type="button"
-          class="icon-btn sm-btn"
-          aria-label={activeEntry.isImage
-            ? t("artifact.openLightbox")
-            : t("artifact.openModalName", { name: activeEntry.artifact.name })}
-          title={activeEntry.isImage ? t("artifact.openLightbox") : t("artifact.openModal")}
-          disabled={activeLoading}
-          onclick={() =>
-            activeEntry.isImage
-              ? onOpenLightbox(activeEntry.artifact.id)
-              : onExpandModal(activeEntry.artifact.id)}
-        >
-          <Maximize2 size={14} />
-        </button>
+        {#if activeEntry.isImage || previewMatch}
+          <button
+            type="button"
+            class="icon-btn sm-btn"
+            aria-label={activeEntry.isImage
+              ? t("artifact.openLightbox")
+              : t("artifact.openModalName", { name: activeEntry.artifact.name })}
+            title={activeEntry.isImage ? t("artifact.openLightbox") : t("artifact.openModal")}
+            disabled={activeLoading}
+            onclick={() =>
+              activeEntry.isImage
+                ? onOpenLightbox(activeEntry.artifact.id)
+                : onExpandModal(activeEntry.artifact.id)}
+          >
+            <Maximize2 size={14} />
+          </button>
+        {/if}
       </div>
     </div>
+
+    {#if copyFeedback === "error"}
+      <div class="wb-inline-notice" aria-live="polite" data-copy-notice>
+        {t("artifact.copyFailed")}
+      </div>
+    {/if}
 
     {#if index.groups.length > 1 || dockedCard}
       <div class="wb-strip" role="tablist" aria-label={t("artifact.listTitle")}>
@@ -573,8 +798,34 @@
       {:else if activeEntry.isImage && activeImageUrl}
         <div class="wb-image-wrap">
           <div class="wb-image-bar">
-            <span class="wb-image-meta">{activeEntry.artifact.mime}</span>
+            <span class="wb-image-meta tabular">
+              {activeEntry.artifact.mime}
+              {#if imageDimensions}
+                · {imageDimensions.width} × {imageDimensions.height}
+              {/if}
+            </span>
             <div class="wb-image-actions">
+              <button
+                type="button"
+                class="sm ghost"
+                class:copied={imageCopyFeedback === "copied"}
+                aria-label={imageCopyFeedback === "copied" ? t("images.copied") : t("images.copy")}
+                title={imageCopyFeedback === "copied"
+                  ? t("images.copied")
+                  : imageCopyFeedback === "error"
+                    ? t("images.copyFailed")
+                    : t("images.copy")}
+                data-copy-image
+                disabled={activeLoading || !activeBytes}
+                onclick={() => void copyActiveImage()}
+              >
+                {#if imageCopyFeedback === "copied"}
+                  <Check size={13} />
+                {:else}
+                  <Copy size={13} />
+                {/if}
+                <span>{imageCopyFeedback === "copied" ? t("images.copied") : t("images.copy")}</span>
+              </button>
               <button
                 type="button"
                 class="sm ghost"
@@ -598,6 +849,11 @@
               </button>
             </div>
           </div>
+          {#if imageCopyFeedback === "error"}
+            <div class="wb-inline-notice" aria-live="polite" data-image-copy-notice>
+              {t("images.copyFailed")}
+            </div>
+          {/if}
           <div class="wb-image-stage" class:actual={imageActualSize}>
             <button
               type="button"
@@ -605,10 +861,20 @@
               aria-label={imageActualSize ? t("images.zoomOut") : t("images.zoomIn")}
               onclick={() => (imageActualSize = !imageActualSize)}
             >
-              <img src={activeImageUrl} alt={activeEntry.artifact.name} />
+              <img
+                src={activeImageUrl}
+                alt={activeEntry.artifact.name}
+                onload={handlePreviewImageLoad}
+              />
             </button>
           </div>
         </div>
+      {:else if showSourceView && activeBytes}
+        <ArtifactSourceView
+          artifact={activeEntry.artifact}
+          bytes={activeBytes}
+          bind:formatJson={sourceFormatJson}
+        />
       {:else if previewMatch && activeBytes}
         <div class="wb-plugin-host" bind:this={previewHost}></div>
       {:else if activeBytes}
@@ -812,6 +1078,29 @@
               </button>
             </div>
           {/if}
+          {#if filteredGroups.length > 1}
+            <div class="wb-zip-row">
+              <button
+                type="button"
+                class="sm ghost wb-zip-btn"
+                data-download-zip
+                disabled={zipBusy}
+                onclick={() => void downloadFilteredZip()}
+              >
+                <Archive size={13} />
+                <span>
+                  {zipBusy
+                    ? t("artifact.zipping")
+                    : t("artifact.downloadZip", { count: filteredGroups.length })}
+                </span>
+              </button>
+            </div>
+          {/if}
+          {#if zipNotice}
+            <p class="wb-inline-notice wb-zip-notice" aria-live="polite" data-zip-notice>
+              {zipNotice}
+            </p>
+          {/if}
         </div>
 
         {#if filteredGroups.length === 0}
@@ -937,19 +1226,27 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px 8px;
     padding: 8px 10px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
+    flex-wrap: wrap;
     flex-shrink: 0;
   }
 
   .wb-bar-left {
     display: flex;
     align-items: center;
-    gap: 8px;
+    gap: 6px;
     min-width: 0;
-    flex: 1;
+    flex: 1 1 160px;
+  }
+
+  .wb-nav-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    flex-shrink: 0;
   }
 
   .wb-back {
@@ -996,7 +1293,57 @@
     display: flex;
     align-items: center;
     gap: 3px;
+    flex-wrap: wrap;
     flex-shrink: 0;
+    margin-left: auto;
+  }
+
+  .wb-mode-switch {
+    padding: 1px;
+    flex-shrink: 0;
+  }
+
+  .wb-mode-switch button {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    font-size: 11px;
+  }
+
+  .wb-inline-notice {
+    margin: 0;
+    padding: 6px 10px;
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    background: var(--bg-surface-2);
+    border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .wb-zip-row {
+    display: flex;
+    align-items: center;
+  }
+
+  .wb-zip-btn {
+    width: 100%;
+    justify-content: center;
+    height: 28px;
+    gap: 6px;
+    font-size: 11.5px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+  }
+
+  .wb-zip-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+  }
+
+  .wb-zip-notice {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
   }
 
   .wb-diff-btn {
@@ -1110,10 +1457,11 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 8px;
+    gap: 6px 8px;
     padding: 6px 10px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface-2);
+    flex-wrap: wrap;
     flex-shrink: 0;
   }
 
@@ -1126,6 +1474,8 @@
     display: flex;
     align-items: center;
     gap: 4px;
+    flex-wrap: wrap;
+    margin-left: auto;
   }
 
   .wb-image-stage {

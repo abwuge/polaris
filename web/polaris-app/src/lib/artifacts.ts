@@ -1,3 +1,4 @@
+import { zipSync } from "fflate";
 import { DEFAULT_SETTINGS, type ArtifactRef } from "./protocol/generated";
 import { fileRange, inRange } from "./runtime-settings";
 import type { Session } from "./session.svelte";
@@ -57,10 +58,13 @@ export function formatArtifactSize(bytes: number): string {
   return `${(bytes / 1024).toFixed(1)} KiB`;
 }
 
-export function downloadArtifactBytes(bytes: Uint8Array, name: string, existingUrl?: string): void {
-  const downloadUrl =
-    existingUrl ||
-    URL.createObjectURL(new Blob([bytes.slice()], { type: "application/octet-stream" }));
+export function downloadArtifactBytes(
+  bytes: Uint8Array,
+  name: string,
+  existingUrl?: string,
+  mime = "application/octet-stream",
+): void {
+  const downloadUrl = existingUrl || URL.createObjectURL(new Blob([bytes.slice()], { type: mime }));
   const anchor = document.createElement("a");
   anchor.href = downloadUrl;
   anchor.download = name;
@@ -68,6 +72,174 @@ export function downloadArtifactBytes(bytes: Uint8Array, name: string, existingU
   if (!existingUrl) {
     window.setTimeout(() => URL.revokeObjectURL(downloadUrl), 1000);
   }
+}
+
+const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
+
+export function decodeArtifactText(bytes: Uint8Array): string {
+  return utf8Decoder.decode(bytes);
+}
+
+export function tryPrettyJson(text: string): string | null {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch {
+    return null;
+  }
+}
+
+export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator === "undefined" || typeof navigator.clipboard?.writeText !== "function") {
+    return false;
+  }
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function rasterBytesToPngBlob(bytes: Uint8Array, mime: string): Promise<Blob | null> {
+  const normalized = mime.toLowerCase().split(";")[0].trim();
+  if (normalized === "image/png") {
+    return new Blob([bytes.slice()], { type: "image/png" });
+  }
+  if (typeof document === "undefined" || typeof Image === "undefined") {
+    return null;
+  }
+  const sourceUrl = URL.createObjectURL(new Blob([bytes.slice()], { type: normalized || "image/png" }));
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const image = new Image();
+      image.onload = () => resolve(image);
+      image.onerror = () => reject(new Error("Image decode failed"));
+      image.src = sourceUrl;
+    });
+    const width = img.naturalWidth || img.width;
+    const height = img.naturalHeight || img.height;
+    if (width <= 0 || height <= 0) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(img, 0, 0, width, height);
+    return await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), "image/png");
+    });
+  } catch {
+    return null;
+  } finally {
+    URL.revokeObjectURL(sourceUrl);
+  }
+}
+
+export async function copyImageBytesToClipboard(bytes: Uint8Array, mime: string): Promise<boolean> {
+  if (
+    typeof navigator === "undefined" ||
+    typeof navigator.clipboard?.write !== "function" ||
+    typeof ClipboardItem === "undefined"
+  ) {
+    return false;
+  }
+  try {
+    const pngBlob = await rasterBytesToPngBlob(bytes, mime);
+    if (!pngBlob) return false;
+    await navigator.clipboard.write([new ClipboardItem({ "image/png": pngBlob })]);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export interface ZipArtifactInput {
+  name: string;
+  bytes: Uint8Array;
+}
+
+export interface BundleZipItem {
+  artifact: ArtifactRef;
+  taskId: string;
+}
+
+export interface BundleZipResult {
+  archiveName: string;
+  fileCount: number;
+  failedNames: string[];
+}
+
+function dedupeZipEntryName(rawName: string, usedLower: Set<string>): string {
+  const sanitized = rawName.replace(/[/\\]+/g, "_").trim() || "artifact";
+  if (!usedLower.has(sanitized.toLowerCase())) {
+    usedLower.add(sanitized.toLowerCase());
+    return sanitized;
+  }
+  const dot = sanitized.lastIndexOf(".");
+  const stem = dot > 0 ? sanitized.slice(0, dot) : sanitized;
+  const ext = dot > 0 ? sanitized.slice(dot) : "";
+  let suffix = 2;
+  while (true) {
+    const candidate = `${stem} (${suffix})${ext}`;
+    if (!usedLower.has(candidate.toLowerCase())) {
+      usedLower.add(candidate.toLowerCase());
+      return candidate;
+    }
+    suffix += 1;
+  }
+}
+
+export function buildArtifactsZip(items: ZipArtifactInput[]): Uint8Array {
+  if (items.length === 0) {
+    throw new Error("No artifacts to bundle");
+  }
+  const usedLower = new Set<string>();
+  const entries: Record<string, Uint8Array> = {};
+  for (const item of items) {
+    const entryName = dedupeZipEntryName(item.name, usedLower);
+    entries[entryName] = item.bytes;
+  }
+  return zipSync(entries, { level: 6 });
+}
+
+export async function downloadArtifactsZip(
+  session: Session,
+  items: BundleZipItem[],
+  archiveName = "artifacts.zip",
+  signal?: AbortSignal,
+): Promise<BundleZipResult> {
+  if (items.length === 0) {
+    throw new Error("No artifacts to bundle");
+  }
+  const effectiveSignal = signal ?? new AbortController().signal;
+  const collected: ZipArtifactInput[] = [];
+  const failedNames: string[] = [];
+
+  for (const item of items) {
+    effectiveSignal.throwIfAborted();
+    try {
+      const bytes =
+        getCachedArtifactBytes(item.taskId, item.artifact) ??
+        (await readArtifactBytes(session, item.taskId, item.artifact, effectiveSignal));
+      collected.push({ name: item.artifact.name, bytes });
+    } catch (cause) {
+      if (effectiveSignal.aborted) throw cause;
+      failedNames.push(item.artifact.name);
+    }
+  }
+
+  if (collected.length === 0) {
+    throw new Error("Unable to read any selected artifacts");
+  }
+
+  const safeArchiveName = archiveName.endsWith(".zip") ? archiveName : `${archiveName}.zip`;
+  const zipBytes = buildArtifactsZip(collected);
+  downloadArtifactBytes(zipBytes, safeArchiveName, undefined, "application/zip");
+  return {
+    archiveName: safeArchiveName,
+    fileCount: collected.length,
+    failedNames,
+  };
 }
 
 const MAX_USER_ATTACHMENT_BYTES = 64 * 1024 * 1024;
