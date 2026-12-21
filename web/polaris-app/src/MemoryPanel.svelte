@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { getContext, untrack } from "svelte";
+  import { getContext, tick, untrack } from "svelte";
   import { protectComposition } from "./lib/composition";
   import {
     RefreshCw,
@@ -19,6 +19,7 @@
     Slash,
     AlertCircle,
     ChevronDown,
+    ChevronUp,
     SlidersHorizontal,
     WifiOff,
     ArrowUpRight,
@@ -26,16 +27,43 @@
     List,
     Network,
     ChevronLeft,
+    Copy,
+    Check,
+    Lock,
   } from "@lucide/svelte";
   import type {
     AppSettings,
     Command,
     ServerEvent,
+    MemoryPurpose,
     MemorySnapshot,
     MemoryRecord,
   } from "./lib/protocol/generated";
   import MemoryGraph from "./components/MemoryGraph.svelte";
   import { countMemoryRecalls } from "./lib/memoryGraph";
+  import {
+    MEMORY_PURPOSES,
+    buildExcerptHighlightParts,
+    buildHighlightParts,
+    computeJobStatusCounts,
+    computeLineDiffPanels,
+    computeLockedCount,
+    computePurposeCounts,
+    computeStatusCounts,
+    filterAndSortRecords,
+    filterMemoryChanges,
+    filterMemoryJobs,
+    filterMemoryUsages,
+    hasActiveLibraryFilters,
+    isRecordLocked,
+    relaxFiltersForRecord,
+    type LibraryFilters,
+    type MemoryJobStatusFilter,
+    type MemoryPurposeFilter,
+    type MemoryRecordLike,
+    type MemorySortBy,
+    type MemoryStatusFilter,
+  } from "./lib/memory-panel";
   import type { SettingsTab } from "./lib/session.svelte";
   import {
     memoryStatuses as statuses,
@@ -87,9 +115,14 @@
   let tab = $state<"library" | "changes" | "recall" | "jobs">("library");
   let libraryView = $state<"list" | "graph">("list");
   let scopeFilter = $state("all");
-  let statusFilter = $state<"all" | "active" | "tentative" | "conflict" | "archived">("all");
-  let sortBy = $state<"updated" | "recalls" | "confidence">("updated");
+  let statusFilter = $state<MemoryStatusFilter>("all");
+  let purposeFilter = $state<MemoryPurposeFilter>("all");
+  let lockedOnly = $state(false);
+  let sortBy = $state<MemorySortBy>("updated");
   let search = $state("");
+  let changesSearch = $state("");
+  let recallsSearch = $state("");
+  let jobsStatusFilter = $state<MemoryJobStatusFilter>("all");
   let pageLimit = $state(0);
   let selectedId = $state("");
   let draft = $state<MemoryRecord | null>(null);
@@ -98,6 +131,8 @@
   let message = $state("");
   let messageIsError = $state(false);
   let busy = $state(false);
+  let copiedContent = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let pendingFeedback = $state<{
     key: string;
     usageId: string;
@@ -106,8 +141,23 @@
     note: string;
   } | null>(null);
 
-  const allRecords = $derived(snapshot?.records ?? []);
+  const allRecords = $derived((snapshot?.records ?? []) as MemoryRecordLike[]);
+  const recordById = $derived(new Map(allRecords.map((r) => [r.id, r])));
   const recallCounts = $derived(countMemoryRecalls(snapshot?.usages ?? []));
+
+  function purposeLabel(purpose: MemoryPurpose | undefined): string {
+    if (!purpose) return "";
+    switch (purpose) {
+      case "user_preference":
+        return t("memory.purpose.user_preference");
+      case "causal_lesson":
+        return t("memory.purpose.causal_lesson");
+      case "design_decision":
+        return t("memory.purpose.design_decision");
+      case "source_navigation":
+        return t("memory.purpose.source_navigation");
+    }
+  }
 
   function formatPhaseMs(ms: number | null | undefined): string {
     if (ms === null || ms === undefined) return "—";
@@ -173,42 +223,45 @@
     return [{ scope: "all", label: t("memory.allScopes"), count: source.length }, ...items];
   });
 
-  const filteredRecords = $derived.by(() => {
-    const q = search.trim().toLowerCase();
-    const list = allRecords.filter((r) => {
-      if (statusFilter === "archived") {
-        if (!["archived", "deleted"].includes(r.status)) return false;
-      } else {
-        if (["archived", "deleted"].includes(r.status)) return false;
-        if (
-          (statusFilter === "active" ||
-            statusFilter === "tentative" ||
-            statusFilter === "conflict") &&
-          r.status !== statusFilter
-        ) {
-          return false;
-        }
-      }
-      if (scopeFilter !== "all" && (r.scope || "global") !== scopeFilter) {
-        return false;
-      }
-      if (q && !`${r.title} ${r.content} ${r.scope}`.toLowerCase().includes(q)) {
-        return false;
-      }
-      return true;
-    });
+  const statusCounts = $derived(computeStatusCounts(allRecords, scopeFilter));
+  const purposeCounts = $derived(
+    computePurposeCounts(allRecords, scopeFilter, statusFilter),
+  );
+  const lockedCount = $derived(
+    computeLockedCount(allRecords, scopeFilter, statusFilter, purposeFilter),
+  );
 
-    return [...list].sort((a, b) => {
-      if (sortBy === "recalls") {
-        const diff = (recallCounts.get(b.id) ?? 0) - (recallCounts.get(a.id) ?? 0);
-        if (diff !== 0) return diff;
-      } else if (sortBy === "confidence") {
-        const diff = b.confidence - a.confidence;
-        if (diff !== 0) return diff;
-      }
-      return (b.updated_at || b.created_at).localeCompare(a.updated_at || a.created_at);
-    });
+  const libraryFilters = $derived<LibraryFilters>({
+    scope: scopeFilter,
+    status: statusFilter,
+    purpose: purposeFilter,
+    lockedOnly,
+    search,
   });
+
+  const hasFilters = $derived(hasActiveLibraryFilters(libraryFilters));
+
+  const filteredRecords = $derived(
+    filterAndSortRecords(allRecords, libraryFilters, sortBy, recallCounts),
+  );
+
+  const selectedIndex = $derived(
+    selectedId ? filteredRecords.findIndex((r) => r.id === selectedId) : -1,
+  );
+
+  const filteredChanges = $derived(
+    filterMemoryChanges(snapshot?.changes ?? [], changesSearch),
+  );
+
+  const filteredUsages = $derived(
+    filterMemoryUsages(snapshot?.usages ?? [], recallsSearch),
+  );
+
+  const jobStatusCounts = $derived(computeJobStatusCounts(snapshot?.jobs ?? []));
+
+  const filteredJobs = $derived(
+    filterMemoryJobs(snapshot?.jobs ?? [], jobsStatusFilter),
+  );
 
   const pagedRecords = $derived(filteredRecords.slice(0, pageLimit));
 
@@ -240,6 +293,8 @@
   $effect(() => {
     scopeFilter;
     statusFilter;
+    purposeFilter;
+    lockedOnly;
     sortBy;
     search;
     pageLimit = pageRows;
@@ -449,6 +504,153 @@
       t("memory.notice.statusChanged", { status: label }),
     );
   }
+
+  function resetLibraryFilters(): void {
+    scopeFilter = "all";
+    statusFilter = "all";
+    purposeFilter = "all";
+    lockedOnly = false;
+    search = "";
+  }
+
+  function closeDetail(): void {
+    draft = null;
+    selectedId = "";
+    copiedContent = false;
+  }
+
+  function scrollCardIntoView(memoryId: string): void {
+    const escaped =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(memoryId)
+        : memoryId.replace(/"/g, '\\"');
+    const card = document.querySelector<HTMLElement>(
+      `[data-memory-card-id="${escaped}"]`,
+    );
+    card?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  }
+
+  async function stepSelection(delta: -1 | 1): Promise<void> {
+    if (filteredRecords.length === 0) return;
+    let nextIdx: number;
+    if (selectedIndex < 0) {
+      nextIdx = delta > 0 ? 0 : filteredRecords.length - 1;
+    } else {
+      nextIdx = Math.max(
+        0,
+        Math.min(filteredRecords.length - 1, selectedIndex + delta),
+      );
+      if (nextIdx === selectedIndex) return;
+    }
+    if (nextIdx >= pageLimit) {
+      pageLimit = nextIdx + pageRows;
+    }
+    const target = filteredRecords[nextIdx];
+    if (!target) return;
+    pick(target);
+    copiedContent = false;
+    await tick();
+    scrollCardIntoView(target.id);
+  }
+
+  async function copyDraftContent(): Promise<void> {
+    if (!draft) return;
+    const text = draft.content ?? "";
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const el = document.createElement("textarea");
+        el.value = text;
+        el.style.position = "fixed";
+        el.style.opacity = "0";
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand("copy");
+        document.body.removeChild(el);
+      }
+      copiedContent = true;
+      if (copyTimer) clearTimeout(copyTimer);
+      copyTimer = setTimeout(() => {
+        copiedContent = false;
+        copyTimer = null;
+      }, 1800);
+    } catch (error) {
+      messageIsError = true;
+      message = error instanceof Error ? error.message : String(error);
+    }
+  }
+
+  async function jumpToMemory(memoryId: string): Promise<void> {
+    const target = recordById.get(memoryId);
+    if (!target) return;
+    const relaxed = relaxFiltersForRecord(libraryFilters, target);
+    scopeFilter = relaxed.scope;
+    statusFilter = relaxed.status;
+    purposeFilter = relaxed.purpose;
+    lockedOnly = relaxed.lockedOnly;
+    search = relaxed.search;
+    tab = "library";
+    libraryView = "list";
+    pick(target);
+    copiedContent = false;
+    await tick();
+    const idx = filteredRecords.findIndex((r) => r.id === target.id);
+    if (idx >= pageLimit) {
+      pageLimit = idx + pageRows;
+      await tick();
+    }
+    scrollCardIntoView(target.id);
+  }
+
+  function isEditableTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    const tag = target.tagName;
+    return (
+      tag === "INPUT" ||
+      tag === "TEXTAREA" ||
+      tag === "SELECT" ||
+      target.isContentEditable
+    );
+  }
+
+  $effect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.isComposing || event.metaKey || event.ctrlKey || event.altKey) {
+        return;
+      }
+      if (event.key === "Escape" && tab === "library" && draft !== null) {
+        if (pendingFeedback) return;
+        event.preventDefault();
+        event.stopPropagation();
+        closeDetail();
+        return;
+      }
+      if (
+        tab !== "library" ||
+        libraryView !== "list" ||
+        filteredRecords.length === 0 ||
+        isEditableTarget(event.target)
+      ) {
+        return;
+      }
+      if (event.key === "ArrowDown" || event.key === "j") {
+        event.preventDefault();
+        void stepSelection(1);
+      } else if (event.key === "ArrowUp" || event.key === "k") {
+        event.preventDefault();
+        void stepSelection(-1);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (copyTimer) {
+        clearTimeout(copyTimer);
+        copyTimer = null;
+      }
+    };
+  });
 
   function statusTone(status: string): string {
     if (status === "active") return "success";
@@ -663,108 +865,171 @@
 
         <section class="lib-main-pane">
           <div class="lib-controls">
-            <div class="lib-controls-left">
-              <div class="search-box lib-search">
-                <span class="search-icon"><Search size={13} /></span>
-                <input
-                  aria-label={t("memory.searchLabel")}
-                  placeholder={t("memory.searchPlaceholder")}
-                  bind:value={search}
-                />
-              </div>
+            <div class="lib-controls-row">
+              <div class="lib-controls-left">
+                <div class="search-box lib-search">
+                  <span class="search-icon"><Search size={13} /></span>
+                  <input
+                    aria-label={t("memory.searchLabel")}
+                    placeholder={t("memory.searchPlaceholder")}
+                    bind:value={search}
+                  />
+                  {#if search}
+                    <button
+                      type="button"
+                      class="search-clear-btn"
+                      aria-label={t("memory.clearSearch")}
+                      title={t("memory.clearSearch")}
+                      onclick={() => (search = "")}
+                    >
+                      <X size={12} />
+                    </button>
+                  {/if}
+                </div>
 
-              <select
-                class="compact-select mobile-scope-select"
-                aria-label={t("memory.filterWorkspace")}
-                bind:value={scopeFilter}
-              >
-                {#each scopeBuckets as bucket (bucket.scope)}
-                  <option value={bucket.scope}>
-                    {bucket.label} ({bucket.count})
-                  </option>
-                {/each}
-              </select>
-
-              <div class="status-filters" role="group" aria-label={t("memory.statusFilters")}>
-                <button
-                  type="button"
-                  class="filter-chip"
-                  class:active={statusFilter === "all"}
-                  onclick={() => (statusFilter = "all")}
+                <select
+                  class="compact-select mobile-scope-select"
+                  aria-label={t("memory.filterWorkspace")}
+                  bind:value={scopeFilter}
                 >
-                  {t("common.all")}
-                </button>
-                {#if conflictCount > 0}
+                  {#each scopeBuckets as bucket (bucket.scope)}
+                    <option value={bucket.scope}>
+                      {bucket.label} ({bucket.count})
+                    </option>
+                  {/each}
+                </select>
+
+                <div class="status-filters" role="group" aria-label={t("memory.statusFilters")}>
                   <button
                     type="button"
-                    class="filter-chip conflict"
-                    class:active={statusFilter === "conflict"}
-                    onclick={() => (statusFilter = "conflict")}
+                    class="filter-chip"
+                    class:active={statusFilter === "all"}
+                    onclick={() => (statusFilter = "all")}
                   >
-                    {t("memory.filter.conflict", { count: conflictCount })}
+                    <span>{t("common.all")}</span>
+                    <span class="chip-count tabular">{statusCounts.all}</span>
                   </button>
-                {/if}
-                <button
-                  type="button"
-                  class="filter-chip"
-                  class:active={statusFilter === "active"}
-                  onclick={() => (statusFilter = "active")}
+                  {#if statusCounts.conflict > 0 || statusFilter === "conflict"}
+                    <button
+                      type="button"
+                      class="filter-chip conflict"
+                      class:active={statusFilter === "conflict"}
+                      onclick={() => (statusFilter = "conflict")}
+                    >
+                      <span>{t("status.memory.conflict")}</span>
+                      <span class="chip-count tabular">{statusCounts.conflict}</span>
+                    </button>
+                  {/if}
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    class:active={statusFilter === "active"}
+                    onclick={() => (statusFilter = "active")}
+                  >
+                    <span>{t("status.memory.active")}</span>
+                    <span class="chip-count tabular">{statusCounts.active}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    class:active={statusFilter === "tentative"}
+                    onclick={() => (statusFilter = "tentative")}
+                  >
+                    <span>{t("status.memory.tentative")}</span>
+                    <span class="chip-count tabular">{statusCounts.tentative}</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    class:active={statusFilter === "archived"}
+                    onclick={() => (statusFilter = "archived")}
+                  >
+                    <span>{t("memory.filter.archivedDeleted")}</span>
+                    <span class="chip-count tabular">{statusCounts.archived}</span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="lib-controls-right">
+                <select
+                  class="compact-select"
+                  aria-label={t("memory.sortLabel")}
+                  bind:value={sortBy}
                 >
-                  {t("status.memory.active")}
-                </button>
-                <button
-                  type="button"
-                  class="filter-chip"
-                  class:active={statusFilter === "tentative"}
-                  onclick={() => (statusFilter = "tentative")}
-                >
-                  {t("status.memory.tentative")}
-                </button>
-                <button
-                  type="button"
-                  class="filter-chip"
-                  class:active={statusFilter === "archived"}
-                  onclick={() => (statusFilter = "archived")}
-                >
-                  {t("memory.filter.archivedDeleted")}
-                </button>
+                  <option value="updated">{t("memory.sort.updated")}</option>
+                  <option value="recalls">{t("memory.sort.recalls")}</option>
+                  <option value="confidence">{t("memory.sort.confidence")}</option>
+                </select>
+
+                <div class="segmented view-toggle" role="tablist" aria-label={t("memory.viewLabel")}>
+                  <button
+                    type="button"
+                    role="tab"
+                    class:active={libraryView === "list"}
+                    aria-selected={libraryView === "list"}
+                    aria-label={t("memory.view.list")}
+                    title={t("memory.view.listTitle")}
+                    onclick={() => (libraryView = "list")}
+                  >
+                    <List size={14} />
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    class:active={libraryView === "graph"}
+                    aria-selected={libraryView === "graph"}
+                    aria-label={t("memory.view.graph")}
+                    title={t("memory.view.graphTitle")}
+                    onclick={() => (libraryView = "graph")}
+                  >
+                    <Network size={14} />
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div class="lib-controls-right">
-              <select
-                class="compact-select"
-                aria-label={t("memory.sortLabel")}
-                bind:value={sortBy}
-              >
-                <option value="updated">{t("memory.sort.updated")}</option>
-                <option value="recalls">{t("memory.sort.recalls")}</option>
-                <option value="confidence">{t("memory.sort.confidence")}</option>
-              </select>
+            <div class="lib-subfilters">
+              <div class="purpose-filters" role="group" aria-label={t("memory.purposeFilters")}>
+                <button
+                  type="button"
+                  class="filter-chip"
+                  class:active={purposeFilter === "all"}
+                  onclick={() => (purposeFilter = "all")}
+                >
+                  <span>{t("memory.purpose.all")}</span>
+                  <span class="chip-count tabular">{purposeCounts.all}</span>
+                </button>
+                {#each MEMORY_PURPOSES as purpose (purpose)}
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    class:active={purposeFilter === purpose}
+                    onclick={() => (purposeFilter = purpose)}
+                  >
+                    <span>{purposeLabel(purpose)}</span>
+                    <span class="chip-count tabular">{purposeCounts[purpose]}</span>
+                  </button>
+                {/each}
+              </div>
 
-              <div class="segmented view-toggle" role="tablist" aria-label={t("memory.viewLabel")}>
-                <button
-                  type="button"
-                  role="tab"
-                  class:active={libraryView === "list"}
-                  aria-selected={libraryView === "list"}
-                  aria-label={t("memory.view.list")}
-                  title={t("memory.view.listTitle")}
-                  onclick={() => (libraryView = "list")}
-                >
-                  <List size={14} />
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  class:active={libraryView === "graph"}
-                  aria-selected={libraryView === "graph"}
-                  aria-label={t("memory.view.graph")}
-                  title={t("memory.view.graphTitle")}
-                  onclick={() => (libraryView = "graph")}
-                >
-                  <Network size={14} />
-                </button>
+              <div class="subfilter-actions">
+                <label class="locked-toggle" class:active={lockedOnly}>
+                  <input type="checkbox" bind:checked={lockedOnly} />
+                  <Lock size={11} />
+                  <span>{t("memory.lockedOnly")}</span>
+                  <span class="chip-count tabular">{lockedCount}</span>
+                </label>
+
+                {#if hasFilters}
+                  <button
+                    type="button"
+                    class="filter-reset-btn"
+                    onclick={resetLibraryFilters}
+                  >
+                    <RotateCcw size={11} />
+                    <span>{t("memory.resetFilters")}</span>
+                  </button>
+                {/if}
               </div>
             </div>
           </div>
@@ -775,17 +1040,40 @@
                 <div class="mem-card-list">
                   {#each pagedRecords as record (record.id)}
                     {@const recalls = recallCounts.get(record.id) ?? 0}
+                    {@const titleParts = buildHighlightParts(record.title || t("common.untitled"), search)}
+                    {@const excerptParts = buildExcerptHighlightParts(record.content, search)}
                     <button
                       type="button"
                       class="mem-card"
                       class:selected={selectedId === record.id}
+                      data-memory-card-id={record.id}
                       onclick={() => pick(record)}
                     >
                       <div class="mem-card-head">
                         <div class="mem-card-titles">
                           <strong class="mem-card-title">
-                            {record.title || t("common.untitled")}
+                            {#each titleParts as part}
+                              {#if part.match}
+                                <mark class="search-hit">{part.text}</mark>
+                              {:else}
+                                {part.text}
+                              {/if}
+                            {/each}
                           </strong>
+                          {#if isRecordLocked(record)}
+                            <span
+                              class="mem-lock-icon"
+                              title={t("memory.lockedBadge")}
+                              aria-label={t("memory.lockedBadge")}
+                            >
+                              <Lock size={11} />
+                            </span>
+                          {/if}
+                          {#if record.purpose}
+                            <span class="purpose-badge">
+                              {purposeLabel(record.purpose)}
+                            </span>
+                          {/if}
                           {#if record.status !== "active"}
                             <span class={`pill sm-pill ${statusTone(record.status)}`}>
                               {statuses[record.status] ?? record.status}
@@ -800,7 +1088,15 @@
                       </div>
 
                       {#if record.content}
-                        <p class="mem-card-excerpt">{record.content}</p>
+                        <p class="mem-card-excerpt">
+                          {#each excerptParts as part}
+                            {#if part.match}
+                              <mark class="search-hit">{part.text}</mark>
+                            {:else}
+                              {part.text}
+                            {/if}
+                          {/each}
+                        </p>
                       {/if}
 
                       <div class="mem-card-meta">
@@ -833,9 +1129,21 @@
                 {/if}
               {:else}
                 <div class="list-empty">
-                  {search.trim() || statusFilter !== "all" || scopeFilter !== "all"
-                    ? t("memory.emptyFiltered")
-                    : t("memory.empty")}
+                  <p>
+                    {hasFilters
+                      ? t("memory.emptyFiltered")
+                      : t("memory.empty")}
+                  </p>
+                  {#if hasFilters}
+                    <button
+                      type="button"
+                      class="sm"
+                      onclick={resetLibraryFilters}
+                    >
+                      <RotateCcw size={12} />
+                      <span>{t("memory.resetFilters")}</span>
+                    </button>
+                  {/if}
                 </div>
               {/if}
             </div>
@@ -871,15 +1179,54 @@
                 {/if}
               </div>
               <div class="inspector-actions">
+                {#if selectedIndex >= 0}
+                  <span class="inspector-pos tabular" data-inspector-position>
+                    {t("memory.recordPosition", {
+                      index: selectedIndex + 1,
+                      total: filteredRecords.length,
+                    })}
+                  </span>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label={t("memory.prevRecord")}
+                    title={t("memory.prevRecord")}
+                    disabled={selectedIndex <= 0}
+                    onclick={() => void stepSelection(-1)}
+                  >
+                    <ChevronUp size={15} />
+                  </button>
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    aria-label={t("memory.nextRecord")}
+                    title={t("memory.nextRecord")}
+                    disabled={selectedIndex >= filteredRecords.length - 1}
+                    onclick={() => void stepSelection(1)}
+                  >
+                    <ChevronDown size={15} />
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="icon-btn"
+                  class:is-copied={copiedContent}
+                  aria-label={copiedContent ? t("memory.copiedContent") : t("memory.copyContent")}
+                  title={copiedContent ? t("memory.copiedContent") : t("memory.copyContent")}
+                  onclick={() => void copyDraftContent()}
+                >
+                  {#if copiedContent}
+                    <Check size={14} />
+                  {:else}
+                    <Copy size={14} />
+                  {/if}
+                </button>
                 <button
                   type="button"
                   class="icon-btn"
                   aria-label={t("memory.closeDetail")}
                   title={t("memory.closeDetail")}
-                  onclick={() => {
-                    draft = null;
-                    selectedId = "";
-                  }}
+                  onclick={closeDetail}
                 >
                   <X size={15} />
                 </button>
@@ -906,6 +1253,30 @@
                   >
                     {t("memory.markActive")}
                   </button>
+                </div>
+              {/if}
+
+              {#if current && draft.status === "tentative"}
+                <div class="tentative-banner">
+                  <span>{t("memory.tentativeHint")}</span>
+                  <div class="banner-actions">
+                    <button
+                      type="button"
+                      class="sm primary"
+                      disabled={busy}
+                      onclick={() => setRecordStatus(current!, "active")}
+                    >
+                      {t("memory.confirmActive")}
+                    </button>
+                    <button
+                      type="button"
+                      class="sm"
+                      disabled={busy}
+                      onclick={() => setRecordStatus(current!, "archived")}
+                    >
+                      {t("common.archive")}
+                    </button>
+                  </div>
                 </div>
               {/if}
 
@@ -1216,11 +1587,47 @@
     {:else if tab === "changes"}
       <div class="mem-scroll-tab">
         <div class="mem-container">
-          {#each snapshot?.changes ?? [] as c}
+          <div class="tab-toolbar">
+            <div class="search-box tab-search">
+              <span class="search-icon"><Search size={13} /></span>
+              <input
+                aria-label={t("memory.changesSearchLabel")}
+                placeholder={t("memory.changesSearchPlaceholder")}
+                bind:value={changesSearch}
+              />
+              {#if changesSearch}
+                <button
+                  type="button"
+                  class="search-clear-btn"
+                  aria-label={t("memory.clearSearch")}
+                  title={t("memory.clearSearch")}
+                  onclick={() => (changesSearch = "")}
+                >
+                  <X size={12} />
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          {#each filteredChanges as c (c.id)}
+            {@const diff = computeLineDiffPanels(c.before?.content, c.after.content)}
+            {@const canJump = recordById.has(c.memory_id)}
             <article class="change-card">
               <div class="row-between change-head">
                 <div class="row-gap">
-                  <strong>{c.after.title}</strong>
+                  {#if canJump}
+                    <button
+                      type="button"
+                      class="memory-jump-btn"
+                      title={t("memory.viewMemory")}
+                      onclick={() => void jumpToMemory(c.memory_id)}
+                    >
+                      <span>{c.after.title}</span>
+                      <ArrowUpRight size={13} />
+                    </button>
+                  {:else}
+                    <strong>{c.after.title}</strong>
+                  {/if}
                   <span class="pill sm-pill tabular">v{c.after.version}</span>
                   <span class="muted">
                     {c.actor} · {formatDateTime(c.created_at)}
@@ -1257,22 +1664,52 @@
                 <div class="diff-pane before">
                   <div class="diff-pane-head">
                     <span>{t("memory.before")}</span>
-                    {#if c.before?.status}
-                      <span class="muted">
-                        {statuses[c.before.status] ?? c.before.status}
-                      </span>
-                    {/if}
+                    <div class="row-gap">
+                      {#if diff.removedCount > 0}
+                        <span class="diff-stat removed tabular">-{diff.removedCount}</span>
+                      {/if}
+                      {#if c.before?.status}
+                        <span class="muted">
+                          {statuses[c.before.status] ?? c.before.status}
+                        </span>
+                      {/if}
+                    </div>
                   </div>
-                  <pre>{c.before?.content || t("memory.newEntry")}</pre>
+                  {#if diff.before.length > 0}
+                    <div class="diff-lines" role="region" aria-label={t("memory.before")}>
+                      {#each diff.before as line (`b-${line.lineNo}`)}
+                        <div class={`diff-line ${line.kind}`} data-diff-kind={line.kind}>
+                          <span class="diff-gutter tabular">{line.lineNo}</span>
+                          <span class="diff-sign" aria-hidden="true">{line.kind === "removed" ? "-" : " "}</span>
+                          <span class="diff-text">{line.text || " "}</span>
+                        </div>
+                      {/each}
+                    </div>
+                  {:else}
+                    <pre class="diff-empty-note">{t("memory.newEntry")}</pre>
+                  {/if}
                 </div>
                 <div class="diff-pane after">
                   <div class="diff-pane-head">
                     <span>{t("memory.after")}</span>
-                    <span class="muted">
-                      {statuses[c.after.status] ?? c.after.status}
-                    </span>
+                    <div class="row-gap">
+                      {#if diff.addedCount > 0}
+                        <span class="diff-stat added tabular">+{diff.addedCount}</span>
+                      {/if}
+                      <span class="muted">
+                        {statuses[c.after.status] ?? c.after.status}
+                      </span>
+                    </div>
                   </div>
-                  <pre>{c.after.content}</pre>
+                  <div class="diff-lines" role="region" aria-label={t("memory.after")}>
+                    {#each diff.after as line (`a-${line.lineNo}`)}
+                      <div class={`diff-line ${line.kind}`} data-diff-kind={line.kind}>
+                        <span class="diff-gutter tabular">{line.lineNo}</span>
+                        <span class="diff-sign" aria-hidden="true">{line.kind === "added" ? "+" : " "}</span>
+                        <span class="diff-text">{line.text || " "}</span>
+                      </div>
+                    {/each}
+                  </div>
                 </div>
               </div>
 
@@ -1287,14 +1724,40 @@
               </details>
             </article>
           {:else}
-            <div class="tab-empty">{t("memory.noChanges")}</div>
+            <div class="tab-empty">
+              {changesSearch.trim()
+                ? t("memory.noMatchingChanges")
+                : t("memory.noChanges")}
+            </div>
           {/each}
         </div>
       </div>
     {:else if tab === "recall"}
       <div class="mem-scroll-tab">
         <div class="mem-container">
-          {#each snapshot?.usages ?? [] as u}
+          <div class="tab-toolbar">
+            <div class="search-box tab-search">
+              <span class="search-icon"><Search size={13} /></span>
+              <input
+                aria-label={t("memory.recallsSearchLabel")}
+                placeholder={t("memory.recallsSearchPlaceholder")}
+                bind:value={recallsSearch}
+              />
+              {#if recallsSearch}
+                <button
+                  type="button"
+                  class="search-clear-btn"
+                  aria-label={t("memory.clearSearch")}
+                  title={t("memory.clearSearch")}
+                  onclick={() => (recallsSearch = "")}
+                >
+                  <X size={12} />
+                </button>
+              {/if}
+            </div>
+          </div>
+
+          {#each filteredUsages as u (u.id)}
             <article class="recall-card">
               <header class="row-between recall-head">
                 <div class="row-gap">
@@ -1331,10 +1794,23 @@
                 {#each u.packet.items as item, idx}
                   {@const itemKey = `${u.id}:${item.memory_id}:${idx}`}
                   {@const activeFeedback = pendingFeedback?.key === itemKey ? pendingFeedback : null}
+                  {@const canJump = recordById.has(item.memory_id)}
                   <section class="recall-item">
                     <div class="row-between">
                       <div class="row-gap">
-                        <strong>{item.title}</strong>
+                        {#if canJump}
+                          <button
+                            type="button"
+                            class="memory-jump-btn"
+                            title={t("memory.viewMemory")}
+                            onclick={() => void jumpToMemory(item.memory_id)}
+                          >
+                            <span>{item.title}</span>
+                            <ArrowUpRight size={13} />
+                          </button>
+                        {:else}
+                          <strong>{item.title}</strong>
+                        {/if}
                         <span class="pill sm-pill tabular">v{item.version}</span>
                         {#if item.status !== "active"}
                           <span class={`pill sm-pill ${statusTone(item.status)}`}>
@@ -1468,14 +1944,59 @@
               {/if}
             </article>
           {:else}
-            <div class="tab-empty">{t("memory.noRecalls")}</div>
+            <div class="tab-empty">
+              {recallsSearch.trim()
+                ? t("memory.noMatchingRecalls")
+                : t("memory.noRecalls")}
+            </div>
           {/each}
         </div>
       </div>
     {:else}
       <div class="mem-scroll-tab">
         <div class="mem-container">
-          {#each snapshot?.jobs ?? [] as job}
+          <div class="tab-toolbar">
+            <div class="status-filters" role="group" aria-label={t("memory.jobsStatusFilters")}>
+              <button
+                type="button"
+                class="filter-chip"
+                class:active={jobsStatusFilter === "all"}
+                onclick={() => (jobsStatusFilter = "all")}
+              >
+                <span>{t("memory.jobs.filter.all")}</span>
+                <span class="chip-count tabular">{jobStatusCounts.all}</span>
+              </button>
+              <button
+                type="button"
+                class="filter-chip conflict"
+                class:active={jobsStatusFilter === "failed"}
+                onclick={() => (jobsStatusFilter = "failed")}
+              >
+                <span>{t("memory.jobs.filter.failed")}</span>
+                <span class="chip-count tabular">{jobStatusCounts.failed}</span>
+              </button>
+              <button
+                type="button"
+                class="filter-chip"
+                class:active={jobsStatusFilter === "running"}
+                onclick={() => (jobsStatusFilter = "running")}
+              >
+                <span>{t("memory.jobs.filter.running")}</span>
+                <span class="chip-count tabular">{jobStatusCounts.running}</span>
+              </button>
+              <button
+                type="button"
+                class="filter-chip"
+                class:active={jobsStatusFilter === "succeeded"}
+                onclick={() => (jobsStatusFilter = "succeeded")}
+              >
+                <span>{t("memory.jobs.filter.succeeded")}</span>
+                <span class="chip-count tabular">{jobStatusCounts.succeeded}</span>
+              </button>
+            </div>
+          </div>
+
+          {#each filteredJobs as job (job.id)}
             <article class="job-card">
               <div class="row-between">
                 <div class="row-gap">
@@ -1580,7 +2101,11 @@
               {/if}
             </article>
           {:else}
-            <div class="tab-empty">{t("memory.noJobs")}</div>
+            <div class="tab-empty">
+              {jobsStatusFilter !== "all"
+                ? t("memory.noMatchingJobs")
+                : t("memory.noJobs")}
+            </div>
           {/each}
         </div>
       </div>
@@ -1811,15 +2336,137 @@
   }
 
   .lib-controls {
-    padding: 10px 14px;
+    padding: 9px 14px;
     border-bottom: 1px solid var(--border-subtle);
     background: var(--bg-surface);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    flex-shrink: 0;
+  }
+
+  .lib-controls-row {
     display: flex;
     flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: 8px;
+    min-width: 0;
+  }
+
+  .lib-subfilters {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px 10px;
+    padding-top: 6px;
+    border-top: 1px solid var(--border-subtle);
+    min-width: 0;
+  }
+
+  .purpose-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .subfilter-actions {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
     flex-shrink: 0;
+  }
+
+  .locked-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    cursor: pointer;
+    user-select: none;
+    transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  }
+
+  .locked-toggle:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .locked-toggle.active {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .locked-toggle input[type="checkbox"] {
+    width: 13px;
+    height: 13px;
+    margin: 0;
+    accent-color: var(--link-color);
+  }
+
+  .filter-reset-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 8px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border);
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+    font-size: 11.5px;
+  }
+
+  .filter-reset-btn:hover {
+    color: var(--text-primary);
+    background: var(--bg-surface);
+  }
+
+  .lib-search {
+    position: relative;
+  }
+
+  .lib-search input,
+  .tab-search input {
+    padding-right: 26px !important;
+  }
+
+  .search-clear-btn {
+    position: absolute;
+    right: 4px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .search-clear-btn:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .chip-count {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    margin-left: 3px;
   }
 
   .lib-controls-left {
@@ -2384,6 +3031,184 @@
     font-size: 13px;
     border: 1px dashed var(--border);
     border-radius: var(--radius-md);
+  }
+
+  .purpose-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    line-height: 1.4;
+  }
+
+  .mem-lock-icon {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .search-hit {
+    background: color-mix(in srgb, var(--status-warn) 26%, transparent);
+    color: inherit;
+    border-radius: 2px;
+    padding: 0 1px;
+  }
+
+  .list-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 10px;
+  }
+
+  .inspector-pos {
+    font-size: 11.5px;
+    color: var(--text-muted);
+    margin-right: 4px;
+  }
+
+  .icon-btn.is-copied {
+    color: var(--status-success);
+  }
+
+  .tentative-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 10px;
+    padding: 9px 12px;
+    border-radius: var(--radius-sm);
+    background: var(--status-warn-soft);
+    border: 1px solid color-mix(in srgb, var(--status-warn) 28%, transparent);
+    color: var(--status-warn);
+    font-size: 12px;
+  }
+
+  .banner-actions {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+  }
+
+  .tab-toolbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .tab-search {
+    position: relative;
+    flex: 1 1 260px;
+    max-width: 420px;
+  }
+
+  .memory-jump-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    margin-left: -6px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 13.5px;
+    font-weight: 600;
+    text-align: left;
+  }
+
+  .memory-jump-btn:hover {
+    background: var(--bg-surface-2);
+    border-color: var(--border-subtle);
+    color: var(--link-color);
+  }
+
+  .diff-stat {
+    font-size: 10.5px;
+    font-weight: 600;
+  }
+
+  .diff-stat.removed {
+    color: var(--status-danger);
+  }
+
+  .diff-stat.added {
+    color: var(--status-success);
+  }
+
+  .diff-lines {
+    max-height: 240px;
+    overflow: auto;
+    font-family: var(--font-mono);
+    font-size: 12px;
+    line-height: 1.5;
+    padding: 4px 0;
+  }
+
+  .diff-line {
+    display: grid;
+    grid-template-columns: 32px 14px minmax(0, 1fr);
+    gap: 4px;
+    padding: 1px 10px 1px 6px;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .diff-line.removed {
+    background: color-mix(in srgb, var(--status-danger) 14%, transparent);
+    color: var(--text-primary);
+  }
+
+  .diff-line.removed .diff-sign {
+    color: var(--status-danger);
+    font-weight: 700;
+  }
+
+  .diff-line.added {
+    background: color-mix(in srgb, var(--status-success) 14%, transparent);
+    color: var(--text-primary);
+  }
+
+  .diff-line.added .diff-sign {
+    color: var(--status-success);
+    font-weight: 700;
+  }
+
+  .diff-line.unchanged {
+    color: var(--text-secondary);
+  }
+
+  .diff-gutter {
+    color: var(--text-muted);
+    text-align: right;
+    user-select: none;
+    font-size: 11px;
+  }
+
+  .diff-sign {
+    text-align: center;
+    user-select: none;
+  }
+
+  .diff-text {
+    min-width: 0;
+  }
+
+  .diff-empty-note {
+    padding: 9px 11px;
+    color: var(--text-muted);
+    font-style: italic;
   }
 
   @media (max-width: 1080px) {
