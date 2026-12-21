@@ -340,12 +340,20 @@ fn score_candidate(
         OpportunityKind::LongTermTask { .. } => {
             // Long-term tasks span multiple sessions or have delayed effects;
             // keep them elevated above routine candidates so patrol proactively checks back.
-            (1.90, Duration::from_secs(30 * 86_400), input.now)
+            (1.95, Duration::from_secs(30 * 86_400), input.now)
         }
-        OpportunityKind::OpenTodo { .. } => (1.55, Duration::from_secs(30 * 86_400), candidate.observed_at),
-        OpportunityKind::FailedTask { .. } => (1.40, Duration::from_secs(3 * 86_400), candidate.observed_at),
+        OpportunityKind::OpenTodo { .. } => {
+            // Explicit user todos (features, UX, experience requests) rank immediately
+            // behind long-term tasks and decisively above failures, memories, and scouts.
+            (1.65, Duration::from_secs(30 * 86_400), candidate.observed_at)
+        }
+        OpportunityKind::FailedTask { .. } => {
+            (1.25, Duration::from_secs(3 * 86_400), candidate.observed_at)
+        }
         OpportunityKind::UncertainMemory { status, .. } => {
-            let weight = if status == "conflict" { 1.30 } else { 1.05 };
+            // Only conflicting memories warrant moderate priority; routine tentative memories
+            // stay low so they never crowd out user todos or product/UX exploration.
+            let weight = if status == "conflict" { 1.10 } else { 0.70 };
             (weight, Duration::from_secs(14 * 86_400), candidate.observed_at)
         }
         OpportunityKind::DormantProjectScout { last_activity_days } => {
@@ -627,19 +635,34 @@ fn score_candidate(
                     },
                 ));
                 if category == Some(&candidate.category) {
+                    let (ws_cat_weight, ws_cat_half_life) = match candidate.kind {
+                        // A workspace can hold many distinct user todos; keep category-wide
+                        // rotation gentle so sibling open todos are not crowded out by
+                        // lower-priority signals in other repositories.
+                        OpportunityKind::OpenTodo { .. } => (0.35, Duration::from_secs(60 * 60)),
+                        _ => (0.65, Duration::from_secs(90 * 60)),
+                    };
                     cost_signals.push((
                         format!("recency:ws_cat:{}:{}", candidate.workspace, candidate.category),
                         Signal {
-                            weight: 0.65,
+                            weight: ws_cat_weight,
                             observed_at: at,
-                            half_life: Duration::from_secs(90 * 60),
+                            half_life: ws_cat_half_life,
                         },
                     ));
                 }
             }
             if run.opportunity_key.as_deref() == Some(candidate_key.as_str()) {
+                let is_global_patrol_trigger = run.category.as_deref() == Some(GLOBAL_PATROL);
                 let (opp_weight, opp_half_life) = match candidate.kind {
                     OpportunityKind::LongTermTask { .. } => (0.90, Duration::from_secs(2 * 3600)),
+                    OpportunityKind::OpenTodo { .. } if is_global_patrol_trigger => {
+                        // A global patrol's trigger key is only a scheduling hint; the cycle may
+                        // have worked on a different topic and left this todo open. Apply a
+                        // moderate rotation nudge instead of suppressing it to score <= 0.
+                        (0.55, Duration::from_secs(90 * 60))
+                    }
+                    OpportunityKind::OpenTodo { .. } => (1.05, Duration::from_secs(3 * 3600)),
                     OpportunityKind::DormantProjectScout { .. } => {
                         (0.95, Duration::from_secs(2 * 3600))
                     }
@@ -659,6 +682,12 @@ fn score_candidate(
                         OpportunityKind::LongTermTask { .. } => {
                             (0.15, Duration::from_secs(6 * 3600))
                         }
+                        OpportunityKind::OpenTodo { .. } if is_global_patrol_trigger => {
+                            (0.12, Duration::from_secs(4 * 3600))
+                        }
+                        OpportunityKind::OpenTodo { .. } => {
+                            (0.18, Duration::from_secs(8 * 3600))
+                        }
                         _ => (0.25, Duration::from_secs(12 * 3600)),
                     };
                     opp_repeat_extra += Signal {
@@ -670,10 +699,10 @@ fn score_candidate(
                 }
             }
         }
-        let repeat_cap = if matches!(candidate.kind, OpportunityKind::LongTermTask { .. }) {
-            0.45
-        } else {
-            0.75
+        let repeat_cap = match candidate.kind {
+            OpportunityKind::LongTermTask { .. } => 0.45,
+            OpportunityKind::OpenTodo { .. } => 0.40,
+            _ => 0.75,
         };
         cost += opp_repeat_extra.min(repeat_cap);
     }
@@ -891,12 +920,12 @@ impl Store {
                 observed_at: now_ts,
                 summary: if is_dormant {
                     format!(
-                        "Periodic scout of dormant project (last active {} days ago)",
+                        "Product & UX value scout of dormant project (last active {} days ago; focus on features, interaction & experience over minor bug audits)",
                         days_since
                     )
                 } else {
                     format!(
-                        "Periodic open-ended scout of workspace (last active {} days ago)",
+                        "Product & UX value scout of workspace (last active {} days ago; focus on features, interaction & experience over minor bug audits)",
                         days_since
                     )
                 },
@@ -1939,6 +1968,239 @@ mod tests {
         assert!(
             soon_future > no_reset + 0.4,
             "future reset_time within urgency window ({soon_future}) should boost surplus weight over ({no_reset})"
+        );
+    }
+
+    #[test]
+    fn open_todo_outranks_failed_task_uncertain_memory_and_scout() {
+        let now = 1_700_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let git_ws = dir.path().join("polaris");
+        std::fs::create_dir_all(git_ws.join(".git")).unwrap();
+        let git_ws_s = git_ws.to_string_lossy().into_owned();
+
+        let lt = CandidateOpportunity {
+            kind: OpportunityKind::LongTermTask {
+                task_id: TaskId::new(),
+                title: "长期观察".into(),
+                focus: "持续验证体验改动".into(),
+                status: TaskStatus::Succeeded,
+            },
+            category: "long_term_task".into(),
+            workspace: git_ws_s.clone(),
+            observed_at: now,
+            summary: "Long-term task".into(),
+            is_dormant: false,
+        };
+        let todo = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "优化对话交互体验".into(),
+                description: "提升日常输入与反馈流畅度".into(),
+            },
+            category: "open_todo".into(),
+            workspace: git_ws_s.clone(),
+            observed_at: now,
+            summary: "Open todo: 优化对话交互体验".into(),
+            is_dormant: false,
+        };
+        let failed = CandidateOpportunity {
+            kind: OpportunityKind::FailedTask {
+                task_id: TaskId::new(),
+                title: "失败任务".into(),
+            },
+            category: "failed_task".into(),
+            workspace: "/repo/other".into(),
+            observed_at: now,
+            summary: "Recent interrupted/failed task: 失败任务".into(),
+            is_dormant: false,
+        };
+        let conflict_mem = CandidateOpportunity {
+            kind: OpportunityKind::UncertainMemory {
+                memory_id: "mem-conflict".into(),
+                title: "冲突记忆".into(),
+                status: "conflict".into(),
+            },
+            category: "uncertain_memory".into(),
+            workspace: "/repo/other".into(),
+            observed_at: now,
+            summary: "Uncertain (conflict) memory: 冲突记忆".into(),
+            is_dormant: false,
+        };
+        let scout = CandidateOpportunity {
+            kind: OpportunityKind::DormantProjectScout {
+                last_activity_days: 0,
+            },
+            category: "project_scout".into(),
+            workspace: "/repo/other".into(),
+            observed_at: now,
+            summary: "Product & UX value scout".into(),
+            is_dormant: false,
+        };
+        let tentative_mem = CandidateOpportunity {
+            kind: OpportunityKind::UncertainMemory {
+                memory_id: "mem-tentative".into(),
+                title: "普通暂定记忆".into(),
+                status: "tentative".into(),
+            },
+            category: "uncertain_memory".into(),
+            workspace: "/repo/other".into(),
+            observed_at: now,
+            summary: "Uncertain (tentative) memory: 普通暂定记忆".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![
+            tentative_mem.clone(),
+            scout.clone(),
+            conflict_mem.clone(),
+            failed.clone(),
+            todo.clone(),
+            lt.clone(),
+        ];
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        let ordered_keys: Vec<String> = decision
+            .ranked_candidates
+            .iter()
+            .map(|(c, _)| c.opportunity_key())
+            .collect();
+        assert_eq!(
+            ordered_keys,
+            vec![
+                lt.opportunity_key(),
+                todo.opportunity_key(),
+                failed.opportunity_key(),
+                conflict_mem.opportunity_key(),
+                scout.opportunity_key(),
+                tentative_mem.opportunity_key(),
+            ]
+        );
+
+        // Even when the todo's Git repo has an active foreground task (+0.15 tie-break cost),
+        // it still decisively outranks tentative uncertain memories in another idle repo.
+        let mut busy_vs_mem = base_input(now);
+        busy_vs_mem.active_workspaces.insert(git_ws_s);
+        busy_vs_mem.candidates = vec![tentative_mem.clone(), todo.clone()];
+        let busy_decision = evaluate(&busy_vs_mem);
+        assert!(busy_decision.should_act);
+        assert_eq!(
+            busy_decision.selected.as_ref().unwrap().opportunity_key(),
+            todo.opportunity_key()
+        );
+    }
+
+    #[test]
+    fn open_todo_used_as_global_patrol_trigger_stays_visible_while_rotating_behind_siblings() {
+        let now = 1_700_000_000;
+        let triggered_todo = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "优化交互体验".into(),
+                description: "核心体验待办".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now - 3600,
+            summary: "Open todo: 优化交互体验".into(),
+            is_dormant: false,
+        };
+        let sibling_todo = CandidateOpportunity {
+            kind: OpportunityKind::OpenTodo {
+                todo_id: Uuid::new_v4(),
+                title: "新增快捷操作".into(),
+                description: "同伴待办".into(),
+            },
+            category: "open_todo".into(),
+            workspace: "/repo/polaris".into(),
+            observed_at: now - 3600,
+            summary: "Open todo: 新增快捷操作".into(),
+            is_dormant: false,
+        };
+
+        let mut input = base_input(now);
+        input.candidates = vec![triggered_todo.clone(), sibling_todo.clone()];
+        // Simulate two prior global patrol cycles that carried triggered_todo as trigger
+        // (even though the patrols may have handled other topics and left this todo open).
+        input.recent_autonomous_runs = vec![
+            AutonomousRunRecord {
+                title: Some("处理了另一个话题".into()),
+                status: TaskStatus::Succeeded,
+                workspace: "/hub".into(),
+                category: Some(GLOBAL_PATROL.into()),
+                opportunity_key: Some(triggered_todo.opportunity_key()),
+                created_at: now - 90 * 60,
+                updated_at: now - 85 * 60,
+            },
+            AutonomousRunRecord {
+                title: Some("又处理了别的工作".into()),
+                status: TaskStatus::Succeeded,
+                workspace: "/hub".into(),
+                category: Some(GLOBAL_PATROL.into()),
+                opportunity_key: Some(triggered_todo.opportunity_key()),
+                created_at: now - 35 * 60,
+                updated_at: now - 30 * 60,
+            },
+        ];
+
+        // 5m after the latest run anti-burst spacing still holds.
+        let mut burst = input.clone();
+        burst.now = now - 25 * 60;
+        assert!(!evaluate(&burst).should_act);
+
+        // 30m after the latest run, the untouched sibling rotates first, AND the triggered
+        // todo still retains a positive score so it is NOT hidden from the patrol dossier.
+        let decision = evaluate(&input);
+        assert!(decision.should_act);
+        assert_eq!(
+            decision.selected.as_ref().unwrap().opportunity_key(),
+            sibling_todo.opportunity_key()
+        );
+        let triggered_score = decision
+            .ranked_candidates
+            .iter()
+            .find(|(c, _)| c.opportunity_key() == triggered_todo.opportunity_key())
+            .map(|(_, score)| *score)
+            .unwrap();
+        assert!(
+            triggered_score > 0.0,
+            "open_todo used only as a global patrol trigger should stay visible (score={triggered_score})"
+        );
+    }
+
+    #[tokio::test]
+    async fn discover_autonomous_candidates_guides_project_scout_toward_product_and_ux_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("product-repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let ws_str = ws.to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("state.db")).await.unwrap();
+        let task_id = store
+            .queue_task("Initial user task".into(), &ws_str, true)
+            .await
+            .unwrap();
+        store
+            .set_task_status(task_id, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+
+        let candidates = store
+            .discover_autonomous_candidates(Utc::now())
+            .await
+            .unwrap();
+        let scout = candidates
+            .iter()
+            .find(|c| {
+                c.workspace == ws_str
+                    && matches!(c.kind, OpportunityKind::DormantProjectScout { .. })
+            })
+            .expect("workspace scout candidate should be discovered");
+        assert!(
+            scout.summary.contains("Product & UX value scout")
+                && scout.summary.contains("features, interaction & experience"),
+            "unexpected scout summary: {}",
+            scout.summary
         );
     }
 }

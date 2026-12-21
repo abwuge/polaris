@@ -856,30 +856,78 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
         long_term_lines.join("\n")
     };
 
+    const MAX_OPEN_TODO_SIGNALS: usize = 16;
+    const MAX_OBJECTIVE_SIGNALS: usize = 12;
+    const MAX_UNCERTAIN_MEMORY_SIGNALS: usize = 4;
+
     let mut todo_ids = Vec::new();
-    let candidate_lines: Vec<String> = eligible
-        .filter(|c| !matches!(c.kind, OpportunityKind::LongTermTask { .. }))
-        .take(12)
+    let open_todo_lines: Vec<String> = eligible
+        .clone()
+        .filter(|c| matches!(c.kind, OpportunityKind::OpenTodo { .. }))
+        .take(MAX_OPEN_TODO_SIGNALS)
         .map(|c| {
-            if let OpportunityKind::OpenTodo { todo_id, .. } = &c.kind {
-                todo_ids.push(*todo_id);
-            }
             let details = match &c.kind {
-                OpportunityKind::OpenTodo { description, .. } if !description.trim().is_empty() => {
-                    format!(" | {}", compact_snippet(description, 180))
+                OpportunityKind::OpenTodo {
+                    todo_id,
+                    description,
+                    ..
+                } => {
+                    todo_ids.push(*todo_id);
+                    if description.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" | {}", compact_snippet(description, 180))
+                    }
                 }
                 _ => String::new(),
             };
             let key = c.opportunity_key();
-            // Open todos and dormant scouts carry the scan time, not an edit time.
-            let changed = matches!(c.kind, OpportunityKind::FailedTask { .. } | OpportunityKind::UncertainMemory { .. })
-                && last_trigger.get(key.as_str()).is_some_and(|&at| c.observed_at > at);
             format!(
-                "- ({}) [{}] key={key} — {}{}{}{}",
-                c.category,
+                "- [{}] key={key} — {}{}",
                 c.workspace,
                 compact_snippet(&c.summary, 160),
                 details,
+            )
+        })
+        .collect();
+    let open_todo_block = if open_todo_lines.is_empty() {
+        "None open.".into()
+    } else {
+        open_todo_lines.join("\n")
+    };
+
+    let mut uncertain_memory_count = 0usize;
+    let candidate_lines: Vec<String> = eligible
+        .filter(|c| {
+            !matches!(
+                c.kind,
+                OpportunityKind::LongTermTask { .. } | OpportunityKind::OpenTodo { .. }
+            )
+        })
+        .filter(|c| {
+            if matches!(c.kind, OpportunityKind::UncertainMemory { .. }) {
+                if uncertain_memory_count >= MAX_UNCERTAIN_MEMORY_SIGNALS {
+                    return false;
+                }
+                uncertain_memory_count += 1;
+            }
+            true
+        })
+        .take(MAX_OBJECTIVE_SIGNALS)
+        .map(|c| {
+            let key = c.opportunity_key();
+            // Dormant/project scouts carry the scan time, not an edit time.
+            let changed = matches!(
+                c.kind,
+                OpportunityKind::FailedTask { .. } | OpportunityKind::UncertainMemory { .. }
+            ) && last_trigger
+                .get(key.as_str())
+                .is_some_and(|&at| c.observed_at > at);
+            format!(
+                "- ({}) [{}] key={key} — {}{}{}",
+                c.category,
+                c.workspace,
+                compact_snippet(&c.summary, 160),
                 if c.is_dormant { " [dormant]" } else { "" },
                 if changed { " [updated since trigger]" } else { "" }
             )
@@ -1100,6 +1148,8 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
          {pending_signing_block}\n\n\
          Active long-term tasks requiring proactive patrol attention (multi-stage work or delayed outcomes):\n\
          {long_term_block}\n\n\
+         Open user todos across workspaces (prioritize requested features, UX and experience work):\n\
+         {open_todo_block}\n\n\
          Open objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n\
          {candidate_block}\n\n\
          Active Launchpad items (most recent first, avoid duplicates):\n\
@@ -2140,5 +2190,167 @@ mod tests {
         let (mixed_rem, mixed_reset) = summarize_usage_groups_at(&single_mixed, now);
         assert_eq!(mixed_rem, Some(0.50));
         assert_eq!(mixed_reset, future_later);
+    }
+
+    #[test]
+    fn dossier_separates_open_todos_and_caps_uncertain_memory_noise() {
+        use polaris_runtime::autonomous::CandidateOpportunity;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ws_polaris = dir.path().join("polaris");
+        let ws_other = dir.path().join("other-repo");
+        std::fs::create_dir_all(&ws_polaris).unwrap();
+        std::fs::create_dir_all(&ws_other).unwrap();
+        let ws_polaris_s = ws_polaris.to_string_lossy().into_owned();
+        let ws_other_s = ws_other.to_string_lossy().into_owned();
+
+        let now_ts = Utc::now().timestamp();
+        let mut ranked = Vec::new();
+        // Put 12 uncertain memories first (simulating other repos flooding the candidate list).
+        for i in 0..12 {
+            ranked.push((
+                CandidateOpportunity {
+                    kind: OpportunityKind::UncertainMemory {
+                        memory_id: format!("mem-{i}"),
+                        title: format!("暂定记忆 #{i}"),
+                        status: "tentative".into(),
+                    },
+                    category: "uncertain_memory".into(),
+                    workspace: ws_other_s.clone(),
+                    observed_at: now_ts - 60,
+                    summary: format!("Uncertain (tentative) memory: 暂定记忆 #{i}"),
+                    is_dormant: false,
+                },
+                0.70,
+            ));
+        }
+
+        // Follow with 10 open user todos in polaris.
+        let mut expected_todo_ids = Vec::new();
+        for i in 0..10 {
+            let id = Uuid::new_v4();
+            expected_todo_ids.push(id);
+            ranked.push((
+                CandidateOpportunity {
+                    kind: OpportunityKind::OpenTodo {
+                        todo_id: id,
+                        title: format!("功能与体验待办 #{i}"),
+                        description: format!("提升交互体验细节 #{i}"),
+                    },
+                    category: "open_todo".into(),
+                    workspace: ws_polaris_s.clone(),
+                    observed_at: now_ts,
+                    summary: format!("Open todo: 功能与体验待办 #{i}"),
+                    is_dormant: false,
+                },
+                0.60,
+            ));
+        }
+
+        // Follow with a failed task and a UX scout signal that previously would have been
+        // squeezed out by 12 uncertain memories.
+        let failed_id = TaskId::new();
+        ranked.push((
+            CandidateOpportunity {
+                kind: OpportunityKind::FailedTask {
+                    task_id: failed_id,
+                    title: "关键主流程失败".into(),
+                },
+                category: "failed_task".into(),
+                workspace: ws_polaris_s.clone(),
+                observed_at: now_ts - 120,
+                summary: "Recent interrupted/failed task: 关键主流程失败".into(),
+                is_dormant: false,
+            },
+            0.50,
+        ));
+        ranked.push((
+            CandidateOpportunity {
+                kind: OpportunityKind::DormantProjectScout {
+                    last_activity_days: 3,
+                },
+                category: "project_scout".into(),
+                workspace: ws_polaris_s.clone(),
+                observed_at: now_ts,
+                summary: "Product & UX value scout of workspace (last active 3 days ago; focus on features, interaction & experience over minor bug audits)".into(),
+                is_dormant: false,
+            },
+            0.40,
+        ));
+
+        let decision = AutonomousDecision {
+            should_act: true,
+            intensity: 0.70,
+            gain: 2.0,
+            cost: 0.6,
+            reason: "selected".into(),
+            selected: Some(ranked[0].0.clone()),
+            ranked_candidates: ranked,
+        };
+
+        let dossier = build_autonomous_dossier(AutonomousDossierInput {
+            now: Utc::now(),
+            collaboration_mode: AutonomousCollaborationMode::Auto,
+            known_workspaces: &[],
+            workspace_policies: &[],
+            active_workspaces: &HashSet::new(),
+            running_tasks: &[],
+            decision: &decision,
+            providers: &[],
+            host: None,
+            host_patterns: "",
+            recent_feedback: &[],
+            active_items: &[],
+            recent_runs: &[],
+            pending_signing: &[],
+        });
+
+        // All 10 open todos must be preserved in todo_ids without being crowded out.
+        assert_eq!(dossier.todo_ids, expected_todo_ids);
+
+        let goal = dossier.goal;
+        // Prompt enforces Value Priority Order & Bug-Fix Value / Regression-Risk Gate.
+        assert!(goal.contains("Value Priority Order"));
+        assert!(goal.contains("Bug-Fix Value & Regression-Risk Gate"));
+        assert!(goal.contains("not every bug is worth fixing"));
+        assert!(goal.contains("Regression risk & change cost"));
+        assert!(goal.contains("No audit-loop busywork"));
+
+        // Split the dedicated sections to check exact placement and noise cap.
+        let (_, after_todos) = goal
+            .split_once("Open user todos across workspaces (prioritize requested features, UX and experience work):\n")
+            .expect("dedicated open user todos section missing");
+        let (todos_section, after_signals) = after_todos
+            .split_once("\n\nOpen objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n")
+            .expect("objective signals section missing");
+        let (signals_section, _) = after_signals
+            .split_once("\n\nActive Launchpad items")
+            .expect("active launchpad section missing");
+
+        for (i, id) in expected_todo_ids.iter().enumerate() {
+            assert!(
+                todos_section.contains(&format!("key=open_todo:{id}")),
+                "todo #{i} missing from dedicated todo section"
+            );
+            assert!(
+                !signals_section.contains(&format!("key=open_todo:{id}")),
+                "todo #{i} must not duplicate into generic signals section"
+            );
+        }
+
+        // Uncertain memories are capped at 4 in generic signals, leaving room for failed_task & project_scout.
+        let mem_lines = signals_section
+            .lines()
+            .filter(|line| line.contains("(uncertain_memory)"))
+            .count();
+        assert_eq!(mem_lines, 4, "uncertain_memory noise must be capped at 4: {signals_section}");
+        assert!(
+            signals_section.contains(&format!("key=failed_task:{failed_id}")),
+            "failed_task should not be crowded out by uncertain memories"
+        );
+        assert!(
+            signals_section.contains("Product & UX value scout"),
+            "project_scout should not be crowded out by uncertain memories"
+        );
     }
 }
