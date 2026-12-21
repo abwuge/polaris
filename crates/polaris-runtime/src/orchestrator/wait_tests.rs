@@ -494,3 +494,230 @@ async fn put_agent_clears_stale_wait_fields_for_non_waiting_status() {
     assert_eq!(running.wait_reason, None);
     assert_eq!(running.wait_target, None);
 }
+
+#[tokio::test]
+async fn inflight_decide_step_aborts_to_pending_after_update_grace_and_resumes_cleanly() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    struct StallFirstCallClient {
+        calls: AtomicUsize,
+        entered: Arc<Notify>,
+        resumed_actions: StdMutex<VecDeque<Value>>,
+    }
+
+    #[async_trait]
+    impl LlmClient for StallFirstCallClient {
+        async fn complete(&self, request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            let system = request.system.as_deref().unwrap_or_default();
+            if system.starts_with("You are the Assistant reviewing") {
+                return Ok(LlmResponse {
+                    text: json!({"level": "allow", "confidence": 0.9, "rationale": "ok"}).to_string(),
+                    tool_calls: vec![],
+                    replay: None,
+                    usage: TokenUsage {
+                        input_tokens: 5,
+                        output_tokens: 3,
+                        ..TokenUsage::default()
+                    },
+                });
+            }
+            let idx = self.calls.fetch_add(1, Ordering::SeqCst);
+            if idx == 0 {
+                self.entered.notify_waiters();
+                // Simulate a long-stalled remote inference (e.g. rate-limited / 6-minute turn).
+                std::future::pending::<()>().await;
+            }
+            let value = self
+                .resumed_actions
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| panic!(
+                    "expected scripted response after resume; idx={idx} msgs={:?} ctx={:?}",
+                    request.messages, request.context_items
+                ));
+            Ok(LlmResponse {
+                text: value.to_string(),
+                tool_calls: vec![],
+                replay: None,
+                usage: TokenUsage {
+                    input_tokens: 5,
+                    output_tokens: 3,
+                    ..TokenUsage::default()
+                },
+            })
+        }
+    }
+
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+    let mut settings = store.load_app_settings().await.unwrap();
+    // update_drain_secs = 4 => update_model_grace() = 1s.
+    settings.tuning.update_drain_secs = 4;
+    store.save_app_settings(&settings).await.unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let client = Arc::new(StallFirstCallClient {
+        calls: AtomicUsize::new(0),
+        entered: entered.clone(),
+        resumed_actions: StdMutex::new(
+            vec![
+                json!({"step": "edit", "file": "resumed.txt", "contents": "ok-after-update", "intent": "write proof"}),
+                json!({"step": "done", "summary": "completed after update resume"}),
+            ]
+            .into(),
+        ),
+    });
+    let qa_client = ScriptClient::new(vec![json!({"passed": true, "reason": "verified"})]);
+
+    let (updating_tx, updating_rx) = watch::channel(false);
+    let make_orchestrator = |rx: watch::Receiver<bool>| {
+        Orchestrator::new(
+            store.clone(),
+            OrchestratorConfig {
+                workspace: work.path().to_path_buf(),
+                roles: RoleClients::static_roles(
+                    role_client(client.clone(), "assistant-model"),
+                    role_client(client.clone(), "worker-model"),
+                    role_client(client.clone(), "tech-model"),
+                    role_client(qa_client.clone(), "qa-model"),
+                ),
+                budget: Budget::default(),
+                context: ContextSettings::default(),
+                files: FileSettings::default(),
+                preview_formats: Vec::new(),
+                max_revisions: Some(2),
+            },
+        )
+        .with_update_signal(rx)
+    };
+
+    let task_id = store
+        .queue_task("create resumed.txt".into(), work.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    store
+        .set_task_status(task_id, TaskStatus::Running)
+        .await
+        .unwrap();
+
+    let first_runner = make_orchestrator(updating_rx.clone());
+    let entered_wait = entered.notified();
+    tokio::pin!(entered_wait);
+    let run_handle = tokio::spawn(async move { first_runner.run_prepared(task_id).await });
+
+    tokio::time::timeout(Duration::from_secs(5), entered_wait)
+        .await
+        .expect("first decide_step must enter stalled LLM call");
+    let drain_started = Instant::now();
+    updating_tx.send_replace(true);
+
+    let first_report = tokio::time::timeout(Duration::from_secs(5), run_handle)
+        .await
+        .expect("stalled decide_step must abort promptly after update grace window")
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_report.status, TaskStatus::Pending);
+    assert!(
+        drain_started.elapsed() >= Duration::from_millis(900),
+        "must honor grace window before aborting in-flight model call"
+    );
+    assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Pending);
+    assert!(!work.path().join("resumed.txt").exists());
+
+    // Simulate new server starting with updating = false, claiming and resuming the Pending task.
+    updating_tx.send_replace(false);
+    store
+        .set_task_status(task_id, TaskStatus::Running)
+        .await
+        .unwrap();
+    let resumed_report = make_orchestrator(updating_rx)
+        .run_prepared(task_id)
+        .await
+        .unwrap();
+    assert_eq!(resumed_report.status, TaskStatus::Succeeded);
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("resumed.txt")).unwrap(),
+        "ok-after-update"
+    );
+}
+
+#[tokio::test]
+async fn inflight_shell_tool_is_not_aborted_during_update_drain() {
+    let work = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+    let mut settings = store.load_app_settings().await.unwrap();
+    // update_drain_secs = 4 => model grace = 1s, while shell tool runs for ~2s.
+    settings.tuning.update_drain_secs = 4;
+    store.save_app_settings(&settings).await.unwrap();
+
+    let marker_started = work.path().join("started.flag");
+    let marker_finished = work.path().join("finished.flag");
+    let cmd = if cfg!(windows) {
+        format!(
+            "echo started > \"{}\" && ping -n 3 127.0.0.1 > nul && echo done > \"{}\"",
+            marker_started.display(),
+            marker_finished.display()
+        )
+    } else {
+        format!(
+            "echo started > '{}' && sleep 2 && echo done > '{}'",
+            marker_started.display(),
+            marker_finished.display()
+        )
+    };
+
+    let client = ScriptClient::new(vec![
+        json!({"step": "run", "command": cmd, "intent": "run slow side-effecting command"}),
+        json!({"step": "done", "summary": "finished after command"}),
+    ]);
+    let qa_client = ScriptClient::new(vec![json!({"passed": true, "reason": "ok"})]);
+
+    let (updating_tx, updating_rx) = watch::channel(false);
+    let orchestrator = Orchestrator::new(
+        store.clone(),
+        OrchestratorConfig {
+            workspace: work.path().to_path_buf(),
+            roles: RoleClients::static_roles(
+                role_client(client.clone(), "assistant-model"),
+                role_client(client.clone(), "worker-model"),
+                role_client(client.clone(), "tech-model"),
+                role_client(qa_client, "qa-model"),
+            ),
+            budget: Budget::default(),
+            context: ContextSettings::default(),
+            files: FileSettings::default(),
+            preview_formats: Vec::new(),
+            max_revisions: Some(2),
+        },
+    )
+    .with_update_signal(updating_rx);
+
+    let task_id = store
+        .queue_task("run slow command".into(), work.path().to_str().unwrap(), false)
+        .await
+        .unwrap();
+    let handle = tokio::spawn(async move { orchestrator.run_prepared(task_id).await });
+
+    // Wait until the shell tool has actually started executing, then trigger update drain.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !marker_started.exists() && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(marker_started.exists(), "shell tool should have started");
+    updating_tx.send_replace(true);
+
+    let report = tokio::time::timeout(Duration::from_secs(10), handle)
+        .await
+        .expect("shell command must finish and yield Pending")
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.status, TaskStatus::Pending);
+    assert!(
+        marker_finished.exists(),
+        "side-effecting shell tool must complete cleanly instead of being aborted mid-flight"
+    );
+}

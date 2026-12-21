@@ -489,7 +489,7 @@ impl RunContext {
         stop: &CancellationToken,
         discovery: Option<Arc<Discovery>>,
     ) -> Result<ReviewedCompletion> {
-        let mut binding = self.wait(Some(stop), self.node_binding(node)).await?;
+        let mut binding = self.wait_model(Some(stop), self.node_binding(node)).await?;
         let is_root = node.id == self.root;
         let followup = self
             .root_followup
@@ -572,7 +572,7 @@ impl RunContext {
         let can_share = !has_saved && (self.allowance.is_none() || binding.client.agent().is_none());
         if let Some(shared) = discovery {
             if can_share {
-                self.wait(Some(stop), Box::pin(shared.join(self, node, &binding, &mut executor))).await?;
+                self.wait_model(Some(stop), Box::pin(shared.join(self, node, &binding, &mut executor))).await?;
             } else {
                 let reason = if has_saved {
                     "has_saved_context"
@@ -805,7 +805,7 @@ impl RunContext {
                         None => None,
                     };
                     self.check_request_admission()?;
-                    let decision = self.wait(Some(stop), async {
+                    let decision = self.wait_model(Some(stop), async {
                         if let Some(parent) = node.parent_id {
                             match project_peers.team_update(&self.runner.store, self.task, node.id, parent).await {
                                 Ok(Some(message)) => executor.append_context(message),
@@ -1959,7 +1959,7 @@ impl RunContext {
             self.check_budget().await?;
             self.check_request_admission()?;
             self.role_event(parent, &model, RoleStatus::Running, label.into(), TokenUsage::default()).await?;
-            let decision = self.wait(Some(&stop), async {
+            let decision = self.wait_model(Some(&stop), async {
                 executor.task_tokens_left=self.runner.config.budget.max_tokens;
                 if let Some(left)=&mut executor.task_tokens_left { *left=left.saturating_sub(self.usage.lock().await.tokens_used); }
                 executor.decide_during_delegation(request).await.map_err(OrchestratorError::Role)
@@ -2303,7 +2303,7 @@ impl RunContext {
         } else {
             control.review.begin_operation(&step);
             match &step {
-                ExecutorStep::ListModels { .. } => self.wait(Some(stop), self.delegation_models()).await
+                ExecutorStep::ListModels { .. } => self.wait_model(Some(stop), self.delegation_models()).await
                     .map(|models| executor.set_delegation_models(models)),
                 // Invalid ownership is returned as a normal tool error. Never
                 // wait for another role's task or create a cyclic wait.

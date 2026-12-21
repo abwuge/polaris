@@ -1062,10 +1062,38 @@ impl RunContext {
         .await?;
         Ok(())
     }
+    fn update_model_grace(&self) -> Duration {
+        const MAX_UPDATE_MODEL_GRACE: Duration = Duration::from_secs(5);
+        let drain_secs = u64::from(self.runner.store.tuning().update_drain_secs);
+        Duration::from_secs((drain_secs / 4).max(1)).min(MAX_UPDATE_MODEL_GRACE)
+    }
+
     async fn wait<T, F: Future<Output = Result<T>>>(
         &self,
         stop: Option<&CancellationToken>,
         future: F,
+    ) -> Result<T> {
+        self.wait_inner(stop, future, None).await
+    }
+
+    /// Wait for a side-effect-free model or read-only lookup. If a graceful
+    /// Polaris server update starts draining while this future is in flight,
+    /// allow a brief grace period to finish naturally, then abort cleanly with
+    /// `PausedForUpdate` so the task returns to `Pending` and resumes from its
+    /// saved checkpoint after restart instead of stalling the update drain.
+    async fn wait_model<T, F: Future<Output = Result<T>>>(
+        &self,
+        stop: Option<&CancellationToken>,
+        future: F,
+    ) -> Result<T> {
+        self.wait_inner(stop, future, Some(self.update_model_grace())).await
+    }
+
+    async fn wait_inner<T, F: Future<Output = Result<T>>>(
+        &self,
+        stop: Option<&CancellationToken>,
+        future: F,
+        update_grace: Option<Duration>,
     ) -> Result<T> {
         self.check_budget().await?;
         let update_scope = crate::llm::retry::UpdateScope::new(self.runner.updating.clone());
@@ -1087,10 +1115,33 @@ impl RunContext {
                 None => self.runner.cancel.cancelled().await,
             }
         };
+        let mut updating_rx = self.runner.updating.clone();
+        let update_abort = async move {
+            let Some(grace) = update_grace else {
+                return std::future::pending::<()>().await;
+            };
+            loop {
+                if updating_rx.wait_for(|u| *u).await.is_err() {
+                    return std::future::pending::<()>().await;
+                }
+                let grace_sleep = tokio::time::sleep(grace);
+                tokio::pin!(grace_sleep);
+                let outcome = tokio::select! {
+                    () = &mut grace_sleep => 0u8,
+                    res = updating_rx.wait_for(|u| !*u) => if res.is_err() { 2u8 } else { 1u8 },
+                };
+                match outcome {
+                    0 if *updating_rx.borrow() => return,
+                    2 => return std::future::pending::<()>().await,
+                    _ => {}
+                }
+            }
+        };
         let result = tokio::select! {
             biased;
             _ = role_stopped => Err(OrchestratorError::Cancelled),
             result = crate::llm::retry::scope_update(update_scope, future) => result,
+            () = update_abort => Err(OrchestratorError::PausedForUpdate),
             error = deadline => Err(error),
         };
         if check_scope.take_interrupted() {
@@ -1119,7 +1170,7 @@ impl RunContext {
         .await?;
         self.check_request_admission()?;
         let result = async { future.await.map_err(OrchestratorError::Role) };
-        let result = self.wait(stop, result).await;
+        let result = self.wait_model(stop, result).await;
         let tokens = match &result {
             Ok((_, t)) => *t,
             Err(OrchestratorError::Role(e)) => e.usage,
