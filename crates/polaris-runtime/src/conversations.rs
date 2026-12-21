@@ -185,10 +185,90 @@ pub(crate) struct ConversationAccess<'a> {
     pub dispatch: Option<&'a ChatDispatch>,
 }
 
+const MAX_CONVERSATION_SEND_BYTES: usize = 64_000;
+
+async fn same_project_workspace(left: &str, right: &str) -> bool {
+    let left_trimmed = left.trim();
+    let right_trimmed = right.trim();
+    if left_trimmed.is_empty() || right_trimmed.is_empty() {
+        return false;
+    }
+    if left_trimmed == right_trimmed {
+        return true;
+    }
+    let left_canon = tokio::fs::canonicalize(left_trimmed)
+        .await
+        .unwrap_or_else(|_| std::path::PathBuf::from(left_trimmed));
+    let right_canon = tokio::fs::canonicalize(right_trimmed)
+        .await
+        .unwrap_or_else(|_| std::path::PathBuf::from(right_trimmed));
+    if left_canon == right_canon {
+        return true;
+    }
+    if let Some(left_common) = crate::project_peers::git_common_dir(&left_canon).await {
+        if crate::project_peers::git_common_dir(&right_canon).await.as_ref() == Some(&left_common) {
+            return true;
+        }
+    }
+    false
+}
+
 impl ConversationAccess<'_> {
     pub(crate) async fn require_owned(&self, task_id: TaskId) -> Result<()> {
         if self.store.task_owner(task_id).await? != Some(TaskOwner { task_id: self.current, agent_id: self.agent }) {
             return Err(StoreError::Invalid("只能控制自己创建的独立子任务".into()));
+        }
+        Ok(())
+    }
+
+    async fn require_root_assistant(&self, action_label: &str) -> Result<()> {
+        let is_root: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM agent_nodes
+             WHERE task_id = ?1 AND id = ?2 AND parent_id IS NULL AND role = 'assistant'
+             LIMIT 1",
+        )
+        .bind(self.current.to_string())
+        .bind(self.agent.to_string())
+        .fetch_optional(&self.store.pool)
+        .await?;
+        if is_root.is_none() {
+            return Err(StoreError::Invalid(format!(
+                "{action_label}仅允许根助理执行"
+            )));
+        }
+        Ok(())
+    }
+
+    async fn require_autonomous_patrol(&self, action_label: &str) -> Result<()> {
+        self.require_root_assistant(action_label).await?;
+        let row = sqlx::query(
+            "SELECT COALESCE(t.autonomous, 0) AS autonomous,
+                    COALESCE(t.autonomous_promoted, 0) AS promoted,
+                    t.autonomous_kind,
+                    g.text AS raw_goal
+             FROM tasks t
+             JOIN goals g ON g.id = t.goal_id
+             WHERE t.id = ?1",
+        )
+        .bind(self.current.to_string())
+        .fetch_optional(&self.store.pool)
+        .await?;
+        let Some(row) = row else {
+            return Err(StoreError::NotFound("当前任务不存在".into()));
+        };
+        let autonomous = row.try_get::<i64, _>("autonomous")? != 0;
+        let promoted = row.try_get::<i64, _>("promoted")? != 0;
+        let kind: Option<String> = row.try_get("autonomous_kind")?;
+        let raw_goal: String = row.try_get("raw_goal")?;
+        if !crate::autonomous::is_background_autonomous(
+            autonomous,
+            promoted,
+            kind.as_deref(),
+            &raw_goal,
+        ) {
+            return Err(StoreError::Invalid(format!(
+                "{action_label}仅在自主巡检上下文中可用"
+            )));
         }
         Ok(())
     }
@@ -430,8 +510,10 @@ impl ConversationAccess<'_> {
                 offset,
                 max_bytes,
             } => {
+                self.require_autonomous_patrol("工作区探测").await?;
                 let cap = max_bytes.map(|m| m.min(room)).or_else(|| Some(room.min(8 * 1024)));
-                let mut result = crate::autonomous::probe_workspace(
+                let mut result = crate::autonomous::probe::probe_workspace_for_store(
+                    self.store,
                     crate::autonomous::WorkspaceProbeRequest {
                         workspace: workspace.clone(),
                         mode: *mode,
@@ -484,6 +566,7 @@ impl ConversationAccess<'_> {
                 status,
                 note,
             } => {
+                self.require_autonomous_patrol("更新工作区巡检策略").await?;
                 let clean_note = self.store.redact(note).await;
                 let saved = self
                     .store
@@ -496,7 +579,11 @@ impl ConversationAccess<'_> {
                 focus,
                 task_id,
             } => {
+                self.require_root_assistant("更新长期任务状态").await?;
                 let target = task_id.unwrap_or(self.current);
+                if target != self.current {
+                    self.require_autonomous_patrol("跨任务更新长期任务状态").await?;
+                }
                 let clean_focus = match focus {
                     Some(raw) => Some(self.store.redact(raw).await),
                     None => None,
@@ -519,12 +606,36 @@ impl ConversationAccess<'_> {
             }
             ConversationAction::StartTask { request_id, goal, workspace, use_memory } => {
                 let dispatch = self.dispatch.ok_or_else(|| StoreError::Invalid("当前环境无法启动独立子任务".into()))?;
+                if goal.trim().is_empty() {
+                    return Err(StoreError::Invalid("子任务目标不能为空".into()));
+                }
                 // An explicit absolute directory avoids silently running in the
                 // parent checkout instead of the role's isolated workspace.
                 let path = std::path::Path::new(workspace);
                 if !path.is_absolute() { return Err(StoreError::Invalid("子任务需要明确的绝对工作目录".into())); }
                 let path = path.canonicalize().map_err(|e| StoreError::Invalid(e.to_string()))?;
                 if !path.is_dir() { return Err(StoreError::Invalid("子任务工作目录不存在".into())); }
+                let extra_blocked = [
+                    self.store.credentials_dir.clone(),
+                    self.store.autonomous_hub_dir(),
+                ];
+                if crate::autonomous::probe::is_inside_polaris_home(&path, &extra_blocked) {
+                    return Err(StoreError::Invalid(
+                        "不允许在 Polaris 数据或凭据目录内启动独立子任务".into(),
+                    ));
+                }
+                for policy in self.store.list_autonomous_workspace_policies().await? {
+                    if policy.status != crate::autonomous::AutonomousWorkspaceStatus::Ignored {
+                        continue;
+                    }
+                    let raw = std::path::PathBuf::from(&policy.workspace);
+                    let ignored_canon = std::fs::canonicalize(&raw).unwrap_or(raw);
+                    if path == ignored_canon || path.starts_with(&ignored_canon) {
+                        return Err(StoreError::Invalid(
+                            "目标工作区已标记为 ignored，不允许启动独立子任务".into(),
+                        ));
+                    }
+                }
                 let owner = TaskOwner { task_id: self.current, agent_id: self.agent };
                 let id = self.store.queue_owned_task(*request_id, owner, self.store.redact(goal).await,
                     &path.to_string_lossy(), *use_memory).await?;
@@ -534,15 +645,42 @@ impl ConversationAccess<'_> {
             }
             ConversationAction::OwnedTasks => {
                 let owner = TaskOwner { task_id: self.current, agent_id: self.agent };
-                let tasks = self.store.owned_tasks(owner).await?;
-                let mut items = Vec::new();
-                for task in tasks {
-                    let title = self.store.task_title(task.id).await?;
-                    items.push(json!({"task_id":task.id,"title":title,"status":task.status}));
+                let rows = sqlx::query(
+                    "SELECT id, status
+                     FROM tasks
+                     WHERE owner_task_id = ?1 AND owner_agent_id = ?2
+                     ORDER BY
+                       CASE WHEN status IN ('running', 'pending', 'halted') THEN 0 ELSE 1 END ASC,
+                       updated_at DESC,
+                       created_at DESC,
+                       id DESC",
+                )
+                .bind(owner.task_id.to_string())
+                .bind(owner.agent_id.to_string())
+                .fetch_all(&self.store.pool)
+                .await?;
+                let total = rows.len();
+                let mut page = OffsetPage::new("tasks", 0, room)?;
+                for (idx, row) in rows.iter().enumerate() {
+                    let id_str: String = row.try_get("id")?;
+                    let task_id = TaskId(
+                        uuid::Uuid::parse_str(&id_str)
+                            .map_err(|e| StoreError::Invalid(format!("invalid task_id: {e}")))?,
+                    );
+                    let status_raw: String = row.try_get("status")?;
+                    let status = crate::store::parse_task_status(&status_raw)?;
+                    let title = self
+                        .store
+                        .task_title(task_id)
+                        .await?
+                        .map(|t| truncate_metadata_text(&t, TRANSCRIPT_METADATA_TEXT_LIMIT));
+                    let item = json!({"task_id": task_id, "title": title, "status": status});
+                    let has_more = idx + 1 < total;
+                    if !page.push(item, None, has_more)? {
+                        break;
+                    }
                 }
-                let value = json!({"tasks":items});
-                page_envelope_size(&value, room)?;
-                Ok(value)
+                Ok(page.finish())
             }
             ConversationAction::AwaitTask { task_id } => {
                 self.require_owned(*task_id).await?;
@@ -574,10 +712,77 @@ impl ConversationAccess<'_> {
                 let dispatch = self
                     .dispatch
                     .ok_or_else(|| StoreError::Invalid("当前运行环境无法投递跨对话消息".into()))?;
-                if content.trim().is_empty() {
+                let trimmed = content.trim();
+                if trimmed.is_empty() {
                     return Err(StoreError::Invalid("消息不能为空".into()));
                 }
-                let content = self.store.redact(content.trim()).await;
+                if content.len() > MAX_CONVERSATION_SEND_BYTES {
+                    return Err(StoreError::Invalid(format!(
+                        "消息内容不能超过 {MAX_CONVERSATION_SEND_BYTES} 字节"
+                    )));
+                }
+                let (_, source_workspace) = self.store.get_task(self.current).await?;
+                let target_row = sqlx::query(
+                    "SELECT t.workspace,
+                            t.status,
+                            COALESCE(t.autonomous, 0) AS autonomous,
+                            COALESCE(t.autonomous_promoted, 0) AS promoted,
+                            t.autonomous_kind,
+                            a.archived_at,
+                            g.text AS raw_goal
+                     FROM tasks t
+                     JOIN goals g ON g.id = t.goal_id
+                     LEFT JOIN task_archives a ON a.task_id = t.id
+                     WHERE t.id = ?1",
+                )
+                .bind(task_id.to_string())
+                .fetch_optional(&self.store.pool)
+                .await?;
+                let Some(target_row) = target_row else {
+                    return Err(StoreError::NotFound("目标任务不存在".into()));
+                };
+                let target_workspace: String = target_row.try_get("workspace")?;
+                let target_status_raw: String = target_row.try_get("status")?;
+                let target_status = crate::store::parse_task_status(&target_status_raw)?;
+                let target_autonomous = target_row.try_get::<i64, _>("autonomous")? != 0;
+                let target_promoted = target_row.try_get::<i64, _>("promoted")? != 0;
+                let target_kind: Option<String> = target_row.try_get("autonomous_kind")?;
+                let target_archived: Option<String> = target_row.try_get("archived_at")?;
+                let target_raw_goal: String = target_row.try_get("raw_goal")?;
+                if target_archived.is_some() {
+                    return Err(StoreError::Invalid("目标任务已归档，无法投递消息".into()));
+                }
+                if crate::autonomous::is_background_autonomous(
+                    target_autonomous,
+                    target_promoted,
+                    target_kind.as_deref(),
+                    &target_raw_goal,
+                ) || (!target_promoted
+                    && target_kind.as_deref() == Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE))
+                {
+                    return Err(StoreError::Invalid(
+                        "不能向内部非公开后台巡检周期任务投递消息".into(),
+                    ));
+                }
+                if matches!(
+                    target_status,
+                    TaskStatus::Succeeded | TaskStatus::Failed | TaskStatus::Aborted
+                ) {
+                    return Err(StoreError::Invalid(
+                        "目标任务已终结，不能通过跨对话消息重新唤醒".into(),
+                    ));
+                }
+                if !same_project_workspace(&source_workspace, &target_workspace).await {
+                    return Err(StoreError::Invalid(
+                        "目标任务不属于同一项目，不允许跨项目投递消息".into(),
+                    ));
+                }
+                let content = self.store.redact(trimmed).await;
+                if content.len() > MAX_CONVERSATION_SEND_BYTES {
+                    return Err(StoreError::Invalid(format!(
+                        "消息内容不能超过 {MAX_CONVERSATION_SEND_BYTES} 字节"
+                    )));
+                }
                 let message = self
                     .store
                     .submit_conversation_message(self.current, *task_id, *recipient, content)
@@ -1664,12 +1869,80 @@ mod offset_wire_tests {
         assert_eq!(separate["status"], "published");
         assert_ne!(separate["item"]["id"], published["item"]["id"]);
 
-        // Probe another directory read-only and set its workspace policy.
+        // Ordinary (non-patrol) tasks cannot probe workspaces or change workspace policy.
         let other_dir = tempfile::tempdir().unwrap();
         std::fs::write(other_dir.path().join("note.txt"), "hello cross-workspace").unwrap();
-        let other_ws = other_dir.path().to_string_lossy().into_owned();
+        let other_ws = other_dir.path().canonicalize().unwrap().to_string_lossy().into_owned();
 
-        let probed = access
+        assert!(access
+            .execute(&ConversationAction::AutonomousProbeWorkspace {
+                workspace: other_ws.clone(),
+                mode: crate::autonomous::WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .is_err());
+        assert!(access
+            .execute(&ConversationAction::AutonomousSetWorkspacePolicy {
+                workspace: other_ws.clone(),
+                status: crate::autonomous::AutonomousWorkspaceStatus::Ignored,
+                note: "普通会话不应修改巡检策略".into(),
+            })
+            .await
+            .is_err());
+
+        // Global patrol cycle CAN probe registered active workspaces and update policies.
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+        let patrol_id = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-patrol-probe",
+                "[AUTONOMOUS_CYCLE]\nGlobal patrol".into(),
+                &hub_dir.to_string_lossy(),
+                true,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        let patrol_agent = store.agents(patrol_id).await.unwrap()[0].id;
+        let patrol_access = ConversationAccess {
+            store: &store,
+            current: patrol_id,
+            agent: patrol_agent,
+            dispatch: None,
+        };
+
+        // Unregistered workspace is refused until registered as an active workspace.
+        assert!(patrol_access
+            .execute(&ConversationAction::AutonomousProbeWorkspace {
+                workspace: other_ws.clone(),
+                mode: crate::autonomous::WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .is_err());
+
+        store
+            .set_autonomous_workspace_policy(
+                &other_ws,
+                crate::autonomous::AutonomousWorkspaceStatus::Active,
+                "已登记测试项目",
+                "user",
+            )
+            .await
+            .unwrap();
+
+        let probed = patrol_access
             .execute(&ConversationAction::AutonomousProbeWorkspace {
                 workspace: other_ws.clone(),
                 mode: crate::autonomous::WorkspaceProbeMode::Overview,
@@ -1688,7 +1961,7 @@ mod offset_wire_tests {
             .iter()
             .any(|v| v == "note.txt"));
 
-        let policy_res = access
+        let policy_res = patrol_access
             .execute(&ConversationAction::AutonomousSetWorkspacePolicy {
                 workspace: other_ws.clone(),
                 status: crate::autonomous::AutonomousWorkspaceStatus::Ignored,
@@ -1699,7 +1972,8 @@ mod offset_wire_tests {
         assert_eq!(policy_res["verified"], true);
         assert_eq!(policy_res["policy"]["status"], "ignored");
 
-        let probed_again = access
+        // Once marked ignored, probing that workspace is rejected.
+        let ignored_err = patrol_access
             .execute(&ConversationAction::AutonomousProbeWorkspace {
                 workspace: other_ws,
                 mode: crate::autonomous::WorkspaceProbeMode::Overview,
@@ -1709,9 +1983,8 @@ mod offset_wire_tests {
                 max_bytes: None,
             })
             .await
-            .unwrap();
-        assert_eq!(probed_again["workspace_policy"]["status"], "ignored");
-        assert_eq!(probed_again["workspace_policy"]["note"], "一次性测试夹具");
+            .unwrap_err();
+        assert!(ignored_err.to_string().contains("ignored"));
     }
 
     #[tokio::test]
@@ -2143,5 +2416,402 @@ mod offset_wire_tests {
         assert_eq!(cleared["enabled"], false);
         assert!(cleared["long_term"].is_null());
         assert!(store.task_long_term(task).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn owned_tasks_paginates_within_room_and_prioritizes_active_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        let workspace = ws.canonicalize().unwrap().to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("owned-page.db")).await.unwrap();
+
+        let parent = store
+            .queue_task("parent".into(), &workspace, false)
+            .await
+            .unwrap();
+        store
+            .set_task_status(parent, TaskStatus::Running)
+            .await
+            .unwrap();
+        let mut parent_node = store.agents(parent).await.unwrap().remove(0);
+        parent_node.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&parent_node).await.unwrap();
+        let parent_agent = parent_node.id;
+        let owner = TaskOwner {
+            task_id: parent,
+            agent_id: parent_agent,
+        };
+
+        // Create 12 completed historical owned tasks and 1 active running task.
+        for i in 0..12 {
+            let child = store
+                .queue_owned_task(
+                    TaskId::new(),
+                    owner,
+                    format!("old task {i}"),
+                    &workspace,
+                    false,
+                )
+                .await
+                .unwrap();
+            sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
+                .bind(format!("Finished child #{i}"))
+                .bind(child.to_string())
+                .execute(&store.pool)
+                .await
+                .unwrap();
+            store
+                .set_task_status(child, TaskStatus::Succeeded)
+                .await
+                .unwrap();
+        }
+        let active_child = store
+            .queue_owned_task(
+                TaskId::new(),
+                owner,
+                "active child".into(),
+                &workspace,
+                false,
+            )
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
+            .bind("Running child")
+            .bind(active_child.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        store
+            .set_task_status(active_child, TaskStatus::Running)
+            .await
+            .unwrap();
+
+        let access = ConversationAccess {
+            store: &store,
+            current: parent,
+            agent: parent_agent,
+            dispatch: None,
+        };
+
+        // Tight room (~350 bytes) previously failed with pagination metadata overflow.
+        let tight = access
+            .execute_with_room(&ConversationAction::OwnedTasks, 350)
+            .await
+            .unwrap();
+        assert!(tight.to_string().len() <= 350);
+        let returned = tight["tasks"].as_array().unwrap();
+        assert!(!returned.is_empty());
+        assert!(returned.len() < 13);
+        assert_eq!(returned[0]["task_id"], active_child.to_string());
+        assert_eq!(tight["next_offset"], json!(returned.len() as u64));
+
+        // Large room returns all 13 tasks with null next_offset.
+        let full = access
+            .execute_with_room(&ConversationAction::OwnedTasks, 32 * 1024)
+            .await
+            .unwrap();
+        assert_eq!(full["tasks"].as_array().unwrap().len(), 13);
+        assert!(full["next_offset"].is_null());
+    }
+
+    #[tokio::test]
+    async fn conversation_send_enforces_size_project_archive_cycle_and_status_guards() {
+        let dir = tempfile::tempdir().unwrap();
+        let proj_a = dir.path().join("proj-a");
+        let proj_b = dir.path().join("proj-b");
+        std::fs::create_dir_all(&proj_a).unwrap();
+        std::fs::create_dir_all(&proj_b).unwrap();
+        let ws_a = proj_a.canonicalize().unwrap().to_string_lossy().into_owned();
+        let ws_b = proj_b.canonicalize().unwrap().to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("send-guard.db")).await.unwrap();
+
+        let sender = store.queue_task("sender".into(), &ws_a, false).await.unwrap();
+        let sender_agent = store.agents(sender).await.unwrap()[0].id;
+        let dispatch = |_: TaskId, _: TaskDispatch| {};
+        let access = ConversationAccess {
+            store: &store,
+            current: sender,
+            agent: sender_agent,
+            dispatch: Some(&dispatch),
+        };
+
+        let active_peer = store.queue_task("peer".into(), &ws_a, false).await.unwrap();
+        store
+            .set_task_status(active_peer, TaskStatus::Running)
+            .await
+            .unwrap();
+
+        // 1. Oversized content rejected.
+        let oversized = "x".repeat(MAX_CONVERSATION_SEND_BYTES + 1);
+        let err = access
+            .execute(&ConversationAction::Send {
+                task_id: active_peer,
+                recipient: None,
+                content: oversized,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("字节"));
+
+        // 2. Cross-project target rejected.
+        let other_proj = store.queue_task("other".into(), &ws_b, false).await.unwrap();
+        store
+            .set_task_status(other_proj, TaskStatus::Running)
+            .await
+            .unwrap();
+        let cross_err = access
+            .execute(&ConversationAction::Send {
+                task_id: other_proj,
+                recipient: None,
+                content: "cross project".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(cross_err.to_string().contains("同一项目"));
+
+        // 3. Archived target rejected.
+        let archived = store.queue_task("archived".into(), &ws_a, false).await.unwrap();
+        store
+            .set_task_status(archived, TaskStatus::Running)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO task_archives(task_id, archived_at) VALUES(?, '2026-01-01T00:00:00Z')")
+            .bind(archived.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let arch_err = access
+            .execute(&ConversationAction::Send {
+                task_id: archived,
+                recipient: None,
+                content: "wake archived".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(arch_err.to_string().contains("归档"));
+
+        // 4. Unpromoted background autonomous cycle rejected.
+        let cycle = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-send-cycle",
+                "[AUTONOMOUS_CYCLE]\npatrol".into(),
+                &ws_a,
+                false,
+                false,
+                TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                None,
+                crate::autonomous::AutonomousTaskOptions {
+                    kind: Some(crate::autonomous::AUTONOMOUS_KIND_CYCLE),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let cycle_err = access
+            .execute(&ConversationAction::Send {
+                task_id: cycle,
+                recipient: None,
+                content: "ping cycle".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(cycle_err.to_string().contains("后台巡检周期"));
+
+        // 5. Terminal historical task rejected.
+        let finished = store.queue_task("done".into(), &ws_a, false).await.unwrap();
+        store
+            .set_task_status(finished, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+        let done_err = access
+            .execute(&ConversationAction::Send {
+                task_id: finished,
+                recipient: None,
+                content: "wake finished".into(),
+            })
+            .await
+            .unwrap_err();
+        assert!(done_err.to_string().contains("终结"));
+
+        // 6. Active same-project non-archived peer succeeds.
+        let ok = access
+            .execute(&ConversationAction::Send {
+                task_id: active_peer,
+                recipient: None,
+                content: "coordinate rebuild".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok["status"], "queued");
+    }
+
+    #[tokio::test]
+    async fn start_task_rejects_blank_goal_polaris_home_and_ignored_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let polaris_dir = dir.path().join("polaris-data");
+        std::fs::create_dir_all(&polaris_dir).unwrap();
+        let store = Store::open(polaris_dir.join("state.db")).await.unwrap();
+        let creds_dir = store.credentials_dir.clone();
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+
+        let valid_ws = dir.path().join("valid-project");
+        let ignored_ws = dir.path().join("ignored-project");
+        let ignored_sub = ignored_ws.join("nested");
+        std::fs::create_dir_all(&valid_ws).unwrap();
+        std::fs::create_dir_all(&ignored_sub).unwrap();
+
+        store
+            .set_autonomous_workspace_policy(
+                &ignored_ws.to_string_lossy(),
+                crate::autonomous::AutonomousWorkspaceStatus::Ignored,
+                "fixture",
+                "user",
+            )
+            .await
+            .unwrap();
+
+        let parent = store
+            .queue_task("root".into(), &valid_ws.to_string_lossy(), false)
+            .await
+            .unwrap();
+        store
+            .set_task_status(parent, TaskStatus::Running)
+            .await
+            .unwrap();
+        let mut parent_node = store.agents(parent).await.unwrap().remove(0);
+        parent_node.status = polaris_core::AgentStatus::Running;
+        store.put_agent(&parent_node).await.unwrap();
+        let agent = parent_node.id;
+        let dispatch = |_: TaskId, _: TaskDispatch| {};
+        let access = ConversationAccess {
+            store: &store,
+            current: parent,
+            agent,
+            dispatch: Some(&dispatch),
+        };
+
+        // Blank goal rejected.
+        let blank_err = access
+            .execute(&ConversationAction::StartTask {
+                request_id: TaskId::new(),
+                goal: "   \n\t  ".into(),
+                workspace: valid_ws.to_string_lossy().into_owned(),
+                use_memory: false,
+            })
+            .await
+            .unwrap_err();
+        assert!(blank_err.to_string().contains("目标不能为空"));
+
+        // Credentials dir and autonomous hub dir rejected.
+        for blocked in [&creds_dir, &hub_dir] {
+            let err = access
+                .execute(&ConversationAction::StartTask {
+                    request_id: TaskId::new(),
+                    goal: "inspect secrets".into(),
+                    workspace: blocked.to_string_lossy().into_owned(),
+                    use_memory: false,
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("Polaris"));
+        }
+
+        // Ignored workspace and its subdirectory rejected.
+        for blocked in [&ignored_ws, &ignored_sub] {
+            let err = access
+                .execute(&ConversationAction::StartTask {
+                    request_id: TaskId::new(),
+                    goal: "run in ignored".into(),
+                    workspace: blocked.to_string_lossy().into_owned(),
+                    use_memory: false,
+                })
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("ignored"));
+        }
+
+        // Valid workspace with non-empty goal succeeds.
+        let started = access
+            .execute(&ConversationAction::StartTask {
+                request_id: TaskId::new(),
+                goal: "run tests".into(),
+                workspace: valid_ws.to_string_lossy().into_owned(),
+                use_memory: false,
+            })
+            .await
+            .unwrap();
+        assert_eq!(started["status"], "pending");
+    }
+
+    #[tokio::test]
+    async fn ordinary_task_cannot_cross_update_long_term_task_but_can_update_self() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        let workspace = ws.canonicalize().unwrap().to_string_lossy().into_owned();
+        let store = Store::open(dir.path().join("lt-guard.db")).await.unwrap();
+
+        let task_a = store.queue_task("task a".into(), &workspace, false).await.unwrap();
+        let task_b = store.queue_task("task b".into(), &workspace, false).await.unwrap();
+        let root_a = store.agents(task_a).await.unwrap().remove(0);
+
+        let access_a = ConversationAccess {
+            store: &store,
+            current: task_a,
+            agent: root_a.id,
+            dispatch: None,
+        };
+
+        // Explicit self target succeeds.
+        let ok = access_a
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: true,
+                focus: Some("self monitoring".into()),
+                task_id: Some(task_a),
+            })
+            .await
+            .unwrap();
+        assert_eq!(ok["enabled"], true);
+
+        // Cross-task target from ordinary session is rejected.
+        let err = access_a
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: true,
+                focus: Some("hijack other task".into()),
+                task_id: Some(task_b),
+            })
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("自主巡检上下文"));
+
+        // Non-root worker cannot set long-term state even for its own task.
+        let worker = AgentId::new();
+        store
+            .put_agent(&polaris_core::AgentNode {
+                id: worker,
+                parent_id: Some(root_a.id),
+                role: polaris_core::AgentRole::Executor,
+                ..root_a
+            })
+            .await
+            .unwrap();
+        let worker_access = ConversationAccess {
+            store: &store,
+            current: task_a,
+            agent: worker,
+            dispatch: None,
+        };
+        assert!(worker_access
+            .execute(&ConversationAction::AutonomousSetLongTermTask {
+                enabled: true,
+                focus: Some("worker attempt".into()),
+                task_id: None,
+            })
+            .await
+            .is_err());
     }
 }

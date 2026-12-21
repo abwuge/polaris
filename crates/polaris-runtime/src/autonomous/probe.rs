@@ -34,7 +34,147 @@ pub struct WorkspaceProbeRequest {
     pub max_bytes: Option<usize>,
 }
 
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+}
+
+fn push_with_canonical(out: &mut Vec<PathBuf>, path: PathBuf) {
+    if let Ok(canon) = std::fs::canonicalize(&path) {
+        if !out.contains(&canon) {
+            out.push(canon);
+        }
+    }
+    if !out.contains(&path) {
+        out.push(path);
+    }
+}
+
+fn polaris_home_roots(extra_roots: &[PathBuf]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(raw) = std::env::var_os("POLARIS_HOME").filter(|v| !v.is_empty()) {
+        push_with_canonical(&mut roots, PathBuf::from(raw));
+    }
+    if let Some(home) = user_home_dir() {
+        push_with_canonical(&mut roots, home.join(".polaris"));
+    }
+    for extra in extra_roots {
+        if !extra.as_os_str().is_empty() {
+            push_with_canonical(&mut roots, extra.clone());
+        }
+    }
+    roots
+}
+
+fn sensitive_host_roots_for_home(home: Option<&Path>) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(home) = home {
+        for rel in [
+            ".ssh",
+            ".aws",
+            ".gnupg",
+            ".kube",
+            ".docker",
+            ".azure",
+            ".config/gcloud",
+            "Library/Keychains",
+        ] {
+            push_with_canonical(&mut roots, home.join(rel));
+        }
+    }
+    for sys in ["/etc", "/private/etc", "/root/.ssh", "/proc", "/sys"] {
+        push_with_canonical(&mut roots, PathBuf::from(sys));
+    }
+    roots
+}
+
+fn sensitive_host_roots() -> Vec<PathBuf> {
+    let home = user_home_dir();
+    sensitive_host_roots_for_home(home.as_deref())
+}
+
+pub(crate) fn is_inside_polaris_home(path: &Path, extra_roots: &[PathBuf]) -> bool {
+    let canonical = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    polaris_home_roots(extra_roots)
+        .iter()
+        .any(|root| canonical == *root || canonical.starts_with(root) || path == *root || path.starts_with(root))
+}
+
+fn reject_sensitive_path(canonical: &Path, extra_blocked: &[PathBuf]) -> std::result::Result<(), String> {
+    if is_inside_polaris_home(canonical, extra_blocked) {
+        return Err("拒绝探测 Polaris 数据或凭据目录".into());
+    }
+    if sensitive_host_roots()
+        .iter()
+        .any(|root| canonical == *root || canonical.starts_with(root))
+    {
+        return Err("拒绝探测宿主机敏感或凭据目录".into());
+    }
+    Ok(())
+}
+
 pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<Value, String> {
+    probe_workspace_inner(req, &[], None, &[]).await
+}
+
+pub(crate) async fn probe_workspace_for_store(
+    store: &crate::Store,
+    req: WorkspaceProbeRequest,
+) -> std::result::Result<Value, String> {
+    let extra_blocked = vec![store.credentials_dir.clone(), store.autonomous_hub_dir()];
+    let policies = store
+        .list_autonomous_workspace_policies()
+        .await
+        .map_err(|e| format!("读取工作区巡检策略失败: {e}"))?;
+    let mut ignored_roots = Vec::new();
+    let mut allowed_roots = Vec::new();
+    for policy in &policies {
+        let p = PathBuf::from(&policy.workspace);
+        if policy.status == crate::autonomous::AutonomousWorkspaceStatus::Ignored {
+            push_with_canonical(&mut ignored_roots, p);
+        } else if let Ok(canon) = tokio::fs::canonicalize(&p).await {
+            if canon.is_dir() && reject_sensitive_path(&canon, &extra_blocked).is_ok() {
+                if !allowed_roots.contains(&canon) {
+                    allowed_roots.push(canon);
+                }
+            }
+        }
+    }
+    let known = store
+        .list_known_workspaces()
+        .await
+        .map_err(|e| format!("读取已登记工作区列表失败: {e}"))?;
+    for ws in known {
+        let p = PathBuf::from(&ws.workspace);
+        if let Ok(canon) = tokio::fs::canonicalize(&p).await {
+            if canon.is_dir()
+                && reject_sensitive_path(&canon, &extra_blocked).is_ok()
+                && !ignored_roots
+                    .iter()
+                    .any(|ign| canon == *ign || canon.starts_with(ign))
+                && !allowed_roots.contains(&canon)
+            {
+                allowed_roots.push(canon);
+            }
+        }
+    }
+    // Remove any active policy entry that itself falls inside an ignored root.
+    allowed_roots.retain(|root| {
+        !ignored_roots
+            .iter()
+            .any(|ign| root == ign || root.starts_with(ign))
+    });
+    probe_workspace_inner(req, &extra_blocked, Some(&allowed_roots), &ignored_roots).await
+}
+
+async fn probe_workspace_inner(
+    req: WorkspaceProbeRequest,
+    extra_blocked: &[PathBuf],
+    allowed_roots: Option<&[PathBuf]>,
+    ignored_roots: &[PathBuf],
+) -> std::result::Result<Value, String> {
     let raw_ws = req.workspace.trim();
     if raw_ws.is_empty() {
         return Err("workspace 路径不能为空".into());
@@ -49,6 +189,24 @@ pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<
     if !canonical_ws.is_dir() {
         return Err(format!("`{raw_ws}` 不是有效目录"));
     }
+    if canonical_ws.parent().is_none() {
+        return Err("拒绝将文件系统根目录作为探测工作区".into());
+    }
+    reject_sensitive_path(&canonical_ws, extra_blocked)?;
+    if ignored_roots
+        .iter()
+        .any(|ign| canonical_ws == *ign || canonical_ws.starts_with(ign))
+    {
+        return Err("目标目录已标记为 ignored，禁止探测".into());
+    }
+    if let Some(allowed) = allowed_roots {
+        if !allowed
+            .iter()
+            .any(|root| canonical_ws == *root || canonical_ws.starts_with(root))
+        {
+            return Err("目标目录不在已登记活跃工作区范围内，禁止探测".into());
+        }
+    }
 
     let limit = req
         .max_bytes
@@ -61,7 +219,7 @@ pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<
     match req.mode {
         WorkspaceProbeMode::Overview => probe_overview(canonical_ws).await,
         WorkspaceProbeMode::List => {
-            let target = resolve_inside(&canonical_ws, req.path.as_deref())?;
+            let target = resolve_inside(&canonical_ws, req.path.as_deref(), extra_blocked, ignored_roots)?;
             let offset = req.offset;
             tokio::task::spawn_blocking(move || probe_list(&canonical_ws, &target, offset, limit))
                 .await
@@ -75,7 +233,7 @@ pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<
                 .filter(|p| !p.is_empty())
                 .ok_or_else(|| "search 模式需要非空 pattern".to_owned())?
                 .to_owned();
-            let target = resolve_inside(&canonical_ws, req.path.as_deref())?;
+            let target = resolve_inside(&canonical_ws, req.path.as_deref(), extra_blocked, ignored_roots)?;
             let offset = req.offset;
             tokio::task::spawn_blocking(move || {
                 probe_search(&canonical_ws, &target, &pattern, offset, limit)
@@ -90,7 +248,7 @@ pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<
                 .map(str::trim)
                 .filter(|p| !p.is_empty() && *p != ".")
                 .ok_or_else(|| "read 模式需要提供相对文件路径 path".to_owned())?;
-            let target = resolve_inside(&canonical_ws, Some(rel))?;
+            let target = resolve_inside(&canonical_ws, Some(rel), extra_blocked, ignored_roots)?;
             let offset = req.offset;
             tokio::task::spawn_blocking(move || probe_read(&canonical_ws, &target, offset, limit))
                 .await
@@ -99,7 +257,12 @@ pub async fn probe_workspace(req: WorkspaceProbeRequest) -> std::result::Result<
     }
 }
 
-fn resolve_inside(canonical_root: &Path, relative: Option<&str>) -> std::result::Result<PathBuf, String> {
+fn resolve_inside(
+    canonical_root: &Path,
+    relative: Option<&str>,
+    extra_blocked: &[PathBuf],
+    ignored_roots: &[PathBuf],
+) -> std::result::Result<PathBuf, String> {
     let rel = relative.map(str::trim).filter(|s| !s.is_empty()).unwrap_or(".");
     let rel_path = Path::new(rel);
     if rel_path.is_absolute() {
@@ -115,6 +278,13 @@ fn resolve_inside(canonical_root: &Path, relative: Option<&str>) -> std::result:
         .map_err(|e| format!("无法访问路径 `{rel}`: {e}"))?;
     if !canonical.starts_with(canonical_root) {
         return Err("符号链接目标越出工作区边界".into());
+    }
+    reject_sensitive_path(&canonical, extra_blocked)?;
+    if ignored_roots
+        .iter()
+        .any(|ign| canonical == *ign || canonical.starts_with(ign))
+    {
+        return Err("目标路径落入已标记为 ignored 的目录，禁止探测".into());
     }
     Ok(canonical)
 }
@@ -786,5 +956,179 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("越出"));
+    }
+
+    #[tokio::test]
+    async fn probe_workspace_rejects_etc_and_sensitive_credential_dirs() {
+        #[cfg(unix)]
+        {
+            let err = probe_workspace(WorkspaceProbeRequest {
+                workspace: "/etc".into(),
+                mode: WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            })
+            .await
+            .unwrap_err();
+            assert!(err.contains("敏感"), "unexpected /etc error: {err}");
+        }
+
+        let fake_home = tempfile::tempdir().unwrap();
+        for rel in [".ssh", ".aws", ".gnupg", ".kube"] {
+            let sub = fake_home.path().join(rel);
+            std::fs::create_dir_all(&sub).unwrap();
+            let canon = sub.canonicalize().unwrap();
+            let roots = sensitive_host_roots_for_home(Some(fake_home.path()));
+            assert!(
+                roots.iter().any(|r| canon == *r || canon.starts_with(r)),
+                "expected {rel} to be blocked"
+            );
+        }
+
+        let fake_polaris_home = fake_home.path().join(".polaris");
+        let fake_creds = fake_polaris_home.join("credentials");
+        std::fs::create_dir_all(&fake_creds).unwrap();
+        assert!(is_inside_polaris_home(&fake_creds, std::slice::from_ref(&fake_polaris_home)));
+    }
+
+    #[tokio::test]
+    async fn probe_workspace_for_store_enforces_registered_active_and_blocks_ignored_and_polaris_dirs() {
+        use crate::autonomous::AutonomousWorkspaceStatus;
+
+        let root = tempfile::tempdir().unwrap();
+        let store_dir = root.path().join("polaris-home");
+        std::fs::create_dir_all(&store_dir).unwrap();
+        let store = crate::Store::open(store_dir.join("state.db")).await.unwrap();
+        let creds_dir = store.credentials_dir.clone();
+        std::fs::create_dir_all(&creds_dir).unwrap();
+        let hub_dir = store.ensure_autonomous_hub_dir().await.unwrap();
+
+        let active_ws = root.path().join("active-project");
+        let active_sub = active_ws.join("crates/core");
+        let ignored_sub = active_ws.join("ignored-fixtures");
+        let unregistered_ws = root.path().join("unregistered");
+        std::fs::create_dir_all(&active_sub).unwrap();
+        std::fs::create_dir_all(&ignored_sub).unwrap();
+        std::fs::create_dir_all(&unregistered_ws).unwrap();
+        std::fs::write(active_sub.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+        std::fs::write(ignored_sub.join("secret.txt"), "skip me\n").unwrap();
+        std::fs::write(unregistered_ws.join("data.txt"), "outside\n").unwrap();
+
+        store
+            .set_autonomous_workspace_policy(
+                &active_ws.to_string_lossy(),
+                AutonomousWorkspaceStatus::Active,
+                "active repo",
+                "user",
+            )
+            .await
+            .unwrap();
+        store
+            .set_autonomous_workspace_policy(
+                &ignored_sub.to_string_lossy(),
+                AutonomousWorkspaceStatus::Ignored,
+                "fixtures",
+                "user",
+            )
+            .await
+            .unwrap();
+
+        // Registered active workspace and its subdirectory are allowed.
+        let ok_root = probe_workspace_for_store(
+            &store,
+            WorkspaceProbeRequest {
+                workspace: active_ws.to_string_lossy().into_owned(),
+                mode: WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok_root["mode"], "overview");
+
+        let ok_sub = probe_workspace_for_store(
+            &store,
+            WorkspaceProbeRequest {
+                workspace: active_sub.to_string_lossy().into_owned(),
+                mode: WorkspaceProbeMode::Read,
+                path: Some("lib.rs".into()),
+                pattern: None,
+                offset: 0,
+                max_bytes: Some(256),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(ok_sub["text"].as_str().unwrap().contains("pub fn ok"));
+
+        // Unregistered directory is rejected.
+        let unreg_err = probe_workspace_for_store(
+            &store,
+            WorkspaceProbeRequest {
+                workspace: unregistered_ws.to_string_lossy().into_owned(),
+                mode: WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(unreg_err.contains("已登记活跃工作区"));
+
+        // Ignored subdirectory is rejected both directly and via relative path from parent.
+        let ign_err = probe_workspace_for_store(
+            &store,
+            WorkspaceProbeRequest {
+                workspace: ignored_sub.to_string_lossy().into_owned(),
+                mode: WorkspaceProbeMode::Overview,
+                path: None,
+                pattern: None,
+                offset: 0,
+                max_bytes: None,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(ign_err.contains("ignored"));
+
+        let ign_rel_err = probe_workspace_for_store(
+            &store,
+            WorkspaceProbeRequest {
+                workspace: active_ws.to_string_lossy().into_owned(),
+                mode: WorkspaceProbeMode::Read,
+                path: Some("ignored-fixtures/secret.txt".into()),
+                pattern: None,
+                offset: 0,
+                max_bytes: Some(256),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(ign_rel_err.contains("ignored"));
+
+        // Store credentials_dir and autonomous_hub_dir are always rejected.
+        for blocked in [&creds_dir, &hub_dir] {
+            let err = probe_workspace_for_store(
+                &store,
+                WorkspaceProbeRequest {
+                    workspace: blocked.to_string_lossy().into_owned(),
+                    mode: WorkspaceProbeMode::Overview,
+                    path: None,
+                    pattern: None,
+                    offset: 0,
+                    max_bytes: None,
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(err.contains("Polaris"), "unexpected error for {}: {err}", blocked.display());
+        }
     }
 }

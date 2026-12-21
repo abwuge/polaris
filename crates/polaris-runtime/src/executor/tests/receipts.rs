@@ -374,11 +374,13 @@ fn raw_plans_cannot_mix_probes_with_effects_or_different_workspaces() {
     let executor = |role| Executor::new(
         Scripted::new(vec![]), "fixture".into(), ".".into(), "check".into(), vec![]
     ).with_role(role).with_conversations();
-    let root = executor(AgentRole::Assistant);
+    let root = executor(AgentRole::Assistant).with_autonomous_patrol();
+    let ordinary_root = executor(AgentRole::Assistant);
     let probe = json!({"step":"conversation","action":"autonomous_probe_workspace","intent":"compare",
         "workspace":"/project","mode":"list","max_bytes":4096});
     let grouped = |last: serde_json::Value| json!({"steps":[probe,last]}).to_string();
     assert!(root.decode(&grouped(probe.clone()), false).is_ok());
+    assert!(ordinary_root.decode(&grouped(probe.clone()), false).is_err());
     assert!(executor(AgentRole::Executor).decode(&grouped(probe.clone()), false).is_err());
     for (field, value) in [
         ("workspace", json!("/other")), ("mode", json!("overview")), ("max_bytes", json!(4097)),
@@ -404,7 +406,19 @@ async fn live_probe_group_fits_one_page_and_keeps_complete_recovery_observations
     let workspace = folder.to_str().unwrap();
     let note = "Use only confirmed settings. ".repeat(9);
     store.set_autonomous_workspace_policy(workspace, AutonomousWorkspaceStatus::Active, &note, "user").await.unwrap();
-    let task = store.queue_task("compare".into(), workspace, false).await.unwrap();
+    let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+    let task = store.create_submitted_autonomous_task_with_options(
+        polaris_core::TaskId::new(),
+        "digest-live-probe",
+        "[AUTONOMOUS_CYCLE]\ncompare".into(),
+        &hub.to_string_lossy(),
+        false,
+        false,
+        polaris_core::TaskStatus::Running,
+        crate::store::InitialImages::Pasted(&[]),
+        None,
+        crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+    ).await.unwrap();
     let agent = store.agents(task).await.unwrap()[0].id;
     let access = ConversationAccess { store: &store, current: task, agent, dispatch: None };
     let files = ["one", "two", "three", "four"];
@@ -422,7 +436,8 @@ async fn live_probe_group_fits_one_page_and_keeps_complete_recovery_observations
     ]]);
     let mut live = Executor::new(model, "agent".into(), folder, "check".into(), vec![])
         .with_role(AgentRole::Assistant).with_agent(agent)
-        .with_durable_context(store.clone(), task, agent).with_conversations();
+        .with_durable_context(store.clone(), task, agent).with_conversations()
+        .with_autonomous_patrol();
     let (plan, _) = live.decide_step(None).await.unwrap();
     let mut ids = Vec::new();
     for step in plan.steps {
@@ -471,12 +486,36 @@ async fn lookup_headers_distinguish_each_file_search_and_page_for_review() {
     let folder = work.path().to_string_lossy().into_owned();
     std::fs::write(work.path().join("样例.txt"), "text\nsecond line\n").unwrap();
     let store = crate::Store::open(db.path().join("review.db")).await.unwrap();
-    let task = store.queue_task("check".into(), &folder, false).await.unwrap();
+    store
+        .set_autonomous_workspace_policy(
+            &folder,
+            crate::autonomous::AutonomousWorkspaceStatus::Active,
+            "",
+            "user",
+        )
+        .await
+        .unwrap();
+    let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+    let task = store
+        .create_submitted_autonomous_task_with_options(
+            polaris_core::TaskId::new(),
+            "digest-probe-label",
+            "[AUTONOMOUS_CYCLE]\ncheck".into(),
+            &hub.to_string_lossy(),
+            false,
+            false,
+            polaris_core::TaskStatus::Running,
+            crate::store::InitialImages::Pasted(&[]),
+            None,
+            crate::autonomous::AutonomousTaskOptions::global_patrol(None),
+        )
+        .await
+        .unwrap();
     let agent = store.agents(task).await.unwrap()[0].id;
     let access = ConversationAccess { store: &store, current: task, agent, dispatch: None };
     let mut executor = Executor::new(
         Scripted::new(vec![]), "fixture".into(), work.path().into(), "review".into(), vec![]
-    ).with_role(AgentRole::Assistant).with_conversations();
+    ).with_role(AgentRole::Assistant).with_conversations().with_autonomous_patrol();
     let long = format!("first\n{}\nlast", "中文".repeat(120));
     let clipped = inspect_label(".", Some(&long), 4);
     assert_eq!(clipped.lines().count(), 1);

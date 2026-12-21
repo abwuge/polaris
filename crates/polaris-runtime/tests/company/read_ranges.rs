@@ -70,7 +70,37 @@ async fn lookups(
     let (runner, store) = setup(
         &work, &db, root.clone(), unused.clone(), unused.clone(), unused.clone(),
     ).await;
-    let report = runner.run("Compare the current settings in the project files.".into()).await.unwrap();
+    let report = if name == "autonomous_probe_workspace" {
+        let target_ws = work.path().canonicalize().unwrap();
+        store
+            .set_autonomous_workspace_policy(
+                &target_ws.to_string_lossy(),
+                polaris_runtime::autonomous::AutonomousWorkspaceStatus::Active,
+                "",
+                "user",
+            )
+            .await
+            .unwrap();
+        let hub = store.ensure_autonomous_hub_dir().await.unwrap();
+        let patrol_id = store
+            .create_submitted_autonomous_task_with_options(
+                TaskId::new(),
+                "digest-read-ranges-patrol",
+                "[AUTONOMOUS_CYCLE]\nCompare the current settings in the project files.".into(),
+                &hub.to_string_lossy(),
+                false,
+                false,
+                TaskStatus::Pending,
+                polaris_runtime::store::InitialImages::Pasted(&[]),
+                None,
+                polaris_runtime::autonomous::AutonomousTaskOptions::global_patrol(None),
+            )
+            .await
+            .unwrap();
+        runner.run_prepared(patrol_id).await.unwrap()
+    } else {
+        runner.run("Compare the current settings in the project files.".into()).await.unwrap()
+    };
     assert_eq!(report.status, TaskStatus::Succeeded);
     assert!(unused.calls.lock().unwrap().is_empty());
     let events = store.recent_events(report.task_id, 100).await.unwrap();

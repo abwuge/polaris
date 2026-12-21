@@ -16,7 +16,7 @@ fn builtin_tools(
     memory: bool,
     waiting: bool,
 ) -> Vec<Value> {
-    tools(role, conversations, images, memory, waiting, &[])
+    tools(role, conversations, images, memory, waiting, true, &[])
 }
 
 fn builtin_decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, String> {
@@ -399,7 +399,7 @@ fn plugin_tools_strip_confirmed_and_map_to_executor_step() {
         },
     }];
 
-    let defs = tools(AgentRole::Assistant, false, false, false, false, &plugin_tools);
+    let defs = tools(AgentRole::Assistant, false, false, false, false, false, &plugin_tools);
     let def = defs
         .iter()
         .find(|t| t["name"] == "computer_use_scroll")
@@ -452,4 +452,64 @@ fn plugin_tools_strip_confirmed_and_map_to_executor_step() {
         }
         other => panic!("expected PluginTool, got {other:?}"),
     }
+}
+
+#[test]
+fn ordinary_root_assistant_hides_patrol_tools_and_cross_task_long_term_target() {
+    let ordinary = tools(AgentRole::Assistant, true, false, false, false, false, &[]);
+    assert!(ordinary.iter().all(|t| t["name"] != "autonomous_probe_workspace"));
+    assert!(ordinary.iter().all(|t| t["name"] != "autonomous_set_workspace_policy"));
+    let lt = ordinary
+        .iter()
+        .find(|t| t["name"] == "autonomous_set_long_term_task")
+        .expect("ordinary root assistant still gets self long-term task tool");
+    let lt_props = lt["parameters"]["properties"].as_object().unwrap();
+    assert!(lt_props.contains_key("enabled"));
+    assert!(lt_props.contains_key("focus"));
+    assert!(!lt_props.contains_key("task_id"));
+
+    assert!(builtin_decision(
+        &call(
+            "autonomous_probe_workspace",
+            json!({"workspace": "/tmp", "mode": "overview", "intent": "probe"})
+        ),
+        &ordinary
+    )
+    .is_err());
+    assert!(builtin_decision(
+        &call(
+            "autonomous_set_workspace_policy",
+            json!({"workspace": "/tmp", "status": "ignored", "note": "x", "intent": "policy"})
+        ),
+        &ordinary
+    )
+    .is_err());
+    assert!(builtin_decision(
+        &call(
+            "autonomous_set_long_term_task",
+            json!({"enabled": true, "focus": "monitor", "intent": "track self"})
+        ),
+        &ordinary
+    )
+    .is_ok());
+    assert!(builtin_decision(
+        &call(
+            "autonomous_set_long_term_task",
+            json!({"enabled": true, "task_id": uuid::Uuid::new_v4(), "intent": "cross task"})
+        ),
+        &ordinary
+    )
+    .is_err());
+
+    let patrol = tools(AgentRole::Assistant, true, false, false, false, true, &[]);
+    assert!(patrol.iter().any(|t| t["name"] == "autonomous_probe_workspace"));
+    assert!(patrol.iter().any(|t| t["name"] == "autonomous_set_workspace_policy"));
+    let patrol_lt = patrol
+        .iter()
+        .find(|t| t["name"] == "autonomous_set_long_term_task")
+        .unwrap();
+    assert!(patrol_lt["parameters"]["properties"]
+        .as_object()
+        .unwrap()
+        .contains_key("task_id"));
 }

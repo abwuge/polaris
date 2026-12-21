@@ -42,14 +42,23 @@ pub(super) fn tools(
     images: bool,
     memory: bool,
     waiting: bool,
+    autonomous_patrol: bool,
     plugin_tools: &[crate::tools::RegisteredTool],
 ) -> Vec<Value> {
-    catalog(Some(role), conversations, images, memory, waiting, plugin_tools)
+    catalog(
+        Some(role),
+        conversations,
+        images,
+        memory,
+        waiting,
+        autonomous_patrol,
+        plugin_tools,
+    )
 }
 
 pub(super) fn discovery_tools() -> Vec<Value> {
     // Shared discovery admits and bills one observation at a time.
-    catalog(None, false, false, false, false, &[])
+    catalog(None, false, false, false, false, false, &[])
 }
 
 fn catalog(
@@ -58,6 +67,7 @@ fn catalog(
     images: bool,
     memory: bool,
     waiting: bool,
+    autonomous_patrol: bool,
     plugin_tools: &[crate::tools::RegisteredTool],
 ) -> Vec<Value> {
     let controller = role.is_some_and(super::can_delegate);
@@ -343,40 +353,52 @@ fn catalog(
                 }),
                 &[],
             );
-            let mut probe = json!({
-                "mode":{"type":"string","enum":["list","search","read"]},
-                "path":optional_string(), "pattern":optional_string(),
-                "offset":integer(), "max_bytes":integer()
-            });
-            probe["also"] = additional(&probe, &["mode"]);
-            probe["mode"]["enum"] = json!(["overview","list","search","read"]);
-            probe["workspace"] = string();
-            add(
-                "autonomous_probe_workspace",
-                "Read-only absolute workspace overview, list, literal search or UTF-8 read. Search @byte is a read offset, next_offset counts hits. Use also for independent list/search/read requests in this workspace (8 KiB split evenly).",
-                probe,
-                &["workspace"],
-            );
-            add(
-                "autonomous_set_workspace_policy",
-                "Record your learned patrol status (active or ignored) and concise note for a workspace directory so future autonomous cycles remember project context or skip non-project fixture/build directories.",
-                json!({
-                    "workspace":string(),
-                    "status":{"type":"string","enum":["active","ignored"]},
-                    "note":string()
-                }),
-                &["workspace", "status"],
-            );
-            add(
-                "autonomous_set_long_term_task",
-                "Mark, update, or clear a task as a long-term task so background patrol proactively gives it extra attention. Use automatically when the work cannot reasonably finish in one sitting (multi-stage/ongoing) OR when its effects cannot be verified immediately after completion (delayed runtime/metric/CI/soak outcomes). Omit task_id to target the current task; supply task_id during patrol to update focus or conclude tracking (enabled: false) once verified.",
-                json!({
-                    "enabled":boolean(),
-                    "focus":optional_string(),
-                    "task_id":optional_string()
-                }),
-                &["enabled"],
-            );
+            if autonomous_patrol {
+                let mut probe = json!({
+                    "mode":{"type":"string","enum":["list","search","read"]},
+                    "path":optional_string(), "pattern":optional_string(),
+                    "offset":integer(), "max_bytes":integer()
+                });
+                probe["also"] = additional(&probe, &["mode"]);
+                probe["mode"]["enum"] = json!(["overview","list","search","read"]);
+                probe["workspace"] = string();
+                add(
+                    "autonomous_probe_workspace",
+                    "Read-only absolute workspace overview, list, literal search or UTF-8 read. Search @byte is a read offset, next_offset counts hits. Use also for independent list/search/read requests in this workspace (8 KiB split evenly).",
+                    probe,
+                    &["workspace"],
+                );
+                add(
+                    "autonomous_set_workspace_policy",
+                    "Record your learned patrol status (active or ignored) and concise note for a workspace directory so future autonomous cycles remember project context or skip non-project fixture/build directories.",
+                    json!({
+                        "workspace":string(),
+                        "status":{"type":"string","enum":["active","ignored"]},
+                        "note":string()
+                    }),
+                    &["workspace", "status"],
+                );
+                add(
+                    "autonomous_set_long_term_task",
+                    "Mark, update, or clear a task as a long-term task so background patrol proactively gives it extra attention. Use automatically when the work cannot reasonably finish in one sitting (multi-stage/ongoing) OR when its effects cannot be verified immediately after completion (delayed runtime/metric/CI/soak outcomes). Omit task_id to target the current task; supply task_id during patrol to update focus or conclude tracking (enabled: false) once verified.",
+                    json!({
+                        "enabled":boolean(),
+                        "focus":optional_string(),
+                        "task_id":optional_string()
+                    }),
+                    &["enabled"],
+                );
+            } else {
+                add(
+                    "autonomous_set_long_term_task",
+                    "Mark, update, or clear the current task as a long-term task so background patrol proactively gives it extra attention. Use automatically when the work cannot reasonably finish in one sitting (multi-stage/ongoing) OR when its effects cannot be verified immediately after completion (delayed runtime/metric/CI/soak outcomes). Set enabled: false once remaining work and delayed effects are verified.",
+                    json!({
+                        "enabled":boolean(),
+                        "focus":optional_string()
+                    }),
+                    &["enabled"],
+                );
+            }
         }
     }
     for plugin_tool in plugin_tools {

@@ -704,9 +704,49 @@ fn parse_worktree_row(row: sqlx::sqlite::SqliteRow) -> StoreResult<TaskWorktree>
     })
 }
 
+const DEFAULT_GIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const GIT_COMMIT_REBASE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+
+struct GitProcessGroupGuard {
+    pid: Option<u32>,
+}
+
+impl GitProcessGroupGuard {
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for GitProcessGroupGuard {
+    fn drop(&mut self) {
+        if let Some(pid) = self.pid.take() {
+            #[cfg(unix)]
+            {
+                use rustix::process::{kill_process_group, Pid, Signal};
+                if let Some(group) = i32::try_from(pid).ok().and_then(Pid::from_raw) {
+                    let _ = kill_process_group(group, Signal::KILL);
+                }
+            }
+            #[cfg(windows)]
+            {
+                let _ = std::process::Command::new("taskkill")
+                    .args(["/T", "/F", "/PID", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+}
+
 fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
-    cmd.current_dir(dir).kill_on_drop(true);
+    cmd.current_dir(dir)
+        .kill_on_drop(true)
+        .stdin(std::process::Stdio::null());
+    #[cfg(unix)]
+    cmd.process_group(0);
     for (key, _) in std::env::vars_os() {
         if key
             .to_string_lossy()
@@ -716,11 +756,83 @@ fn git_command(dir: &Path) -> Command {
             cmd.env_remove(key);
         }
     }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
     cmd
 }
 
+async fn run_git_command_with_timeout(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> io::Result<Output> {
+    use tokio::io::AsyncReadExt;
+
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn()?;
+    let mut pg_guard = GitProcessGroupGuard { pid: child.id() };
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let collect = async {
+        let read_out = async {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stdout_pipe.take() {
+                pipe.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, io::Error>(buf)
+        };
+        let read_err = async {
+            let mut buf = Vec::new();
+            if let Some(mut pipe) = stderr_pipe.take() {
+                pipe.read_to_end(&mut buf).await?;
+            }
+            Ok::<Vec<u8>, io::Error>(buf)
+        };
+        let (status, stdout, stderr) = tokio::try_join!(child.wait(), read_out, read_err)?;
+        Ok::<Output, io::Error>(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    };
+    match tokio::time::timeout(timeout, collect).await {
+        Ok(Ok(output)) => {
+            pg_guard.disarm();
+            Ok(output)
+        }
+        Ok(Err(err)) => {
+            drop(pg_guard);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(err)
+        }
+        Err(_) => {
+            drop(pg_guard);
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "Git 命令执行超时（超过 {} 秒），已终止进程组",
+                    timeout.as_secs().max(1)
+                ),
+            ))
+        }
+    }
+}
+
+async fn run_git_with_timeout(
+    dir: &Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> io::Result<Output> {
+    let mut cmd = git_command(dir);
+    cmd.args(args);
+    run_git_command_with_timeout(cmd, timeout).await
+}
+
 async fn run_git(dir: &Path, args: &[&str]) -> io::Result<Output> {
-    git_command(dir).args(args).output().await
+    run_git_with_timeout(dir, args, DEFAULT_GIT_TIMEOUT).await
 }
 
 async fn run_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
@@ -1317,7 +1429,18 @@ pub async fn finalize_integrated_worktree(
     }
     // A process may have written new files after the verified commit landed.
     // Preserve that work for a follow-up instead of force-removing the checkout.
-    if let Err(error) = remove_worktree_dir(&record, false).await {
+    let removal = {
+        let common_dir = match worktree_common_dir(&record).await {
+            Ok(dir) => Some(dir),
+            Err(_) => git_common_dir(&record.repo_root).await,
+        };
+        let _guard = match common_dir {
+            Some(dir) => Some(repo_lock(&dir).lock_owned().await),
+            None => None,
+        };
+        remove_worktree_dir(&record, false).await
+    };
+    if let Err(error) = removal {
         tracing::warn!(task_id = %wt.task_id, %error, "retaining task worktree after integration");
         record.status = WorktreeStatus::Active;
     }
@@ -1416,7 +1539,12 @@ async fn integrate_pending_worktree(
             let tree = run_git_stdout(&wt.worktree_root, &["write-tree"]).await
                 .ok_or_else(|| io::Error::other("无法核对暂存区文件"))?;
             let subject = sanitize_commit_subject(commit_subject);
-            let commit = run_git(&wt.worktree_root, &["commit", "-m", &subject]).await?;
+            let commit = run_git_with_timeout(
+                &wt.worktree_root,
+                &["commit", "-m", &subject],
+                GIT_COMMIT_REBASE_TIMEOUT,
+            )
+            .await?;
             let after = WorktreeApproval::observe(wt).await?;
             if !commit.status.success() {
                 if after != *approval {
@@ -1470,7 +1598,19 @@ async fn integrate_pending_worktree(
         let mut command = git_command(&wt.worktree_root);
         command.args(["rebase", "--no-autostash", "--no-update-refs"]);
         let expected = record_rebase_tip(&wt.worktree_root, &main_head, &mut command).await?;
-        let rebase = command.args(["--onto", &main_head, &effective_base]).output().await?;
+        command.args(["--onto", &main_head, &effective_base]);
+        let rebase = match run_git_command_with_timeout(command, GIT_COMMIT_REBASE_TIMEOUT).await {
+            Ok(output) => output,
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                if let Ok(dir) = checkout_git_dir(&wt.worktree_root).await {
+                    if owns_rebase(&dir, &wt_head, &main_head) {
+                        let _ = run_git(&wt.worktree_root, &["rebase", "--abort"]).await;
+                    }
+                }
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         if !rebase.status.success() {
             let conflicting_files: Vec<String> = run_git_stdout(
                 &wt.worktree_root,
@@ -1619,6 +1759,14 @@ pub(crate) async fn cleanup_if_unchanged(store: &Store, wt: &TaskWorktree) {
 
 pub(crate) async fn remove_worktree_best_effort(wt: &TaskWorktree) {
     // Only explicit task deletion may discard uncommitted task changes.
+    let common_dir = match worktree_common_dir(wt).await {
+        Ok(dir) => Some(dir),
+        Err(_) => git_common_dir(&wt.repo_root).await,
+    };
+    let _guard = match common_dir {
+        Some(dir) => Some(repo_lock(&dir).lock_owned().await),
+        None => None,
+    };
     let _ = remove_worktree_dir(wt, true).await;
 }
 
@@ -2104,6 +2252,143 @@ mod tests {
             .await
             .unwrap();
         store.delete_task(task_b).await.unwrap();
+        assert!(!wt_b.worktree_root.exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn git_command_sets_non_interactive_prompt_and_isolated_process_group() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+
+        let mut cmd = git_command(&repo);
+        cmd.args([
+            "-c",
+            "alias.probe=!sh -c 'printf \"%s|%s|%s\" \"$GIT_TERMINAL_PROMPT\" \"$$\" \"$(ps -o pgid= -p $$ | tr -d \" \")\"'",
+            "probe",
+        ]);
+        let output = run_git_command_with_timeout(cmd, std::time::Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(output.status.success(), "stderr: {}", stderr_text(&output));
+        let text = String::from_utf8_lossy(&output.stdout);
+        let parts: Vec<&str> = text.trim().split('|').collect();
+        assert_eq!(parts.len(), 3, "unexpected probe output: {text}");
+        assert_eq!(parts[0], "0", "GIT_TERMINAL_PROMPT must be 0");
+        let sh_pid: i32 = parts[1].parse().unwrap();
+        let sh_pgid: i32 = parts[2].parse().unwrap();
+        let parent_pgid = rustix::process::getpgrp().as_raw_nonzero().get();
+        assert_ne!(sh_pgid, parent_pgid, "git command must run in its own process group (sh_pid={sh_pid}, sh_pgid={sh_pgid}, parent_pgid={parent_pgid})");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_git_timeout_and_cancellation_reclaim_entire_process_group() {
+        use rustix::process::{test_kill_process, Pid};
+
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+
+        // 1. Timeout reclaims hanging git + spawned grandchild process.
+        let pid_file = repo.join("grandchild.pid");
+        let alias = format!(
+            "alias.hang=!sh -c 'sleep 60 & echo $! > \"{}\"; wait'",
+            pid_file.display()
+        );
+        let mut cmd = git_command(&repo);
+        cmd.args(["-c", &alias, "hang"]);
+        let err = run_git_command_with_timeout(cmd, std::time::Duration::from_millis(400))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+
+        let raw_pid: i32 = std::fs::read_to_string(&pid_file)
+            .expect("grandchild pid recorded before timeout")
+            .trim()
+            .parse()
+            .unwrap();
+        let pid = Pid::from_raw(raw_pid).unwrap();
+        // Give the kernel a short grace window to reap the killed process.
+        let mut dead = false;
+        for _ in 0..20 {
+            if test_kill_process(pid).is_err() {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(dead, "grandchild process {raw_pid} must be killed on timeout");
+
+        // 2. Dropping/cancelling the future also kills the entire process group.
+        let cancel_pid_file = repo.join("cancel_grandchild.pid");
+        let cancel_alias = format!(
+            "alias.hangcancel=!sh -c 'sleep 60 & echo $! > \"{}\"; wait'",
+            cancel_pid_file.display()
+        );
+        let mut cancel_cmd = git_command(&repo);
+        cancel_cmd.args(["-c", &cancel_alias, "hangcancel"]);
+        let handle = tokio::spawn(async move {
+            let _ = run_git_command_with_timeout(cancel_cmd, std::time::Duration::from_secs(30)).await;
+        });
+        let mut cancel_raw_pid = None;
+        for _ in 0..40 {
+            if let Ok(content) = std::fs::read_to_string(&cancel_pid_file) {
+                if let Ok(parsed) = content.trim().parse::<i32>() {
+                    cancel_raw_pid = Some(parsed);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let cancel_raw_pid = cancel_raw_pid.expect("cancel grandchild started");
+        handle.abort();
+        let _ = handle.await;
+
+        let cancel_pid = Pid::from_raw(cancel_raw_pid).unwrap();
+        let mut cancel_dead = false;
+        for _ in 0..20 {
+            if test_kill_process(cancel_pid).is_err() {
+                cancel_dead = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            cancel_dead,
+            "grandchild process {cancel_raw_pid} must be killed on cancellation"
+        );
+    }
+
+    #[tokio::test]
+    async fn remove_worktree_best_effort_waits_for_repo_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let repo = temp.path().join("repo");
+        init_repo(&repo);
+        let store = Store::open(temp.path().join("polaris.db")).await.unwrap();
+
+        let _task_a = create_task(&store, &repo, TaskStatus::Running, "Task A").await;
+        let task_b = create_task(&store, &repo, TaskStatus::Running, "Task B").await;
+        let wt_b = prepare_task_workspace(&store, task_b, &repo).await.unwrap().unwrap();
+        let common_dir = worktree_common_dir(&wt_b).await.unwrap();
+
+        let guard = repo_lock(&common_dir).lock_owned().await;
+        let wt_for_task = wt_b.clone();
+        let remover = tokio::spawn(async move {
+            remove_worktree_best_effort(&wt_for_task).await;
+        });
+
+        // While repo_lock is held, remove_worktree_best_effort must not mutate .git/worktrees.
+        tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+        assert!(
+            wt_b.worktree_root.is_dir(),
+            "worktree must not be removed while repo_lock is held"
+        );
+        assert!(!remover.is_finished());
+
+        drop(guard);
+        remover.await.unwrap();
         assert!(!wt_b.worktree_root.exists());
     }
 }

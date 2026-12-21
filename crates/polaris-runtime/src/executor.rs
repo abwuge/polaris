@@ -353,6 +353,7 @@ pub struct Executor {
     stream_charge: Option<Arc<std::sync::OnceLock<TokenUsage>>>,
     preview_guard: Option<stream::PreviewGuard>,
     conversations: bool,
+    autonomous_patrol: bool,
     memory_enabled: bool,
     prompt_cache_key: String,
     client: Arc<dyn LlmClient>,
@@ -627,6 +628,7 @@ impl Executor {
             stream_charge: None,
             preview_guard: None,
             conversations: false,
+            autonomous_patrol: false,
             memory_enabled: false,
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             client,
@@ -1258,6 +1260,21 @@ impl Executor {
     pub(crate) fn with_conversations(mut self) -> Self {
         self.conversations = true;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_autonomous_patrol(mut self) -> Self {
+        self.autonomous_patrol = true;
+        self
+    }
+
+    pub(crate) fn is_autonomous_patrol(&self) -> bool {
+        self.role == AgentRole::Assistant
+            && (self.autonomous_patrol
+                || self.state.title_deferred
+                || self.durable.as_ref().is_some_and(|(store, _, _)| {
+                    store.is_autonomous_hub_workspace(&self.state.workspace.to_string_lossy())
+                }))
     }
 
     pub(crate) fn set_delegation_models(
@@ -2041,6 +2058,7 @@ impl Executor {
                 self.visual_tool.is_some(),
                 self.memory_enabled,
                 waiting,
+                self.is_autonomous_patrol(),
                 &plugin_tools,
             )
         } else { vec![] }
@@ -2493,7 +2511,7 @@ impl Executor {
             return Err("review_criteria must contain nonempty criteria".into());
         }
         let count = plan.steps.len();
-        let shared_probe = self.conversations && self.role == AgentRole::Assistant
+        let shared_probe = self.conversations && self.is_autonomous_patrol()
             && count <= LOOKUP_COUNT && plan.is_lookup();
         for step in &plan.steps {
             if count > 1 {
@@ -2531,6 +2549,26 @@ impl Executor {
                 return Err("inspect requires a workspace path and an optional nonempty literal search pattern".into()),
             ExecutorStep::Run { command, .. } if command.trim().is_empty() =>
                 return Err("check requires a nonempty test command".into()),
+            ExecutorStep::Conversation { action, .. } => match action {
+                ConversationAction::AutonomousProbeWorkspace { .. }
+                | ConversationAction::AutonomousSetWorkspacePolicy { .. }
+                    if !self.is_autonomous_patrol() =>
+                {
+                    return Err("autonomous workspace patrol tools are only available in autonomous patrol context".into());
+                }
+                ConversationAction::AutonomousSetLongTermTask {
+                    task_id: Some(target),
+                    ..
+                } if !self.is_autonomous_patrol()
+                    && self
+                        .durable
+                        .as_ref()
+                        .is_none_or(|(_, current, _)| current != target) =>
+                {
+                    return Err("cross-task autonomous_set_long_term_task is only available in autonomous patrol context".into());
+                }
+                _ => {}
+            },
             _ => {}
         }
         if matches!(step, ExecutorStep::ListModels { .. }) && !can_delegate(self.role) {
@@ -2688,7 +2726,17 @@ impl Executor {
                 let written = structured_file_io(workspace.clone(), true, move || -> io::Result<_> {
                     let (path, target) = resolve_workspace_path(&workspace, &requested)?;
                     let expected = observations.get(&path, &target);
-                    let previous = std::fs::read(&path);
+                    let previous_with_perms = read_regular_file_bounded(&path, MAX_EDITABLE_FILE_BYTES);
+                    let existing_perms = previous_with_perms
+                        .as_ref()
+                        .ok()
+                        .map(|(_, perms)| perms.clone());
+                    let previous: io::Result<Vec<u8>> = previous_with_perms.map(|(data, _)| data);
+                    if let Err(error) = &previous {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            return Err(io::Error::new(error.kind(), error.to_string()));
+                        }
+                    }
                     if let Some(entry) = expected {
                         if !entry.matches(&path, &previous) {
                             return Ok(Err("File changed since the last observation; re-read before editing.".to_owned()));
@@ -2731,11 +2779,9 @@ impl Executor {
                         }
                         _ => unreachable!(),
                     };
-                    if let Some(parent) = path.parent() {
-                        std::fs::create_dir_all(parent)?;
-                    }
-                    std::fs::write(&path, &bytes)?;
-                    if std::fs::read(&path)? != bytes {
+                    atomic_write_file(&target, &bytes, existing_perms)?;
+                    let readback_limit = bytes.len().max(MAX_EDITABLE_FILE_BYTES);
+                    if read_regular_file_bounded(&path, readback_limit)?.0 != bytes {
                         return Ok(Err("Write read-back mismatch; file must be inspected and repaired.".into()));
                     }
                     let root = workspace.canonicalize()?;
@@ -2970,6 +3016,23 @@ impl Executor {
                                 | ConversationAction::AutonomousSetLongTermTask { .. }
                         ) =>
                         Err("只有根助理可以执行自主协作操作".into()),
+                    _ if !self.is_autonomous_patrol()
+                        && matches!(
+                            action,
+                            ConversationAction::AutonomousProbeWorkspace { .. }
+                                | ConversationAction::AutonomousSetWorkspacePolicy { .. }
+                        ) =>
+                        Err("工作区探测与巡检策略仅在自主巡检上下文中可用".into()),
+                    Some(access)
+                        if !self.is_autonomous_patrol()
+                            && matches!(
+                                action,
+                                ConversationAction::AutonomousSetLongTermTask {
+                                    task_id: Some(target),
+                                    ..
+                                } if *target != access.current
+                            ) =>
+                        Err("跨任务更新长期任务状态仅在自主巡检上下文中可用".into()),
                     Some(access) => access.execute_with_room(action,self.tool_room()).await.map_err(|error| error.to_string()),
                     None => Err("当前运行环境不提供对话访问".into()),
                 };
@@ -2998,6 +3061,168 @@ impl Executor {
                 let line = StepEvent::exit(0, summary);
                 Ok((format!("done: {summary}"), line, false))
             }
+        }
+    }
+}
+
+const MAX_EDITABLE_FILE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_INSPECT_LINE_BYTES: usize = 64 * 1024;
+
+fn open_regular_file_nonblocking(path: &Path) -> io::Result<(std::fs::File, std::fs::Metadata)> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    // Opening a named pipe (FIFO) can block indefinitely before metadata is
+    // available. Nonblocking mode has no effect on regular files.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(rustix::fs::OFlags::NONBLOCK.bits() as i32);
+    }
+    let file = options.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "expected a regular file",
+        ));
+    }
+    Ok((file, meta))
+}
+
+fn read_regular_file_bounded(
+    path: &Path,
+    max_bytes: usize,
+) -> io::Result<(Vec<u8>, std::fs::Permissions)> {
+    use std::io::Read;
+    let (mut file, meta) = open_regular_file_nonblocking(path)?;
+    if meta.len() > max_bytes as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "file exceeds maximum editable size of {max_bytes} bytes ({} bytes)",
+                meta.len()
+            ),
+        ));
+    }
+    let capacity = usize::try_from(meta.len()).unwrap_or(0).min(max_bytes);
+    let mut data = Vec::with_capacity(capacity);
+    (&mut file).take(max_bytes as u64 + 1).read_to_end(&mut data)?;
+    if data.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("file exceeds maximum editable size of {max_bytes} bytes"),
+        ));
+    }
+    Ok((data, meta.permissions()))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+fn atomic_write_file(
+    target: &Path,
+    bytes: &[u8],
+    existing_perms: Option<std::fs::Permissions>,
+) -> io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let parent = target.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "target file has no parent directory")
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let pid = std::process::id();
+    let mut opened = None;
+    for _ in 0..64 {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".polaris-tmp-{pid}-{seq}"));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    let (tmp_path, mut tmp_file) = opened.ok_or_else(|| {
+        io::Error::new(io::ErrorKind::AlreadyExists, "failed to allocate temporary file")
+    })?;
+    let mut guard = TempFileGuard {
+        path: Some(tmp_path.clone()),
+    };
+    tmp_file.write_all(bytes)?;
+    tmp_file.sync_all()?;
+    if let Some(perms) = existing_perms {
+        tmp_file.set_permissions(perms)?;
+    }
+    drop(tmp_file);
+    std::fs::rename(&tmp_path, target)?;
+    guard.disarm();
+    #[cfg(unix)]
+    if let Ok(dir) = std::fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+    Ok(())
+}
+
+/// Read one line up to `max_bytes` into `buf`, draining any remainder through
+/// the next `\n` (or EOF) without allocating. Returns `(total_line_bytes, truncated)`.
+fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> io::Result<(usize, bool)> {
+    buf.clear();
+    let mut total = 0usize;
+    let mut truncated = false;
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
+        if chunk.is_empty() {
+            return Ok((total, truncated));
+        }
+        let (take, done) = match chunk.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (chunk.len(), false),
+        };
+        if !truncated {
+            let remaining = max_bytes.saturating_sub(buf.len());
+            if take <= remaining {
+                buf.extend_from_slice(&chunk[..take]);
+            } else {
+                buf.extend_from_slice(&chunk[..remaining]);
+                truncated = true;
+            }
+        }
+        total = total.saturating_add(take);
+        reader.consume(take);
+        if done {
+            return Ok((total, truncated));
         }
     }
 }
@@ -3033,13 +3258,16 @@ fn inspect_workspace(
         true
     };
     if let Some(pattern) = pattern {
+        std::fs::metadata(&path)?;
         let mut walker = ignore::WalkBuilder::new(&path);
         walker.hidden(false).require_git(false).follow_links(false)
             .sort_by_file_path(|a, b| a.cmp(b)).filter_entry(|e| e.file_name() != ".git");
         // Path and text hits share one match cursor, independent of file byte positions.
         let mut skip = 0..offset;
         'scan: for entry in walker.build() {
-            let entry = entry.map_err(io::Error::other)?;
+            let Ok(entry) = entry else {
+                continue;
+            };
             if !entry.file_type().is_some_and(|kind| kind.is_file()) {
                 continue;
             }
@@ -3047,17 +3275,38 @@ fn inspect_workspace(
             if name.contains(pattern) && skip.next().is_none() && !add("", &format!("path: {name}")) {
                 break;
             }
-            let mut reader = std::io::BufReader::new(std::fs::File::open(entry.path())?);
-            if reader.fill_buf()?.contains(&0) {
+            let Ok((file, _)) = open_regular_file_nonblocking(entry.path()) else {
+                continue;
+            };
+            let mut reader = std::io::BufReader::new(file);
+            let Ok(peek) = reader.fill_buf() else {
+                continue;
+            };
+            if peek.contains(&0) {
                 continue;
             }
             let mut line = Vec::new();
             let mut byte = 0u64;
             let mut label = name.as_str();
             for n in 1usize.. {
-                line.clear();
-                if reader.read_until(b'\n', &mut line)? == 0 { break; }
-                let Ok(text) = std::str::from_utf8(&line) else { break };
+                let Ok((line_bytes, line_truncated)) =
+                    read_bounded_line(&mut reader, &mut line, MAX_INSPECT_LINE_BYTES)
+                else {
+                    continue 'scan;
+                };
+                if line_bytes == 0 {
+                    break;
+                }
+                let text = match std::str::from_utf8(&line) {
+                    Ok(t) => t,
+                    Err(err) if line_truncated && err.error_len().is_none() => {
+                        match std::str::from_utf8(&line[..err.valid_up_to()]) {
+                            Ok(prefix) => prefix,
+                            Err(_) => break,
+                        }
+                    }
+                    Err(_) => break,
+                };
                 if text.contains(pattern) && skip.next().is_none() {
                     let locator = format!("@{byte} {label}:{n}:");
                     if !add(&locator, text.trim_end_matches(['\r', '\n'])) {
@@ -3067,14 +3316,17 @@ fn inspect_workspace(
                     label = "";
                 }
                 // Count the original bytes, including CRLF and non-matching lines.
-                byte += line.len() as u64;
+                byte += line_bytes as u64;
             }
         }
     } else if path.is_dir() {
         let mut entries = std::fs::read_dir(&path)?.collect::<io::Result<Vec<_>>>()?;
         entries.sort_by_key(|entry| entry.file_name());
         for entry in entries.into_iter().skip(offset) {
-            let suffix = if entry.file_type()?.is_dir() { "/" } else { "" };
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let suffix = if kind.is_dir() { "/" } else { "" };
             if !add("", &format!("{}{suffix}", relative(&entry.path()))) { break; }
         }
     } else if offset == 0 {
@@ -5069,5 +5321,317 @@ mod tests {
             std::fs::read_to_string(ws.path().join("notes.txt")).unwrap(),
             "external-update"
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_and_replace_reject_named_pipe_without_blocking() {
+        let ws = tempfile::tempdir().unwrap();
+        let fifo = ws.path().join("pipe.fifo");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo available");
+        assert!(status.success());
+
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test-model"),
+            ws.path().to_path_buf(),
+            "test fifo".into(),
+            vec![],
+        );
+
+        let edit_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ex.execute_step(
+                ExecutorStep::Edit {
+                    file: "pipe.fifo".into(),
+                    contents: "hello".into(),
+                    intent: "edit fifo".into(),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("Edit on FIFO must not deadlock");
+        assert!(edit_res.is_err());
+
+        let replace_res = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            ex.execute_step(
+                ExecutorStep::Replace {
+                    file: "pipe.fifo".into(),
+                    old: "a".into(),
+                    new: "b".into(),
+                    intent: "replace fifo".into(),
+                },
+                None,
+            ),
+        )
+        .await
+        .expect("Replace on FIFO must not deadlock");
+        assert!(replace_res.is_err());
+    }
+
+    #[tokio::test]
+    async fn edit_and_replace_reject_oversized_regular_file() {
+        let ws = tempfile::tempdir().unwrap();
+        let big = ws.path().join("huge.bin");
+        let file = std::fs::File::create(&big).unwrap();
+        file.set_len(MAX_EDITABLE_FILE_BYTES as u64 + 1).unwrap();
+        drop(file);
+
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test-model"),
+            ws.path().to_path_buf(),
+            "test huge".into(),
+            vec![],
+        );
+
+        let edit_err = ex
+            .execute_step(
+                ExecutorStep::Edit {
+                    file: "huge.bin".into(),
+                    contents: "small".into(),
+                    intent: "edit huge".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(edit_err.to_string().contains("maximum editable size"));
+
+        let replace_err = ex
+            .execute_step(
+                ExecutorStep::Replace {
+                    file: "huge.bin".into(),
+                    old: "a".into(),
+                    new: "b".into(),
+                    intent: "replace huge".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(replace_err.to_string().contains("maximum editable size"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn edit_and_replace_atomic_write_preserves_permissions_and_cleans_temp_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempfile::tempdir().unwrap();
+        let script = ws.path().join("run.sh");
+        std::fs::write(&script, "#!/bin/sh\necho v1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o751)).unwrap();
+
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test-model"),
+            ws.path().to_path_buf(),
+            "test perms".into(),
+            vec![],
+        );
+
+        let edit_event = ex
+            .execute_step(
+                ExecutorStep::Edit {
+                    file: "run.sh".into(),
+                    contents: "#!/bin/sh\necho v2\n".into(),
+                    intent: "update script".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(edit_event.kind, EventKind::ToolCall(ref c) if c.error.is_none()));
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+
+        let replace_event = ex
+            .execute_step(
+                ExecutorStep::Replace {
+                    file: "run.sh".into(),
+                    old: "v2".into(),
+                    new: "v3".into(),
+                    intent: "bump version".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(replace_event.kind, EventKind::ToolCall(ref c) if c.error.is_none()));
+        assert_eq!(std::fs::read_to_string(&script).unwrap(), "#!/bin/sh\necho v3\n");
+        assert_eq!(
+            std::fs::metadata(&script).unwrap().permissions().mode() & 0o777,
+            0o751
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(ws.path())
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".polaris-tmp-"))
+            .collect();
+        assert!(leftovers.is_empty(), "atomic rename must leave no temp files");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn inspect_workspace_skips_unreadable_and_fifo_and_bounds_minified_lines() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = tempfile::tempdir().unwrap();
+        let blocked = ws.path().join("a_blocked.txt");
+        std::fs::write(&blocked, "secret needle\n").unwrap();
+        std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+        let fifo = ws.path().join("b_pipe.fifo");
+        assert!(std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success());
+
+        // Minified 200 KiB first line (> MAX_INSPECT_LINE_BYTES) followed by a target line.
+        let minified_line = format!("{}\n", "x".repeat(MAX_INSPECT_LINE_BYTES * 3));
+        let expected_offset = minified_line.len();
+        let readable = ws.path().join("c_bundle.js");
+        std::fs::write(&readable, format!("{minified_line}const target = 'needle_hit';\n")).unwrap();
+
+        let (output, partial) =
+            inspect_workspace(ws.path(), ".", Some("needle_hit"), 0, 4096).unwrap();
+        // Restore permissions so tempdir cleanup always succeeds.
+        let _ = std::fs::set_permissions(&blocked, std::fs::Permissions::from_mode(0o644));
+
+        assert!(!partial);
+        assert!(
+            output.contains(&format!("@{expected_offset} c_bundle.js:2:const target = 'needle_hit';")),
+            "unexpected output: {output}"
+        );
+
+        // Verify read_bounded_line never allocates beyond MAX_INSPECT_LINE_BYTES.
+        let raw = format!("{}尾\nnext\n", "a".repeat(MAX_INSPECT_LINE_BYTES + 4096));
+        let mut cursor = std::io::BufReader::new(raw.as_bytes());
+        let mut buf = Vec::new();
+        let (total_len, truncated) =
+            read_bounded_line(&mut cursor, &mut buf, MAX_INSPECT_LINE_BYTES).unwrap();
+        assert!(truncated);
+        assert_eq!(buf.len(), MAX_INSPECT_LINE_BYTES);
+        assert_eq!(total_len, MAX_INSPECT_LINE_BYTES + 4096 + "尾\n".len());
+        let (next_len, next_truncated) =
+            read_bounded_line(&mut cursor, &mut buf, MAX_INSPECT_LINE_BYTES).unwrap();
+        assert!(!next_truncated);
+        assert_eq!(next_len, 5);
+        assert_eq!(buf, b"next\n");
+    }
+
+    #[tokio::test]
+    async fn ordinary_executor_guards_patrol_actions_and_cross_task_long_term() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("proj");
+        std::fs::create_dir_all(&ws).unwrap();
+        let store = Arc::new(crate::Store::open(dir.path().join("state.db")).await.unwrap());
+        let task_a = store
+            .queue_task("ordinary a".into(), ws.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        let task_b = store
+            .queue_task("ordinary b".into(), ws.to_str().unwrap(), false)
+            .await
+            .unwrap();
+        let agent_a = store.agents(task_a).await.unwrap()[0].id;
+        let access = ConversationAccess {
+            store: &store,
+            current: task_a,
+            agent: agent_a,
+            dispatch: None,
+        };
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::from("test-model"),
+            ws.clone(),
+            "ordinary a".into(),
+            vec![],
+        )
+        .with_role(AgentRole::Assistant)
+        .with_conversations()
+        .with_durable_context(store.clone(), task_a, agent_a);
+
+        // Ordinary root assistant cannot execute workspace probe or policy updates.
+        let probe_ev = ex
+            .execute_step(
+                ExecutorStep::Conversation {
+                    action: ConversationAction::AutonomousProbeWorkspace {
+                        workspace: ws.to_string_lossy().into_owned(),
+                        mode: crate::autonomous::WorkspaceProbeMode::Overview,
+                        path: None,
+                        pattern: None,
+                        offset: 0,
+                        max_bytes: None,
+                    },
+                    intent: "probe".into(),
+                },
+                Some(&access),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(probe_ev.kind, EventKind::ToolCall(ref c) if c.error.is_some()));
+
+        let policy_ev = ex
+            .execute_step(
+                ExecutorStep::Conversation {
+                    action: ConversationAction::AutonomousSetWorkspacePolicy {
+                        workspace: ws.to_string_lossy().into_owned(),
+                        status: crate::autonomous::AutonomousWorkspaceStatus::Ignored,
+                        note: "nope".into(),
+                    },
+                    intent: "policy".into(),
+                },
+                Some(&access),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(policy_ev.kind, EventKind::ToolCall(ref c) if c.error.is_some()));
+
+        // Cross-task long-term mutation is rejected for ordinary tasks.
+        let cross_ev = ex
+            .execute_step(
+                ExecutorStep::Conversation {
+                    action: ConversationAction::AutonomousSetLongTermTask {
+                        enabled: true,
+                        focus: Some("cross".into()),
+                        task_id: Some(task_b),
+                    },
+                    intent: "cross lt".into(),
+                },
+                Some(&access),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(cross_ev.kind, EventKind::ToolCall(ref c) if c.error.is_some()));
+
+        // Self long-term mutation (explicit self task_id or None) succeeds.
+        for target in [None, Some(task_a)] {
+            let self_ev = ex
+                .execute_step(
+                    ExecutorStep::Conversation {
+                        action: ConversationAction::AutonomousSetLongTermTask {
+                            enabled: true,
+                            focus: Some("self focus".into()),
+                            task_id: target,
+                        },
+                        intent: "self lt".into(),
+                    },
+                    Some(&access),
+                )
+                .await
+                .unwrap();
+            assert!(matches!(self_ev.kind, EventKind::ToolCall(ref c) if c.error.is_none()));
+        }
     }
 }
