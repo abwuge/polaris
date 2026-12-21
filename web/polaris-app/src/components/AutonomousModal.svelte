@@ -7,16 +7,21 @@
     Check,
     ChevronLeft,
     ChevronRight,
+    Copy,
+    KeyRound,
     LoaderCircle,
     RotateCcw,
     X,
   } from "@lucide/svelte";
   import type { AutonomousFeedbackKind, AutonomousItem } from "../lib/protocol/generated";
-  import { isEditableEventTarget } from "../lib/autonomous-triage";
+  import {
+    findLinkedPendingSigning,
+    isEditableEventTarget,
+  } from "../lib/autonomous-triage";
   import { assistantMainMessages, rootAssistant } from "../lib/chat";
   import { copyPlainText } from "../lib/conversation-link";
   import { normalizeCommitSubject } from "../lib/git-commits";
-  import { t } from "../lib/i18n";
+  import { i18n, t } from "../lib/i18n";
   import {
     composeAutonomousSubmission,
     matchQuickReply,
@@ -25,7 +30,7 @@
   } from "../lib/preview-choice-bridge";
   import { prepareAutonomousPreviewDocument } from "../lib/rich-markdown";
   import type { Session } from "../lib/session.svelte";
-  import { workspaceShortName } from "../lib/sidebar-tasks";
+  import { formatRelativeTime, workspaceShortName } from "../lib/sidebar-tasks";
   import AutonomousCardQuote from "./AutonomousCardQuote.svelte";
   import Markdown from "./Markdown.svelte";
 
@@ -86,8 +91,22 @@
     return session.getGitCommit(ws, sha) ?? null;
   });
   const itemCommitSubject = $derived(normalizeCommitSubject(resolvedItemCommit?.subject));
+  const linkedPendingSigning = $derived(
+    findLinkedPendingSigning(liveItem, session.autonomous?.pending_signing ?? []),
+  );
+  const itemRelativeTime = $derived(formatRelativeTime(liveItem?.created_at));
+  const itemFullLocalTime = $derived.by(() => {
+    const iso = liveItem?.created_at;
+    if (!iso) return "";
+    const date = new Date(iso);
+    if (Number.isNaN(date.getTime())) return iso;
+    return date.toLocaleString(i18n.locale);
+  });
   let copiedCommit = $state(false);
   let copiedCommitTimer = 0;
+  let copiedSummary = $state(false);
+  let copiedSummaryTimer = 0;
+  let signingBusy = $state(false);
 
   $effect(() => {
     const sha = liveItem?.commit_sha?.trim();
@@ -98,6 +117,7 @@
 
   onDestroy(() => {
     if (copiedCommitTimer) window.clearTimeout(copiedCommitTimer);
+    if (copiedSummaryTimer) window.clearTimeout(copiedSummaryTimer);
   });
 
   async function copyItemCommitSha(sha: string, shortHash?: string): Promise<void> {
@@ -112,6 +132,42 @@
       session.notifyCommitCopied(shortHash || sha.slice(0, 8));
     } catch {
       // Ignore clipboard failures in restricted contexts.
+    }
+  }
+
+  async function copyItemSummary(): Promise<void> {
+    const summary = liveItem?.summary;
+    if (!summary?.trim()) return;
+    try {
+      await copyPlainText(summary);
+      copiedSummary = true;
+      if (copiedSummaryTimer) window.clearTimeout(copiedSummaryTimer);
+      copiedSummaryTimer = window.setTimeout(() => {
+        copiedSummary = false;
+        copiedSummaryTimer = 0;
+      }, 1400);
+    } catch {
+      // Ignore clipboard failures in restricted contexts.
+    }
+  }
+
+  async function retryLinkedSigning(): Promise<void> {
+    const linked = linkedPendingSigning;
+    if (!linked || signingBusy) return;
+    signingBusy = true;
+    actionError = "";
+    try {
+      const result = await session.retryPendingIntegrations([linked.task_id]);
+      if ("error" in result) {
+        actionError = result.error;
+        session.fail(result.error);
+      } else if (result.queued.length > 0) {
+        session.notice = t("autonomous.signing.queued", { count: result.queued.length });
+      } else {
+        session.notice = t("autonomous.signing.noneQueued");
+      }
+    } finally {
+      signingBusy = false;
     }
   }
   const noLongerActive = $derived(
@@ -274,6 +330,12 @@
     userInteractedChoice = false;
     bridgeToken = crypto.randomUUID();
     busy = false;
+    signingBusy = false;
+    copiedSummary = false;
+    if (copiedSummaryTimer) {
+      window.clearTimeout(copiedSummaryTimer);
+      copiedSummaryTimer = 0;
+    }
     handedOff = false;
   });
 
@@ -608,6 +670,15 @@
         {#if liveItem?.workspace}
           <span class="meta-pill">{workspaceShortName(liveItem.workspace)}</span>
         {/if}
+        {#if itemRelativeTime}
+          <span
+            class="meta-pill tabular"
+            data-autonomous-modal-time
+            title={itemFullLocalTime}
+          >
+            {itemRelativeTime}
+          </span>
+        {/if}
         {#if liveItem?.cost_summary}
           <span class="meta-pill tabular">{liveItem.cost_summary}</span>
         {/if}
@@ -646,6 +717,28 @@
             </button>
           </div>
         {/if}
+        {#if liveItem?.summary?.trim()}
+          <button
+            type="button"
+            class="icon-btn modal-copy-btn"
+            class:is-copied={copiedSummary}
+            data-autonomous-copy-summary
+            data-copied={copiedSummary ? "1" : undefined}
+            aria-label={copiedSummary
+              ? t("autonomous.modal.summaryCopied")
+              : t("autonomous.modal.copySummary")}
+            title={copiedSummary
+              ? t("autonomous.modal.summaryCopied")
+              : t("autonomous.modal.copySummary")}
+            onclick={() => void copyItemSummary()}
+          >
+            {#if copiedSummary}
+              <Check size={14} />
+            {:else}
+              <Copy size={14} />
+            {/if}
+          </button>
+        {/if}
         {#if activeTaskId}
           <button
             type="button"
@@ -670,6 +763,34 @@
     </header>
 
     {#if isChatMode}
+      {#if linkedPendingSigning}
+        <div
+          class="modal-signing-banner"
+          data-autonomous-modal-signing={linkedPendingSigning.task_id}
+        >
+          <span
+            class="meta-signing-badge"
+            title={linkedPendingSigning.detail || t("autonomous.signing.title")}
+          >
+            <KeyRound size={12} />
+            <span>{t("autonomous.modal.pendingSigningBadge")}</span>
+          </span>
+          <button
+            type="button"
+            class="primary sm meta-signing-btn"
+            data-autonomous-modal-sign-btn
+            disabled={signingBusy || !session.connected}
+            onclick={() => void retryLinkedSigning()}
+          >
+            {#if signingBusy}
+              <LoaderCircle size={12} class="spin" />
+            {:else}
+              <RotateCcw size={12} />
+            {/if}
+            <span>{t("autonomous.signing.signOne")}</span>
+          </button>
+        </div>
+      {/if}
       <div
         class="mini-chat-body"
         bind:this={chatViewport}
@@ -827,7 +948,7 @@
           </div>
         {/if}
 
-        {#if liveItem.workspace || liveItem.commit_sha}
+        {#if liveItem.workspace || liveItem.commit_sha || linkedPendingSigning}
           <div class="item-meta">
             {#if liveItem.workspace}
               <span class="meta-item" title={liveItem.workspace}>
@@ -847,6 +968,34 @@
               >
                 {itemCommitSubject || shortHash}
               </button>
+            {/if}
+            {#if linkedPendingSigning}
+              <div
+                class="meta-signing-group"
+                data-autonomous-modal-signing={linkedPendingSigning.task_id}
+              >
+                <span
+                  class="meta-signing-badge"
+                  title={linkedPendingSigning.detail || t("autonomous.signing.title")}
+                >
+                  <KeyRound size={12} />
+                  <span>{t("autonomous.modal.pendingSigningBadge")}</span>
+                </span>
+                <button
+                  type="button"
+                  class="primary sm meta-signing-btn"
+                  data-autonomous-modal-sign-btn
+                  disabled={signingBusy || !session.connected}
+                  onclick={() => void retryLinkedSigning()}
+                >
+                  {#if signingBusy}
+                    <LoaderCircle size={12} class="spin" />
+                  {:else}
+                    <RotateCcw size={12} />
+                  {/if}
+                  <span>{t("autonomous.signing.signOne")}</span>
+                </button>
+              </div>
             {/if}
           </div>
         {/if}
@@ -1221,6 +1370,53 @@
     color: var(--text-muted);
   }
 
+  .modal-copy-btn.is-copied {
+    color: var(--status-success);
+  }
+
+  .modal-signing-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+    padding: 8px 16px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--status-warn) 8%, var(--bg-surface-2));
+    flex-shrink: 0;
+  }
+
+  .meta-signing-group {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  .meta-signing-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--status-warn) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--status-warn) 32%, transparent);
+    color: var(--status-warn);
+    font-size: 11.5px;
+    font-weight: 560;
+    line-height: 1.4;
+  }
+
+  .meta-signing-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    font-size: 11.5px;
+    white-space: nowrap;
+  }
+
   .meta-sha {
     padding: 1px 6px;
     border-radius: var(--radius-xs);
@@ -1344,6 +1540,18 @@
   }
 
   @media (max-width: 600px) {
+    .auto-modal-head {
+      flex-wrap: wrap;
+      row-gap: 6px;
+      padding: 11px 12px;
+    }
+
+    .auto-modal-title-group {
+      flex: 1 1 200px;
+      flex-wrap: wrap;
+      row-gap: 4px;
+    }
+
     .foot-bar {
       flex-wrap: wrap;
     }

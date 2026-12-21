@@ -13,6 +13,7 @@
     Orbit,
     PanelBottom,
     RotateCcw,
+    Search,
     Square,
     Trash2,
     X,
@@ -20,19 +21,30 @@
   import type {
     AutonomousFeedbackKind,
     AutonomousItem,
+    AutonomousItemKind,
     AutonomousLaunchpadStyle,
     PendingSigningIntegration,
     TaskRow,
   } from "../lib/protocol/generated";
   import {
     computeOrbitCap,
+    filterHistoryTasks,
+    filterPendingSigning,
     filterTriageItems,
+    groupHistoryStatuses,
+    groupHistoryWorkspaces,
+    groupPendingSigningWorkspaces,
+    groupTriageKinds,
     groupTriageWorkspaces,
     orderTriageItems,
     pickNextIdAfterRemoval,
     resolveQueueIndex,
     stepQueueId,
+    type HistoryStatusFilter,
+    type HistoryStatusGroupKey,
+    type TriageKindFilter,
   } from "../lib/autonomous-triage";
+  import { protectComposition } from "../lib/composition";
   import { formatDocumentEntitiesPlainText } from "../lib/conversation-link";
   import { t, taskStatusLabel } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
@@ -97,13 +109,20 @@
   let dockWorkspaceFilter = $state<string>("all");
   let trayOpen = $state(false);
   let trayWorkspaceFilter = $state<string>("all");
+  let trayKindFilter = $state<TriageKindFilter>("all");
   let trayUnreadOnly = $state(false);
+  let trayQuery = $state("");
   let trayAnchorEl = $state<HTMLDivElement>();
   let undoToastEl = $state<HTMLDivElement>();
   let historyOpen = $state(false);
+  let historyStatusFilter = $state<HistoryStatusFilter>("all");
+  let historyWorkspaceFilter = $state<string>("all");
+  let historyQuery = $state("");
   let historyAnchorEl = $state<HTMLDivElement>();
   let historyBusyId = $state<string | null>(null);
   let signingOpen = $state(false);
+  let signingWorkspaceFilter = $state<string>("all");
+  let signingQuery = $state("");
   let signingAnchorEl = $state<HTMLDivElement>();
   let signingBusy = $state(false);
   let signingBusyId = $state<string | null>(null);
@@ -113,7 +132,7 @@
   let undoTimer: number | null = null;
 
   $effect(() => {
-    if (!historyOpen && !signingOpen) return;
+    if (!trayOpen && !historyOpen && !signingOpen) return;
     nowMs = Date.now();
     const timer = window.setInterval(() => {
       nowMs = Date.now();
@@ -190,9 +209,17 @@
 
   const trayWorkspaces = $derived(groupTriageWorkspaces(trayItems));
 
+  const trayKinds = $derived(groupTriageKinds(trayItems));
+
   const effectiveTrayWorkspace = $derived(
     trayWorkspaceFilter !== "all" && trayWorkspaces.some((ws) => ws.key === trayWorkspaceFilter)
       ? trayWorkspaceFilter
+      : "all",
+  );
+
+  const effectiveTrayKind = $derived<TriageKindFilter>(
+    trayKindFilter !== "all" && trayKinds.some((group) => group.kind === trayKindFilter)
+      ? trayKindFilter
       : "all",
   );
 
@@ -201,8 +228,34 @@
   );
 
   const filteredTrayItems = $derived(
-    filterTriageItems(trayItems, effectiveTrayWorkspace, trayUnreadOnly),
+    filterTriageItems(
+      trayItems,
+      effectiveTrayWorkspace,
+      trayUnreadOnly,
+      effectiveTrayKind,
+      trayQuery,
+    ),
   );
+
+  const trayFiltersActive = $derived(
+    effectiveTrayWorkspace !== "all" ||
+      trayUnreadOnly ||
+      effectiveTrayKind !== "all" ||
+      trayQuery.trim().length > 0,
+  );
+
+  const showTraySearch = $derived(
+    trayItems.length >= 4 || trayQuery.trim().length > 0,
+  );
+
+  $effect(() => {
+    if (trayWorkspaceFilter !== "all" && !trayWorkspaces.some((ws) => ws.key === trayWorkspaceFilter)) {
+      trayWorkspaceFilter = "all";
+    }
+    if (trayKindFilter !== "all" && !trayKinds.some((group) => group.kind === trayKindFilter)) {
+      trayKindFilter = "all";
+    }
+  });
 
   const batchDismissableItems = $derived(
     filteredTrayItems.filter((item) => item.kind === "preview" || item.kind === "topic"),
@@ -231,6 +284,58 @@
 
   const historyTasks = $derived(buildAutonomousHistoryTasks(session.tasks));
 
+  const historyStatuses = $derived(groupHistoryStatuses(historyTasks));
+
+  const historyWorkspaces = $derived(groupHistoryWorkspaces(historyTasks));
+
+  const effectiveHistoryStatus = $derived<HistoryStatusFilter>(
+    historyStatusFilter !== "all" &&
+      historyStatuses.some((group) => group.status === historyStatusFilter)
+      ? historyStatusFilter
+      : "all",
+  );
+
+  const effectiveHistoryWorkspace = $derived(
+    historyWorkspaceFilter !== "all" &&
+      historyWorkspaces.some((ws) => ws.key === historyWorkspaceFilter)
+      ? historyWorkspaceFilter
+      : "all",
+  );
+
+  const filteredHistoryTasks = $derived(
+    filterHistoryTasks(
+      historyTasks,
+      effectiveHistoryStatus,
+      effectiveHistoryWorkspace,
+      historyQuery,
+    ),
+  );
+
+  const historyFiltersActive = $derived(
+    effectiveHistoryStatus !== "all" ||
+      effectiveHistoryWorkspace !== "all" ||
+      historyQuery.trim().length > 0,
+  );
+
+  const showHistorySearch = $derived(
+    historyTasks.length > 4 || historyQuery.trim().length > 0,
+  );
+
+  $effect(() => {
+    if (
+      historyStatusFilter !== "all" &&
+      !historyStatuses.some((group) => group.status === historyStatusFilter)
+    ) {
+      historyStatusFilter = "all";
+    }
+    if (
+      historyWorkspaceFilter !== "all" &&
+      !historyWorkspaces.some((ws) => ws.key === historyWorkspaceFilter)
+    ) {
+      historyWorkspaceFilter = "all";
+    }
+  });
+
   const backgroundRunningCount = $derived(
     historyTasks.filter((task) => task.autonomous_background && isRunningStatus(task.status)).length,
   );
@@ -239,11 +344,71 @@
     session.autonomous?.pending_signing ?? [],
   );
 
+  const signingWorkspaces = $derived(groupPendingSigningWorkspaces(pendingSigning));
+
+  const effectiveSigningWorkspace = $derived(
+    signingWorkspaceFilter !== "all" &&
+      signingWorkspaces.some((ws) => ws.key === signingWorkspaceFilter)
+      ? signingWorkspaceFilter
+      : "all",
+  );
+
+  const filteredSigning = $derived(
+    filterPendingSigning(pendingSigning, effectiveSigningWorkspace, signingQuery),
+  );
+
+  const signingFilterActive = $derived(
+    effectiveSigningWorkspace !== "all" || signingQuery.trim().length > 0,
+  );
+
+  const showSigningSearch = $derived(
+    pendingSigning.length > 3 || signingQuery.trim().length > 0,
+  );
+
+  $effect(() => {
+    if (
+      signingWorkspaceFilter !== "all" &&
+      !signingWorkspaces.some((ws) => ws.key === signingWorkspaceFilter)
+    ) {
+      signingWorkspaceFilter = "all";
+    }
+  });
+
   $effect(() => {
     if (signingOpen && pendingSigning.length === 0) {
       signingOpen = false;
     }
+    if (!signingOpen && (signingWorkspaceFilter !== "all" || signingQuery !== "")) {
+      signingWorkspaceFilter = "all";
+      signingQuery = "";
+    }
   });
+
+  function kindLabel(kind: AutonomousItemKind): string {
+    switch (kind) {
+      case "ask":
+        return t("autonomous.kind.ask");
+      case "preview":
+        return t("autonomous.kind.preview");
+      case "topic":
+        return t("autonomous.kind.topic");
+      case "done":
+        return t("autonomous.kind.done");
+    }
+  }
+
+  function historyStatusLabel(status: HistoryStatusGroupKey): string {
+    switch (status) {
+      case "running":
+        return t("status.task.running");
+      case "succeeded":
+        return t("status.task.succeeded");
+      case "failed":
+        return t("status.task.failed");
+      case "halted":
+        return t("status.task.halted");
+    }
+  }
 
   const showHistoryButton = $derived(
     Boolean(session.autonomous?.settings.enabled || historyTasks.length > 0),
@@ -1282,7 +1447,7 @@
                 </button>
               </header>
 
-              {#if trayWorkspaces.length > 1 || trayUnreadCount > 0 || trayUnreadOnly}
+              {#if trayWorkspaces.length > 1 || trayKinds.length > 1 || effectiveTrayKind !== "all" || trayUnreadCount > 0 || trayUnreadOnly}
                 <div class="tray-filters" role="group" aria-label={t("autonomous.tray.title")}>
                   {#if trayWorkspaces.length > 1}
                     <button
@@ -1310,6 +1475,24 @@
                       </button>
                     {/each}
                   {/if}
+                  {#if trayKinds.length > 1 || effectiveTrayKind !== "all"}
+                    {#each trayKinds as group (group.kind)}
+                      <button
+                        type="button"
+                        class="filter-chip"
+                        class:active={effectiveTrayKind === group.kind}
+                        data-autonomous-filter-kind={group.kind}
+                        aria-pressed={effectiveTrayKind === group.kind}
+                        onclick={() =>
+                          (trayKindFilter =
+                            effectiveTrayKind === group.kind ? "all" : group.kind)}
+                      >
+                        <span class="kind-dot kind-{group.kind}" aria-hidden="true"></span>
+                        <span>{kindLabel(group.kind)}</span>
+                        <span class="filter-count tabular">{group.count}</span>
+                      </button>
+                    {/each}
+                  {/if}
                   {#if trayUnreadCount > 0 || trayUnreadOnly}
                     <button
                       type="button"
@@ -1326,25 +1509,56 @@
                 </div>
               {/if}
 
+              {#if showTraySearch}
+                <div class="drawer-search">
+                  <Search size={12} class="drawer-search-icon" aria-hidden="true" />
+                  <input
+                    use:protectComposition
+                    type="search"
+                    class="drawer-search-input"
+                    bind:value={trayQuery}
+                    placeholder={t("autonomous.tray.searchPlaceholder")}
+                    aria-label={t("autonomous.tray.searchLabel")}
+                    data-autonomous-tray-search
+                  />
+                  {#if trayQuery}
+                    <button
+                      type="button"
+                      class="icon-btn drawer-search-clear"
+                      data-autonomous-tray-search-clear
+                      aria-label={t("autonomous.tray.clearSearch")}
+                      title={t("autonomous.tray.clearSearch")}
+                      onclick={() => (trayQuery = "")}
+                    >
+                      <X size={11} />
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
               {#if filteredTrayItems.length === 0}
                 <div class="tray-empty">
                   <span>{t("autonomous.tray.filteredEmpty")}</span>
-                  {#if effectiveTrayWorkspace !== "all" || trayUnreadOnly}
+                  {#if trayFiltersActive}
                     <button
                       type="button"
                       class="ghost sm"
+                      data-autonomous-tray-reset
                       onclick={() => {
                         trayWorkspaceFilter = "all";
+                        trayKindFilter = "all";
                         trayUnreadOnly = false;
+                        trayQuery = "";
                       }}
                     >
-                      {t("autonomous.tray.clearFilters")}
+                      {t("autonomous.filter.reset")}
                     </button>
                   {/if}
                 </div>
               {:else}
                 <div class="tray-list">
                   {#each filteredTrayItems as item (item.id)}
+                    {@const timeText = formatRelativeTime(item.created_at, nowMs)}
                     <div
                       class="tray-row"
                       class:is-unread={item.unread}
@@ -1368,6 +1582,11 @@
                         <span class="tray-item-title">{item.title}</span>
                         {#if item.workspace}
                           <span class="tray-item-meta">{workspaceShortName(item.workspace)}</span>
+                        {/if}
+                        {#if timeText}
+                          <span class="tray-item-time tabular" data-autonomous-tray-time>
+                            {timeText}
+                          </span>
                         {/if}
                       </button>
                       {#if item.kind === "done"}
@@ -1503,13 +1722,22 @@
                     type="button"
                     class="primary sm signing-all-btn"
                     data-autonomous-sign-all
-                    disabled={signingBusy}
-                    onclick={(event) => void handleRetrySigning([], event)}
+                    data-autonomous-signing-scope={signingFilterActive ? "filtered" : "all"}
+                    disabled={signingBusy || (signingFilterActive && filteredSigning.length === 0)}
+                    onclick={(event) =>
+                      void handleRetrySigning(
+                        signingFilterActive ? filteredSigning.map((e) => e.task_id) : [],
+                        event,
+                      )}
                   >
                     {#if signingBusy && !signingBusyId}
                       <LoaderCircle size={12} class="spin" />
                     {/if}
-                    <span>{t("autonomous.signing.signAll", { count: pendingSigning.length })}</span>
+                    <span>
+                      {signingFilterActive
+                        ? t("autonomous.signing.signFiltered", { count: filteredSigning.length })
+                        : t("autonomous.signing.signAll", { count: pendingSigning.length })}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -1523,57 +1751,141 @@
                 </div>
               </header>
 
-              <div class="history-list" role="list" aria-label={t("autonomous.signing.title")}>
-                {#each pendingSigning as entry (entry.task_id)}
-                  {@const timeText = formatRelativeTime(entry.queued_at, nowMs)}
-                  <div
-                    class="history-row"
-                    data-autonomous-signing-row={entry.task_id}
-                    role="listitem"
+              {#if signingWorkspaces.length > 1}
+                <div class="tray-filters" role="group" aria-label={t("autonomous.signing.title")}>
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    class:active={effectiveSigningWorkspace === "all"}
+                    data-autonomous-signing-ws="all"
+                    aria-pressed={effectiveSigningWorkspace === "all"}
+                    onclick={() => (signingWorkspaceFilter = "all")}
                   >
+                    <span>{t("autonomous.tray.filterAll")}</span>
+                    <span class="filter-count tabular">{pendingSigning.length}</span>
+                  </button>
+                  {#each signingWorkspaces as ws (ws.key)}
                     <button
                       type="button"
-                      class="history-item"
-                      title={entry.detail ? `${entry.title}\n${entry.detail}` : entry.title}
+                      class="filter-chip"
+                      class:active={effectiveSigningWorkspace === ws.key}
+                      data-autonomous-signing-ws={ws.key}
+                      aria-pressed={effectiveSigningWorkspace === ws.key}
+                      onclick={() => (signingWorkspaceFilter = ws.key)}
+                    >
+                      <span>{ws.label}</span>
+                      <span class="filter-count tabular">{ws.count}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+
+              {#if showSigningSearch}
+                <div class="drawer-search">
+                  <Search size={12} class="drawer-search-icon" aria-hidden="true" />
+                  <input
+                    use:protectComposition
+                    type="search"
+                    class="drawer-search-input"
+                    bind:value={signingQuery}
+                    placeholder={t("autonomous.signing.searchPlaceholder")}
+                    aria-label={t("autonomous.signing.searchLabel")}
+                    data-autonomous-signing-search
+                  />
+                  {#if signingQuery}
+                    <button
+                      type="button"
+                      class="icon-btn drawer-search-clear"
+                      data-autonomous-signing-search-clear
+                      aria-label={t("autonomous.tray.clearSearch")}
+                      title={t("autonomous.tray.clearSearch")}
+                      onclick={() => (signingQuery = "")}
+                    >
+                      <X size={11} />
+                    </button>
+                  {/if}
+                </div>
+              {/if}
+
+              {#if filteredSigning.length === 0}
+                <div class="tray-empty">
+                  <span>{t("autonomous.signing.filteredEmpty")}</span>
+                  {#if signingFilterActive}
+                    <button
+                      type="button"
+                      class="ghost sm"
+                      data-autonomous-signing-reset
                       onclick={() => {
-                        signingOpen = false;
-                        onOpen(entry.task_id);
+                        signingWorkspaceFilter = "all";
+                        signingQuery = "";
                       }}
                     >
-                      <span class="status-dot halted" aria-hidden="true"></span>
-                      <span class="history-item-copy">
-                        <span class="history-item-title">{entry.title}</span>
-                        <span class="history-item-meta">
-                          <span>{workspaceShortName(entry.workspace)}</span>
-                          {#if entry.target_branch}
-                            <span aria-hidden="true">·</span>
-                            <span>{entry.target_branch}</span>
-                          {/if}
-                          {#if timeText}
-                            <span aria-hidden="true">·</span>
-                            <span class="tabular">{timeText}</span>
+                      {t("autonomous.filter.reset")}
+                    </button>
+                  {/if}
+                </div>
+              {:else}
+                <div class="history-list" role="list" aria-label={t("autonomous.signing.title")}>
+                  {#each filteredSigning as entry (entry.task_id)}
+                    {@const timeText = formatRelativeTime(entry.queued_at, nowMs)}
+                    <div
+                      class="history-row"
+                      data-autonomous-signing-row={entry.task_id}
+                      role="listitem"
+                    >
+                      <button
+                        type="button"
+                        class="history-item"
+                        title={entry.detail ? `${entry.title}\n${entry.detail}` : entry.title}
+                        onclick={() => {
+                          signingOpen = false;
+                          onOpen(entry.task_id);
+                        }}
+                      >
+                        <span class="status-dot halted" aria-hidden="true"></span>
+                        <span class="history-item-copy">
+                          <span class="history-item-title">{entry.title}</span>
+                          <span class="history-item-meta">
+                            <span>{workspaceShortName(entry.workspace)}</span>
+                            {#if entry.target_branch}
+                              <span aria-hidden="true">·</span>
+                              <span>{entry.target_branch}</span>
+                            {/if}
+                            {#if timeText}
+                              <span aria-hidden="true">·</span>
+                              <span class="tabular">{timeText}</span>
+                            {/if}
+                          </span>
+                          {#if entry.detail?.trim()}
+                            <span
+                              class="signing-item-detail"
+                              data-autonomous-signing-detail
+                              title={entry.detail}
+                            >
+                              {entry.detail}
+                            </span>
                           {/if}
                         </span>
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      class="icon-btn history-row-action"
-                      data-autonomous-sign-one={entry.task_id}
-                      disabled={signingBusy}
-                      aria-label={t("autonomous.signing.signOne")}
-                      title={t("autonomous.signing.signOne")}
-                      onclick={(event) => void handleRetrySigning([entry.task_id], event)}
-                    >
-                      {#if signingBusyId === entry.task_id}
-                        <LoaderCircle size={12} class="spin" />
-                      {:else}
-                        <RotateCcw size={12} />
-                      {/if}
-                    </button>
-                  </div>
-                {/each}
-              </div>
+                      </button>
+                      <button
+                        type="button"
+                        class="icon-btn history-row-action"
+                        data-autonomous-sign-one={entry.task_id}
+                        disabled={signingBusy}
+                        aria-label={t("autonomous.signing.signOne")}
+                        title={t("autonomous.signing.signOne")}
+                        onclick={(event) => void handleRetrySigning([entry.task_id], event)}
+                      >
+                        {#if signingBusyId === entry.task_id}
+                          <LoaderCircle size={12} class="spin" />
+                        {:else}
+                          <RotateCcw size={12} />
+                        {/if}
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              {/if}
             </div>
           {/if}
 
@@ -1627,8 +1939,120 @@
               {#if historyTasks.length === 0}
                 <div class="history-empty">{t("autonomous.history.empty")}</div>
               {:else}
-                <div class="history-list" role="list" aria-label={t("autonomous.history.title")}>
-                  {#each historyTasks as task (task.id)}
+                {#if historyStatuses.length > 1 || historyWorkspaces.length > 1}
+                  <div class="drawer-filter-stack" role="group" aria-label={t("autonomous.history.title")}>
+                    {#if historyStatuses.length > 1}
+                      <div class="drawer-filter-row">
+                        <button
+                          type="button"
+                          class="filter-chip"
+                          class:active={effectiveHistoryStatus === "all"}
+                          data-autonomous-history-status="all"
+                          aria-pressed={effectiveHistoryStatus === "all"}
+                          onclick={() => (historyStatusFilter = "all")}
+                        >
+                          <span>{t("autonomous.tray.filterAll")}</span>
+                          <span class="filter-count tabular">{historyTasks.length}</span>
+                        </button>
+                        {#each historyStatuses as group (group.status)}
+                          <button
+                            type="button"
+                            class="filter-chip"
+                            class:active={effectiveHistoryStatus === group.status}
+                            data-autonomous-history-status={group.status}
+                            aria-pressed={effectiveHistoryStatus === group.status}
+                            onclick={() =>
+                              (historyStatusFilter =
+                                effectiveHistoryStatus === group.status ? "all" : group.status)}
+                          >
+                            <span class="status-dot {group.status}" aria-hidden="true"></span>
+                            <span>{historyStatusLabel(group.status)}</span>
+                            <span class="filter-count tabular">{group.count}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                    {#if historyWorkspaces.length > 1}
+                      <div class="drawer-filter-row">
+                        <button
+                          type="button"
+                          class="filter-chip"
+                          class:active={effectiveHistoryWorkspace === "all"}
+                          data-autonomous-history-ws="all"
+                          aria-pressed={effectiveHistoryWorkspace === "all"}
+                          onclick={() => (historyWorkspaceFilter = "all")}
+                        >
+                          <span>{t("autonomous.tray.filterAll")}</span>
+                          <span class="filter-count tabular">{historyTasks.length}</span>
+                        </button>
+                        {#each historyWorkspaces as ws (ws.key)}
+                          <button
+                            type="button"
+                            class="filter-chip"
+                            class:active={effectiveHistoryWorkspace === ws.key}
+                            data-autonomous-history-ws={ws.key}
+                            aria-pressed={effectiveHistoryWorkspace === ws.key}
+                            onclick={() =>
+                              (historyWorkspaceFilter =
+                                effectiveHistoryWorkspace === ws.key ? "all" : ws.key)}
+                          >
+                            <span>{ws.label}</span>
+                            <span class="filter-count tabular">{ws.count}</span>
+                          </button>
+                        {/each}
+                      </div>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if showHistorySearch}
+                  <div class="drawer-search">
+                    <Search size={12} class="drawer-search-icon" aria-hidden="true" />
+                    <input
+                      use:protectComposition
+                      type="search"
+                      class="drawer-search-input"
+                      bind:value={historyQuery}
+                      placeholder={t("autonomous.history.searchPlaceholder")}
+                      aria-label={t("autonomous.history.searchLabel")}
+                      data-autonomous-history-search
+                    />
+                    {#if historyQuery}
+                      <button
+                        type="button"
+                        class="icon-btn drawer-search-clear"
+                        data-autonomous-history-search-clear
+                        aria-label={t("autonomous.tray.clearSearch")}
+                        title={t("autonomous.tray.clearSearch")}
+                        onclick={() => (historyQuery = "")}
+                      >
+                        <X size={11} />
+                      </button>
+                    {/if}
+                  </div>
+                {/if}
+
+                {#if filteredHistoryTasks.length === 0}
+                  <div class="tray-empty">
+                    <span>{t("autonomous.history.filteredEmpty")}</span>
+                    {#if historyFiltersActive}
+                      <button
+                        type="button"
+                        class="ghost sm"
+                        data-autonomous-history-reset
+                        onclick={() => {
+                          historyStatusFilter = "all";
+                          historyWorkspaceFilter = "all";
+                          historyQuery = "";
+                        }}
+                      >
+                        {t("autonomous.filter.reset")}
+                      </button>
+                    {/if}
+                  </div>
+                {:else}
+                  <div class="history-list" role="list" aria-label={t("autonomous.history.title")}>
+                    {#each filteredHistoryTasks as task (task.id)}
                     {@const title = taskDisplayTitle(task)}
                     {@const running = isRunningStatus(task.status)}
                     {@const timeText = formatRelativeTime(task.updated_at, nowMs)}
@@ -1688,7 +2112,8 @@
                       </button>
                     </div>
                   {/each}
-                </div>
+                  </div>
+                {/if}
               {/if}
             </div>
           {/if}
@@ -2575,6 +3000,95 @@
     white-space: nowrap;
   }
 
+  .tray-item-time {
+    font-size: 10.5px;
+    color: var(--text-muted);
+    flex-shrink: 0;
+    white-space: nowrap;
+    opacity: 0.85;
+  }
+
+  .drawer-filter-stack {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    padding: 7px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    flex-shrink: 0;
+  }
+
+  .drawer-filter-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .drawer-search {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-bottom: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    flex-shrink: 0;
+  }
+
+  .drawer-search :global(.drawer-search-icon) {
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .drawer-search-input {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    padding: 0 2px;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12px;
+    outline: none;
+  }
+
+  .drawer-search-input::placeholder {
+    color: var(--text-muted);
+  }
+
+  .drawer-search-input::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
+  .drawer-search-clear {
+    width: 20px;
+    height: 20px;
+    border-radius: var(--radius-pill);
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .drawer-search-clear:hover {
+    color: var(--text-primary);
+    background: var(--bg-elevated);
+  }
+
+  .signing-item-detail {
+    font-size: 11px;
+    line-height: 1.35;
+    color: var(--status-warn);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .filter-chip .status-dot {
+    width: 6px;
+    height: 6px;
+    flex-shrink: 0;
+  }
+
   .tray-drawer-foot {
     display: flex;
     align-items: center;
@@ -2738,8 +3252,8 @@
     position: absolute;
     right: 0;
     bottom: calc(100% + 8px);
-    width: min(340px, 88vw);
-    max-height: min(380px, 56vh);
+    width: min(360px, 88vw);
+    max-height: min(440px, 62vh);
     display: flex;
     flex-direction: column;
     border-radius: var(--radius-lg);
@@ -2759,6 +3273,7 @@
     gap: 8px;
     padding: 9px 10px 8px 12px;
     border-bottom: 1px solid var(--border-subtle);
+    flex-shrink: 0;
   }
 
   .history-drawer-title-group {
@@ -2797,6 +3312,8 @@
   }
 
   .history-list {
+    flex: 1;
+    min-height: 0;
     overflow-y: auto;
     padding: 6px;
     display: flex;
@@ -2992,6 +3509,24 @@
     .launchpad.has-narrow-orbit {
       padding-top: 96px;
       padding-bottom: 102px;
+    }
+    .launchpad-corner {
+      left: 12px;
+      right: 12px;
+      justify-content: flex-end;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+    .tray-anchor,
+    .history-anchor {
+      position: static;
+    }
+    .tray-drawer,
+    .history-drawer,
+    .signing-drawer {
+      right: 0;
+      width: min(366px, calc(100vw - 24px));
+      max-width: 100%;
     }
   }
 
