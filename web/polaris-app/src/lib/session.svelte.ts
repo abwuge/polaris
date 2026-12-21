@@ -1044,7 +1044,7 @@ export class Session {
       }
       this.#startUsageLifecycle();
       this.#refreshState();
-      if (resume?.task && this.selected === resume.task) this.#subscribeTask(resume.task);
+      if (this.selected) this.#subscribeTask(this.selected);
       if (this.miniChat && this.miniChat.taskId !== this.selected) {
         this.#subscribeMiniChat(this.miniChat);
       }
@@ -1108,6 +1108,9 @@ export class Session {
     this.#refreshCommand({ type: "get_settings" });
     this.#refreshCommand({ type: "get_autonomous_snapshot" });
     if (this.view === "memory") void this.perform(() => this.refreshMemory());
+    if (this.view === "todos" && this.projectWorkspace) {
+      void this.refreshTodos(this.projectWorkspace);
+    }
   }
   #refreshCommand(command: Extract<Command, { type: "list_tasks" | "list_providers" | "list_plugins" | "get_settings" | "get_autonomous_snapshot" }>): void {
     void this.#coalesce(command.type, () => this.request(command)).catch((error) => {

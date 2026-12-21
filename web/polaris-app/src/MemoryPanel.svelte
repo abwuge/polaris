@@ -1,5 +1,6 @@
 <script lang="ts">
   import { getContext, untrack } from "svelte";
+  import { protectComposition } from "./lib/composition";
   import {
     RefreshCw,
     Plus,
@@ -1410,12 +1411,14 @@
                       >
                         <input
                           use:focusInput
+                          use:protectComposition
                           aria-label={t("memory.feedbackNoteLabel")}
                           placeholder={pendingFeedback.kind === "error"
                             ? t("memory.feedbackWrongPlaceholder")
                             : t("memory.feedbackIrrelevantPlaceholder")}
                           bind:value={pendingFeedback.note}
                           onkeydown={(event) => {
+                            if (event.isComposing || event.keyCode === 229) return;
                             if (event.key === "Escape") {
                               event.stopPropagation();
                               pendingFeedback = null;

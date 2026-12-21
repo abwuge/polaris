@@ -60,7 +60,7 @@ export function formatArtifactSize(bytes: number): string {
 export function downloadArtifactBytes(bytes: Uint8Array, name: string, existingUrl?: string): void {
   const downloadUrl =
     existingUrl ||
-    URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer], { type: "application/octet-stream" }));
+    URL.createObjectURL(new Blob([bytes.slice()], { type: "application/octet-stream" }));
   const anchor = document.createElement("a");
   anchor.href = downloadUrl;
   anchor.download = name;
@@ -256,5 +256,5 @@ export async function readArtifactBytes(
 export async function readArtifact(session: Session, taskId: string, artifact: ArtifactRef, signal: AbortSignal): Promise<Blob> {
   const bytes = await readArtifactBytes(session, taskId, artifact, signal);
   // Do not render active formats (SVG/HTML) directly in a browser context.
-  return new Blob([bytes.buffer as ArrayBuffer], { type: inlineArtifact(artifact) ? artifact.mime : "application/octet-stream" });
+  return new Blob([bytes.slice()], { type: inlineArtifact(artifact) ? artifact.mime : "application/octet-stream" });
 }

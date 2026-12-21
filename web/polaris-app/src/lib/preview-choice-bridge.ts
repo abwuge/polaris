@@ -1,3 +1,5 @@
+import { insertBeforeDocumentEnd } from "./html-sandbox";
+
 /**
  * Selection bridge between sandboxed autonomous preview iframes (`srcdoc`) and
  * `AutonomousModal.svelte`.
@@ -49,8 +51,7 @@ export function parsePreviewBridgeMessage(
 
   if (
     expectedToken &&
-    typeof record.token === "string" &&
-    record.token !== expectedToken
+    (typeof record.token !== "string" || record.token !== expectedToken)
   ) {
     return null;
   }
@@ -532,24 +533,5 @@ export function injectPreviewBridge(html: string, token: string): string {
   const source = html ?? "";
   if (!source.trim()) return "";
   const script = buildBridgeScript(token);
-
-  const bodyMatches = [...source.matchAll(/<\/body\s*>/gi)];
-  if (bodyMatches.length > 0) {
-    const last = bodyMatches[bodyMatches.length - 1];
-    const idx = last.index ?? -1;
-    if (idx >= 0) {
-      return `${source.slice(0, idx)}${script}${source.slice(idx)}`;
-    }
-  }
-
-  const htmlMatches = [...source.matchAll(/<\/html\s*>/gi)];
-  if (htmlMatches.length > 0) {
-    const last = htmlMatches[htmlMatches.length - 1];
-    const idx = last.index ?? -1;
-    if (idx >= 0) {
-      return `${source.slice(0, idx)}${script}${source.slice(idx)}`;
-    }
-  }
-
-  return `${source}\n${script}`;
+  return insertBeforeDocumentEnd(source, script);
 }

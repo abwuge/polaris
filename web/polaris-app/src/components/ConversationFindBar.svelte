@@ -1,6 +1,7 @@
 <script lang="ts">
   import { tick } from "svelte";
   import { ChevronDown, ChevronUp, Search, Wrench, X } from "@lucide/svelte";
+  import { protectComposition } from "../lib/composition";
   import type {
     ConversationSearchOccurrence,
     ConversationSearchScope,
@@ -42,6 +43,7 @@
   }
 
   function handleKeydown(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return;
     if (event.key === "Escape") {
       event.preventDefault();
       onClose();
@@ -68,6 +70,7 @@
     <input
       bind:this={inputEl}
       bind:value={query}
+      use:protectComposition
       type="search"
       class="find-input"
       placeholder={t("find.placeholder")}

@@ -1,4 +1,10 @@
 import { injectPreviewBridge } from "./preview-choice-bridge";
+import {
+  hasFullHtmlDocument,
+  injectIntoHtmlHeadLexical,
+  insertBeforeDocumentEnd,
+  stripMetaRefresh,
+} from "./html-sandbox";
 
 export type SummaryCardStatus = "ok" | "info" | "warn" | "error";
 
@@ -338,26 +344,11 @@ export const INLINE_CARD_CSP =
   "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
 
 function injectIntoHtmlHead(html: string, fragment: string): string {
-  const headMatch = /<head\b[^>]*>/i.exec(html);
-  if (headMatch) {
-    const at = headMatch.index + headMatch[0].length;
-    return `${html.slice(0, at)}\n${fragment}${html.slice(at)}`;
-  }
-  const htmlMatch = /<html\b[^>]*>/i.exec(html);
-  if (htmlMatch) {
-    const at = htmlMatch.index + htmlMatch[0].length;
-    return `${html.slice(0, at)}<head>${fragment}</head>${html.slice(at)}`;
-  }
-  const doctypeMatch = /^(?:\s|<!--[\s\S]*?-->)*<!doctype\b[^>]*>/i.exec(html);
-  if (doctypeMatch) {
-    const at = doctypeMatch.index + doctypeMatch[0].length;
-    return `${html.slice(0, at)}\n${fragment}${html.slice(at)}`;
-  }
-  return `${fragment}\n${html}`;
+  return injectIntoHtmlHeadLexical(html, fragment);
 }
 
 export function injectOfflineCsp(rawHtml: string, policy = INLINE_CARD_CSP): string {
-  const source = rawHtml ?? "";
+  const source = stripMetaRefresh(rawHtml ?? "");
   if (!source.trim()) return "";
   const cspMeta = `<meta http-equiv="Content-Security-Policy" content="${policy}" />`;
   return injectIntoHtmlHead(source, cspMeta);
@@ -434,11 +425,12 @@ html, body {
 *, *::before, *::after { box-sizing: border-box; }
 </style>`;
 
-  const hasFullDoc = /<!doctype\b|<html[\s>]|<head[\s>]/i.test(source);
+  const cleaned = stripMetaRefresh(source);
+  const hasFullDoc = hasFullHtmlDocument(cleaned);
   let doc: string;
 
   if (hasFullDoc) {
-    doc = injectIntoHtmlHead(source, `${cspMeta}\n${baseStyle}`);
+    doc = injectIntoHtmlHead(cleaned, `${cspMeta}\n${baseStyle}`);
   } else {
     doc = `<!DOCTYPE html>
 <html lang="zh-CN" data-theme="${options.theme}">
@@ -449,21 +441,14 @@ ${cspMeta}
 ${baseStyle}
 </head>
 <body style="padding: 12px;">
-${source}
+${cleaned}
 </body>
 </html>`;
   }
 
   const withBridge = injectPreviewBridge(doc, options.token);
   const resizeScript = buildResizeScript(options.token);
-  const bodyMatches = [...withBridge.matchAll(/<\/body\s*>/gi)];
-  if (bodyMatches.length > 0) {
-    const idx = bodyMatches[bodyMatches.length - 1].index ?? -1;
-    if (idx >= 0) {
-      return `${withBridge.slice(0, idx)}${resizeScript}${withBridge.slice(idx)}`;
-    }
-  }
-  return `${withBridge}\n${resizeScript}`;
+  return insertBeforeDocumentEnd(withBridge, resizeScript);
 }
 
 export function parseCardResizeMessage(

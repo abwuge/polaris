@@ -1,5 +1,6 @@
 <script lang="ts">
   import { tick, untrack } from "svelte";
+  import { protectComposition } from "../lib/composition";
   import {
     Archive,
     BrainCircuit,
@@ -592,6 +593,7 @@
         <input
           bind:this={inputEl}
           bind:value={query}
+          use:protectComposition
           type="text"
           class="palette-input"
           role="combobox"

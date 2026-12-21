@@ -307,10 +307,8 @@
     Boolean(
       canStop &&
         onStop &&
-        !hasDraftContent &&
         !busy &&
-        !resending &&
-        !clipboard.reading,
+        !resending,
     ),
   );
 
@@ -587,7 +585,8 @@
           >
             <Square size={12} fill="currentColor" />
           </button>
-        {:else}
+        {/if}
+        {#if !showStop || hasDraftContent}
           <button
             class="primary send-btn"
             disabled={!canSend}

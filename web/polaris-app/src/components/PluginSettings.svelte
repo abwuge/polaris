@@ -90,8 +90,10 @@
           return;
         }
         transfer = 0;
+        const existingIds = new Set(session.plugins.map((plugin) => plugin.manifest.id));
         const { manifest, source } = await uploadPackage(client, file, (sent) => { transfer = sent; });
         installedId = manifest.id;
+        const wasExisting = replacingId === manifest.id || existingIds.has(manifest.id);
         if (source !== null) {
           try {
             if (manifest.kind === "transport") {
@@ -102,7 +104,9 @@
               await installLocalePlugin(source, manifest.id, { serverManaged: true, activate: true });
             }
           } catch (error) {
-            await client.request({ type: "remove_plugin", id: manifest.id });
+            if (!wasExisting) {
+              await client.request({ type: "remove_plugin", id: manifest.id });
+            }
             await client.request({ type: "list_plugins" });
             throw error;
           }

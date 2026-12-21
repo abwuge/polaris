@@ -5,6 +5,8 @@ import {
   prepareAutonomousPreviewDocument,
   prepareInlineCardDocument,
 } from "../src/lib/rich-markdown";
+import { parsePreviewBridgeMessage } from "../src/lib/preview-choice-bridge";
+import { scopeMermaidCss } from "../src/lib/mermaid-sanitize";
 
 test("INLINE_CARD_CSP enforces offline directives while permitting inline styles and data/blob media", () => {
   expect(INLINE_CARD_CSP).toContain("default-src 'none'");
@@ -118,4 +120,92 @@ test("injectOfflineCsp and prepareAutonomousPreviewDocument handle all four tier
   expect(withDoctype.indexOf("<div>Body</div>")).toBeGreaterThan(
     withDoctype.indexOf('http-equiv="Content-Security-Policy"'),
   );
+});
+
+test("injectOfflineCsp and prepareInlineCardDocument defeat comment/attribute/script spoofing and strip meta refresh", () => {
+  // Leading comment spoofing <head> must not trap CSP inside the comment or falsely treat a fragment as full doc.
+  const commentSpoof = `<!-- <head> -->\n<div>Hello</div>`;
+  const card = prepareInlineCardDocument(commentSpoof, { token: "tok-spoof", theme: "dark" });
+  expect(card.indexOf("<head>")).toBeLessThan(card.indexOf("<!-- <head> -->"));
+  expect(card.indexOf('http-equiv="Content-Security-Policy"')).toBeLessThan(
+    card.indexOf("<!-- <head> -->"),
+  );
+
+  // Comment before real <head> must inject after real <head>, not inside the comment.
+  const commentThenHead = `<!-- <head> -->\n<!DOCTYPE html><html><head><title>Real</title></head><body>Ok</body></html>`;
+  const cspDoc = injectOfflineCsp(commentThenHead);
+  const commentEnd = cspDoc.indexOf("-->");
+  const realHead = cspDoc.indexOf("<head>", commentEnd);
+  const cspPos = cspDoc.indexOf('http-equiv="Content-Security-Policy"');
+  expect(cspPos).toBeGreaterThan(realHead);
+
+  // Leading non-prolog tag with spoofed attribute must prepend CSP before the tag.
+  const attrSpoof = `<div data-x="<head>">hi</div>`;
+  const cspAttr = injectOfflineCsp(attrSpoof);
+  expect(cspAttr.startsWith('<meta http-equiv="Content-Security-Policy"')).toBe(true);
+
+  // Meta refresh tags must be stripped in offline previews.
+  const withRefresh = `<!DOCTYPE html><html><head><meta http-equiv="Refresh" content="0;url=https://evil.example"><meta charset="utf-8"></head><body>Hi</body></html>`;
+  const cleanedPreview = prepareAutonomousPreviewDocument(withRefresh, "tok-ref");
+  expect(cleanedPreview.toLowerCase()).not.toContain('http-equiv="refresh"');
+  expect(cleanedPreview).toContain('<meta charset="utf-8">');
+
+  // Fake </body> inside comment or script literal must not trap injected bridge/resize scripts.
+  const fakeBodyClose = `<!DOCTYPE html><html><head></head><body><script>var s = "</body>";</script></body><!-- </body> --></html>`;
+  const prepared = prepareInlineCardDocument(fakeBodyClose, { token: "tok-tail", theme: "dark" });
+  const scriptEnd = prepared.indexOf("</script>");
+  const realBodyClose = prepared.indexOf("</body>", scriptEnd);
+  const bridgeIdx = prepared.indexOf("data-polaris-preview-bridge");
+  const resizeIdx = prepared.indexOf("data-polaris-card-resize");
+  expect(bridgeIdx).toBeGreaterThan(scriptEnd);
+  expect(bridgeIdx).toBeLessThan(realBodyClose);
+  expect(resizeIdx).toBeGreaterThan(scriptEnd);
+  expect(resizeIdx).toBeLessThan(realBodyClose);
+});
+
+test("parsePreviewBridgeMessage strictly requires matching string token when expectedToken is set", () => {
+  expect(
+    parsePreviewBridgeMessage(
+      { type: "polaris:preview-select", choice: "Plan A" },
+      "secret-token",
+    ),
+  ).toBeNull();
+
+  expect(
+    parsePreviewBridgeMessage(
+      { type: "polaris:preview-select", choice: "Plan A", token: 12345 },
+      "secret-token",
+    ),
+  ).toBeNull();
+
+  expect(
+    parsePreviewBridgeMessage(
+      { type: "polaris:preview-select", choice: "Plan A", token: "wrong" },
+      "secret-token",
+    ),
+  ).toBeNull();
+
+  const ok = parsePreviewBridgeMessage(
+    { type: "polaris:preview-select", choice: "Plan A", token: "secret-token" },
+    "secret-token",
+  );
+  expect(ok).toEqual({
+    kind: "select",
+    selection: { choice: "Plan A", source: "iframe" },
+  });
+});
+
+test("scopeMermaidCss strips string @import and external url() while scoping selectors and rewriting local ids", () => {
+  const rawCss = `
+    @import "https://evil.example/font.css";
+    @import url(https://evil.example/other.css);
+    text { font-family: sans-serif; background: url(https://evil.example/bg.png); }
+    .edge { marker-end: url(#arrowhead); }
+  `;
+  const scoped = scopeMermaidCss(rawCss, "mmd-7-inline", new Map([["arrowhead", "mmd-7-inline-arrowhead"]]));
+  expect(scoped).not.toContain("@import");
+  expect(scoped).not.toContain("evil.example");
+  expect(scoped).toContain("#mmd-7-inline text");
+  expect(scoped).toContain("#mmd-7-inline .edge");
+  expect(scoped).toContain("url(#mmd-7-inline-arrowhead)");
 });

@@ -32,8 +32,13 @@ export function previewDefaultMode(config: Record<string, string>): PreviewMode 
 
 const MAX_PLUGIN_WEB_BYTES = 1024 * 1024;
 const loaded = new SvelteMap<string, ArtifactPreviewPlugin>();
-const inflight = new Map<string, Promise<void>>();
+const loadedCacheKeys = new Map<string, string>();
+const inflight = new Map<string, { key: string; promise: Promise<void> }>();
 let syncGeneration = 0;
+
+function pluginCacheKey(plugin: PluginInfo): string {
+  return `${plugin.manifest.version}:${plugin.web_sha256 ?? ""}`;
+}
 
 async function loadPreviewModule(source: string, expectedPackage?: string): Promise<ArtifactPreviewPlugin> {
   if (source.length > MAX_PLUGIN_WEB_BYTES) {
@@ -63,19 +68,30 @@ async function loadPreviewModule(source: string, expectedPackage?: string): Prom
   }
 }
 
-export async function registerPreviewSource(packageId: string, source: string): Promise<void> {
+export async function registerPreviewSource(
+  packageId: string,
+  source: string,
+  cacheKey?: string,
+): Promise<void> {
   const plugin = await loadPreviewModule(source, packageId);
   loaded.set(packageId, plugin);
+  if (cacheKey !== undefined) {
+    loadedCacheKeys.set(packageId, cacheKey);
+  } else {
+    loadedCacheKeys.delete(packageId);
+  }
 }
 
 export function unloadPreviewPlugin(packageId: string): void {
   loaded.delete(packageId);
+  loadedCacheKeys.delete(packageId);
   inflight.delete(packageId);
 }
 
 export function clearPreviewPlugins(): void {
   syncGeneration++;
   loaded.clear();
+  loadedCacheKeys.clear();
   inflight.clear();
 }
 
@@ -90,12 +106,21 @@ export async function syncPreviewPlugins(session: Session): Promise<void> {
   );
   const activeIds = new Set(active.map((plugin) => plugin.manifest.id));
   for (const id of [...loaded.keys()]) {
-    if (!activeIds.has(id)) loaded.delete(id);
+    if (!activeIds.has(id)) {
+      loaded.delete(id);
+      loadedCacheKeys.delete(id);
+    }
   }
   await Promise.all(
     active.map(async (plugin) => {
       const id = plugin.manifest.id;
-      if (loaded.has(id) || inflight.has(id)) return;
+      const cacheKey = pluginCacheKey(plugin);
+      if (loaded.has(id) && loadedCacheKeys.get(id) === cacheKey) return;
+      const currentInflight = inflight.get(id);
+      if (currentInflight && currentInflight.key === cacheKey) {
+        await currentInflight.promise;
+        return;
+      }
       const task = (async () => {
         try {
           const event = await session.request({ type: "get_plugin_web", id });
@@ -103,13 +128,16 @@ export async function syncPreviewPlugins(session: Session): Promise<void> {
           const mod = await loadPreviewModule(event.source, id);
           if (generation !== syncGeneration) return;
           loaded.set(id, mod);
+          loadedCacheKeys.set(id, cacheKey);
         } catch (error) {
           console.warn(`Failed to load preview plugin ${id}`, error);
         } finally {
-          inflight.delete(id);
+          if (inflight.get(id)?.key === cacheKey) {
+            inflight.delete(id);
+          }
         }
       })();
-      inflight.set(id, task);
+      inflight.set(id, { key: cacheKey, promise: task });
       await task;
     }),
   );

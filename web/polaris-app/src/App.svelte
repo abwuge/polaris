@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount, setContext, tick, untrack } from "svelte";
+  import { protectComposition } from "./lib/composition";
   import {
     conversationEvent,
     conversationFromHash,
@@ -963,6 +964,7 @@
           <span class="search-icon"><Search size={13} /></span>
           <input
             bind:this={sidebarSearchInput}
+            use:protectComposition
             aria-label={t("app.filterTasks")}
             placeholder={t(session.archiveOpen ? "sidebar.archiveFilter" : "app.filterTasksPlaceholder")}
             bind:value={taskQuery}

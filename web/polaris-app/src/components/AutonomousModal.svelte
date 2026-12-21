@@ -317,6 +317,21 @@
     };
   });
 
+  const MINI_CHAT_FOLLOW_DISTANCE = 48;
+  let miniChatFollowing = $state(true);
+
+  function handleMiniChatScroll(): void {
+    if (!chatViewport) return;
+    const distance =
+      chatViewport.scrollHeight - chatViewport.scrollTop - chatViewport.clientHeight;
+    miniChatFollowing = distance <= MINI_CHAT_FOLLOW_DISTANCE;
+  }
+
+  $effect(() => {
+    if (!isChatMode || !activeTaskId) return;
+    miniChatFollowing = true;
+  });
+
   $effect(() => {
     if (!isChatMode) return;
     visibleMessages.length;
@@ -324,8 +339,11 @@
     liveGeneration?.status;
     fallbackAssistantResult;
     pendingSummary;
+    if (!miniChatFollowing) return;
     void tick().then(() => {
-      if (chatViewport) chatViewport.scrollTop = chatViewport.scrollHeight;
+      if (chatViewport && miniChatFollowing) {
+        chatViewport.scrollTop = chatViewport.scrollHeight;
+      }
     });
   });
 
@@ -483,7 +501,10 @@
     } else if (activeTaskId) {
       sent = await session.sendMiniChatMessage(activeTaskId, text);
     }
-    if (sent && !textOverride) inputText = "";
+    if (sent) {
+      miniChatFollowing = true;
+      if (!textOverride) inputText = "";
+    }
     void tick().then(() => chatInput?.focus());
   }
 
@@ -649,7 +670,11 @@
     </header>
 
     {#if isChatMode}
-      <div class="mini-chat-body" bind:this={chatViewport}>
+      <div
+        class="mini-chat-body"
+        bind:this={chatViewport}
+        onscroll={handleMiniChatScroll}
+      >
         {#if miniChat?.loading && visibleMessages.length === 0}
           <div class="chat-status-row">
             <LoaderCircle size={13} class="spin" />

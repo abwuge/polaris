@@ -149,7 +149,7 @@ async function compressImageToBudget(
       { mime: "webp", mimeType: "image/webp", qualities: [0.92, 0.84, 0.74] },
       { mime: "jpeg", mimeType: "image/jpeg", qualities: [0.92, 0.84, 0.74] },
     ];
-    let best: ImageAttachment | null = null;
+    let best: { mime: ImageMime; blob: Blob; encodedLen: number } | null = null;
     for (const scale of scales) {
       const width = Math.max(1, Math.round(decoded.width * scale));
       const height = Math.max(1, Math.round(decoded.height * scale));
@@ -167,13 +167,15 @@ async function compressImageToBudget(
           if (encodedLen <= budgetEncodedBytes) {
             return { mime: candidate.mime, data: await readBase64(blob) };
           }
-          if (!best || encodedLen < best.data.length) {
-            best = { mime: candidate.mime, data: await readBase64(blob) };
+          if (!best || encodedLen < best.encodedLen) {
+            best = { mime: candidate.mime, blob, encodedLen };
           }
         }
       }
     }
-    if (best && best.data.length < estimateBase64Bytes(file.size)) return best;
+    if (best && best.encodedLen < estimateBase64Bytes(file.size)) {
+      return { mime: best.mime, data: await readBase64(best.blob) };
+    }
     return { mime: originalMime, data: await readBase64(file) };
   } finally {
     decoded.close();
@@ -229,6 +231,11 @@ export class ClipboardImages {
       return;
     }
     const imageEntries = classified.filter((entry) => Boolean(entry.imageMime));
+    const MAX_RAW_IMAGE_BYTES = 64 * 1024 * 1024;
+    if (imageEntries.some((entry) => entry.file.size > MAX_RAW_IMAGE_BYTES)) {
+      this.error = t("images.error.tooLarge");
+      return;
+    }
     const imageBudgetTotal = remainingBytes - nonImageEstimatedBytes;
     const estimatedImageBytes = imageEntries.reduce(
       (total, entry) => total + estimateBase64Bytes(entry.file.size),
@@ -236,7 +243,10 @@ export class ClipboardImages {
     );
     const needsCompression = estimatedImageBytes > imageBudgetTotal;
     const perImageBudget = imageEntries.length
-      ? Math.max(256 * 1024, Math.floor(imageBudgetTotal / imageEntries.length))
+      ? Math.min(
+          imageBudgetTotal,
+          Math.max(64 * 1024, Math.floor(imageBudgetTotal / imageEntries.length)),
+        )
       : 0;
 
     this.reading = true;
@@ -244,8 +254,18 @@ export class ClipboardImages {
       const addedImages: ImageAttachment[] = [];
       const addedFiles: UserFileAttachment[] = [];
 
-      const results = await Promise.all(
-        classified.map(async (entry) => {
+      const IMAGE_DECODE_CONCURRENCY = 2;
+      type ProcessedEntry =
+        | { kind: "image"; value: ImageAttachment }
+        | { kind: "file"; value: UserFileAttachment };
+      const results: ProcessedEntry[] = new Array(classified.length);
+      let cursor = 0;
+
+      const worker = async () => {
+        while (true) {
+          const idx = cursor++;
+          if (idx >= classified.length) return;
+          const entry = classified[idx];
           if (entry.imageMime) {
             if (needsCompression && estimateBase64Bytes(entry.file.size) > perImageBudget) {
               const compressed = await compressImageToBudget(
@@ -253,27 +273,35 @@ export class ClipboardImages {
                 perImageBudget,
                 entry.imageMime,
               );
-              if (compressed) return { kind: "image" as const, value: compressed };
+              if (compressed) {
+                results[idx] = { kind: "image", value: compressed };
+                continue;
+              }
             }
             const data = await readBase64(entry.file);
             const attachment: ImageAttachment = { mime: entry.imageMime, data };
             if (inlineImage(attachment)) {
-              return { kind: "image" as const, value: attachment };
+              results[idx] = { kind: "image", value: attachment };
+            } else {
+              results[idx] = {
+                kind: "file",
+                value: { name: sanitizeFileName(entry.file.name), data },
+              };
             }
-            return {
-              kind: "file" as const,
-              value: { name: sanitizeFileName(entry.file.name), data },
-            };
+            continue;
           }
-          return {
-            kind: "file" as const,
+          results[idx] = {
+            kind: "file",
             value: {
               name: sanitizeFileName(entry.file.name),
               data: await readBase64(entry.file),
             },
           };
-        }),
-      );
+        }
+      };
+
+      const workerCount = Math.min(IMAGE_DECODE_CONCURRENCY, classified.length);
+      await Promise.all(Array.from({ length: workerCount }, () => worker()));
 
       for (const item of results) {
         if (item.kind === "image") addedImages.push(item.value);

@@ -222,7 +222,7 @@
     const apply = (bytes: Uint8Array) => {
       if (entry.isImage) {
         createdUrl = URL.createObjectURL(
-          new Blob([bytes.buffer as ArrayBuffer], { type: entry.artifact.mime }),
+          new Blob([bytes.slice()], { type: entry.artifact.mime }),
         );
       }
       untrack(() => {

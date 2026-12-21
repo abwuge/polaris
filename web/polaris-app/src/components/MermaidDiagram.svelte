@@ -1,14 +1,16 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import DOMPurify from "dompurify";
   import { Check, Code2, Copy, Eye, Maximize2, X } from "@lucide/svelte";
   import { copyPlainText } from "../lib/conversation-link";
   import { t } from "../lib/i18n";
+  import { nextMermaidScopeId, sanitizeMermaidSvg } from "../lib/mermaid-sanitize";
 
   let { code, pending = false }: { code: string; pending?: boolean } = $props();
 
+  const scopeBase = nextMermaidScopeId();
   let theme = $state<"dark" | "light">("dark");
   let svgHtml = $state("");
+  let modalSvgHtml = $state("");
   let renderFailed = $state(false);
   let showSource = $state(false);
   let expanded = $state(false);
@@ -50,17 +52,6 @@
     };
   }
 
-  function sanitizeMermaidSvg(raw: string): string {
-    // Strip external @import font requests so diagrams remain 100% offline.
-    const offline = raw.replace(/@import\s+url\([^)]*\)\s*;?/gi, "");
-    return DOMPurify.sanitize(offline, {
-      USE_PROFILES: { svg: true, svgFilters: true },
-      ADD_TAGS: ["style"],
-      ADD_ATTR: ["style", "viewBox", "preserveAspectRatio"],
-      FORBID_TAGS: ["script", "foreignObject", "iframe", "object", "embed"],
-    });
-  }
-
   onMount(() => {
     theme = detectTheme();
     const observer = new MutationObserver(() => {
@@ -79,6 +70,7 @@
     const currentTheme = theme;
     if (pending || !source) {
       svgHtml = "";
+      modalSvgHtml = "";
       renderFailed = false;
       return;
     }
@@ -90,18 +82,21 @@
       .then((mod) => mod.renderMermaid(source, themeOptions(currentTheme)))
       .then((svg) => {
         if (cancelled) return;
-        const clean = sanitizeMermaidSvg(svg);
-        if (clean.includes("<svg")) {
-          svgHtml = clean;
+        const cleanInline = sanitizeMermaidSvg(svg, `${scopeBase}-inline`);
+        if (cleanInline.includes("<svg")) {
+          svgHtml = cleanInline;
+          modalSvgHtml = sanitizeMermaidSvg(svg, `${scopeBase}-modal`);
           renderFailed = false;
         } else {
           svgHtml = "";
+          modalSvgHtml = "";
           renderFailed = true;
         }
       })
       .catch(() => {
         if (cancelled) return;
         svgHtml = "";
+        modalSvgHtml = "";
         renderFailed = true;
       });
 
@@ -252,7 +247,7 @@
         <X size={16} />
       </button>
     </div>
-    <div class="modal-canvas">{@html svgHtml}</div>
+    <div class="modal-canvas">{@html modalSvgHtml || svgHtml}</div>
   </dialog>
 {/if}
 

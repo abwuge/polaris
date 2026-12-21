@@ -1,10 +1,13 @@
-import { unzipSync } from "fflate";
+import { Unzip, UnzipInflate } from "fflate";
 import { t } from "./i18n";
 import type { PolarisClient } from "./protocol/client";
 import type { PluginManifest } from "./protocol/generated";
 
 const maxPackage = 128 * 1024 * 1024;
 const chunkSize = 1024 * 1024;
+const MAX_MANIFEST_BYTES = 64 * 1024;
+const MAX_CLIENT_BYTES = 1024 * 1024;
+const PLUGIN_ID_RE = /^[a-z0-9-]{1,64}$/;
 
 export function checkPackage(file: File): void {
   if (!file.name.toLowerCase().endsWith(".zip")) throw new Error(t("plugins.error.notZip"));
@@ -41,15 +44,69 @@ export async function uploadPackage(
   }
 }
 
+function extractBoundedZipEntries(
+  archive: Uint8Array,
+  limits: Record<string, number>,
+): Record<string, Uint8Array> {
+  const files: Record<string, Uint8Array> = {};
+  let failure: Error | null = null;
+
+  const unzipper = new Unzip((entry) => {
+    if (failure) return;
+    const limit = limits[entry.name];
+    if (limit === undefined) return;
+    if (typeof entry.originalSize === "number" && entry.originalSize > limit) {
+      failure = new Error("ZIP entry exceeds size limit");
+      return;
+    }
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    entry.ondata = (err, chunk, final) => {
+      if (failure) return;
+      if (err) {
+        failure = err;
+        return;
+      }
+      if (chunk.byteLength > 0) {
+        total += chunk.byteLength;
+        if (total > limit) {
+          failure = new Error("ZIP entry decompressed output exceeds size limit");
+          return;
+        }
+        chunks.push(chunk);
+      }
+      if (final) {
+        const merged = new Uint8Array(total);
+        let offset = 0;
+        for (const part of chunks) {
+          merged.set(part, offset);
+          offset += part.byteLength;
+        }
+        files[entry.name] = merged;
+      }
+    };
+    entry.start();
+  });
+  unzipper.register(UnzipInflate);
+
+  const sliceSize = 64 * 1024;
+  for (let offset = 0; offset < archive.byteLength; offset += sliceSize) {
+    const end = Math.min(offset + sliceSize, archive.byteLength);
+    unzipper.push(archive.subarray(offset, end), end >= archive.byteLength);
+    if (failure) throw failure;
+  }
+  if (failure) throw failure;
+  return files;
+}
+
 export async function readLocalInterface(
   file: File,
 ): Promise<{ id: string; kind: "transport" | "locale"; source: string }> {
   let files: Record<string, Uint8Array>;
   try {
-    files = unzipSync(new Uint8Array(await file.arrayBuffer()), {
-      filter: ({ name, originalSize }) =>
-        (name === "plugin.json" && originalSize <= 64 * 1024) ||
-        (name === "client.js" && originalSize <= 1024 * 1024),
+    files = extractBoundedZipEntries(new Uint8Array(await file.arrayBuffer()), {
+      "plugin.json": MAX_MANIFEST_BYTES,
+      "client.js": MAX_CLIENT_BYTES,
     });
   } catch {
     throw new Error(t("plugins.error.cannotOpenZip"));
@@ -72,6 +129,8 @@ export async function readLocalInterface(
   ) {
     throw new Error(t("plugins.error.connectFirst"));
   }
-  if (typeof manifest.id !== "string") throw new Error(t("plugins.error.invalidId"));
+  if (typeof manifest.id !== "string" || !PLUGIN_ID_RE.test(manifest.id)) {
+    throw new Error(t("plugins.error.invalidId"));
+  }
   return { id: manifest.id, kind: manifest.kind, source: decoder.decode(files["client.js"]) };
 }
