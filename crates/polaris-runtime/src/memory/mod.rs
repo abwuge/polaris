@@ -851,12 +851,21 @@ impl MemoryService {
             if !tree_plan.explore_flat && decision.is_none() {
                 // High-confidence tree navigation: narrow evaluation to the
                 // navigated tree path, its 1-hop semantic association neighbors,
-                // standing user corrections, prior known items, and acquired refs.
+                // standing user corrections, active global user preferences
+                // (still gated by normal lexical/semantic calibration so
+                // unrelated queries stay noise-free), prior known items, and
+                // acquired refs.
                 let mut targeted: HashSet<String> = tree_order.keys().cloned().collect();
                 for r in &records {
                     if tree_order.contains_key(&r.id) {
                         targeted.extend(r.related_ids.iter().cloned());
                     } else if r.related_ids.iter().any(|rel| tree_order.contains_key(rel)) {
+                        targeted.insert(r.id.clone());
+                    }
+                    if r.scope == "global"
+                        && r.status == "active"
+                        && r.purpose == Some(MemoryPurpose::UserPreference)
+                    {
                         targeted.insert(r.id.clone());
                     }
                 }

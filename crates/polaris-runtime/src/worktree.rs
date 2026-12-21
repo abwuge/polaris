@@ -1280,7 +1280,7 @@ fn sanitize_commit_subject(raw: &str) -> String {
     let cleaned: String = first_line
         .chars()
         .filter(|c| !c.is_control())
-        .take(72)
+        .take(100)
         .collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
@@ -1806,7 +1806,7 @@ pub(crate) fn worktree_context_notice(wt: &TaskWorktree) -> String {
         .map(|b| format!(" (branch `{b}` @ {})", &wt.base_commit[..wt.base_commit.len().min(7)]))
         .unwrap_or_else(|| format!(" (@ {})", &wt.base_commit[..wt.base_commit.len().min(7)]));
     format!(
-        "Isolated task worktree active: work in `{}` for project `{}`{branch_note}. This checkout starts at the committed tree. Uncommitted project files and ignored dependencies are absent. If a required input is missing, check its source or coordinate with the owning task before rebuilding it. Use relative tool paths (`.` for the root). Leave the user's checkout untouched. Polaris commits and integrates verified work onto the original branch on `done`, waits for overlapping edits, and parks verified changes in the pending-signing queue without blocking other tasks if interactive commit signing is temporarily unavailable. Resolve rebase conflicts here and verify the result.",
+        "Isolated task worktree active: work in `{}` for project `{}`{branch_note}. This checkout starts at the committed tree. Uncommitted project files and ignored dependencies are absent. If a required input is missing, check its source or coordinate with the owning task before rebuilding it. Use relative tool paths (`.` for the root). Leave the user's checkout untouched. Polaris commits and integrates verified work onto the original branch on `done`/`deliver`, waits for overlapping edits, and parks verified changes in the pending-signing queue without blocking other tasks if interactive commit signing is temporarily unavailable. When leaving verified changes for Polaris to commit, pass `commit_message` on `done`/`deliver` following any recalled user commit guidelines or repository commit conventions (separate from the user-language `task_title`). Resolve rebase conflicts here and verify the result.",
         wt.execution_workspace.display(),
         wt.project_workspace.display(),
     )

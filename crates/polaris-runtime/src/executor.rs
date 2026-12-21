@@ -181,10 +181,14 @@ pub enum ExecutorStep {
         files: Vec<String>,
         #[serde(default)]
         preserve_prior: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_message: Option<String>,
     },
     /// Close the requested work; the operation ledger determines verification.
     Done {
         summary: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        commit_message: Option<String>,
     },
 }
 
@@ -1795,7 +1799,7 @@ impl Executor {
                             ModelDecision::Reply(crate::chat::ChatReply::text(summary))
                         } else {
                             let step = if self.role == AgentRole::Assistant { ExecutorStep::Reply { summary } }
-                                else { ExecutorStep::Done { summary } };
+                                else { ExecutorStep::Done { summary, commit_message: None } };
                             ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],review_reasoning_effort:None,phase:None,assistant_text:None})
                         };
                         Ok((decision,None))
@@ -2170,7 +2174,7 @@ impl Executor {
                 completed.join("\n")
             ),
             ExecutorStep::Blocked { reason } => reason.clone(),
-            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => summary.clone(),
+            ExecutorStep::Done { summary, .. } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => summary.clone(),
         };
         let kind = if matches!(
             h.step,
@@ -2231,7 +2235,16 @@ impl Executor {
 
     pub(crate) fn terminal_summary(&self) -> Option<String> {
         match &self.history.last()?.step {
-            ExecutorStep::Done { summary } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => Some(summary.clone()),
+            ExecutorStep::Done { summary, .. } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => Some(summary.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn commit_message(&self) -> Option<&str> {
+        match &self.history.last()?.step {
+            ExecutorStep::Done { commit_message, .. } | ExecutorStep::Deliver { commit_message, .. } => {
+                commit_message.as_deref()
+            }
             _ => None,
         }
     }
@@ -3057,7 +3070,7 @@ impl Executor {
                 let line = StepEvent::exit(0, summary);
                 Ok((format!("reply: {summary}"), line, false))
             }
-            ExecutorStep::Deliver { summary, .. } | ExecutorStep::Done { summary } => {
+            ExecutorStep::Deliver { summary, .. } | ExecutorStep::Done { summary, .. } => {
                 let line = StepEvent::exit(0, summary);
                 Ok((format!("done: {summary}"), line, false))
             }
@@ -4386,7 +4399,7 @@ mod tests {
             id: "submit".into(), observation: ex.history.len(), feedback: None,
         });
         let summary = "original delivery".repeat(1024);
-        ex.execute_step(ExecutorStep::Done { summary: summary.clone() }, None).await.unwrap();
+        ex.execute_step(ExecutorStep::Done { summary: summary.clone(), commit_message: Some("fix: resolve issue with worktree commit message".into()) }, None).await.unwrap();
         ex.append_context("new evidence".into());
         let batch = ex.freeze_input(None).await.unwrap();
         let output = batch.output.unwrap();
@@ -4395,6 +4408,36 @@ mod tests {
         assert!(!batch.messages.iter().any(|m| m.content.contains(&summary)));
         assert!(batch.messages.iter().any(|m| m.content == "new evidence"));
         assert_eq!(ex.terminal_summary(), Some(summary));
+        assert_eq!(ex.commit_message(), Some("fix: resolve issue with worktree commit message"));
+    }
+
+    #[test]
+    fn done_and_deliver_parse_optional_commit_message() {
+        let (done_with_msg, _) = parse_step(
+            r#"{"step":"done","summary":"finished","commit_message":"feat: add commit message support"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            done_with_msg,
+            ExecutorStep::Done { ref summary, ref commit_message }
+                if summary == "finished" && commit_message.as_deref() == Some("feat: add commit message support")
+        ));
+
+        let (done_without_msg, _) = parse_step(r#"{"step":"done","summary":"finished"}"#).unwrap();
+        assert!(matches!(
+            done_without_msg,
+            ExecutorStep::Done { ref summary, commit_message: None } if summary == "finished"
+        ));
+
+        let (deliver_with_msg, _) = parse_step(
+            r#"{"step":"deliver","summary":"attached","files":["report.md"],"commit_message":"docs: update project guide"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            deliver_with_msg,
+            ExecutorStep::Deliver { ref commit_message, .. }
+                if commit_message.as_deref() == Some("docs: update project guide")
+        ));
     }
 
     #[tokio::test]

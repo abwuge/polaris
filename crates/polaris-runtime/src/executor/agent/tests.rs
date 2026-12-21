@@ -1073,7 +1073,7 @@ async fn live_session_empty_followup_after_boundary_sends_continuation_message_i
     .await
     .expect("first turn must not hang")
     .unwrap();
-    assert!(matches!(plan1.steps.as_slice(), [ExecutorStep::Done { summary }] if summary == "first submission"));
+    assert!(matches!(plan1.steps.as_slice(), [ExecutorStep::Done { summary, .. }] if summary == "first submission"));
 
     // Simulate orchestrator clearing proposal and looping back with no pending_input / no pending_call.
     let (plan2, _) = tokio::time::timeout(
@@ -1083,7 +1083,7 @@ async fn live_session_empty_followup_after_boundary_sends_continuation_message_i
     .await
     .expect("empty follow-up on live idle session must not deadlock")
     .unwrap();
-    assert!(matches!(plan2.steps.as_slice(), [ExecutorStep::Done { summary }] if summary == "second submission"));
+    assert!(matches!(plan2.steps.as_slice(), [ExecutorStep::Done { summary, .. }] if summary == "second submission"));
 
     assert_eq!(client.starts.lock().unwrap().len(), 1, "must reuse the live session");
     let inputs = client.inputs.lock().unwrap();

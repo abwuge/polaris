@@ -153,8 +153,8 @@ fn catalog(
     );
     add(
         "done",
-        "Submit completed work for verification with the full answer and supporting evidence.",
-        json!({"summary":string()}),
+        "Submit completed work for verification with the full answer and supporting evidence. When leaving verified Git changes for Polaris to commit from an isolated worktree, supply commit_message following recalled commit conventions or repository style.",
+        json!({"summary":string(),"commit_message":optional_string()}),
         &["summary"],
     );
     add(
@@ -212,8 +212,8 @@ fn catalog(
         if root {
             add(
                 "deliver",
-                "Deliver existing files from the workspace or turn output directory.",
-                json!({"summary":string(),"files":strings(),"preserve_prior":boolean()}),
+                "Deliver existing files from the workspace or turn output directory. When leaving verified Git changes for Polaris to commit from an isolated worktree, supply commit_message following recalled commit conventions or repository style.",
+                json!({"summary":string(),"files":strings(),"preserve_prior":boolean(),"commit_message":optional_string()}),
                 &["summary", "files"],
             );
         }

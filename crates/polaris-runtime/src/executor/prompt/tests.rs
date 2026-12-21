@@ -123,7 +123,7 @@ async fn selected_guidance_tracks_executed_operations_across_settings_and_restor
     );
     async fn act(executor: &mut Executor) {
         let selected = executor.decision_profile();
-        executor.execute_step(super::super::ExecutorStep::Done { summary: "OK".into() }, None).await.unwrap();
+        executor.execute_step(super::super::ExecutorStep::Done { summary: "OK".into(), commit_message: None }, None).await.unwrap();
         executor.record_decision(selected, None);
     }
     let mut settings = AppSettings::default();

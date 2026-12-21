@@ -1444,10 +1444,16 @@ impl RunContext {
                             .collect();
                         let mut integrated_worktree: Option<crate::worktree::IntegrationOutcome> = None;
                         if let (Some(wt), Some(mut revision)) = (reviewed_tree, approval) {
-                            let subject = title
-                                .as_deref()
+                            let subject = executor
+                                .commit_message()
                                 .map(str::trim)
-                                .filter(|t| !t.is_empty())
+                                .filter(|m| !m.is_empty())
+                                .or_else(|| {
+                                    title
+                                        .as_deref()
+                                        .map(str::trim)
+                                        .filter(|t| !t.is_empty())
+                                })
                                 .unwrap_or(&self.goal.text);
                             match crate::worktree::integrate_reviewed_worktree(
                                 &self.runner.store,
@@ -1980,7 +1986,7 @@ impl RunContext {
                 WaitingAction::Reply(reply) => Some(reply),
                 WaitingAction::Plan(plan) => {
                     match plan.steps.as_slice() {
-                        [ExecutorStep::Done { summary } | ExecutorStep::Reply { summary }] => {
+                        [ExecutorStep::Done { summary, .. } | ExecutorStep::Reply { summary }] => {
                             // Closing a watchdog event is not a submission for the
                             // parent. Real operations keep their own obligations.
                             if request == WaitingRequest::Addressed {

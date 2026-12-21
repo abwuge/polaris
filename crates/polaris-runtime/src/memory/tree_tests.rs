@@ -2923,3 +2923,87 @@ async fn hardening_6_direct_user_correction_not_evicted_by_large_tree_prefix_whi
     let wire = serde_json::to_string(&provider.captured()[0].response_input()).unwrap();
     assert!(wire.contains("回滚镜像"), "actual model request must include the direct correction");
 }
+
+#[tokio::test]
+async fn high_confidence_tree_branch_preserves_relevant_global_user_preference_without_noise() {
+    let (dir, service, seed_task) = setup().await;
+    let ws = dir.path().to_str().unwrap();
+
+    // Seed a mature project branch that achieves a high-confidence deterministic match
+    // (top_score >= 0.65 -> explore_flat = false).
+    let branch_mem = commit_memory(
+        &service,
+        seed_task,
+        ws,
+        "Quantum cache scheduler architecture",
+        "Quantum cache scheduler keeps deterministic shard queues across retries.",
+        MemoryPurpose::DesignDecision,
+        vec![],
+        vec![],
+    )
+    .await;
+    for _ in 0..3 {
+        let t = task(&service, ws).await;
+        let _ = service
+            .compose(t, AgentRole::Executor, "Quantum cache scheduler architecture")
+            .await
+            .unwrap();
+    }
+    let _ = service.evolve_context_tree(Some(ws)).await.unwrap();
+    let nodes = service.store.context_tree_nodes(Some(ws), false).await.unwrap();
+    assert!(
+        nodes.iter().any(|n| n.refs.iter().any(|r| r.memory_id == branch_mem.id)),
+        "expected project tree node containing branch_mem"
+    );
+
+    // Add a fresh active global UserPreference that is NOT yet in any context tree node.
+    let global_pref = commit_memory(
+        &service,
+        seed_task,
+        "global",
+        "Git commit message format rules",
+        "Use `type: short description` starting with a lowercase verb and no trailing period.",
+        MemoryPurpose::UserPreference,
+        vec![],
+        vec![],
+    )
+    .await;
+
+    // 1. Query hitting both the high-confidence project branch AND the global preference topic:
+    //    the global UserPreference must NOT be dropped by !explore_flat tree narrowing.
+    let t_hit = task(&service, ws).await;
+    let u_hit = service
+        .compose(
+            t_hit,
+            AgentRole::Executor,
+            "Quantum cache scheduler architecture git commit",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !u_hit.tree_path.is_empty(),
+        "expected tree navigation to engage for the mature project branch"
+    );
+    assert!(
+        u_hit.packet.items.iter().any(|i| i.memory_id == global_pref.id),
+        "relevant active global UserPreference must be recalled even under high-confidence tree narrowing, got: {:?}",
+        u_hit.packet.items.iter().map(|i| &i.title).collect::<Vec<_>>()
+    );
+
+    // 2. Unrelated query hitting only the high-confidence project branch:
+    //    the global UserPreference must NOT pollute unrelated queries.
+    let t_miss = task(&service, ws).await;
+    let u_miss = service
+        .compose(
+            t_miss,
+            AgentRole::Executor,
+            "Quantum cache scheduler architecture",
+        )
+        .await
+        .unwrap();
+    assert!(
+        !u_miss.packet.items.iter().any(|i| i.memory_id == global_pref.id),
+        "unrelated query must not falsely recall global commit preference"
+    );
+}
+
