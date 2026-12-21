@@ -448,6 +448,11 @@ runtime_tuning! {
         review_tail_bytes: 512, 0..=65_536, "B";
         review_operation_bytes: 240, 16..=8_192, "B";
         workspace_summary_paths: 100, 1..=4_096, "";
+        midrun_audit_max_per_task: 2, 0..=10, "";
+        midrun_audit_cooldown_steps: 4, 0..=64, "";
+        midrun_audit_repeat_failures: 3, 1..=20, "";
+        midrun_audit_file_churn: 4, 2..=32, "";
+        midrun_audit_unverified_writes: 6, 2..=64, "";
     }
     embeddings(lookup) {
         query_cache_entries: 128, 0..=4_096, "";

@@ -1486,6 +1486,14 @@ impl Executor {
         }
     }
 
+    pub(crate) fn current_phase(&self) -> Option<&str> {
+        self.state.current_phase.as_deref()
+    }
+
+    pub(crate) fn has_pending_intervention(&self) -> bool {
+        self.state.pending_intervention.is_some()
+    }
+
     /// Decide and execute one operation, returning its typed event.
     pub async fn step(&mut self) -> Result<StepEvent> {
         let (mut plan, _) = self.decide_step(None).await?;

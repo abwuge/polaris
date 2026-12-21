@@ -661,8 +661,8 @@ mod tests {
     async fn ntfy_title_with_crlf_and_control_chars_succeeds_safely() {
         use axum::http::{HeaderMap, StatusCode};
 
-        let captured: Arc<Mutex<Vec<(Option<String>, Option<String>, String)>>> =
-            Arc::new(Mutex::new(Vec::new()));
+        type CapturedRequest = (Option<String>, Option<String>, String);
+        let captured: Arc<Mutex<Vec<CapturedRequest>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = captured.clone();
         let app = Router::new().route(
             "/topic",

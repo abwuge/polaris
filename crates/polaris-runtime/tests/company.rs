@@ -3631,9 +3631,11 @@ async fn native_image_tool_delivers_actual_bytes_with_independent_quality_gate()
     assert_eq!(report.status,TaskStatus::Succeeded);
     assert!(report.verification.is_some());
     assert_eq!(root.0.load(Ordering::SeqCst),2);
-    let qa_calls = quality.calls.lock().unwrap();
-    assert_eq!(qa_calls.len(), 1);
-    let qa_prompt = qa_calls[0].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    let qa_prompt = {
+        let qa_calls = quality.calls.lock().unwrap();
+        assert_eq!(qa_calls.len(), 1);
+        qa_calls[0].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n")
+    };
     assert!(qa_prompt.contains("generated image artifact"));
     assert!(qa_prompt.contains("concept.png"));
     let messages=store.chat_messages(task).await.unwrap();

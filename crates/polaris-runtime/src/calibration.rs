@@ -30,6 +30,10 @@ pub(crate) enum BehaviorEventKind {
     QaPass,
     QaRework,
     Compaction,
+    MidrunAuditOnTrack,
+    MidrunAuditCourseCorrect,
+    MidrunAuditSkipped,
+    MidrunAuditOutcome,
 }
 
 impl BehaviorEventKind {
@@ -43,8 +47,27 @@ impl BehaviorEventKind {
             Self::QaPass => "qa_pass",
             Self::QaRework => "qa_rework",
             Self::Compaction => "compaction",
+            Self::MidrunAuditOnTrack => "midrun_audit_on_track",
+            Self::MidrunAuditCourseCorrect => "midrun_audit_course_correct",
+            Self::MidrunAuditSkipped => "midrun_audit_skipped",
+            Self::MidrunAuditOutcome => "midrun_audit_outcome",
         }
     }
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MidrunAuditTelemetrySummary {
+    pub on_track: u64,
+    pub course_correct: u64,
+    pub skipped: u64,
+    pub total_latency_ms: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub helped_first_pass: u64,
+    pub corrected_still_reworked: u64,
+    pub unnecessary_on_track_checks: u64,
+    pub skipped_only_outcomes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -445,6 +468,93 @@ impl Store {
                 tracing::warn!(%error, scope = %scope_key, "calibration guardrail evaluation failed");
             }
         }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) async fn midrun_audit_telemetry(
+        &self,
+        task_id: Option<TaskId>,
+    ) -> Result<MidrunAuditTelemetrySummary> {
+        let rows = if let Some(task_id) = task_id {
+            sqlx::query(
+                "SELECT kind, detail FROM model_behavior_events
+                 WHERE task_id = ? AND kind IN (
+                     'midrun_audit_on_track',
+                     'midrun_audit_course_correct',
+                     'midrun_audit_skipped',
+                     'midrun_audit_outcome'
+                 )",
+            )
+            .bind(task_id.to_string())
+            .fetch_all(&self.pool)
+            .await?
+        } else {
+            sqlx::query(
+                "SELECT kind, detail FROM model_behavior_events
+                 WHERE kind IN (
+                     'midrun_audit_on_track',
+                     'midrun_audit_course_correct',
+                     'midrun_audit_skipped',
+                     'midrun_audit_outcome'
+                 )",
+            )
+            .fetch_all(&self.pool)
+            .await?
+        };
+        let mut summary = MidrunAuditTelemetrySummary::default();
+        for row in rows {
+            let kind: String = row.get("kind");
+            let detail: Option<String> = row.get("detail");
+            let parsed = detail
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
+            match kind.as_str() {
+                "midrun_audit_on_track" => {
+                    summary.on_track += 1;
+                    if let Some(val) = parsed.as_ref() {
+                        summary.total_latency_ms +=
+                            val.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        summary.total_input_tokens +=
+                            val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        summary.total_output_tokens +=
+                            val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    }
+                }
+                "midrun_audit_course_correct" => {
+                    summary.course_correct += 1;
+                    if let Some(val) = parsed.as_ref() {
+                        summary.total_latency_ms +=
+                            val.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                        summary.total_input_tokens +=
+                            val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                        summary.total_output_tokens +=
+                            val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    }
+                }
+                "midrun_audit_skipped" => {
+                    summary.skipped += 1;
+                }
+                "midrun_audit_outcome" => {
+                    if let Some(attribution) = parsed
+                        .as_ref()
+                        .and_then(|val| val.get("attribution"))
+                        .and_then(|v| v.as_str())
+                    {
+                        match attribution {
+                            "helped_first_pass" => summary.helped_first_pass += 1,
+                            "corrected_still_reworked" => summary.corrected_still_reworked += 1,
+                            "unnecessary_on_track_check" => {
+                                summary.unnecessary_on_track_checks += 1
+                            }
+                            "skipped_only" => summary.skipped_only_outcomes += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(summary)
     }
 
     /// Evaluate whether an active calibration revision for `scope` has regressed

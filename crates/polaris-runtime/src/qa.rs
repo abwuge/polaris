@@ -1,11 +1,14 @@
 //! Independent review. Only a fresh, explicit decision can request a workspace check.
 
 mod agent;
+pub(crate) mod midrun;
 mod output;
 use output::{open_output, Sources};
 
 #[cfg(test)]
 mod api_tests;
+#[cfg(test)]
+mod eval_tests;
 
 const PROMPT: &str = concat!(
     include_str!("../../../prompts/qa.md"),
@@ -200,6 +203,104 @@ impl QualityGate {
             }
         }
         RoleError::from_model(error, spent)
+    }
+
+    pub(crate) async fn audit_midrun(
+        &self,
+        model: Option<&ModelId>,
+        input: &midrun::MidrunAuditInput<'_>,
+    ) -> (midrun::MidrunAuditOutcome, TokenUsage, u64) {
+        let subject_key = input.subject.to_string();
+        let subject_lock = self.subject_lock(&subject_key);
+        let _guard = subject_lock.lock().await;
+
+        let active_model = model.unwrap_or(&self.model);
+        let (mut outcome, usage, latency_ms) =
+            midrun::run_midrun_audit(self.client.as_ref(), active_model, input).await;
+
+        let secrets = self.store.cached_secrets().await;
+        let redact = |s: &str| crate::secrets::redact_with_secrets(s, secrets.as_deref());
+        match &mut outcome {
+            midrun::MidrunAuditOutcome::OnTrack { rationale } => {
+                *rationale = redact(rationale);
+            }
+            midrun::MidrunAuditOutcome::CourseCorrect {
+                preserve,
+                correction,
+                rationale,
+                ..
+            } => {
+                for item in preserve.iter_mut() {
+                    *item = redact(item);
+                }
+                *correction = redact(correction);
+                *rationale = redact(rationale);
+            }
+            midrun::MidrunAuditOutcome::Skipped { reason, .. } => {
+                *reason = redact(reason);
+            }
+        }
+
+        let transport = crate::profile::client_transport(self.client.as_ref());
+        let profile = self
+            .store
+            .resolve_prompt_profile_for(&active_model.id, None);
+        let (kind, deviation_types, preserved_count, skip_reason) = match &outcome {
+            midrun::MidrunAuditOutcome::OnTrack { .. } => (
+                crate::calibration::BehaviorEventKind::MidrunAuditOnTrack,
+                Vec::new(),
+                0usize,
+                None,
+            ),
+            midrun::MidrunAuditOutcome::CourseCorrect {
+                deviation_types,
+                preserve,
+                ..
+            } => (
+                crate::calibration::BehaviorEventKind::MidrunAuditCourseCorrect,
+                deviation_types
+                    .iter()
+                    .map(|d| d.as_str())
+                    .collect::<Vec<_>>(),
+                preserve.len(),
+                None,
+            ),
+            midrun::MidrunAuditOutcome::Skipped { reason, .. } => (
+                crate::calibration::BehaviorEventKind::MidrunAuditSkipped,
+                Vec::new(),
+                0usize,
+                Some(reason.as_str()),
+            ),
+        };
+        let detail_json = serde_json::json!({
+            "step": input.trigger.step,
+            "audit_index": input.trigger.audit_index,
+            "trigger": input.trigger.primary.label(),
+            "verdict": outcome.label(),
+            "deviation_types": deviation_types,
+            "preserved_count": preserved_count,
+            "latency_ms": latency_ms,
+            "input_tokens": usage.input_tokens,
+            "output_tokens": usage.output_tokens,
+            "skip_reason": skip_reason,
+        })
+        .to_string();
+        self.store
+            .record_behavior_event(crate::calibration::BehaviorEventInput {
+                task_id: input.task_id,
+                workspace: String::new(),
+                agent_id: Some(self.quality),
+                role: polaris_core::AgentRole::QualityGate,
+                connection_id: String::new(),
+                model: active_model.id.clone(),
+                transport,
+                profile,
+                kind,
+                detail: Some(detail_json),
+            })
+            .await;
+
+        (outcome, usage, latency_ms)
     }
 
     pub async fn evaluate(

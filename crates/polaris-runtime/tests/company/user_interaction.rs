@@ -311,17 +311,19 @@ async fn mid_task_user_message_defers_unexecuted_step_and_prioritizes_reply() {
     );
 
     // Decision #2 must receive the deferral feedback (prioritizing user reply) and the new user message.
-    let calls = actor.calls.lock().unwrap();
-    assert!(calls.len() >= 2);
-    let second_wire = serde_json::to_string(&calls[1].response_input()).unwrap();
-    assert!(
-        second_wire.contains("Prioritize replying to the user's latest message promptly"),
-        "expected priority-reply deferral feedback in second request: {second_wire}"
-    );
-    assert!(
-        second_wire.contains("先别改文件，先告诉我你初步判断的原因是什么"),
-        "expected new user follow-up in second request: {second_wire}"
-    );
+    {
+        let calls = actor.calls.lock().unwrap();
+        assert!(calls.len() >= 2);
+        let second_wire = serde_json::to_string(&calls[1].response_input()).unwrap();
+        assert!(
+            second_wire.contains("Prioritize replying to the user's latest message promptly"),
+            "expected priority-reply deferral feedback in second request: {second_wire}"
+        );
+        assert!(
+            second_wire.contains("先别改文件，先告诉我你初步判断的原因是什么"),
+            "expected new user follow-up in second request: {second_wire}"
+        );
+    }
 
     // Stale commentary for the skipped edit must NOT be published; the quick reply & final delivery must be.
     let chat = store.chat_messages(task).await.unwrap();
@@ -448,17 +450,19 @@ async fn mid_task_user_message_interrupts_batch_with_root_reply_priority() {
         "batch suffix edit must be discarded after user message arrived"
     );
 
-    let calls = actor.calls.lock().unwrap();
-    assert!(calls.len() >= 2);
-    let second_wire = serde_json::to_string(&calls[1].response_input()).unwrap();
-    assert!(
-        second_wire.contains("Prioritize replying to the user's latest message promptly"),
-        "expected root priority-reply intervention after batch interruption: {second_wire}"
-    );
-    assert!(
-        second_wire.contains("中途追问：大概是什么原因？"),
-        "expected user follow-up in next decision: {second_wire}"
-    );
+    {
+        let calls = actor.calls.lock().unwrap();
+        assert!(calls.len() >= 2);
+        let second_wire = serde_json::to_string(&calls[1].response_input()).unwrap();
+        assert!(
+            second_wire.contains("Prioritize replying to the user's latest message promptly"),
+            "expected root priority-reply intervention after batch interruption: {second_wire}"
+        );
+        assert!(
+            second_wire.contains("中途追问：大概是什么原因？"),
+            "expected user follow-up in next decision: {second_wire}"
+        );
+    }
 
     let chat = store.chat_messages(task).await.unwrap();
     assert!(chat

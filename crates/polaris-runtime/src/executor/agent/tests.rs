@@ -1192,7 +1192,7 @@ async fn external_agent_send_update_and_commentary_continue_same_turn() {
     let (plan3, _) = executor.decide_step(None).await.unwrap();
     assert!(matches!(
         plan3.steps.as_slice(),
-        [ExecutorStep::Done { summary }] if summary.contains("hello")
+        [ExecutorStep::Done { summary, .. }] if summary.contains("hello")
     ));
 
     assert_eq!(script.assignments.lock().unwrap().len(), 1);

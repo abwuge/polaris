@@ -2321,7 +2321,7 @@ async fn dreaming_continues_polling_top_k_unreviewed_peers_before_sealing_anchor
             .unwrap();
     }
 
-    let mut ids = vec![a.id.clone(), b.id.clone(), c.id.clone()];
+    let mut ids = [a.id.clone(), b.id.clone(), c.id.clone()];
     ids.sort();
     let anchor_id = ids[0].clone();
 

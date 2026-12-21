@@ -236,12 +236,15 @@ pub(super) struct ExecutionControl {
     assignment: String,
     pending_effects: Vec<PendingEffect>,
     review: ReviewProgress,
+    #[serde(default)]
+    midrun: crate::qa::midrun::MidrunAuditTracker,
 }
 
 impl ExecutionControl {
     fn new(round: uuid::Uuid, node: &AgentNode) -> Self {
         Self { round, assignment: node.instruction.clone(), pending_effects: Vec::new(),
-            review: ReviewProgress { dod: node.verification.clone().unwrap_or_default(), ..Default::default() } }
+            review: ReviewProgress { dod: node.verification.clone().unwrap_or_default(), ..Default::default() },
+            midrun: crate::qa::midrun::MidrunAuditTracker::default() }
     }
 
     pub(super) fn interrupted_effects(&self) -> Option<String> {
@@ -1410,6 +1413,7 @@ impl RunContext {
                             .map(|verdict| verdict.with_checks(&control.review.acceptance_checks));
                     }
                     if outcome.as_ref().is_none_or(|outcome| outcome.passed) {
+                        self.record_midrun_delivery_outcome(node, &mut control, true).await;
                         control.review.proposal = Some((summary.clone(), user_seq));
                         if node.id == self.root {
                             self.process_chat().await?;
@@ -1661,6 +1665,7 @@ impl RunContext {
                         node.clear_waiting(AgentStatus::Running);
                         self.save_node(node).await?;
                     }
+                    self.record_midrun_delivery_outcome(node, &mut control, false).await;
                     let notice = self.runner.store.redact(&outcome.reason).await;
                     self.runner.store.generation_progress(
                         self.task,
@@ -1669,6 +1674,15 @@ impl RunContext {
                         String::new(),
                         (!notice.trim().is_empty()).then_some(notice),
                     );
+                } else if !executor.has_pending_intervention() {
+                    self.maybe_run_midrun_audit(
+                        node,
+                        &mut executor,
+                        &mut control,
+                        stop,
+                        user_seq,
+                    )
+                    .await?;
                 }
             }
         }.await;
@@ -2504,6 +2518,7 @@ impl RunContext {
         }
         self.charge(usage, 1).await?;
         self.role_event(node, &model, RoleStatus::Completed, "执行步骤完成".into(), usage).await?;
+        control.midrun.observe_event(&event.kind, executor.current_phase());
         self.emit(node.id, event.kind, event.intent).await?;
         if let Some((tasks, integration_checks)) = delegation {
             let workspace = executor.workspace();
@@ -3274,6 +3289,280 @@ pub(crate) fn summarize_pause_reason(raw: &str) -> String {
         }
     }
     "请查看对话中的详细说明".into()
+}
+
+impl RunContext {
+    async fn maybe_run_midrun_audit(
+        self: &Arc<Self>,
+        node: &mut AgentNode,
+        executor: &mut Executor,
+        control: &mut ExecutionControl,
+        stop: &CancellationToken,
+        user_seq: u64,
+    ) -> Result<()> {
+        if control.midrun.last_user_seq != user_seq {
+            if control.midrun.last_user_seq != 0 {
+                control.midrun.on_new_user_turn();
+            }
+            control.midrun.last_user_seq = user_seq;
+        }
+
+        let tuning = self.runner.store.tuning();
+        let Some(trigger) = control.midrun.evaluate_trigger(&tuning) else {
+            return Ok(());
+        };
+
+        if self.check_budget().await.is_err() || self.check_request_admission().is_err() {
+            return Ok(());
+        }
+
+        let Ok(binding) = self.binding(AgentRole::QualityGate).await else {
+            control.midrun.record_audit(
+                &trigger,
+                &crate::qa::midrun::MidrunAuditOutcome::Skipped {
+                    reason: "quality_gate_binding_unavailable".into(),
+                    permanent: true,
+                },
+                0,
+                TokenUsage::default(),
+            );
+            executor.checkpoint(Some(control), None).await?;
+            return Ok(());
+        };
+
+        let is_root = node.parent_id.is_none();
+        let assignment = if is_root {
+            self.root_followup
+                .as_ref()
+                .map_or(self.goal.text.as_str(), |(original, _)| original.as_str())
+        } else {
+            node.instruction.as_str()
+        };
+        let guidance = self
+            .runner
+            .store
+            .review_guidance(self.task, node.id, user_seq, 0)
+            .await
+            .unwrap_or_default();
+        let later_user_corrections: Vec<String> = guidance
+            .iter()
+            .filter(|m| m["sender"]["type"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != assignment.trim())
+            .map(str::to_owned)
+            .collect();
+        let user_guidance_refs: Vec<&str> = guidance
+            .iter()
+            .rev()
+            .filter(|m| m["sender"]["type"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        let preferred_language = self
+            .runner
+            .store
+            .preferred_user_language(self.task, &user_guidance_refs)
+            .await
+            .ok()
+            .flatten();
+
+        let review_roles = self
+            .runner
+            .store
+            .review_roles(self.task, node.id)
+            .await
+            .unwrap_or_else(|_| HashSet::from([node.id]));
+        let execution_events = self
+            .runner
+            .store
+            .review_events(self.task, self.event_start, node.id, &review_roles)
+            .await
+            .unwrap_or_default();
+        let workspace_changes = executor
+            .workspace_evidence()
+            .await
+            .ok()
+            .flatten()
+            .map(|e| e.paths);
+
+        let quality = {
+            let mut review_role = self.qa_node.lock().await;
+            self.quality_node(&mut review_role).await?
+        };
+        let qa = self
+            .reviewer
+            .get_or_init(|| async {
+                let client = binding
+                    .client
+                    .execution_session()
+                    .unwrap_or_else(|| binding.client.clone());
+                let limits = self.model_limits(&quality, &binding.model).await;
+                QualityGate::new(
+                    self.runner.scoped_client(
+                        self.task,
+                        &quality,
+                        client,
+                        self.allowance.clone(),
+                        limits,
+                    ),
+                    binding.model.clone(),
+                    self.runner.store.clone(),
+                    quality.id,
+                )
+                .with_context(self.runner.config.context.clone())
+                .with_limits(limits)
+            })
+            .await;
+
+        let dod = control.review.verification(false);
+        let audit_input = crate::qa::midrun::MidrunAuditInput {
+            task_id: self.task,
+            subject: node.id,
+            user_original_goal: assignment,
+            later_user_corrections: &later_user_corrections,
+            dod: &dod,
+            trigger: &trigger,
+            workspace_changes: workspace_changes.as_deref(),
+            events: &execution_events,
+            preferred_language,
+        };
+
+        let (outcome, usage, latency_ms) = self
+            .wait_model(Some(stop), async {
+                Ok(qa.audit_midrun(Some(&binding.model), &audit_input).await)
+            })
+            .await?;
+
+        if usage.total() > 0 {
+            self.charge(usage, 0).await?;
+        }
+        control
+            .midrun
+            .record_audit(&trigger, &outcome, latency_ms, usage);
+
+        match &outcome {
+            crate::qa::midrun::MidrunAuditOutcome::OnTrack { rationale } => {
+                let summary = if rationale.is_empty() {
+                    format!("中段只读审计通过（静默放行，耗时 {latency_ms} ms）")
+                } else {
+                    format!("中段只读审计通过（耗时 {latency_ms} ms）：{rationale}")
+                };
+                self.role_event(&quality, &binding.model, RoleStatus::Completed, summary, usage)
+                    .await?;
+                self.runner
+                    .store
+                    .put_decision(&Decision {
+                        id: DecisionId::new(),
+                        task_id: self.task,
+                        agent_id: node.id,
+                        applies_at: self.runner.store.last_event_seq(self.task).await?,
+                        deviation: DeviationLevel::None,
+                        level: InterventionLevel::Allow,
+                        rationale: rationale.clone(),
+                        instruction: None,
+                        confidence: 0.85,
+                    })
+                    .await?;
+            }
+            crate::qa::midrun::MidrunAuditOutcome::CourseCorrect {
+                deviation_types,
+                preserve,
+                correction,
+                rationale,
+            } => {
+                let intervention = crate::qa::midrun::format_correction_intervention(
+                    deviation_types,
+                    preserve,
+                    correction,
+                    preferred_language,
+                );
+                let summary = format!(
+                    "中段独立审计发出纠偏（耗时 {latency_ms} ms）：{}",
+                    if rationale.is_empty() {
+                        correction.as_str()
+                    } else {
+                        rationale.as_str()
+                    }
+                );
+                self.role_event(&quality, &binding.model, RoleStatus::Completed, summary, usage)
+                    .await?;
+                self.runner
+                    .store
+                    .put_decision(&Decision {
+                        id: DecisionId::new(),
+                        task_id: self.task,
+                        agent_id: node.id,
+                        applies_at: self.runner.store.last_event_seq(self.task).await?,
+                        deviation: DeviationLevel::Moderate,
+                        level: InterventionLevel::Correct,
+                        rationale: rationale.clone(),
+                        instruction: Some(intervention.clone()),
+                        confidence: 0.9,
+                    })
+                    .await?;
+                executor.inject_intervention(intervention);
+            }
+            crate::qa::midrun::MidrunAuditOutcome::Skipped { reason, .. } => {
+                tracing::debug!(
+                    task_id = %self.task,
+                    agent_id = %node.id,
+                    %reason,
+                    "mid-run audit skipped safely"
+                );
+            }
+        }
+
+        executor.checkpoint(Some(control), None).await?;
+        Ok(())
+    }
+
+    async fn record_midrun_delivery_outcome(
+        &self,
+        node: &AgentNode,
+        control: &mut ExecutionControl,
+        passed: bool,
+    ) {
+        let Some(attribution) = control.midrun.note_final_qa_verdict(passed) else {
+            return;
+        };
+        let model_id = node
+            .model_binding
+            .as_ref()
+            .map(|b| b.model_override.clone())
+            .filter(|m| !m.is_empty())
+            .unwrap_or_else(|| "quality_gate".into());
+        let connection_id = node
+            .model_binding
+            .as_ref()
+            .map(|b| b.profile_id.clone())
+            .unwrap_or_default();
+        let transport = self
+            .runner
+            .store
+            .latest_agent_transport(self.task, node.id)
+            .await
+            .unwrap_or(polaris_core::ExecutionTransport::Functions);
+        let profile = self
+            .runner
+            .store
+            .resolve_prompt_profile_for(&model_id, None);
+        let detail = serde_json::to_string(&attribution).ok();
+        self.runner
+            .store
+            .record_behavior_event(crate::calibration::BehaviorEventInput {
+                task_id: self.task,
+                workspace: String::new(),
+                agent_id: Some(node.id),
+                role: AgentRole::QualityGate,
+                connection_id,
+                model: model_id,
+                transport,
+                profile,
+                kind: crate::calibration::BehaviorEventKind::MidrunAuditOutcome,
+                detail,
+            })
+            .await;
+    }
 }
 
 #[cfg(test)]

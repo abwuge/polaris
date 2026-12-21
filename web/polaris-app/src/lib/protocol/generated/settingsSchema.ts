@@ -117,6 +117,11 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "review_tail_bytes": 512,
     "review_operation_bytes": 240,
     "workspace_summary_paths": 100,
+    "midrun_audit_max_per_task": 2,
+    "midrun_audit_cooldown_steps": 4,
+    "midrun_audit_repeat_failures": 3,
+    "midrun_audit_file_churn": 4,
+    "midrun_audit_unverified_writes": 6,
     "query_cache_entries": 128,
     "embedding_timeout_secs": 30,
     "recall_min_pct": 10,
@@ -660,6 +665,36 @@ export const TUNING_GROUPS = [
         "key": "workspace_summary_paths",
         "min": 1,
         "max": 4096,
+        "unit": ""
+      },
+      {
+        "key": "midrun_audit_max_per_task",
+        "min": 0,
+        "max": 10,
+        "unit": ""
+      },
+      {
+        "key": "midrun_audit_cooldown_steps",
+        "min": 0,
+        "max": 64,
+        "unit": ""
+      },
+      {
+        "key": "midrun_audit_repeat_failures",
+        "min": 1,
+        "max": 20,
+        "unit": ""
+      },
+      {
+        "key": "midrun_audit_file_churn",
+        "min": 2,
+        "max": 32,
+        "unit": ""
+      },
+      {
+        "key": "midrun_audit_unverified_writes",
+        "min": 2,
+        "max": 64,
         "unit": ""
       }
     ]

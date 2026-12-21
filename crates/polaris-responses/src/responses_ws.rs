@@ -95,6 +95,7 @@ enum ExchangeError {
     Inference(LlmError),
 }
 
+#[allow(clippy::large_enum_variant)]
 enum OpenOutcome {
     Connected(Box<Connection>),
     Failed { permanent_hint: bool },

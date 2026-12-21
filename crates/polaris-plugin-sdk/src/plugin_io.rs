@@ -907,7 +907,7 @@ mod tests {
             |_m, d| async move { Ok(d) },
             32,
         ));
-        host_in.write_all(&vec![b'x'; 64]).await.unwrap();
+        host_in.write_all(&[b'x'; 64]).await.unwrap();
         let err = plugin.await.unwrap().unwrap_err();
         assert!(err.to_string().contains("超出上限"), "{err}");
     }
@@ -1024,11 +1024,13 @@ while IFS= read -r line; do
   esac
 done
 "#;
-        let mut policy = WorkerPolicy::default();
-        policy.max_in_flight = 1;
-        policy.request = Duration::from_secs(2);
-        policy.model_connect = Duration::from_millis(20);
-        policy.model_idle = Duration::from_millis(130); // total watchdog = 150ms
+        let policy = WorkerPolicy {
+            max_in_flight: 1,
+            request: Duration::from_secs(2),
+            model_connect: Duration::from_millis(20),
+            model_idle: Duration::from_millis(130), // total watchdog = 150ms
+            ..WorkerPolicy::default()
+        };
 
         let worker = Worker::start_with_args(
             Path::new("/bin/sh"),
