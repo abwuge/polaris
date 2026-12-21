@@ -22,12 +22,21 @@
 </script>
 
 <script lang="ts">
-  import { ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight } from "@lucide/svelte";
+  import { Check, ChevronDown, ChevronLeft, ChevronRight, ChevronsLeft, ChevronsRight, Copy } from "@lucide/svelte";
   import { onDestroy, untrack } from "svelte";
   import { SvelteMap } from "svelte/reactivity";
   import type { Event, ModelUsageReceipt } from "../lib/protocol/generated";
   import { formatTime } from "../lib/format";
   import { currentLocale, effortLabel, roleLabel, t } from "../lib/i18n";
+  import {
+    computeGroupCacheHitRate,
+    computeTokenSharePct,
+    copyTextWithFallback,
+    formatUsageMarkdownTable,
+    sortUsageGroups,
+    summarizeUsageGroups,
+    type UsageSortKey,
+  } from "../lib/team-insights";
 
   let { session, active }: { session: Session; active: boolean } = $props();
 
@@ -39,6 +48,8 @@
     role: string;
     effort?: string;
     connection?: string;
+    callCount: number;
+    latestSeq: number;
     receipts: Receipt[];
   };
 
@@ -46,9 +57,15 @@
   // window slides or its inspector closes; discard them when leaving the task.
   const receipts = new SvelteMap<number, ModelUsageReceipt>();
   let disposed = false;
-  onDestroy(() => { disposed = true; });
+  let copiedTable = $state(false);
+  let copyTimer: ReturnType<typeof setTimeout> | null = null;
+  onDestroy(() => {
+    disposed = true;
+    if (copyTimer) clearTimeout(copyTimer);
+  });
 
   let open = $state(false);
+  let sortBy = $state<UsageSortKey>("recent");
   const pageSize = 20;
   let expanded = $state<string | null>(null);
   // null follows the newest activity. Anchor older pages to an actual
@@ -166,7 +183,7 @@
         group = {
           key, model, role, effort,
           connection: session.providers.find((p) => p.profile.id === profile)?.profile.name,
-          input: 0, output: 0, cached: 0, unknown: 0, receipts: [],
+          input: 0, output: 0, cached: 0, unknown: 0, callCount: 0, latestSeq: seq, receipts: [],
         };
         grouped.set(key, group);
       }
@@ -176,10 +193,70 @@
       group.output += output;
       group.cached += cached;
       group.unknown += unknown;
+      group.callCount += 1;
+      if (seq > group.latestSeq) group.latestSeq = seq;
       group.receipts.push({ input, output, cached, unknown, seq, timestamp });
     }
     return [...grouped.values()];
   });
+
+  const summary = $derived(summarizeUsageGroups(groups));
+  const sortedGroups = $derived(sortUsageGroups(groups, sortBy));
+
+  const sortOptions = $derived<Array<{ key: UsageSortKey; label: string }>>([
+    { key: "recent", label: t("activity.usageSortRecent") },
+    { key: "tokens", label: t("activity.usageSortTokens") },
+    { key: "cache_rate", label: t("activity.usageSortCache") },
+    { key: "calls", label: t("activity.usageSortCalls") },
+  ]);
+
+  function groupAnnotation(group: Group): string {
+    return [roleLabel(group.role), group.effort && effortLabel(group.effort), group.connection]
+      .filter(Boolean)
+      .join(" · ");
+  }
+
+  async function handleCopyUsageTable() {
+    const rows = sortedGroups.map((group) => {
+      const rate = computeGroupCacheHitRate(group);
+      return {
+        model: group.model,
+        config: groupAnnotation(group),
+        calls: integer.format(group.callCount),
+        input: integer.format(group.input),
+        output: integer.format(group.output),
+        cached: group.input > group.unknown ? integer.format(group.cached) : "—",
+        cacheRate: rate !== null ? `${rate}%` : "—",
+      };
+    });
+    const table = formatUsageMarkdownTable(
+      rows,
+      {
+        calls: integer.format(summary.totalCalls),
+        input: integer.format(summary.totalInput),
+        output: integer.format(summary.totalOutput),
+        cached: summary.knownInput > 0 ? integer.format(summary.totalCached) : "—",
+        cacheRate: summary.cacheHitRatePct !== null ? `${summary.cacheHitRatePct}%` : "—",
+      },
+      {
+        model: t("activity.tableModel"),
+        config: t("activity.tableConfig"),
+        calls: t("activity.tableCalls"),
+        input: t("activity.tableInput"),
+        output: t("activity.tableOutput"),
+        cached: t("activity.tableCached"),
+        cacheRate: t("activity.tableCacheRate"),
+        total: t("activity.tableTotal"),
+      },
+    );
+    const ok = await copyTextWithFallback(table);
+    if (!ok) return;
+    copiedTable = true;
+    if (copyTimer) clearTimeout(copyTimer);
+    copyTimer = setTimeout(() => {
+      copiedTable = false;
+    }, 1800);
+  }
 </script>
 
 {#snippet counts(row: Counts)}
@@ -209,12 +286,89 @@
       {:else if missing && loading}
         <p class="muted usage-status" role="status">{t("activity.usageLoading")}</p>
       {/if}
-      {#each groups as group (group.key)}
-        {@const annotation = [roleLabel(group.role), group.effort && effortLabel(group.effort), group.connection].filter(Boolean).join(" · ")}
+
+      {#if groups.length > 0}
+        <div class="usage-overview">
+          <div class="overview-top">
+            <div class="overview-kpis tabular">
+              <span>{t("activity.usageTotalIn", { count: integer.format(summary.totalInput) })}</span>
+              <span>{t("activity.usageTotalOut", { count: integer.format(summary.totalOutput) })}</span>
+              <span>{t("activity.usageCalls", { count: integer.format(summary.totalCalls) })}</span>
+              {#if summary.cacheHitRatePct !== null}
+                <span class="kpi-cache">{t("activity.usageCacheHit", { pct: summary.cacheHitRatePct })}</span>
+              {/if}
+            </div>
+            <button
+              type="button"
+              class="copy-table-btn"
+              class:copied={copiedTable}
+              title={t("activity.copyUsageTableTitle")}
+              aria-label={t("activity.copyUsageTableTitle")}
+              onclick={() => void handleCopyUsageTable()}
+            >
+              {#if copiedTable}
+                <Check size={12} />
+                <span>{t("activity.copiedUsageTable")}</span>
+              {:else}
+                <Copy size={12} />
+                <span>{t("activity.copyUsageTable")}</span>
+              {/if}
+            </button>
+          </div>
+
+          {#if summary.knownInput > 0 && summary.cacheHitRatePct !== null}
+            <div
+              class="cache-bar-wrap"
+              aria-label={t("activity.usageCacheBarLabel", {
+                pct: summary.cacheHitRatePct,
+                cached: integer.format(summary.totalCached),
+                uncached: integer.format(summary.totalUncached),
+              })}
+            >
+              <div class="cache-bar" aria-hidden="true">
+                <div class="cache-bar-hit" style={`width: ${summary.cachedPctOfKnown}%`}></div>
+                <div class="cache-bar-miss" style={`width: ${summary.uncachedPctOfKnown}%`}></div>
+              </div>
+              <div class="cache-bar-legend tabular">
+                <span class="legend-hit">{t("ws.kpi.cached", { count: integer.format(summary.totalCached) })}</span>
+                <span class="legend-miss">{t("ws.kpi.uncached", { count: integer.format(summary.totalUncached) })}</span>
+              </div>
+            </div>
+          {/if}
+
+          {#if groups.length >= 2}
+            <div class="sort-bar" role="group" aria-label={t("activity.usageSortLabel")}>
+              {#each sortOptions as opt (opt.key)}
+                <button
+                  type="button"
+                  class="sort-btn"
+                  class:active={sortBy === opt.key}
+                  aria-pressed={sortBy === opt.key}
+                  onclick={() => (sortBy = opt.key)}
+                >
+                  {opt.label}
+                </button>
+              {/each}
+            </div>
+          {/if}
+        </div>
+      {/if}
+
+      {#each sortedGroups as group (group.key)}
+        {@const annotation = groupAnnotation(group)}
         {@const length = group.receipts.length}
+        {@const groupCacheRate = computeGroupCacheHitRate(group)}
+        {@const sharePct = computeTokenSharePct(group.input + group.output, summary.totalTokens)}
         <div class="usage-row">
           <div class="heading">
-            <strong>{group.model}</strong>
+            <div class="heading-title">
+              <strong>{group.model}</strong>
+              {#if groupCacheRate !== null}
+                <span class="cache-rate-badge tabular">
+                  {t("activity.usageCacheHitShort", { pct: groupCacheRate })}
+                </span>
+              {/if}
+            </div>
             {#if length > 1}
               {@const label = t("activity.receipts", { count: integer.format(length) })}
               <button type="button" class="sm ghost" aria-expanded={expanded === group.key}
@@ -231,6 +385,11 @@
           </div>
           <span class="muted">{annotation}</span>
           {@render counts(group)}
+          {#if groups.length >= 2 && summary.totalTokens > 0}
+            <div class="share-track" title={t("activity.usageShareTitle", { pct: sharePct })}>
+              <div class="share-fill" style={`width: ${sharePct}%`}></div>
+            </div>
+          {/if}
           {#if expanded === group.key && length > 1}
             {@const start = anchor === null ? 0 : Math.max(0, group.receipts.findIndex(r => r.seq === anchor))}
             {@const end = Math.min(length, start + pageSize)}
@@ -271,8 +430,114 @@
 
 <style>
   .usage-details { flex-shrink: 0; font-size: 12px; }
-  details[open] summary :global(svg) { transform: rotate(180deg); }
+  details[open] > summary :global(svg) { transform: rotate(180deg); }
   .usage-status { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 8px; margin: 0; padding: 4px 12px 8px; }
+  .usage-overview {
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    padding: 8px 12px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+  }
+  .overview-top {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .overview-kpis {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px 8px;
+    font-size: 11px;
+    color: var(--text-secondary);
+    min-width: 0;
+  }
+  .kpi-cache {
+    color: var(--status-success);
+    font-weight: 600;
+  }
+  .copy-table-btn {
+    padding: 3px 7px;
+    font-size: 11px;
+    gap: 4px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+  }
+  .copy-table-btn:hover:not(:disabled) {
+    background: var(--bg-elevated);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+  .copy-table-btn.copied {
+    color: var(--status-success);
+    border-color: color-mix(in srgb, var(--status-success) 38%, transparent);
+    background: var(--status-success-soft);
+  }
+  .cache-bar-wrap {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .cache-bar {
+    display: flex;
+    width: 100%;
+    height: 6px;
+    border-radius: var(--radius-pill);
+    overflow: hidden;
+    background: var(--bg-surface-2);
+  }
+  .cache-bar-hit {
+    height: 100%;
+    background: var(--status-success);
+    transition: width 0.2s ease;
+  }
+  .cache-bar-miss {
+    height: 100%;
+    background: color-mix(in srgb, var(--text-muted) 35%, transparent);
+    transition: width 0.2s ease;
+  }
+  .cache-bar-legend {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 2px 8px;
+    font-size: 10.5px;
+    color: var(--text-muted);
+  }
+  .legend-hit {
+    color: var(--status-success);
+  }
+  .sort-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .sort-btn {
+    padding: 2px 7px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+  .sort-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+  .sort-btn.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
   .usage-row {
     display: grid;
     gap: 4px;
@@ -281,7 +546,39 @@
     overflow-wrap: anywhere;
   }
   .heading, .receipt-pages { display: flex; align-items: center; justify-content: space-between; }
-  .heading { gap: 8px; }
+  .heading { gap: 8px; flex-wrap: wrap; }
+  .heading-title {
+    display: inline-flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+  }
+  .cache-rate-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: var(--radius-pill);
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--status-success);
+    background: var(--status-success-soft);
+    border: 1px solid color-mix(in srgb, var(--status-success) 30%, transparent);
+  }
+  .share-track {
+    width: 100%;
+    height: 3px;
+    margin-top: 2px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface-2);
+    overflow: hidden;
+  }
+  .share-fill {
+    height: 100%;
+    border-radius: var(--radius-pill);
+    background: color-mix(in srgb, var(--accent) 55%, transparent);
+    transition: width 0.2s ease;
+  }
   .receipt-pages { font-size: 11.5px; text-align: center; }
   .receipt-pages button { width: 26px; }
   .receipt-pages button:hover:not(:disabled) { background: var(--bg-elevated); }

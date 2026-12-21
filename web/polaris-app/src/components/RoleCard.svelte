@@ -8,8 +8,9 @@
   } from "@lucide/svelte";
   import type { AgentNode, Event } from "../lib/protocol/generated";
   import { memberLabel } from "../lib/chat";
-  import { agentStatusDetail, agentStatusLabel } from "../lib/i18n";
+  import { agentStatusDetail, agentStatusLabel, effortLabel, t } from "../lib/i18n";
   import { formatTokens } from "../lib/format";
+  import { computeTokenCacheMetrics } from "../lib/team-insights";
 
   let {
     node,
@@ -39,14 +40,12 @@
   );
 
   const signal = $derived(roleEvents.at(-1) ?? null);
-  const totalTokens = $derived(
-    roleEvents.reduce(
-      (sum, ev) =>
-        ev.type === "role_activity"
-          ? sum + (ev.input_tokens || 0) + (ev.output_tokens || 0)
-          : sum,
-      0,
-    ),
+  const metrics = $derived(computeTokenCacheMetrics(roleEvents));
+  const totalTokens = $derived(metrics.total);
+  const effort = $derived(node.model_binding?.reasoning_effort ?? null);
+  const effortText = $derived(effort ? effortLabel(effort) : null);
+  const showCacheBadge = $derived(
+    metrics.cacheHitRatePct !== null && metrics.cached > 0,
   );
 
   const isRunning = $derived(
@@ -67,6 +66,9 @@
     node.status === "failed" ||
       node.status === "waiting" ||
       node.status === "cancelled",
+  );
+  const showMeta = $derived(
+    Boolean(signal?.model || effortText || showCacheBadge || totalTokens > 0 || messageCount > 0),
   );
 </script>
 
@@ -117,12 +119,36 @@
       <p class="member-summary">{summaryText}</p>
     {/if}
 
-    {#if signal?.model || totalTokens > 0 || messageCount > 0}
+    {#if showMeta}
       <div class="member-meta">
-        {#if signal?.model}
-          <span class="member-model">{signal.model}</span>
+        {#if signal?.model || effortText}
+          <span class="member-model-group">
+            {#if signal?.model}
+              <span class="member-model">{signal.model}</span>
+            {/if}
+            {#if effortText}
+              <span
+                class="member-badge effort"
+                title={t("roleTree.effortTitle", { effort: effortText })}
+              >
+                {effortText}
+              </span>
+            {/if}
+          </span>
         {/if}
         <span class="member-counters">
+          {#if showCacheBadge && metrics.cacheHitRatePct !== null}
+            <span
+              class="member-badge cache tabular"
+              title={t("roleTree.cacheHitTitle", {
+                pct: metrics.cacheHitRatePct,
+                cached: formatTokens(metrics.cached),
+                known: formatTokens(metrics.knownInput),
+              })}
+            >
+              {t("roleTree.cacheHit", { pct: metrics.cacheHitRatePct })}
+            </span>
+          {/if}
           {#if totalTokens > 0}
             <span class="tabular">{formatTokens(totalTokens)} tok</span>
           {/if}
@@ -140,6 +166,8 @@
 
 <style>
   .member-row {
+    flex: 1;
+    min-width: 0;
     width: 100%;
     display: flex;
     align-items: flex-start;
@@ -262,12 +290,21 @@
 
   .member-meta {
     display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
-    gap: 6px;
+    gap: 3px 6px;
     font-size: 10.5px;
     color: var(--text-muted);
-    margin-top: 1px;
+    margin-top: 2px;
+  }
+
+  .member-model-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    min-width: 0;
+    max-width: 100%;
   }
 
   .member-model {
@@ -277,10 +314,38 @@
     white-space: nowrap;
   }
 
+  .member-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 0 5px;
+    height: 16px;
+    border-radius: var(--radius-pill);
+    font-size: 10px;
+    font-weight: 550;
+    line-height: 1;
+    white-space: nowrap;
+    flex-shrink: 0;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface-2);
+    color: var(--text-secondary);
+  }
+
+  .member-badge.effort {
+    border-color: color-mix(in srgb, var(--status-info) 28%, transparent);
+    background: var(--status-info-soft);
+    color: var(--status-info);
+  }
+
+  .member-badge.cache {
+    border-color: color-mix(in srgb, var(--status-success) 30%, transparent);
+    background: var(--status-success-soft);
+    color: var(--status-success);
+  }
+
   .member-counters {
     display: inline-flex;
     align-items: center;
-    gap: 6px;
+    gap: 5px;
     flex-shrink: 0;
     margin-left: auto;
   }
