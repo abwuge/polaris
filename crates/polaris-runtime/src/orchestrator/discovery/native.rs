@@ -112,6 +112,8 @@ fn action(
     }
 }
 
+pub(super) const MAX_NATIVE_DISCOVERY_ROUNDS: usize = 8;
+
 impl RunContext {
     pub(super) async fn gather_native(
         &self,
@@ -145,6 +147,8 @@ impl RunContext {
             request.tools = assignment.tools.clone();
         }
         let mut queries = Queries::default();
+        let mut rounds = 0usize;
+        let mut closing_round = false;
         self.role_event(
             node,
             scout.model(),
@@ -260,7 +264,44 @@ impl RunContext {
                     }
                     return Ok(ready.then_some(Seed::Native(seed)));
                 }
+                Ok(DiscoveryAction::Calls(_)) if closing_round => {
+                    tracing::info!(
+                        task = %self.task,
+                        agent = %node.id,
+                        rounds,
+                        observed = queries.observed,
+                        "native shared discovery exceeded round limit during closing turn; falling back cleanly"
+                    );
+                    self.role_event(
+                        node,
+                        scout.model(),
+                        RoleStatus::Completed,
+                        "共同调查已达轮次上限，改为独立执行".into(),
+                        TokenUsage::default(),
+                    )
+                    .await?;
+                    return Ok(None);
+                }
                 Ok(DiscoveryAction::Calls(calls)) => calls,
+                Err(error) if closing_round => {
+                    tracing::info!(
+                        task = %self.task,
+                        agent = %node.id,
+                        rounds,
+                        observed = queries.observed,
+                        %error,
+                        "native shared discovery closing turn did not signal READY; falling back cleanly"
+                    );
+                    self.role_event(
+                        node,
+                        scout.model(),
+                        RoleStatus::Completed,
+                        "共同调查已达轮次上限，改为独立执行".into(),
+                        TokenUsage::default(),
+                    )
+                    .await?;
+                    return Ok(None);
+                }
                 Err(error) => {
                     tracing::warn!(
                         task = %self.task,
@@ -315,6 +356,20 @@ impl RunContext {
                         return Err(RoleError::new("共同调查缺少工具结果").into());
                     };
                     request.messages.push(user(content));
+                }
+            }
+            rounds += 1;
+            if rounds >= MAX_NATIVE_DISCOVERY_ROUNDS {
+                closing_round = true;
+                if native {
+                    request.tools.clear();
+                    request.messages.push(user(
+                        "Shared discovery reached the round limit. Stop calling tools and reply READY now to hand off to workers.".into(),
+                    ));
+                } else {
+                    request.messages.push(user(
+                        "Shared discovery reached the round limit. Stop calling tools and reply {\"step\":\"ready\"} now.".into(),
+                    ));
                 }
             }
         }

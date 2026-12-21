@@ -16,6 +16,7 @@ pub(super) struct Discovery {
 }
 struct ReadyDiscovery {
     seed: Option<Seed>,
+    client: Arc<dyn LlmClient>,
     model: ModelId,
     binding: Option<RoleSettings>,
     identity: Option<u64>,
@@ -304,6 +305,7 @@ impl Discovery {
                     );
                     *phase = Phase::Ready(Box::new(ReadyDiscovery {
                         seed: Some(seed),
+                        client: binding.client.clone(),
                         model: binding.model.clone(),
                         binding: node.model_binding.clone(),
                         identity: binding.client.execution_identity(),
@@ -351,6 +353,7 @@ impl Discovery {
                 identity,
                 reads,
                 manifest,
+                client: _,
             } = ready.as_ref();
             let homogeneous = model == &binding.model
                 && assigned == &node.model_binding
@@ -386,6 +389,32 @@ impl Discovery {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn finish(&self) {
+        let to_forget = {
+            let mut phase = self.phase.lock().await;
+            if let Phase::Ready(ready) = &mut *phase {
+                if let Some(Seed::Provider(session)) = ready.seed.take() {
+                    Some((ready.client.clone(), session.id.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((client, seed_id)) = to_forget {
+            if let Some(agent) = client.agent() {
+                if let Err(error) = agent.forget(&seed_id).await {
+                    tracing::debug!(
+                        %error,
+                        seed_id,
+                        "failed to forget shared discovery checkpoint on batch finish"
+                    );
+                }
+            }
+        }
     }
 }
 
@@ -457,101 +486,158 @@ impl RunContext {
                     return Err(RoleError::new(llm_err.to_string()).into());
                 }
             };
-            self.role_event(
-                node,
-                scout.model(),
-                RoleStatus::Running,
-                "正在收集并行任务的共同材料".into(),
-                TokenUsage::default(),
-            )
-            .await?;
-            let mut queries = Queries::default();
-            let mut retry_delay = None;
-            loop {
-                self.check_budget().await?;
-                let polled = match seed.session.poll().await {
-                    Ok(events) => events,
-                    Err(error) => {
-                        let llm_err = crate::llm::agent_evidence::provider_error(error);
-                        if let LlmError::Transient { kind, retry_after, detail } = llm_err {
-                            if queries.observed == 0 {
-                                if let Some(wait) =
-                                    retry_budget.next_wait(kind, retry_after, detail.as_deref())
-                                {
-                                    tracing::warn!(
-                                        kind = %kind,
-                                        detail = detail.as_deref().unwrap_or(""),
-                                        retry = wait.attempt,
-                                        outage_probe = wait.outage_probe,
-                                        delay_ms = wait.delay.as_millis(),
-                                        "retrying shared discovery after transient poll error"
-                                    );
-                                    retry_delay = Some(wait.delay);
-                                    break;
+            enum SeedLoopOutcome {
+                Ready,
+                NotReady,
+                Retry(std::time::Duration),
+            }
+            let seed_id = seed.id.clone();
+            let step_result: Result<SeedLoopOutcome> = async {
+                self.role_event(
+                    node,
+                    scout.model(),
+                    RoleStatus::Running,
+                    "正在收集并行任务的共同材料".into(),
+                    TokenUsage::default(),
+                )
+                .await?;
+                let mut queries = Queries::default();
+                loop {
+                    self.check_budget().await?;
+                    let polled = match seed.session.poll().await {
+                        Ok(events) => events,
+                        Err(error) => {
+                            let llm_err = crate::llm::agent_evidence::provider_error(error);
+                            if let LlmError::Transient { kind, retry_after, detail } = llm_err {
+                                if queries.observed == 0 {
+                                    if let Some(wait) =
+                                        retry_budget.next_wait(kind, retry_after, detail.as_deref())
+                                    {
+                                        tracing::warn!(
+                                            kind = %kind,
+                                            detail = detail.as_deref().unwrap_or(""),
+                                            retry = wait.attempt,
+                                            outage_probe = wait.outage_probe,
+                                            delay_ms = wait.delay.as_millis(),
+                                            "retrying shared discovery after transient poll error"
+                                        );
+                                        return Ok(SeedLoopOutcome::Retry(wait.delay));
+                                    }
                                 }
+                                return Err(RoleError::new(
+                                    LlmError::transient_with_retry(kind, retry_after, detail)
+                                        .to_string(),
+                                )
+                                .into());
                             }
-                            return Err(RoleError::new(LlmError::transient_with_retry(kind, retry_after, detail).to_string()).into());
+                            return Err(RoleError::new(llm_err.to_string()).into());
                         }
-                        return Err(RoleError::new(llm_err.to_string()).into());
-                    }
-                };
-                let mut events = polled.into_iter();
-                while let Some(event) = events.next() {
-                    match event {
-                        AgentEvent::Text(_) | AgentEvent::Progress => {}
-                        AgentEvent::Failed(reason) => return Err(RoleError::new(reason).into()),
-                        AgentEvent::Transient {
-                            kind,
-                            message,
-                            retry_after,
-                        } => {
-                            if queries.observed == 0 {
-                                if let Some(wait) = retry_budget.next_wait(
-                                    kind,
-                                    retry_after,
-                                    Some(message.as_str()),
-                                ) {
-                                    tracing::warn!(
-                                        kind = %kind,
-                                        detail = %message,
-                                        retry = wait.attempt,
-                                        outage_probe = wait.outage_probe,
-                                        delay_ms = wait.delay.as_millis(),
-                                        "retrying shared discovery after transient failure"
-                                    );
-                                    retry_delay = Some(wait.delay);
-                                    break;
+                    };
+                    let mut events = polled.into_iter();
+                    while let Some(event) = events.next() {
+                        match event {
+                            AgentEvent::Text(_) | AgentEvent::Progress => {}
+                            AgentEvent::Failed(reason) => return Err(RoleError::new(reason).into()),
+                            AgentEvent::Transient {
+                                kind,
+                                message,
+                                retry_after,
+                            } => {
+                                if queries.observed == 0 {
+                                    if let Some(wait) = retry_budget.next_wait(
+                                        kind,
+                                        retry_after,
+                                        Some(message.as_str()),
+                                    ) {
+                                        tracing::warn!(
+                                            kind = %kind,
+                                            detail = %message,
+                                            retry = wait.attempt,
+                                            outage_probe = wait.outage_probe,
+                                            delay_ms = wait.delay.as_millis(),
+                                            "retrying shared discovery after transient failure"
+                                        );
+                                        return Ok(SeedLoopOutcome::Retry(wait.delay));
+                                    }
                                 }
-                            }
-                            return Err(RoleError::new(
-                                LlmError::transient_with_retry(kind, retry_after, Some(message))
+                                return Err(RoleError::new(
+                                    LlmError::transient_with_retry(
+                                        kind,
+                                        retry_after,
+                                        Some(message),
+                                    )
                                     .to_string(),
-                            )
-                            .into());
-                        }
-                        AgentEvent::Finished { usage } => {
-                            let usage = usage.unwrap_or_default();
-                            self.charge(usage, 1).await?;
-                            let (ready, label) = queries.outcome(events.len() == 0);
-                            self.role_event(node, scout.model(), RoleStatus::Completed, label, usage).await?;
-                            return Ok(ready.then(|| Seed::Provider(Arc::new(seed))));
-                        }
-                        AgentEvent::Tool(call) => {
-                            let reply = self.observe_shared(node, scout, &mut queries, call, &tools).await?;
-                            seed.session.input(reply).await.map_err(provider)?;
+                                )
+                                .into());
+                            }
+                            AgentEvent::Finished { usage } => {
+                                let usage = usage.unwrap_or_default();
+                                self.charge(usage, 1).await?;
+                                let (ready, label) = queries.outcome(events.len() == 0);
+                                self.role_event(
+                                    node,
+                                    scout.model(),
+                                    RoleStatus::Completed,
+                                    label,
+                                    usage,
+                                )
+                                .await?;
+                                return Ok(if ready {
+                                    SeedLoopOutcome::Ready
+                                } else {
+                                    SeedLoopOutcome::NotReady
+                                });
+                            }
+                            AgentEvent::Tool(call) => {
+                                let reply = self
+                                    .observe_shared(node, scout, &mut queries, call, &tools)
+                                    .await?;
+                                seed.session.input(reply).await.map_err(provider)?;
+                            }
                         }
                     }
-                }
-                if retry_delay.is_some() {
-                    break;
                 }
             }
-            if let Some(delay) = retry_delay {
-                drop(seed);
-                if !crate::llm::retry::sleep_for_retry(delay).await {
-                    return Err(OrchestratorError::PausedForUpdate);
+            .await;
+
+            match step_result {
+                Ok(SeedLoopOutcome::Ready) => return Ok(Some(Seed::Provider(Arc::new(seed)))),
+                Ok(SeedLoopOutcome::NotReady) => {
+                    drop(seed);
+                    if let Err(error) = client.forget(&seed_id).await {
+                        tracing::debug!(
+                            %error,
+                            seed_id,
+                            "failed to forget non-ready shared discovery checkpoint"
+                        );
+                    }
+                    return Ok(None);
                 }
-                continue;
+                Ok(SeedLoopOutcome::Retry(delay)) => {
+                    drop(seed);
+                    if let Err(error) = client.forget(&seed_id).await {
+                        tracing::debug!(
+                            %error,
+                            seed_id,
+                            "failed to forget retried shared discovery checkpoint"
+                        );
+                    }
+                    if !crate::llm::retry::sleep_for_retry(delay).await {
+                        return Err(OrchestratorError::PausedForUpdate);
+                    }
+                    continue;
+                }
+                Err(error) => {
+                    drop(seed);
+                    if let Err(forget_err) = client.forget(&seed_id).await {
+                        tracing::debug!(
+                            error = %forget_err,
+                            seed_id,
+                            "failed to forget failed shared discovery checkpoint"
+                        );
+                    }
+                    return Err(error);
+                }
             }
         }
     }

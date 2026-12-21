@@ -121,6 +121,9 @@ pub(super) async fn validate_inputs(
     Ok(())
 }
 
+const MAX_DREAM_PEERS_PER_ANCHOR: usize = 3;
+const MAX_ANCHOR_BACKOFF_SECS: i64 = 24 * 60 * 60;
+
 impl MemoryService {
     pub(super) async fn dream_once(
         &self,
@@ -152,16 +155,23 @@ impl MemoryService {
         }
 
         let anchor: Option<String> = sqlx::query_scalar(
-            "SELECT r.body FROM memory_records r LEFT JOIN memory_dream_reviews d ON d.memory_id=r.id
+            "SELECT r.body FROM memory_records r
+             LEFT JOIN memory_dream_reviews d ON d.memory_id=r.id
+             LEFT JOIN memory_dream_anchor_failures f ON f.memory_id=r.id AND f.version=r.version
              WHERE r.status IN ('active','tentative','conflict')
                AND (d.version IS NULL OR d.version<>r.version)
+               AND COALESCE(f.next_run,0)<=?
                AND NOT EXISTS(SELECT 1 FROM memory_revisions v WHERE v.memory_id=r.id AND v.version=r.version
                  AND json_extract(v.body,'$.actor')='dreaming' AND json_extract(v.body,'$.record.inference')=1)
-               AND EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
+               AND (EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
+                 OR json_extract(r.body,'$.purpose')='user_preference')
                AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records n ON n.id=l.parent_id
                  WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
-             ORDER BY COALESCE(d.checked_at,0), r.id LIMIT 1",
-        ).fetch_optional(&self.store.pool).await?;
+             ORDER BY COALESCE(f.failures,0), COALESCE(d.checked_at,0), r.id LIMIT 1",
+        )
+        .bind(now.timestamp())
+        .fetch_optional(&self.store.pool)
+        .await?;
         let Some(anchor) = anchor else {
             return Ok(false);
         };
@@ -210,22 +220,84 @@ impl MemoryService {
             Err(ref error) => ("failed", self.store.redact(&error.to_string()).await),
         };
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if result.is_ok() {
+        let next_run = if result.is_ok() {
             sqlx::query("INSERT OR REPLACE INTO memory_dream_clusters VALUES(?,?)")
                 .bind(&signature)
                 .bind(now.timestamp())
                 .execute(&mut *tx)
                 .await?;
-        }
+            sqlx::query("DELETE FROM memory_dream_anchor_failures WHERE memory_id=?")
+                .bind(&anchor.id)
+                .execute(&mut *tx)
+                .await?;
+            now.timestamp()
+        } else {
+            let prev_failures: i64 = sqlx::query_scalar(
+                "SELECT failures FROM memory_dream_anchor_failures WHERE memory_id=? AND version=?",
+            )
+            .bind(&anchor.id)
+            .bind(anchor.version)
+            .fetch_optional(&mut *tx)
+            .await?
+            .unwrap_or(0);
+            let failures = prev_failures.saturating_add(1);
+            let base = (settings.reflection_timeout_secs as i64).max(1);
+            let shift = (failures - 1).min(6) as u32;
+            let backoff = base
+                .saturating_mul(1i64 << shift)
+                .min(MAX_ANCHOR_BACKOFF_SECS);
+            let anchor_next_run = now.timestamp().saturating_add(backoff);
+            sqlx::query(
+                "INSERT INTO memory_dream_anchor_failures(memory_id,version,failures,next_run)
+                 VALUES(?,?,?,?)
+                 ON CONFLICT(memory_id) DO UPDATE SET
+                   version=excluded.version,
+                   failures=excluded.failures,
+                   next_run=excluded.next_run",
+            )
+            .bind(&anchor.id)
+            .bind(anchor.version)
+            .bind(failures)
+            .bind(anchor_next_run)
+            .execute(&mut *tx)
+            .await?;
+            let other_ready: bool = sqlx::query_scalar(
+                "SELECT EXISTS(
+                    SELECT 1 FROM memory_records r
+                    LEFT JOIN memory_dream_reviews d ON d.memory_id=r.id
+                    LEFT JOIN memory_dream_anchor_failures f ON f.memory_id=r.id AND f.version=r.version
+                    WHERE r.id<>?
+                      AND r.status IN ('active','tentative','conflict')
+                      AND (d.version IS NULL OR d.version<>r.version)
+                      AND COALESCE(f.next_run,0)<=?
+                      AND NOT EXISTS(SELECT 1 FROM memory_revisions v WHERE v.memory_id=r.id AND v.version=r.version
+                        AND json_extract(v.body,'$.actor')='dreaming' AND json_extract(v.body,'$.record.inference')=1)
+                      AND (EXISTS(SELECT 1 FROM memory_sources s WHERE s.memory_id=r.id)
+                        OR json_extract(r.body,'$.purpose')='user_preference')
+                      AND NOT EXISTS(SELECT 1 FROM memory_links l JOIN memory_records n ON n.id=l.parent_id
+                        WHERE l.child_id=r.id AND l.kind='supersedes' AND n.status IN ('active','tentative','conflict'))
+                 )",
+            )
+            .bind(&anchor.id)
+            .bind(now.timestamp())
+            .fetch_one(&mut *tx)
+            .await?;
+            if other_ready {
+                now.timestamp()
+            } else {
+                anchor_next_run
+            }
+        };
         sqlx::query("UPDATE memory_dream SET status=?,message=?,next_run=? WHERE id=1")
             .bind(status)
             .bind(message)
-            .bind(if result.is_ok() { now.timestamp() } else { now.timestamp().saturating_add(settings.reflection_timeout_secs as i64) })
+            .bind(next_run)
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
         self.store.notify_memory_changed();
-        if result.is_ok() && (!continue_review || !more_peers) {
+        if result.is_ok() && !more_peers {
+            let _ = continue_review;
             self.mark_dream_review(&anchor).await?;
         }
         Ok(true)
@@ -325,7 +397,8 @@ impl MemoryService {
             .then_with(|| b.0.updated_at.cmp(&a.0.updated_at)).then_with(|| a.0.id.cmp(&b.0.id)));
         let mut records = vec![anchor.clone()];
         let mut entries = vec![entry];
-        let mut peers = ranked.into_iter().peekable();
+        let mut more_peers = false;
+        let mut peers = ranked.into_iter().take(MAX_DREAM_PEERS_PER_ANCHOR);
         for (record, _) in peers.by_ref() {
             // Relate/merge/conflict compare two complete revisions. Process
             // further peer pairs on later idle passes without re-billing this pair.
@@ -336,12 +409,16 @@ impl MemoryService {
                 .bind(signature).fetch_one(&self.store.pool).await?;
             if seen { continue; }
             if let Some(entry) = self.dream_entry(&record).await? {
-                records.push(record);
-                entries.push(entry);
-                break;
+                if records.len() < 2 {
+                    records.push(record);
+                    entries.push(entry);
+                } else {
+                    more_peers = true;
+                    break;
+                }
             }
         }
-        Ok((records, entries, peers.peek().is_some()))
+        Ok((records, entries, more_peers))
     }
 
     async fn dream_vectors(

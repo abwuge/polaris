@@ -1055,6 +1055,12 @@ impl Store {
         };
         let mut rev = decode_revision_row(&row)
             .ok_or_else(|| StoreError::Invalid("校准记录损坏".into()))?;
+        if matches!(
+            rev.status,
+            CalibrationRevisionStatus::RolledBack | CalibrationRevisionStatus::AutoRolledBack
+        ) {
+            return Ok(rev);
+        }
         if rev.status != CalibrationRevisionStatus::Active {
             return Err(StoreError::Invalid("只能回滚当前生效中的校准版本".into()));
         }
@@ -1109,6 +1115,23 @@ impl Store {
         .bind(revision_id)
         .execute(&mut *tx)
         .await?;
+
+        if rev.previous_overrides.is_some() {
+            sqlx::query(
+                "UPDATE profile_calibration_revisions
+                 SET status = 'active'
+                 WHERE id = (
+                     SELECT id FROM profile_calibration_revisions
+                     WHERE scope_key = ? AND status = 'superseded' AND version < ?
+                     ORDER BY version DESC
+                     LIMIT 1
+                 )",
+            )
+            .bind(&scope_key)
+            .bind(rev.version as i64)
+            .execute(&mut *tx)
+            .await?;
+        }
 
         sqlx::query(
             "INSERT INTO app_settings(key, value) VALUES ('app', ?)
@@ -1499,5 +1522,62 @@ mod tests {
         assert_eq!(snap.profiles[0].metrics.qa_reworks, 2);
         let latest = snap.revisions.iter().find(|r| r.id == rev.id).unwrap();
         assert_eq!(latest.status, CalibrationRevisionStatus::AutoRolledBack);
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_previous_superseded_revision_and_is_idempotent() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let scope = ProfileScopeKey {
+            model: "gpt-5".into(),
+            role: AgentRole::Executor,
+            transport: ExecutionTransport::Functions,
+        };
+        let ov1 = ExecutionKnobOverrides {
+            review_receipt_kib: Some(16),
+            ..Default::default()
+        };
+        let ov2 = ExecutionKnobOverrides {
+            review_receipt_kib: Some(32),
+            ..Default::default()
+        };
+
+        let rev1 = store
+            .apply_calibration(scope.clone(), ov1.clone(), "v1".into())
+            .await
+            .unwrap();
+        let rev2 = store
+            .apply_calibration(scope.clone(), ov2.clone(), "v2".into())
+            .await
+            .unwrap();
+        assert_eq!(rev2.previous_overrides, Some(ov1.clone()));
+
+        // Rollback v2 -> v1 must be restored to active and app_settings must match v1.
+        let rolled = store
+            .rollback_calibration(&rev2.id, Some("revert v2".into()))
+            .await
+            .unwrap();
+        assert_eq!(rolled.status, CalibrationRevisionStatus::RolledBack);
+
+        let snap = store.behavior_profile_snapshot(None).await.unwrap();
+        let r1 = snap.revisions.iter().find(|r| r.id == rev1.id).unwrap();
+        let r2 = snap.revisions.iter().find(|r| r.id == rev2.id).unwrap();
+        assert_eq!(r1.status, CalibrationRevisionStatus::Active);
+        assert_eq!(r2.status, CalibrationRevisionStatus::RolledBack);
+        let settings = store.load_app_settings().await.unwrap();
+        assert_eq!(
+            settings.execution_overrides.get(&scope.canonical_key()),
+            Some(&ov1)
+        );
+
+        // Concurrent/duplicate rollback of v2 is idempotent and leaves v1 active.
+        let again = store
+            .rollback_calibration(&rev2.id, Some("duplicate".into()))
+            .await
+            .unwrap();
+        assert_eq!(again.status, CalibrationRevisionStatus::RolledBack);
+        let snap2 = store.behavior_profile_snapshot(None).await.unwrap();
+        let r1_after = snap2.revisions.iter().find(|r| r.id == rev1.id).unwrap();
+        assert_eq!(r1_after.status, CalibrationRevisionStatus::Active);
     }
 }

@@ -11,6 +11,8 @@ use std::{
 };
 
 pub const REMOTE_PROVIDER: &str = "remote";
+const MAX_REMOTE_EMBEDDING_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const REMOTE_EMBEDDING_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 type Encoded = Vec<Vec<f32>>;
 
 #[derive(Clone)]
@@ -66,9 +68,18 @@ pub struct Embeddings {
     status_changed: Arc<tokio::sync::Notify>,
 }
 
+fn default_http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(REMOTE_EMBEDDING_CONNECT_TIMEOUT)
+}
+
 impl Embeddings {
     pub fn new(home: PathBuf) -> Self {
-        Self::with_http_client(home, reqwest::Client::new())
+        let http = default_http_client_builder()
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self::with_http_client(home, http)
     }
 
     pub fn with_http_client(home: PathBuf, http: reqwest::Client) -> Self {
@@ -306,6 +317,30 @@ struct RemoteProvider {
     home: PathBuf,
 }
 
+async fn read_bounded_response(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    if response
+        .content_length()
+        .is_some_and(|len| len > max_bytes as u64)
+    {
+        return Err("remote embedding response exceeds size limit".into());
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "remote embedding response read failed")?
+    {
+        if body.len().saturating_add(chunk.len()) > max_bytes {
+            return Err("remote embedding response exceeds size limit".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
 #[async_trait::async_trait]
 impl EmbeddingProvider for RemoteProvider {
     fn space(&self) -> String {
@@ -318,8 +353,10 @@ impl EmbeddingProvider for RemoteProvider {
         if s.endpoint.is_empty() || s.model.is_empty() {
             return Err("remote endpoint/model required".into());
         }
+        let endpoint = crate::settings::validate_remote_embedding_endpoint(&s.endpoint)
+            .map_err(|e| e.to_owned())?;
         let mut req = self.http
-            .post(format!("{}/embeddings", s.endpoint.trim_end_matches('/')))
+            .post(format!("{}/embeddings", endpoint.trim_end_matches('/')))
             .timeout(self.timeout)
             .json(&serde_json::json!({"model":s.model,"input":texts,"encoding_format":"float"}));
         if !s.credential_id.is_empty() {
@@ -327,9 +364,15 @@ impl EmbeddingProvider for RemoteProvider {
                 req = req.bearer_auth(key);
             }
         }
-        let result: serde_json::Value = req.send().await.map_err(|_| "remote embedding request failed")?
-            .error_for_status().map_err(|_| "remote embedding HTTP error")?
-            .json().await.map_err(|_| "invalid embedding response")?;
+        let response = req
+            .send()
+            .await
+            .map_err(|_| "remote embedding request failed")?
+            .error_for_status()
+            .map_err(|_| "remote embedding HTTP error")?;
+        let body = read_bounded_response(response, MAX_REMOTE_EMBEDDING_RESPONSE_BYTES).await?;
+        let result: serde_json::Value =
+            serde_json::from_slice(&body).map_err(|_| "invalid embedding response")?;
         let data = result["data"].as_array().ok_or("missing embedding data")?;
         let mut out = vec![None; texts.len()];
         for item in data {
@@ -396,5 +439,93 @@ mod declared_cost_tests {
             }
         }).await;
         assert_eq!(meter.declarations.load(Ordering::SeqCst),1);
+    }
+
+    #[tokio::test]
+    async fn remote_provider_blocks_redirects_and_limits_response_size() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // 1. Disallow non-loopback plain HTTP endpoints in defense-in-depth check.
+        let insecure = RemoteProvider {
+            timeout: Duration::from_secs(5),
+            config: RemoteEmbeddingSettings {
+                endpoint: "http://example.com/v1".into(),
+                model: "text-embedding-3-small".into(),
+                credential_id: String::new(),
+            },
+            http: default_http_client_builder().no_proxy().build().unwrap(),
+            home: PathBuf::new(),
+        };
+        assert!(insecure
+            .embed(EmbeddingRequest {
+                texts: vec!["hi".into()],
+                query: true,
+            })
+            .await
+            .is_err());
+
+        // 2. Verify redirects are NOT followed by default_http_client_builder.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let redirect_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = redirect_hits.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = socket.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                if req.starts_with("POST /v1/embeddings") {
+                    let resp = format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://{addr}/secret\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                } else if req.starts_with("GET /secret") || req.starts_with("POST /secret") {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                        .await;
+                } else if req.starts_with("GET /big") {
+                    let payload = vec![b'x'; 256];
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = socket.write_all(header.as_bytes()).await;
+                    let _ = socket.write_all(&payload).await;
+                }
+            }
+        });
+
+        let client = default_http_client_builder().no_proxy().build().unwrap();
+        let provider = RemoteProvider {
+            timeout: Duration::from_secs(5),
+            config: RemoteEmbeddingSettings {
+                endpoint: format!("http://{addr}/v1"),
+                model: "test-model".into(),
+                credential_id: String::new(),
+            },
+            http: client.clone(),
+            home: PathBuf::new(),
+        };
+        let err = provider
+            .embed(EmbeddingRequest {
+                texts: vec!["hello".into()],
+                query: true,
+            })
+            .await
+            .err()
+            .expect("redirect must fail");
+        assert!(!err.is_empty());
+        assert_eq!(redirect_hits.load(Ordering::SeqCst), 0);
+
+        // 3. Verify read_bounded_response rejects oversized responses.
+        let resp = client.get(format!("http://{addr}/big")).send().await.unwrap();
+        let err = read_bounded_response(resp, 64).await.unwrap_err();
+        assert!(err.contains("size limit"), "unexpected error: {err}");
+
+        server.abort();
     }
 }

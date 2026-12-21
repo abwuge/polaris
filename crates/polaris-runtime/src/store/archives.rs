@@ -277,10 +277,10 @@ impl Store {
                 break;
             }
             tokio::select! {
-                res = stop.changed() => {
-                    if res.is_err() || *stop.borrow() {
-                        break;
-                    }
+                biased;
+                res = stop.wait_for(|stopped| *stopped) => {
+                    let _ = res;
+                    break;
                 }
                 _ = self.archive_work.notified() => {}
                 _ = settings.changed() => {}

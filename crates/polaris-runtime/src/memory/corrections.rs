@@ -16,6 +16,39 @@ pub(in crate::memory) fn quoted_rule(quote: &str, description: &str) -> String {
     format!("Original user wording: {quote}\nRetrieval description: {description}")
 }
 
+fn correction_title(text: &str) -> String {
+    let compact = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed = compact.trim();
+    if trimmed.is_empty() {
+        return "Standing project correction".into();
+    }
+    const MAX_CHARS: usize = 64;
+    let mut chars = trimmed.chars();
+    let summary: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("Project rule: {summary}…")
+    } else {
+        format!("Project rule: {summary}")
+    }
+}
+
+fn parse_quoted_rules(content: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for block in content.split("\n\n") {
+        let Some(rest) = block.strip_prefix("Original user wording: ") else {
+            continue;
+        };
+        let Some((quote, desc)) = rest.split_once("\nRetrieval description: ") else {
+            continue;
+        };
+        let (quote, desc) = (quote.trim(), desc.trim());
+        if !quote.is_empty() && !desc.is_empty() {
+            out.push((quote.to_owned(), desc.to_owned()));
+        }
+    }
+    out
+}
+
 fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
     let content = content.trim();
     let marked = if private {
@@ -82,7 +115,9 @@ impl Store {
         let Some(body) = standing_chat_body(&message.content, message.private) else {
             return Ok(());
         };
-        self.ingest_chat_correction_body(tx, message, body).await
+        let title = correction_title(body);
+        self.ingest_chat_correction_body(tx, message, &title, body)
+            .await
     }
 
     /// Capture a standing rule recognized in the root assistant's ordinary
@@ -113,26 +148,103 @@ impl Store {
             || !message.recipients.contains(&role) {
             return Ok(false);
         }
-        let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=?)")
-            .bind(source.to_string()).fetch_one(&mut *tx).await?;
-        if exists { return Ok(false); }
         // One source statement owns one evidence record. Retain all distinct,
         // grounded clauses in source order, including qualifications.
-        let mut parts = Vec::new();
+        let mut parts: Vec<(usize, String, String)> = Vec::new();
         for &(quote, rule) in candidates {
-            let (quote,rule) = (quote.trim(),rule.trim());
+            let (quote, rule) = (quote.trim(), rule.trim());
             if quote.is_empty() || rule.is_empty() { continue; }
             if let Some(start) = message.content.find(quote) {
-                parts.push((start,quote,rule));
+                parts.push((start, quote.to_owned(), rule.to_owned()));
             }
         }
         parts.sort();
-        parts.dedup_by(|a,b|a.1==b.1);
+        parts.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
         if parts.is_empty() { return Ok(false); }
-        let content = parts.iter().map(|(_,quote,rule)|quoted_rule(quote,rule)).collect::<Vec<_>>().join("\n\n");
-        self.ingest_chat_correction_body(&mut tx, &message, &content).await?;
+
+        let source_id = source.to_string();
+        let existing_kind: Option<String> = sqlx::query_scalar(
+            "SELECT kind FROM memory_evidence WHERE id=?",
+        )
+        .bind(&source_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        if let Some(kind) = existing_kind {
+            if kind != PROJECT_KIND {
+                return Ok(false);
+            }
+            let record_id = format!("{CHAT_CORRECTION_PREFIX}{source_id}");
+            let existing_body: Option<String> = sqlx::query_scalar(
+                "SELECT body FROM memory_records WHERE id=?",
+            )
+            .bind(&record_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let Some(existing_body) = existing_body else {
+                return Ok(false);
+            };
+            let existing: MemoryRecord = serde_json::from_str(&existing_body)?;
+            if existing.status == "deleted" {
+                return Ok(false);
+            }
+            let secrets = self.cached_secrets().await;
+            let mut merged: Vec<(usize, String, String)> = parse_quoted_rules(&existing.content)
+                .into_iter()
+                .map(|(q, r)| {
+                    let pos = message.content.find(&q).unwrap_or(usize::MAX);
+                    (pos, q, r)
+                })
+                .collect();
+            for (pos, quote, rule) in parts {
+                let redacted_quote = redact_with_secrets(&quote, secrets.as_deref());
+                let redacted_rule = redact_with_secrets(&rule, secrets.as_deref());
+                if !merged
+                    .iter()
+                    .any(|(_, eq, er)| *eq == redacted_quote && *er == redacted_rule)
+                {
+                    merged.push((pos, redacted_quote, redacted_rule));
+                }
+            }
+            merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+            merged.dedup_by(|a, b| a.1 == b.1 && a.2 == b.2);
+            if merged.is_empty() {
+                return Ok(false);
+            }
+            let merged_content = merged
+                .iter()
+                .map(|(_, q, r)| quoted_rule(q, r))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            let merged_title = correction_title(&merged[0].2);
+            if merged_content == existing.content && merged_title == existing.title {
+                return Ok(false);
+            }
+            let mut updated = existing.clone();
+            updated.title = merged_title;
+            updated.content = merged_content;
+            Self::write_memory_change(
+                &mut tx,
+                updated,
+                existing.version,
+                "user",
+                "Standing project correction".into(),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(true);
+        }
+
+        let title = correction_title(&parts[0].2);
+        let content = parts
+            .iter()
+            .map(|(_, quote, rule)| quoted_rule(quote, rule))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        self.ingest_chat_correction_body(&mut tx, &message, &title, &content)
+            .await?;
         let saved: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM memory_evidence WHERE id=? AND kind=?)")
-            .bind(source.to_string()).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;
+            .bind(&source_id).bind(PROJECT_KIND).fetch_one(&mut *tx).await?;
         tx.commit().await?;
         Ok(saved)
     }
@@ -141,6 +253,7 @@ impl Store {
         &self,
         tx: &mut Transaction<'_, Sqlite>,
         message: &ChatMessage,
+        title: &str,
         body: &str,
     ) -> Result<()> {
         let task = message.task_id.to_string();
@@ -226,7 +339,7 @@ impl Store {
             id: record_id,
             version: 0,
             scope: project,
-            title: "Standing project correction".into(),
+            title: redact_with_secrets(title, secrets.as_deref()),
             content: redact_with_secrets(body, secrets.as_deref()),
             status: "active".into(),
             confidence: 1.0,

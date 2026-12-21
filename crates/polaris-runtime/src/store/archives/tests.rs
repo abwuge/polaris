@@ -385,3 +385,17 @@ async fn rename_and_pin_root_conversation() {
     assert!(row(&store, id).await.pinned_at.is_none());
 }
 
+#[tokio::test]
+async fn maintain_archives_until_exits_promptly_on_shutdown_signal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("db")).await.unwrap());
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let worker = tokio::spawn(store.clone().maintain_archives_until(rx));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    tx.send_replace(true);
+    timeout(Duration::from_secs(2), worker)
+        .await
+        .expect("maintain_archives_until should exit promptly on shutdown")
+        .unwrap();
+}
+

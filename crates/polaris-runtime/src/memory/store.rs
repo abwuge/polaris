@@ -60,6 +60,7 @@ impl Store {
             "CREATE TABLE IF NOT EXISTS memory_dream(id INTEGER PRIMARY KEY CHECK(id=1),status TEXT NOT NULL,attempts INTEGER NOT NULL,message TEXT NOT NULL,tokens_used INTEGER NOT NULL,next_run INTEGER NOT NULL,anchor_id TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_clusters(signature TEXT PRIMARY KEY,checked_at INTEGER NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_dream_reviews(memory_id TEXT PRIMARY KEY,version INTEGER NOT NULL,checked_at INTEGER NOT NULL)",
+            "CREATE TABLE IF NOT EXISTS memory_dream_anchor_failures(memory_id TEXT PRIMARY KEY,version INTEGER NOT NULL,failures INTEGER NOT NULL,next_run INTEGER NOT NULL)",
             "DROP TABLE IF EXISTS memory_searches",
             "CREATE TABLE IF NOT EXISTS memory_usages(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL,body TEXT NOT NULL)",
             "CREATE TABLE IF NOT EXISTS memory_vectors(memory_id TEXT NOT NULL, content_hash TEXT NOT NULL, model_key TEXT NOT NULL, chunk INTEGER NOT NULL, vector BLOB NOT NULL, PRIMARY KEY(memory_id,model_key,chunk))",
@@ -273,6 +274,8 @@ impl Store {
         if id == "dreaming" {
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query("DELETE FROM memory_dream_reviews WHERE memory_id=(SELECT anchor_id FROM memory_dream WHERE id=1 AND status='failed')")
+                .execute(&mut *tx).await?;
+            sqlx::query("DELETE FROM memory_dream_anchor_failures WHERE memory_id=(SELECT anchor_id FROM memory_dream WHERE id=1 AND status='failed')")
                 .execute(&mut *tx).await?;
             sqlx::query("UPDATE memory_dream SET status='pending',message='',next_run=0 WHERE id=1 AND status='failed'")
                 .execute(&mut *tx).await?;

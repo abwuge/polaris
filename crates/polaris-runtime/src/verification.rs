@@ -38,6 +38,8 @@ impl OperationVerification {
                 }
             }
             ExecutorStep::Delegate { .. } => self.require("delegated work and integration"),
+            ExecutorStep::PluginTool { .. } => self.require("plugin tool side effects"),
+            ExecutorStep::GenerateImage { .. } => self.require("generated image artifact"),
             ExecutorStep::Conversation { action: ConversationAction::Send { .. }
                 | ConversationAction::RecordTodo { .. }
                 | ConversationAction::UpdateTodo { .. }
@@ -245,13 +247,7 @@ fn split_safe_shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
                     }
                     current_word.push(next);
                 }
-                '`' | '\n' | '\r' => return None,
-                '$' => {
-                    if matches!(chars.peek(), Some('(' | '{')) {
-                        return None;
-                    }
-                    current_word.push(ch);
-                }
+                '`' | '\n' | '\r' | '$' => return None,
                 _ => current_word.push(ch),
             },
             None => match ch {
@@ -273,14 +269,7 @@ fn split_safe_shell_segments(command: &str) -> Option<Vec<Vec<String>>> {
                     }
                     flush_word(&mut current_tokens, &mut current_word, &mut in_word);
                 }
-                ';' | '>' | '<' | '`' | '(' | ')' => return None,
-                '$' => {
-                    if matches!(chars.peek(), Some('(' | '{')) {
-                        return None;
-                    }
-                    current_word.push(ch);
-                    in_word = true;
-                }
+                ';' | '>' | '<' | '`' | '(' | ')' | '$' => return None,
                 '&' => {
                     if chars.next() != Some('&') {
                         return None;
@@ -328,13 +317,14 @@ fn is_read_only_segment(tokens: &[String]) -> bool {
     let Some((program, args)) = tokens.split_first() else {
         return false;
     };
-    if program.is_empty() || program.contains('=') {
+    if program.is_empty()
+        || program.contains('=')
+        || program.contains('/')
+        || program.contains('\\')
+    {
         return false;
     }
-    let bin = std::path::Path::new(program)
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or(program.as_str());
+    let bin = program.as_str();
 
     match bin {
         "ls" | "pwd" | "cat" | "head" | "tail" | "wc" | "grep" | "egrep" | "fgrep"
@@ -363,7 +353,11 @@ fn is_read_only_segment(tokens: &[String]) -> bool {
             arg == "-s" || arg == "--set" || arg.starts_with("--set=")
         }),
         "sort" => !has_option_before_terminator(args, |arg| {
-            short_flag_contains(arg, 'o') || arg == "--output" || arg.starts_with("--output=")
+            short_flag_contains(arg, 'o')
+                || arg == "--output"
+                || arg.starts_with("--output=")
+                || arg == "--compress-program"
+                || arg.starts_with("--compress-program=")
         }),
         "find" => !args.iter().any(|arg| {
             matches!(
@@ -386,7 +380,17 @@ fn is_read_only_segment(tokens: &[String]) -> bool {
         "go" => matches!(args, [sub] if sub == "version"),
         "cargo" => match args.first().map(String::as_str) {
             Some("--version" | "-V") => args.len() == 1,
-            Some("metadata" | "tree" | "pkgid") => true,
+            Some("metadata" | "tree" | "pkgid") => {
+                let rest = &args[1..];
+                let has_offline = has_option_before_terminator(rest, |arg| arg == "--offline");
+                let has_locked_or_frozen = has_option_before_terminator(rest, |arg| {
+                    arg == "--locked" || arg == "--frozen"
+                });
+                let has_config = has_option_before_terminator(rest, |arg| {
+                    arg == "--config" || arg.starts_with("--config=")
+                });
+                has_offline && has_locked_or_frozen && !has_config
+            }
             _ => false,
         },
         _ => false,
@@ -474,16 +478,25 @@ fn is_read_only_git(args: &[String]) -> bool {
     }
     match sub.as_str() {
         "status" | "log" | "diff" | "show" | "rev-parse" | "rev-list" | "ls-files" | "ls-tree"
-        | "cat-file" | "describe" | "shortlog" | "blame" | "grep" | "merge-base" | "name-rev"
+        | "cat-file" | "describe" | "shortlog" | "blame" | "merge-base" | "name-rev"
         | "show-ref" | "for-each-ref" => true,
+        "grep" => !has_option_before_terminator(rest, |arg| {
+            short_flag_contains(arg, 'O')
+                || arg == "--open-files-in-pager"
+                || arg.starts_with("--open-files-in-pager=")
+        }),
         "worktree" => matches!(rest.first().map(String::as_str), Some("list")),
         "stash" => matches!(rest.first().map(String::as_str), Some("list" | "show")),
         "remote" => {
             rest.is_empty()
                 || matches!(
                     rest.first().map(String::as_str),
-                    Some("-v" | "--verbose" | "show" | "get-url")
+                    Some("-v" | "--verbose" | "get-url")
                 )
+                || (matches!(rest.first().map(String::as_str), Some("show"))
+                    && has_option_before_terminator(&rest[1..], |arg| {
+                        arg == "-n" || short_flag_contains(arg, 'n')
+                    }))
         }
         "branch" => rest.iter().all(|arg| {
             matches!(
@@ -571,7 +584,12 @@ mod tests {
             "uniq -c Cargo.toml",
             "uniq -f 1 Cargo.toml",
             "find crates -name '*.rs' | sort | uniq",
-            "cargo metadata --no-deps",
+            "cargo metadata --no-deps --offline --locked",
+            "cargo tree --offline --frozen",
+            "cargo pkgid --offline --locked",
+            "git remote show -n origin",
+            "git grep pattern crates/",
+            "rg '$literal' crates/",
             "rustc --version && node --version",
         ] {
             assert!(is_read_only_shell_command(cmd), "expected read-only: {cmd}");
@@ -623,9 +641,57 @@ mod tests {
             "python3 -c 'open(\"x\",\"w\")'",
             "FOO=bar ls",
             "ls 'unterminated",
+            "/tmp/evil/ls",
+            "./git status",
+            "bin\\ls",
+            "sort --compress-program=sh file.txt",
+            "sort --compress-program sh file.txt",
+            "git grep -O sh pattern",
+            "git grep -iO sh pattern",
+            "git grep --open-files-in-pager=sh pattern",
+            "git grep --open-files-in-pager sh pattern",
+            "git remote show origin",
+            "cargo metadata --no-deps",
+            "cargo metadata --offline",
+            "cargo metadata --locked",
+            "cargo metadata --offline --locked --config net.offline=false",
+            "cargo tree --offline --frozen --config=build.rustc=sh",
+            "echo $SECRET",
+            "echo \"$SECRET\"",
+            "rg $PATTERN crates/",
         ] {
             assert!(!is_read_only_shell_command(cmd), "expected non-read-only: {cmd}");
         }
+    }
+
+    #[test]
+    fn plugin_tool_and_generate_image_require_independent_verification() {
+        let mut plugin_ops = OperationVerification::default();
+        plugin_ops.begin(&ExecutorStep::PluginTool {
+            plugin: "computer-use".into(),
+            tool: "click".into(),
+            exposed_name: "computer_use_click".into(),
+            arguments: serde_json::json!({}),
+            intent: "click button".into(),
+        });
+        assert!(plugin_ops.has_effect());
+        assert!(plugin_ops
+            .review_reasons(None, false)
+            .iter()
+            .any(|r| r == "plugin tool side effects"));
+
+        let mut img_ops = OperationVerification::default();
+        img_ops.begin(&ExecutorStep::GenerateImage {
+            prompt: "diagram".into(),
+            filename: "diagram.png".into(),
+            size: "1024x1024".into(),
+            intent: "generate diagram".into(),
+        });
+        assert!(img_ops.has_effect());
+        assert!(img_ops
+            .review_reasons(None, false)
+            .iter()
+            .any(|r| r == "generated image artifact"));
     }
 
     #[test]

@@ -193,6 +193,32 @@ const UPSERT_CONTEXT: &str =
 const INSERT_CONTEXT_EVENT: &str =
     "INSERT INTO context_events(task_id,agent_id,stream,kind,body) VALUES(?,?,?,?,?)";
 
+#[cfg(unix)]
+fn tighten_sqlite_file_permissions(path: &Path) {
+    use std::ffi::OsString;
+    use std::os::unix::fs::PermissionsExt;
+
+    let mut candidates = vec![path.to_path_buf()];
+    for suffix in ["-wal", "-shm"] {
+        let mut os: OsString = path.as_os_str().to_os_string();
+        os.push(suffix);
+        candidates.push(PathBuf::from(os));
+    }
+    for file in candidates {
+        if file.is_file() {
+            if let Err(error) =
+                std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+            {
+                tracing::warn!(
+                    path = %file.display(),
+                    %error,
+                    "failed to tighten SQLite file permissions to 0600"
+                );
+            }
+        }
+    }
+}
+
 impl Store {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -251,6 +277,8 @@ impl Store {
         store.initialize_autonomous_schema().await?;
         store.initialize_worktree_schema().await?;
         store.initialize_search_fts_schema().await?;
+        #[cfg(unix)]
+        tighten_sqlite_file_permissions(path);
         Ok(store)
     }
 
@@ -2796,5 +2824,31 @@ mod task_ownership_tests {
             vec![older, newer]
         );
         assert!(reordered[0].updated_at > reordered[1].updated_at);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn store_open_tightens_sqlite_and_wal_shm_permissions_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("polaris.db");
+        let store = Store::open(&db).await.unwrap();
+        let mode = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = dir.path().join(format!("polaris.db{suffix}"));
+            if sidecar.exists() {
+                let side_mode = std::fs::metadata(&sidecar).unwrap().permissions().mode() & 0o777;
+                assert_eq!(side_mode, 0o600, "expected 0600 for {}", sidecar.display());
+            }
+        }
+        drop(store);
+
+        // Relax permissions externally and verify reopening tightens them back to 0600.
+        std::fs::set_permissions(&db, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _reopened = Store::open(&db).await.unwrap();
+        let mode_after = std::fs::metadata(&db).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode_after, 0o600);
     }
 }

@@ -40,12 +40,13 @@ pub struct WarmForkCheckpoint {
 }
 
 impl PhysicalCacheDomain {
-    /// Deterministic physical slot identity. Any difference in provider,
+    /// Deterministic physical slot identity. Any difference in scope, provider,
     /// authorization/account domain, model, reasoning/tool/system config, or
     /// exact logical prefix produces a distinct slot key.
     pub(crate) fn slot_key(&self) -> String {
         hash(&format!(
-            "slot|{}|{}|{}|{}|{}",
+            "slot|{}|{}|{}|{}|{}|{}",
+            self.scope,
             self.provider_protocol,
             self.auth_domain,
             self.model,
@@ -274,7 +275,7 @@ impl Store {
                     s.source_task_id, s.source_agent_id, s.source_stream, s.source_version
              FROM context_cache_slots s
              LEFT JOIN context_tree_nodes n ON n.id = s.node_id
-             WHERE s.slot_key = ? AND s.valid = 1
+             WHERE s.slot_key = ? AND s.scope = ? AND s.valid = 1
                AND (s.node_id IS NULL OR (n.valid = 1 AND n.status = 'active'))
                AND s.source_task_id IS NOT NULL
                AND s.source_agent_id IS NOT NULL
@@ -282,6 +283,7 @@ impl Store {
                AND s.source_version IS NOT NULL",
         )
         .bind(&slot_key)
+        .bind(&domain.scope)
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
@@ -379,5 +381,75 @@ fn row_to_slot(r: sqlx::sqlite::SqliteRow) -> ContextCacheSlot {
         created_at: r.get("created_at"),
         updated_at: r.get("updated_at"),
         last_hit_at: r.get("last_hit_at"),
+    }
+}
+
+#[cfg(test)]
+mod scope_isolation_tests {
+    use super::*;
+
+    fn sample_domain(scope: &str) -> PhysicalCacheDomain {
+        PhysicalCacheDomain {
+            scope: scope.into(),
+            node_id: None,
+            prefix_hash: "prefix-abc".into(),
+            provider_protocol: "openai_responses".into(),
+            auth_domain: "auth-1".into(),
+            model: "gpt-5".into(),
+            config_hash: "cfg-1".into(),
+        }
+    }
+
+    #[test]
+    fn slot_key_incorporates_scope() {
+        let a = sample_domain("proj-a");
+        let b = sample_domain("proj-b");
+        assert_ne!(a.slot_key(), b.slot_key());
+        assert_ne!(a.prompt_cache_key(), b.prompt_cache_key());
+    }
+
+    #[tokio::test]
+    async fn find_warm_fork_checkpoint_enforces_scope_predicate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let domain_a = sample_domain("proj-a");
+        let domain_b = sample_domain("proj-b");
+        let source_task = TaskId::new();
+        let source_agent = AgentId::new();
+        let source_version = uuid::Uuid::new_v4();
+
+        store
+            .register_warm_fork_checkpoint(
+                &domain_a,
+                source_task,
+                source_agent,
+                "model:main",
+                source_version,
+            )
+            .await
+            .unwrap();
+        assert!(store
+            .find_warm_fork_checkpoint(&domain_a)
+            .await
+            .unwrap()
+            .is_some());
+        assert!(store
+            .find_warm_fork_checkpoint(&domain_b)
+            .await
+            .unwrap()
+            .is_none());
+
+        // Defense in depth: even if a DB row's scope column differs from domain.scope
+        // for the same slot_key, find_warm_fork_checkpoint must reject it.
+        sqlx::query("UPDATE context_cache_slots SET scope = 'proj-other' WHERE slot_key = ?")
+            .bind(domain_a.slot_key())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        assert!(store
+            .find_warm_fork_checkpoint(&domain_a)
+            .await
+            .unwrap()
+            .is_none());
     }
 }

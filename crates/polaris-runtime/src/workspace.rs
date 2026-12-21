@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -114,7 +114,110 @@ impl Snapshot {
             .await
             .map_err(io::Error::other)?
     }
+}
 
+fn git_command(root: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(root);
+    for (key, _) in std::env::vars_os() {
+        if key
+            .to_str()
+            .is_some_and(|name| name.starts_with("GIT_"))
+        {
+            cmd.env_remove(key);
+        }
+    }
+    cmd.env("GIT_TERMINAL_PROMPT", "0");
+    cmd
+}
+
+/// Filter out newly created paths (absent from `baseline`) that would be ignored
+/// by `parent`'s effective ignore rules (including `.git/info/exclude`, ancestor
+/// `.gitignore`, and global `core.excludesfile`), eliminating ignore drift caused
+/// by `.git` not being copied into isolated child workspaces.
+fn filter_parent_ignored_entries(
+    parent: &Path,
+    baseline: &Snapshot,
+    after: &mut Snapshot,
+) -> io::Result<()> {
+    let new_paths: Vec<PathBuf> = after
+        .entries
+        .keys()
+        .filter(|path| !baseline.entries.contains_key(*path))
+        .cloned()
+        .collect();
+    if new_paths.is_empty() {
+        return Ok(());
+    }
+
+    let mut ignored = BTreeSet::new();
+    if parent.ancestors().any(|dir| dir.join(".git").exists()) {
+        let mut child = git_command(parent)
+            .args(["check-ignore", "-z", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            for path in &new_paths {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::ffi::OsStrExt;
+                    stdin.write_all(path.as_os_str().as_bytes())?;
+                }
+                #[cfg(not(unix))]
+                {
+                    stdin.write_all(path.to_string_lossy().as_bytes())?;
+                }
+                stdin.write_all(&[0])?;
+            }
+        }
+        let output = child.wait_with_output()?;
+        // git check-ignore exits 0 when >=1 paths are ignored, 1 when none are ignored.
+        if output.status.success() {
+            for name in output
+                .stdout
+                .split(|byte| *byte == 0)
+                .filter(|name| !name.is_empty())
+            {
+                #[cfg(unix)]
+                let name = {
+                    use std::os::unix::ffi::OsStrExt;
+                    std::ffi::OsStr::from_bytes(name)
+                };
+                #[cfg(not(unix))]
+                let name = std::str::from_utf8(name).map_err(io::Error::other)?;
+                ignored.insert(PathBuf::from(name));
+            }
+        }
+    } else {
+        // Non-Git parent: still respect ancestor `.gitignore` files above `parent`.
+        let mut builder = ignore::gitignore::GitignoreBuilder::new(parent);
+        for dir in parent.ancestors() {
+            let gi = dir.join(".gitignore");
+            if gi.is_file() {
+                let _ = builder.add(gi);
+            }
+        }
+        if let Ok(matcher) = builder.build() {
+            for path in &new_paths {
+                if matcher.matched_path_or_any_parents(parent.join(path), false).is_ignore() {
+                    ignored.insert(path.clone());
+                }
+            }
+        }
+    }
+
+    if !ignored.is_empty() {
+        let entries = Arc::make_mut(&mut after.entries);
+        for path in ignored {
+            entries.remove(&path);
+        }
+    }
+    Ok(())
+}
+
+impl Snapshot {
     pub(crate) fn capture(root: &Path) -> io::Result<Self> {
         Self::capture_including(root, std::iter::empty())
     }
@@ -125,8 +228,8 @@ impl Snapshot {
     ) -> io::Result<Self> {
         let mut files: BTreeSet<_> = included.into_iter().cloned().collect();
         if root.ancestors().any(|dir| dir.join(".git").exists()) {
-            let output = Command::new("git")
-                .current_dir(root)
+            let output = git_command(root)
+                .stdin(Stdio::null())
                 .args([
                     "ls-files",
                     "-z",
@@ -474,48 +577,227 @@ impl ChildWorkspace {
     }
 }
 
+fn collect_dir_entries(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == ".git" {
+            continue;
+        }
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            collect_dir_entries(root, &path, out)?;
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            out.push(rel.to_path_buf());
+        }
+    }
+    Ok(())
+}
+
+fn prune_empty_ancestors(mut dir: Option<&Path>, stop_at: &Path) {
+    while let Some(current) = dir {
+        if current == stop_at || !current.starts_with(stop_at) {
+            break;
+        }
+        if fs::remove_dir(current).is_err() {
+            break;
+        }
+        dir = current.parent();
+    }
+}
+
+enum RollbackOp {
+    Restore { target: PathBuf, backup: PathBuf },
+    RemoveNew { target: PathBuf },
+}
+
+fn rollback_integration(ops: Vec<RollbackOp>, parent: &Path) {
+    for op in ops.into_iter().rev() {
+        match op {
+            RollbackOp::RemoveNew { target } => {
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if meta.is_dir() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+                prune_empty_ancestors(target.parent(), parent);
+            }
+            RollbackOp::Restore { target, backup } => {
+                if let Ok(meta) = fs::symlink_metadata(&target) {
+                    if meta.is_dir() {
+                        let _ = fs::remove_dir_all(&target);
+                    } else {
+                        let _ = fs::remove_file(&target);
+                    }
+                }
+                if let Some(dir) = target.parent() {
+                    let _ = fs::create_dir_all(dir);
+                }
+                let _ = fs::rename(&backup, &target);
+            }
+        }
+    }
+}
+
 fn integrate_paths(child_path: &Path, baseline: &Snapshot, parent: &Path) -> io::Result<bool> {
-    let after = Snapshot::capture_including(child_path, baseline.entries.keys())?;
+    let mut after = Snapshot::capture_including(child_path, baseline.entries.keys())?;
+    filter_parent_ignored_entries(parent, baseline, &mut after)?;
     let changes = baseline.changes(&after);
     let current = Snapshot::capture_paths(parent, changes.iter().map(|path| path.to_path_buf()))?;
+
+    let mut replaced_dirs = BTreeSet::new();
     for path in &changes {
         let target = parent.join(path);
         let current_entry = current.entries.get(*path);
-        if (current_entry != baseline.entries.get(*path)
-            && current_entry != after.entries.get(*path))
-            || target
-                .ancestors()
-                .skip(1)
-                .take_while(|dir| *dir != parent)
-                .any(|dir| fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()))
-            || (current_entry.is_none() && target.symlink_metadata().is_ok())
-        {
+        let baseline_entry = baseline.entries.get(*path);
+        let after_entry = after.entries.get(*path);
+
+        if current_entry != baseline_entry && current_entry != after_entry {
+            return Err(io::Error::other(format!(
+                "工作区路径冲突：{}",
+                path.display()
+            )));
+        }
+
+        // Check ancestor components: non-directory ancestor is a conflict UNLESS
+        // that exact ancestor file/symlink is being cleanly deleted in this change set.
+        let bad_ancestor = target
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != parent)
+            .any(|dir| {
+                if !fs::symlink_metadata(dir).is_ok_and(|meta| !meta.is_dir()) {
+                    return false;
+                }
+                let Ok(rel) = dir.strip_prefix(parent) else {
+                    return true;
+                };
+                let cleanly_removed = baseline.entries.contains_key(rel)
+                    && current.entries.get(rel) == baseline.entries.get(rel)
+                    && !after.entries.contains_key(rel);
+                !cleanly_removed
+            });
+        if bad_ancestor {
+            return Err(io::Error::other(format!(
+                "工作区路径冲突：{}",
+                path.display()
+            )));
+        }
+
+        if current_entry.is_none() && target.symlink_metadata().is_ok() {
+            // Directory -> file/symlink replacement: allowed when every entry currently
+            // inside `target` matches `baseline` and is removed in `after`.
+            let target_is_dir = target.symlink_metadata().is_ok_and(|m| m.is_dir());
+            if target_is_dir && after_entry.is_some() {
+                let mut existing_children = Vec::new();
+                collect_dir_entries(parent, &target, &mut existing_children)?;
+                let dir_snapshot =
+                    Snapshot::capture_paths(parent, existing_children.iter().cloned())?;
+                let dir_clean = existing_children.iter().all(|child_rel| {
+                    baseline.entries.get(child_rel).is_some()
+                        && dir_snapshot.entries.get(child_rel) == baseline.entries.get(child_rel)
+                        && !after.entries.contains_key(child_rel)
+                });
+                if dir_clean {
+                    replaced_dirs.insert((*path).to_path_buf());
+                    continue;
+                }
+            }
             return Err(io::Error::other(format!(
                 "工作区路径冲突：{}",
                 path.display()
             )));
         }
     }
-    let mut changed = false;
-    for path in changes {
-        let entry = after.entries.get(path);
-        if current.entries.get(path) == entry {
-            continue;
+
+    let backup_root = tempfile::Builder::new()
+        .prefix(".polaris-integrate-backup-")
+        .tempdir_in(parent)?;
+    let mut rollback = Vec::new();
+    let mut backup_seq = 0usize;
+
+    let apply_result: io::Result<bool> = (|| {
+        let mut changed = false;
+        let mut deletions = Vec::new();
+        let mut upserts = Vec::new();
+        for path in changes {
+            let entry = after.entries.get(path);
+            if current.entries.get(path) == entry && !replaced_dirs.contains(path) {
+                continue;
+            }
+            if entry.is_none() {
+                deletions.push(path);
+            } else {
+                upserts.push((path, entry.unwrap()));
+            }
         }
-        let target = parent.join(path);
-        if let Some(entry) = entry {
-            fs::create_dir_all(target.parent().unwrap())?;
-            let staging = tempfile::tempdir_in(target.parent().unwrap())?;
-            let staged = staging.path().join("entry");
+
+        // 1. Apply deletions first (skip paths inside a directory that will be atomically moved as a whole).
+        for path in deletions {
+            if path
+                .ancestors()
+                .skip(1)
+                .any(|anc| replaced_dirs.contains(anc))
+            {
+                continue;
+            }
+            let target = parent.join(path);
+            if fs::symlink_metadata(&target).is_ok() {
+                backup_seq += 1;
+                let backup = backup_root.path().join(format!("del-{backup_seq}"));
+                fs::rename(&target, &backup)?;
+                rollback.push(RollbackOp::Restore {
+                    target: target.clone(),
+                    backup,
+                });
+                prune_empty_ancestors(target.parent(), parent);
+                changed = true;
+            }
+        }
+
+        // 2. Apply additions, modifications, and directory-to-file/symlink replacements.
+        for (path, entry) in upserts {
+            let target = parent.join(path);
+            if let Some(dir) = target.parent() {
+                fs::create_dir_all(dir)?;
+            }
+            backup_seq += 1;
+            let staged = backup_root.path().join(format!("stage-{backup_seq}"));
             copy_entry(&child_path.join(path), &staged, entry)?;
-            fs::rename(staged, target)?;
-        } else {
-            fs::remove_file(target)?;
+
+            if fs::symlink_metadata(&target).is_ok() {
+                backup_seq += 1;
+                let backup = backup_root.path().join(format!("bak-{backup_seq}"));
+                fs::rename(&target, &backup)?;
+                rollback.push(RollbackOp::Restore {
+                    target: target.clone(),
+                    backup,
+                });
+            } else {
+                rollback.push(RollbackOp::RemoveNew {
+                    target: target.clone(),
+                });
+            }
+            fs::rename(&staged, &target)?;
+            changed = true;
         }
-        changed = true;
+        Ok(changed)
+    })();
+
+    match apply_result {
+        Ok(changed) => {
+            drop(backup_root);
+            fs::remove_dir_all(child_path)?;
+            Ok(changed)
+        }
+        Err(error) => {
+            rollback_integration(rollback, parent);
+            drop(backup_root);
+            Err(error)
+        }
     }
-    fs::remove_dir_all(child_path)?;
-    Ok(changed)
 }
 
 fn copy_and_hash_entry(source: &Path, target: &Path, entry: &Entry) -> io::Result<Entry> {
@@ -541,9 +823,11 @@ fn copy_and_hash_entry(source: &Path, target: &Path, entry: &Entry) -> io::Resul
                 executable: meta_executable(&src_meta),
             })
         }
-        Entry::Link(link) => {
-            copy_entry(source, target, entry)?;
-            Ok(Entry::Link(link.clone()))
+        Entry::Link(_) => {
+            let current_link = fs::read_link(source)?;
+            let actual = Entry::Link(current_link);
+            copy_entry(source, target, &actual)?;
+            Ok(actual)
         }
     }
 }
@@ -694,5 +978,131 @@ mod tests {
         assert!(dropped_path.exists());
         drop(dropped);
         assert!(!dropped_path.exists());
+    }
+
+    #[test]
+    fn child_integration_honors_parent_git_info_exclude_without_drift() {
+        let parent = tempfile::tempdir().unwrap();
+        let init = git_command(parent.path())
+            .stdin(Stdio::null())
+            .args(["init", "-q"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        fs::write(parent.path().join(".git/info/exclude"), "*.scratch\n").unwrap();
+        fs::write(parent.path().join("tracked.txt"), "v1").unwrap();
+
+        let baseline = Snapshot::capture(parent.path()).unwrap();
+        let mut worker = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        fs::write(worker.path().join("tracked.txt"), "v2").unwrap();
+        // Created in isolated copy without `.git`; must still be ignored by parent's `.git/info/exclude`.
+        fs::write(worker.path().join("temp.scratch"), "noise").unwrap();
+
+        worker.integrate(parent.path()).unwrap();
+        assert_eq!(fs::read_to_string(parent.path().join("tracked.txt")).unwrap(), "v2");
+        assert!(!parent.path().join("temp.scratch").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integrate_supports_directory_to_file_and_symlink_and_detects_real_conflict() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::create_dir_all(parent.path().join("dir_to_file")).unwrap();
+        fs::write(parent.path().join("dir_to_file/a.txt"), "old").unwrap();
+        fs::create_dir_all(parent.path().join("dir_to_link")).unwrap();
+        fs::write(parent.path().join("dir_to_link/b.txt"), "old").unwrap();
+        fs::write(parent.path().join("target.txt"), "hello").unwrap();
+
+        let baseline = Snapshot::capture(parent.path()).unwrap();
+        let mut worker = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        fs::remove_dir_all(worker.path().join("dir_to_file")).unwrap();
+        fs::write(worker.path().join("dir_to_file"), "now-a-file").unwrap();
+        fs::remove_dir_all(worker.path().join("dir_to_link")).unwrap();
+        std::os::unix::fs::symlink("target.txt", worker.path().join("dir_to_link")).unwrap();
+
+        worker.integrate(parent.path()).unwrap();
+        assert!(parent.path().join("dir_to_file").is_file());
+        assert_eq!(
+            fs::read_to_string(parent.path().join("dir_to_file")).unwrap(),
+            "now-a-file"
+        );
+        assert!(fs::symlink_metadata(parent.path().join("dir_to_link"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            fs::read_link(parent.path().join("dir_to_link")).unwrap(),
+            PathBuf::from("target.txt")
+        );
+
+        // If parent has a new concurrent file inside a directory being replaced, conflict MUST be reported.
+        let parent2 = tempfile::tempdir().unwrap();
+        fs::create_dir_all(parent2.path().join("box")).unwrap();
+        fs::write(parent2.path().join("box/a.txt"), "old").unwrap();
+        let base2 = Snapshot::capture(parent2.path()).unwrap();
+        let mut w2 = ChildWorkspace::create(parent2.path(), &base2).unwrap();
+        fs::remove_dir_all(w2.path().join("box")).unwrap();
+        fs::write(w2.path().join("box"), "file").unwrap();
+        fs::write(parent2.path().join("box/extra.txt"), "concurrent").unwrap();
+        assert!(w2.integrate(parent2.path()).is_err());
+        assert!(parent2.path().join("box/extra.txt").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn integrate_rolls_back_earlier_writes_on_midway_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        fs::write(parent.path().join("a_first.txt"), "before").unwrap();
+        fs::create_dir_all(parent.path().join("z_locked")).unwrap();
+        fs::write(parent.path().join("z_locked/b_second.txt"), "before-b").unwrap();
+
+        let baseline = Snapshot::capture(parent.path()).unwrap();
+        let mut worker = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        fs::write(worker.path().join("a_first.txt"), "after").unwrap();
+        fs::write(worker.path().join("z_locked/b_second.txt"), "after-b").unwrap();
+
+        // Make z_locked read-only so renaming into z_locked fails midway after a_first.txt succeeded.
+        fs::set_permissions(parent.path().join("z_locked"), fs::Permissions::from_mode(0o555))
+            .unwrap();
+        let res = worker.integrate(parent.path());
+        fs::set_permissions(parent.path().join("z_locked"), fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        assert!(res.is_err());
+        assert_eq!(
+            fs::read_to_string(parent.path().join("a_first.txt")).unwrap(),
+            "before",
+            "earlier write must be rolled back when a later path fails"
+        );
+        assert_eq!(
+            fs::read_to_string(parent.path().join("z_locked/b_second.txt")).unwrap(),
+            "before-b"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_hash_entry_reads_live_symlink_target() {
+        let parent = tempfile::tempdir().unwrap();
+        fs::write(parent.path().join("v1.txt"), "1").unwrap();
+        fs::write(parent.path().join("v2.txt"), "2").unwrap();
+        std::os::unix::fs::symlink("v1.txt", parent.path().join("cur")).unwrap();
+
+        let baseline = Snapshot::capture(parent.path()).unwrap();
+        // Mutate the symlink in parent between Snapshot::capture and ChildWorkspace::create.
+        fs::remove_file(parent.path().join("cur")).unwrap();
+        std::os::unix::fs::symlink("v2.txt", parent.path().join("cur")).unwrap();
+
+        let worker = ChildWorkspace::create(parent.path(), &baseline).unwrap();
+        assert_eq!(
+            fs::read_link(worker.path().join("cur")).unwrap(),
+            PathBuf::from("v2.txt")
+        );
+        assert!(
+            !worker.matches_source(&baseline),
+            "live symlink change must be reflected in worker baseline"
+        );
     }
 }

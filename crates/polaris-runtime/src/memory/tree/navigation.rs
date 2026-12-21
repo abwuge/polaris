@@ -138,6 +138,7 @@ impl MemoryService {
         let mut decision_source = "tree_deterministic";
         let mut explore_flat = true;
         let mut router_tokens = 0u32;
+        let mut router_empty_fallback = false;
 
         if !branches.is_empty() {
             // Check whether deterministic branch ranking is ambiguous:
@@ -159,17 +160,25 @@ impl MemoryService {
                     )
                     .await
                     {
-                        decision_source = "tree_router_model";
                         router_tokens = outcome.usage.total();
-                        explore_flat = outcome.decision.explore_flat;
                         let by_id: HashMap<&str, &ContextTreeNode> =
                             eligible.iter().map(|n| (n.id.as_str(), n)).collect();
+                        let mut added_branches = 0usize;
                         for nid in outcome.decision.selected_node_ids {
                             if let Some(&node) = by_id.get(nid.as_str()) {
                                 if selected_ids.insert(node.id.clone()) {
                                     selected_nodes.push(node);
+                                    added_branches += 1;
                                 }
                             }
+                        }
+                        if added_branches > 0 {
+                            decision_source = "tree_router_model";
+                            explore_flat = outcome.decision.explore_flat;
+                        } else {
+                            // Router returned no valid new branches; fall back to deterministic
+                            // branch selection and force flat exploration open (fail-open).
+                            router_empty_fallback = true;
                         }
                     }
                 }
@@ -191,7 +200,7 @@ impl MemoryService {
                 // High-confidence deterministic match still keeps a light
                 // exploration path when novel queries arrive, but marks exact
                 // coverage clearly.
-                explore_flat = !picked_branch || top_score < 0.65;
+                explore_flat = router_empty_fallback || !picked_branch || top_score < 0.65;
             }
         }
 

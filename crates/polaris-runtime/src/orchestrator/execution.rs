@@ -2469,6 +2469,7 @@ impl RunContext {
         let parent_effort = &parent_effort;
         let mut children = tokio::task::JoinSet::new();
         let mut observations = Vec::new();
+        let mut paused_for_update = false;
         let mut reservations = DelegationReservations { active: &self.delegated_in_flight, ids: Vec::new() };
         let mut prepared = Vec::with_capacity(tasks.len());
         for task in tasks {
@@ -2481,8 +2482,8 @@ impl RunContext {
                 break;
             }
             if self.is_updating() {
-                observations.push(format!("{}：服务更新，子任务尚未启动。", task.title));
-                continue;
+                paused_for_update = true;
+                break;
             }
             let previous = if let Some(id) = task.resume_agent {
                 match self.runner.store.agent(self.task, id).await {
@@ -2715,6 +2716,12 @@ impl RunContext {
                 "planned shared discovery groups"
             );
         }
+        let mut active_discoveries: Vec<Arc<Discovery>> = Vec::new();
+        for group in plan.groups.iter().flatten() {
+            if !active_discoveries.iter().any(|existing| Arc::ptr_eq(existing, group)) {
+                active_discoveries.push(Arc::clone(group));
+            }
+        }
         // Schedule descendants separately rather than polling the full tree on one stack.
         for ((node, checkout, _), common) in prepared.into_iter().zip(plan.groups) {
             let context = Arc::clone(self);
@@ -2726,7 +2733,28 @@ impl RunContext {
         // Keep each checkout until all workers are quiescent, then integrate serially.
         let mut finished = Vec::new();
         while let Some(child) = children.join_next().await {
-            let (mut node, mut checkout, result) = child.map_err(|error| RoleError::new(format!("child execution failed: {error}")))?;
+            let (mut node, mut checkout, result) = match child {
+                Ok(tuple) => tuple,
+                Err(error) => {
+                    tracing::error!(
+                        task = %self.task,
+                        parent = %parent.id,
+                        %error,
+                        "delegated child task join failed; draining remaining siblings"
+                    );
+                    observations.push(format!(
+                        "子任务执行异常中止：{}",
+                        crate::util::scrub(&error.to_string())
+                    ));
+                    continue;
+                }
+            };
+            if matches!(&result, Err(OrchestratorError::PausedForUpdate)) {
+                paused_for_update = true;
+                checkout.retain_if_interrupted();
+                reservations.release(node.id);
+                continue;
+            }
             // Only an unexpected terminal failure wakes the parent. Routine
             // progress and successful children do not spend another model call.
             if matches!(&result, Err(error) if !matches!(error,
@@ -2750,6 +2778,16 @@ impl RunContext {
             } else {
                 finished.push((node, checkout, result));
             }
+        }
+        // Release any external shared-discovery checkpoints once all siblings in the batch have settled.
+        for discovery in active_discoveries {
+            discovery.finish().await;
+        }
+        if paused_for_update {
+            for (_, mut checkout, _) in finished {
+                checkout.retain_if_interrupted();
+            }
+            return Err(OrchestratorError::PausedForUpdate);
         }
         let mut merged_count = 0;
         let mut workspace_changed = false;

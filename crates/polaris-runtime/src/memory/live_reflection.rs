@@ -78,11 +78,22 @@ impl MemoryService {
         let settings = self.store.load_app_settings().await?.memory;
         if !settings.enabled
             || settings.maintenance_paused
-            || settings.reflection_daily_tokens.is_some()
-            || settings.reflection_max_tokens.is_some()
+            || settings.reflection_max_tokens == Some(0)
             || !self.store.memory_task_enabled(task).await?
         {
             return Ok(None);
+        }
+        if let Some(daily_limit) = settings.reflection_daily_tokens {
+            let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+            let spent: i64 = sqlx::query_scalar("SELECT tokens FROM memory_budget WHERE day=?")
+                .bind(&today)
+                .fetch_optional(&self.store.pool)
+                .await?
+                .unwrap_or(0);
+            let required = settings.reflection_max_tokens.map_or(1i64, i64::from);
+            if spent.saturating_add(required) > i64::from(daily_limit) {
+                return Ok(None);
+            }
         }
         let shares_binding = match self.store.task_model_plan(task).await? {
             Some(plan) => {
@@ -194,5 +205,70 @@ mod tests {
         assert!(parse("old", &["2"]).is_none());
         assert!(parse("current", &["3"]).is_none());
         assert!(reflection.result(r#"{"memory_reflection":{"checkpoint":"current","changes":[]}}"#).is_none());
+    }
+
+    #[tokio::test]
+    async fn prepare_live_reflection_honors_actual_remaining_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = std::sync::Arc::new(crate::Store::open(dir.path().join("polaris.db")).await.unwrap());
+        let service = MemoryService::new(store.clone(), dir.path().to_path_buf());
+
+        let mut settings = polaris_core::AppSettings::default();
+        settings.memory.enabled = true;
+        settings.memory.reflection_daily_tokens = Some(1000);
+        settings.memory.reflection_max_tokens = Some(200);
+        store.save_app_settings(&settings).await.unwrap();
+
+        let task_id = store
+            .create_submitted_task_with_attachments(
+                TaskId::new(),
+                "sig-live-budget",
+                "check live budget".into(),
+                &workspace.path().display().to_string(),
+                true,
+                false,
+                polaris_core::TaskStatus::Running,
+                crate::store::InitialImages::Pasted(&[]),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let root = store.agents(task_id).await.unwrap().into_iter().next().unwrap();
+
+        // Remaining budget is 1000 >= 200 -> allowed despite configured limits.
+        let allowed = service
+            .prepare_live_reflection(task_id, &root, vec![(1, "ev-1".into())])
+            .await
+            .unwrap();
+        assert!(allowed.is_some());
+
+        // Spend 800 tokens -> remaining 200 >= 200 -> still allowed.
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        sqlx::query("INSERT INTO memory_budget(day,tokens) VALUES(?,?)")
+            .bind(&today)
+            .bind(800i64)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let boundary = service
+            .prepare_live_reflection(task_id, &root, vec![(1, "ev-1".into())])
+            .await
+            .unwrap();
+        assert!(boundary.is_some());
+
+        // Spend 801 tokens -> remaining 199 < 200 -> blocked.
+        sqlx::query("UPDATE memory_budget SET tokens=? WHERE day=?")
+            .bind(801i64)
+            .bind(&today)
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let blocked = service
+            .prepare_live_reflection(task_id, &root, vec![(1, "ev-1".into())])
+            .await
+            .unwrap();
+        assert!(blocked.is_none());
     }
 }

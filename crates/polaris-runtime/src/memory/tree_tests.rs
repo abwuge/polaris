@@ -894,6 +894,41 @@ async fn m3_independent_router_model_only_called_for_ambiguous_branches_with_sum
     assert!(!prompts[0].contains("BODY_SECRET_ALPHA_DO_NOT_SEND_TO_ROUTER"));
     assert!(!prompts[0].contains("BODY_SECRET_BETA_DO_NOT_SEND_TO_ROUTER"));
 
+    // Case 3: Router returns only hallucinated IDs (0 valid new branches) with explore_flat: false.
+    // Navigation must fall back to deterministic branch selection AND force explore_flat = true.
+    let empty_spy = SpyRouter::new(
+        r#"{"selected_node_ids":["branch:nonexistent"],"explore_flat":false,"reason":"hallucinated"}"#,
+        TokenUsage {
+            input_tokens: 40,
+            output_tokens: 12,
+            cached_input_tokens: None,
+            embedding_tokens: 0,
+        },
+    );
+    service
+        .set_router_override(empty_spy.clone(), ModelId::new("router-mini"))
+        .await;
+    let settings = MemorySettings::default();
+    let live_records = std::collections::HashMap::from([
+        (alpha.id.as_str(), &alpha),
+        (beta.id.as_str(), &beta),
+    ]);
+    let plan = service
+        .navigate_context_tree(
+            &scope_str,
+            AgentRole::Executor,
+            &[("goal", "Deployment pipeline environment")],
+            &live_records,
+            &settings,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_spy.call_count(), 1);
+    assert_eq!(plan.decision_source, Some("tree_deterministic"));
+    assert!(plan.explore_flat);
+    assert_eq!(plan.router_tokens, 52);
+    assert!(!plan.tree_path.is_empty());
+
     service.clear_router_override().await;
 }
 

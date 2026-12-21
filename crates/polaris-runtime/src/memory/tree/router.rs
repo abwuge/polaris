@@ -39,11 +39,15 @@ pub(crate) struct RouterCandidateSummary {
     pub deterministic_score: f32,
 }
 
+fn default_explore_flat() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RouterDecision {
     #[serde(default)]
     pub selected_node_ids: Vec<String>,
-    #[serde(default)]
+    #[serde(default = "default_explore_flat")]
     pub explore_flat: bool,
     #[serde(default)]
     pub reason: String,
@@ -151,5 +155,21 @@ fn truncate(s: &str, max_chars: usize) -> String {
         s.to_owned()
     } else {
         s.chars().take(max_chars).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explore_flat_defaults_to_true_when_omitted() {
+        let decision = parse_router_json(r#"{"selected_node_ids":["n1"],"reason":"ok"}"#).unwrap();
+        assert!(decision.explore_flat);
+        assert_eq!(decision.selected_node_ids, vec!["n1"]);
+
+        let explicit_false =
+            parse_router_json(r#"{"selected_node_ids":["n1"],"explore_flat":false}"#).unwrap();
+        assert!(!explicit_false.explore_flat);
     }
 }

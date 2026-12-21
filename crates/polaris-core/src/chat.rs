@@ -42,6 +42,7 @@ pub struct ChatQuote {
 
 pub const MAX_IMAGE_ENCODED_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_ATTACHMENT_ENCODED_BYTES: usize = MAX_IMAGE_ENCODED_BYTES;
+pub const MAX_USER_ATTACHMENTS: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -90,6 +91,9 @@ pub struct UserFileAttachment {
 }
 
 pub fn validate_images(images: &[ImageAttachment]) -> Result<(), &'static str> {
+    if images.len() > MAX_USER_ATTACHMENTS {
+        return Err("单次最多只能附加 64 个文件或图片；请分批发送");
+    }
     if images.iter().map(|image| image.data.len()).sum::<usize>() > MAX_ATTACHMENT_ENCODED_BYTES {
         return Err("附件编码后合计不能超过 64 MiB；请缩小或移除部分文件");
     }
@@ -115,6 +119,9 @@ pub fn validate_user_attachments(
     images: &[ImageAttachment],
     files: &[UserFileAttachment],
 ) -> Result<Vec<(String, Vec<u8>)>, &'static str> {
+    if images.len().saturating_add(files.len()) > MAX_USER_ATTACHMENTS {
+        return Err("单次最多只能附加 64 个文件或图片；请分批发送");
+    }
     let image_bytes = images.iter().map(|image| image.data.len()).sum::<usize>();
     let file_bytes = files.iter().map(|file| file.data.len()).sum::<usize>();
     if image_bytes.saturating_add(file_bytes) > MAX_ATTACHMENT_ENCODED_BYTES {
@@ -414,5 +421,33 @@ mod image_tests {
             data: encoded,
         };
         assert!(validate_images(&[attachment]).is_ok());
+    }
+
+    #[test]
+    fn rejects_excessive_tiny_attachments_by_count_cap() {
+        let valid = ImageAttachment {
+            mime: ImageMime::Png,
+            data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC".into(),
+        };
+        let tiny_file = UserFileAttachment {
+            name: "empty.txt".into(),
+            data: String::new(),
+        };
+        assert!(validate_images(&vec![valid.clone(); MAX_USER_ATTACHMENTS]).is_ok());
+        assert!(validate_images(&vec![valid.clone(); MAX_USER_ATTACHMENTS + 1]).is_err());
+        assert!(
+            validate_user_attachments(&[], &vec![tiny_file.clone(); MAX_USER_ATTACHMENTS]).is_ok()
+        );
+        assert!(
+            validate_user_attachments(&[], &vec![tiny_file.clone(); MAX_USER_ATTACHMENTS + 1])
+                .is_err()
+        );
+        // Combined images + files also respect the single-request cap.
+        let half = MAX_USER_ATTACHMENTS / 2;
+        assert!(validate_user_attachments(
+            &vec![valid; half + 1],
+            &vec![tiny_file; MAX_USER_ATTACHMENTS - half],
+        )
+        .is_err());
     }
 }

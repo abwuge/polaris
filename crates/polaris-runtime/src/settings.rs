@@ -11,6 +11,36 @@ use crate::store::{Result, Store, StoreError};
 
 use polaris_plugin_sdk::credentials::write_credential;
 
+pub(crate) fn validate_remote_embedding_endpoint(
+    raw: &str,
+) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "远程向量 Endpoint URL 无效")?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err("远程向量 Endpoint 不允许在 URL 中内嵌凭据");
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("远程向量 Endpoint 缺少主机名");
+    };
+    let host_unbracketed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let is_loopback = host_unbracketed.eq_ignore_ascii_case("localhost")
+        || host_unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    match parsed.scheme() {
+        "https" => Ok(trimmed.to_owned()),
+        "http" if is_loopback => Ok(trimmed.to_owned()),
+        _ => Err("远程向量 Endpoint 仅允许 https:// 或本机回环 http:// 地址"),
+    }
+}
+
 impl Store {
     pub(crate) async fn initialize_settings_schema(
         pool: &sqlx::SqlitePool,
@@ -274,6 +304,9 @@ impl Store {
         if s.memory.embedding.provider.as_ref().is_some_and(|id| id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')) {
             return Err(StoreError::Invalid("未知的记忆向量 Provider ID".into()));
         }
+        normalized.memory.embedding.remote.endpoint =
+            validate_remote_embedding_endpoint(&s.memory.embedding.remote.endpoint)
+                .map_err(|msg| StoreError::Invalid(msg.into()))?;
         if s.files.max_file_mib == 0 || s.files.max_file_mib > polaris_core::FileSettings::MAX_FILE_MIB_LIMIT {
             return Err(StoreError::Invalid(format!(
                 "Single file size limit must be between 1 and {} MiB",
@@ -505,6 +538,43 @@ mod settings_tests {
                 store.load_app_settings().await,
                 Err(StoreError::Json(_))
             ));
+        }
+    }
+
+    #[tokio::test]
+    async fn save_app_settings_validates_remote_embedding_endpoint_scheme() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+
+        for allowed in [
+            "",
+            "https://api.example.com/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://localhost:11434/v1",
+            "http://[::1]:8080/v1",
+        ] {
+            let mut settings = AppSettings::default();
+            settings.memory.embedding.remote.endpoint = allowed.into();
+            store
+                .save_app_settings(&settings)
+                .await
+                .unwrap_or_else(|e| panic!("expected {allowed:?} to be allowed: {e}"));
+        }
+
+        for rejected in [
+            "http://api.example.com/v1",
+            "http://169.254.169.254/latest",
+            "file:///etc/passwd",
+            "ftp://example.com/v1",
+            "https://user:pass@example.com/v1",
+            "not a url",
+        ] {
+            let mut settings = AppSettings::default();
+            settings.memory.embedding.remote.endpoint = rejected.into();
+            assert!(
+                store.save_app_settings(&settings).await.is_err(),
+                "expected {rejected:?} to be rejected"
+            );
         }
     }
 }

@@ -368,9 +368,9 @@ impl Store {
                 true
             } else {
                 let aligned_count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*)
+                    "SELECT COUNT(DISTINCT f.task_id)
                      FROM tasks_fts f
-                     JOIN tasks t ON t.id = f.task_id AND f.rowid = t.rowid",
+                     JOIN tasks t ON t.id = f.task_id",
                 )
                 .fetch_one(&self.pool)
                 .await?;
@@ -2129,16 +2129,16 @@ mod tests {
             (t3, t4, "delta_vacuum_message_token")
         };
 
-        // 3. Reopening heals rowid drift in tasks_fts.
+        // 3. Reopening validates alignment by task_id without triggering a full rebuild on rowid drift.
         {
             let reopened = Store::open(&db_path).await.unwrap();
-            let misaligned_after_reopen: i64 = sqlx::query_scalar(
-                "SELECT COUNT(*) FROM tasks_fts f JOIN tasks t ON t.id = f.task_id WHERE f.rowid != t.rowid",
+            let aligned_by_task_id: i64 = sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT f.task_id) FROM tasks_fts f JOIN tasks t ON t.id = f.task_id",
             )
             .fetch_one(&reopened.pool)
             .await
             .unwrap();
-            assert_eq!(misaligned_after_reopen, 0);
+            assert_eq!(aligned_by_task_id, 2);
 
             // 4. Introduce explicit drift in both tasks_fts and chat_messages_fts, then reopen.
             sqlx::query("DELETE FROM tasks_fts WHERE task_id = ?")
@@ -2503,5 +2503,75 @@ mod tests {
             .unwrap();
         assert_eq!(long_cyrillic.hits.len(), 1);
         assert_eq!(long_cyrillic.hits[0].task_id, t_cyrillic);
+    }
+
+    #[tokio::test]
+    async fn initialize_search_fts_aligns_by_task_id_without_rebuilding_on_rowid_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("polaris.db");
+        let store = Store::open(&db_path).await.unwrap();
+        let t1 = store
+            .queue_task("First task alpha".into(), "/ws-fts", false)
+            .await
+            .unwrap();
+        let t2 = store
+            .queue_task("Second task beta".into(), "/ws-fts", false)
+            .await
+            .unwrap();
+
+        // Updating title triggers DELETE + INSERT into tasks_fts, shifting tasks_fts.rowid
+        // away from tasks.rowid.
+        sqlx::query("UPDATE tasks SET title = ? WHERE id = ?")
+            .bind("First task alpha updated")
+            .bind(t1.to_string())
+            .execute(&store.pool)
+            .await
+            .unwrap();
+        let (task_rowid, fts_rowid_before): (i64, i64) = sqlx::query_as(
+            "SELECT t.rowid, f.rowid FROM tasks t JOIN tasks_fts f ON f.task_id = t.id WHERE t.id = ?",
+        )
+        .bind(t1.to_string())
+        .fetch_one(&store.pool)
+        .await
+        .unwrap();
+        assert_ne!(task_rowid, fts_rowid_before);
+        drop(store);
+
+        // Reopening must NOT rebuild tasks_fts solely because rowids diverged.
+        let reopened = Store::open(&db_path).await.unwrap();
+        let fts_rowid_after: i64 = sqlx::query_scalar(
+            "SELECT rowid FROM tasks_fts WHERE task_id = ?",
+        )
+        .bind(t1.to_string())
+        .fetch_one(&reopened.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            fts_rowid_before, fts_rowid_after,
+            "tasks_fts should not be rebuilt when task_id alignment is already valid"
+        );
+
+        // Corrupt tasks_fts with duplicate t1 and missing t2 (same total row count = 2).
+        sqlx::query("DELETE FROM tasks_fts WHERE task_id = ?")
+            .bind(t2.to_string())
+            .execute(&reopened.pool)
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks_fts(task_id, title, goal_text, workspace) VALUES (?, 'dup', 'dup', '/ws-fts')",
+        )
+        .bind(t1.to_string())
+        .execute(&reopened.pool)
+        .await
+        .unwrap();
+        drop(reopened);
+
+        // Reopening must detect COUNT(DISTINCT task_id) != tasks_count and rebuild cleanly.
+        let repaired = Store::open(&db_path).await.unwrap();
+        let distinct_ids: i64 = sqlx::query_scalar("SELECT COUNT(DISTINCT task_id) FROM tasks_fts")
+            .fetch_one(&repaired.pool)
+            .await
+            .unwrap();
+        assert_eq!(distinct_ids, 2);
     }
 }

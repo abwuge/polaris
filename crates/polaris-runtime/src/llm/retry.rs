@@ -134,6 +134,8 @@ pub(crate) fn outage_wait_budget(tuning: RuntimeTuning) -> Duration {
     Duration::from_secs(scaled.clamp(15, 15 * 60))
 }
 
+const MAX_RETRY_AFTER_SECS: u64 = 300;
+
 pub(crate) fn next_backoff_delay(
     tuning: RuntimeTuning,
     random: &RandomState,
@@ -142,11 +144,14 @@ pub(crate) fn next_backoff_delay(
     retry_after: Option<Duration>,
 ) -> (Duration, Duration) {
     let cap = Duration::from_secs(tuning.retry_cap_secs.into());
+    let retry_after_cap = cap.min(Duration::from_secs(MAX_RETRY_AFTER_SECS));
     let jitter = u64::from(tuning.retry_jitter_pct);
-    let delay = retry_after.unwrap_or_else(|| {
-        let percent = 100 - jitter + random.hash_one(retry) % (jitter * 2 + 1);
-        (backoff * (percent as u32) / 100).min(cap)
-    });
+    let delay = retry_after
+        .map(|d| d.min(retry_after_cap))
+        .unwrap_or_else(|| {
+            let percent = 100 - jitter + random.hash_one(retry) % (jitter * 2 + 1);
+            (backoff * (percent as u32) / 100).min(cap)
+        });
     let next = (backoff * 2).min(cap);
     (delay, next)
 }
@@ -257,6 +262,8 @@ impl RetryBudget {
         let remaining = budget.saturating_sub(self.outage_waited);
         let delay = retry_after
             .unwrap_or(cap)
+            .min(cap)
+            .min(Duration::from_secs(MAX_RETRY_AFTER_SECS))
             .min(remaining)
             .max(Duration::from_millis(1));
         self.outage_waited = self.outage_waited.saturating_add(delay);
@@ -555,5 +562,46 @@ mod tests {
         // 2 fast retries (0.5s + 1s = 1.5s) + 15s bounded outage wait = 16.5s.
         assert_eq!(start.elapsed(), Duration::from_millis(16_500));
         assert!(bounded_calls > 3);
+    }
+
+    #[test]
+    fn next_backoff_delay_caps_excessive_retry_after() {
+        let tuning = RuntimeTuning {
+            retry_cap_secs: 60,
+            ..RuntimeTuning::default()
+        };
+        let random = RandomState::new();
+        let (delay, _) = next_backoff_delay(
+            tuning,
+            &random,
+            1,
+            Duration::from_secs(1),
+            Some(Duration::from_secs(86_400)),
+        );
+        assert_eq!(delay, Duration::from_secs(60));
+
+        // Even with a very large retry_cap_secs, MAX_RETRY_AFTER_SECS bounds retry_after.
+        let huge_cap = RuntimeTuning {
+            retry_cap_secs: 3600,
+            ..RuntimeTuning::default()
+        };
+        let (delay_hard_cap, _) = next_backoff_delay(
+            huge_cap,
+            &random,
+            1,
+            Duration::from_secs(1),
+            Some(Duration::from_secs(u64::MAX)),
+        );
+        assert_eq!(delay_hard_cap, Duration::from_secs(MAX_RETRY_AFTER_SECS));
+
+        // Normal retry_after below cap is honored verbatim.
+        let (normal, _) = next_backoff_delay(
+            tuning,
+            &random,
+            1,
+            Duration::from_secs(1),
+            Some(Duration::from_secs(3)),
+        );
+        assert_eq!(normal, Duration::from_secs(3));
     }
 }

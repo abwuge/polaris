@@ -3591,7 +3591,7 @@ async fn artifact_delivery_is_validated_and_survives_source_deletion() {
 }
 
 #[tokio::test]
-async fn native_image_tool_delivers_actual_bytes_without_quality_gate() {
+async fn native_image_tool_delivers_actual_bytes_with_independent_quality_gate() {
     struct Visual(AtomicUsize);
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     #[async_trait]
@@ -3622,14 +3622,18 @@ async fn native_image_tool_delivers_actual_bytes_without_quality_gate() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     let root=Arc::new(Visual(AtomicUsize::new(0)));
-    let quality=Script::new(vec![]);
+    let quality=Script::new(vec![json!({"passed":true,"reason":"Generated image artifact verified"})]);
     let (runner,store)=setup_with_allowance(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone(),None).await;
     let task=runner.prepare("Generate a product concept image".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
-    assert!(report.verification.is_none());
+    assert!(report.verification.is_some());
     assert_eq!(root.0.load(Ordering::SeqCst),2);
-    assert!(quality.calls.lock().unwrap().is_empty());
+    let qa_calls = quality.calls.lock().unwrap();
+    assert_eq!(qa_calls.len(), 1);
+    let qa_prompt = qa_calls[0].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
+    assert!(qa_prompt.contains("generated image artifact"));
+    assert!(qa_prompt.contains("concept.png"));
     let messages=store.chat_messages(task).await.unwrap();
     let artifact=&messages.iter().find(|m|m.kind==ChatKind::Delivery).unwrap().artifacts[0];
     let (data,eof)=store.artifact_chunk(task,artifact.id,0).await.unwrap();

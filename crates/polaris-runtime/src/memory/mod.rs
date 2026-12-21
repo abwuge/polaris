@@ -159,9 +159,13 @@ impl RecallProjection {
             let item = &mut packet.items[idx];
             let item_size = serde_json::to_string(item)?.chars().count();
             let keep = if item.memory_id.starts_with(store::CHAT_CORRECTION_PREFIX) {
-                let had_content = !item.content.is_empty();
-                item.content.clear();
-                had_content
+                if shorten_content(&mut item.content, &projection, room, false)? {
+                    true
+                } else {
+                    let had_content = !item.content.is_empty();
+                    item.content.clear();
+                    had_content
+                }
             } else {
                 shorten_content(&mut item.content, &projection, room, false)?
             };

@@ -143,6 +143,17 @@ impl SharedWindow {
         child: AgentId,
         key: &str,
     ) -> Result<(), LlmError> {
+        let (_, source_workspace) = store
+            .get_task(checkpoint.source_task)
+            .await
+            .map_err(storage)?;
+        let (_, target_workspace) = store
+            .get_task(target_task)
+            .await
+            .map_err(storage)?;
+        if crate::util::scope(&source_workspace) != crate::util::scope(&target_workspace) {
+            return Err(LlmError::Parse("禁止跨项目执行热分叉检查点".into()));
+        }
         if !store
             .prefix_hash_valid(&checkpoint.prefix_hash)
             .await
@@ -783,5 +794,86 @@ mod tests {
         assert_eq!(reopened.input[0]["type"], "compaction");
         assert_eq!(reopened.input[1]["content"], "after compact");
         assert_eq!(Some(&reopened), provider.windows.lock().unwrap().last());
+    }
+
+    #[tokio::test]
+    async fn fork_warm_checkpoint_rejects_cross_project_tasks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws_a = dir.path().join("project-a");
+        let ws_b = dir.path().join("project-b");
+        std::fs::create_dir_all(&ws_a).unwrap();
+        std::fs::create_dir_all(&ws_b).unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+        let task_a = store
+            .create_submitted_task_with_attachments(
+                TaskId::new(),
+                "sig-source",
+                "source task".into(),
+                &ws_a.display().to_string(),
+                false,
+                false,
+                polaris_core::TaskStatus::Pending,
+                crate::store::InitialImages::Pasted(&[]),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let task_b = store
+            .create_submitted_task_with_attachments(
+                TaskId::new(),
+                "sig-target",
+                "target task".into(),
+                &ws_b.display().to_string(),
+                false,
+                false,
+                polaris_core::TaskStatus::Pending,
+                crate::store::InitialImages::Pasted(&[]),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+        let source_agent = store.agents(task_a).await.unwrap()[0].id;
+        let target_agent = store.agents(task_b).await.unwrap()[0].id;
+        let domain = crate::memory::tree::cache::PhysicalCacheDomain {
+            scope: crate::util::scope(&ws_a.display().to_string()),
+            node_id: None,
+            prefix_hash: "shared-prefix-hash".into(),
+            provider_protocol: "openai_responses".into(),
+            auth_domain: "auth-1".into(),
+            model: "gpt-5".into(),
+            config_hash: "cfg-1".into(),
+        };
+        let source_version = Uuid::new_v4();
+        store
+            .register_warm_fork_checkpoint(
+                &domain,
+                task_a,
+                source_agent,
+                "model:main",
+                source_version,
+            )
+            .await
+            .unwrap();
+        let checkpoint = store
+            .find_warm_fork_checkpoint(&domain)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let err = SharedWindow::fork_warm_checkpoint(
+            &store,
+            &checkpoint,
+            task_b,
+            target_agent,
+            "main",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("禁止跨项目"),
+            "unexpected error: {err}"
+        );
     }
 }

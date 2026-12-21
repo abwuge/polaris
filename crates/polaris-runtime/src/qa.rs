@@ -77,7 +77,7 @@ pub struct QualityGate {
     model: ModelId,
     store: Arc<crate::Store>,
     quality: AgentId,
-    subject_locks: std::sync::Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    subject_locks: std::sync::Mutex<HashMap<String, std::sync::Weak<Mutex<()>>>>,
     limits: Option<polaris_core::ModelLimits>,
     context: Option<polaris_core::ContextSettings>,
 }
@@ -145,12 +145,17 @@ impl QualityGate {
     }
 
     fn subject_lock(&self, subject: &str) -> Arc<Mutex<()>> {
-        self.subject_locks
+        let mut locks = self
+            .subject_locks
             .lock()
-            .unwrap()
-            .entry(subject.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = locks.get(subject).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(subject.to_owned(), Arc::downgrade(&lock));
+        lock
     }
 
     pub(crate) fn with_limits(mut self, limits: Option<polaris_core::ModelLimits>) -> Self {
@@ -1827,6 +1832,41 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(state.last_turn.is_none());
+    }
+
+    #[tokio::test]
+    async fn subject_locks_reclaim_dropped_entries_and_recover_from_poison() {
+        struct DummyClient;
+        #[async_trait::async_trait]
+        impl LlmClient for DummyClient {
+            async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
+                unreachable!()
+            }
+        }
+        let (_dir, gate, _task) = gate(Arc::new(DummyClient), "review").await;
+
+        let l1 = gate.subject_lock("subj-a");
+        let l1_again = gate.subject_lock("subj-a");
+        assert!(Arc::ptr_eq(&l1, &l1_again));
+        drop(l1);
+        drop(l1_again);
+
+        // Acquiring another subject lock should reclaim dropped Weak entries.
+        let _l2 = gate.subject_lock("subj-b");
+        {
+            let map = gate.subject_locks.lock().unwrap();
+            assert!(!map.contains_key("subj-a"));
+            assert!(map.contains_key("subj-b"));
+        }
+
+        // Poison the outer std::sync::Mutex and verify subject_lock recovers safely.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = gate.subject_locks.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        assert!(gate.subject_locks.is_poisoned());
+        let recovered = gate.subject_lock("subj-c");
+        assert_eq!(Arc::strong_count(&recovered), 1);
     }
 
 }

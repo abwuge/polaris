@@ -2111,6 +2111,375 @@ async fn reviewed_archive_requires_independent_evidence_or_restoration_for_new_c
     assert_eq!(service.store.memory_records(None).await.unwrap().len(), 3);
 }
 
+#[tokio::test]
+async fn dreaming_backoff_prevents_head_of_line_blocking_and_allows_manual_preference_anchors() {
+    let (tmp, service, first) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let second = task(&service, project).await;
+    let third = task(&service, project).await;
+    let fourth = task(&service, project).await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.dream_semantic_pct = 0;
+    service.store.save_app_settings(&settings).await.unwrap();
+
+    // Cluster 1 (lexicographically earliest anchor): will fail deterministically on first pass.
+    let ev1 = service
+        .store
+        .memory_evidence(first, "tool_observation", "Profiling overhead alpha-broken-1")
+        .await
+        .unwrap();
+    let mut bad_a = record(project, ev1.id);
+    bad_a.id = "00-broken-1".into();
+    bad_a.title = "Profiling overhead measurement alpha-broken-1".into();
+    bad_a.content = "Separate kernel time from profiling overhead.".into();
+    let bad_a = service.store.memory_commit(bad_a, 0, "user", "fixture").await.unwrap().after;
+
+    let ev2 = service
+        .store
+        .memory_evidence(second, "tool_observation", "Profiling overhead alpha-broken-2")
+        .await
+        .unwrap();
+    let mut bad_b = record(project, ev2.id);
+    bad_b.id = "00-broken-2".into();
+    bad_b.title = "Profiling overhead measurement alpha-broken-2".into();
+    bad_b.content = "Separate kernel time from profiling overhead.".into();
+    let bad_b = service.store.memory_commit(bad_b, 0, "user", "fixture").await.unwrap().after;
+
+    // Cluster 2 (healthy pair with different topic words): must not be blocked by 00-broken-1.
+    let ev3 = service
+        .store
+        .memory_evidence(third, "tool_observation", "Zeta deploy checklist alpha")
+        .await
+        .unwrap();
+    let mut good_a = record(project, ev3.id);
+    good_a.id = "50-healthy-1".into();
+    good_a.title = "Zeta deploy checklist alpha".into();
+    good_a.content = "Zeta deploy checklist alpha must run smoke checks.".into();
+    let good_a = service.store.memory_commit(good_a, 0, "user", "fixture").await.unwrap().after;
+
+    let ev4 = service
+        .store
+        .memory_evidence(fourth, "tool_observation", "Zeta deploy checklist beta")
+        .await
+        .unwrap();
+    let mut good_b = record(project, ev4.id);
+    good_b.id = "50-healthy-2".into();
+    good_b.title = "Zeta deploy checklist beta".into();
+    good_b.content = "Zeta deploy checklist beta must run smoke checks.".into();
+    let good_b = service.store.memory_commit(good_b, 0, "user", "fixture").await.unwrap().after;
+
+    // Also create a manual user_preference without memory_sources to verify anchor eligibility.
+    let manual_pref_1 = service
+        .store
+        .memory_commit(
+            MemoryRecord {
+                id: "zz-manual-pref-1".into(),
+                version: 0,
+                scope: scope(project),
+                title: "Manual Rust formatting preference".into(),
+                content: "Always run rustfmt on workspace Rust crates before commit.".into(),
+                status: "active".into(),
+                confidence: 1.0,
+                source_ids: vec![],
+                inference: false,
+                scope_reason: "manual".into(),
+                valid_from: None,
+                valid_until: None,
+                supersedes: vec![],
+                roles: vec![],
+                created_at: String::new(),
+                updated_at: String::new(),
+                paths: vec![],
+                related_ids: vec![],
+                purpose: Some(MemoryPurpose::UserPreference),
+                source_locator: None,
+            },
+            0,
+            "user",
+            "manual preference",
+        )
+        .await
+        .unwrap()
+        .after;
+    let _manual_pref_2 = service
+        .store
+        .memory_commit(
+            MemoryRecord {
+                id: "zz-manual-pref-2".into(),
+                version: 0,
+                scope: scope(project),
+                title: "Manual Rust formatting follow-up".into(),
+                content: "Always run rustfmt on workspace Rust crates before pushing.".into(),
+                status: "active".into(),
+                confidence: 1.0,
+                source_ids: vec![],
+                inference: false,
+                scope_reason: "manual".into(),
+                valid_from: None,
+                valid_until: None,
+                supersedes: vec![],
+                roles: vec![],
+                created_at: String::new(),
+                updated_at: String::new(),
+                paths: vec![],
+                related_ids: vec![],
+                purpose: Some(MemoryPurpose::UserPreference),
+                source_locator: None,
+            },
+            0,
+            "user",
+            "manual preference 2",
+        )
+        .await
+        .unwrap()
+        .after;
+
+    for tid in [first, second, third, fourth] {
+        service
+            .store
+            .set_task_status(tid, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+    }
+
+    // Fail on bad_a/bad_b cluster, succeed (noop) on all others.
+    struct SelectiveDreamModel {
+        fail_id: String,
+        seen_anchors: std::sync::Mutex<Vec<String>>,
+    }
+    #[async_trait::async_trait]
+    impl LlmClient for SelectiveDreamModel {
+        async fn complete(&self, req: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            let prompt = req.messages.last().map(|m| m.content.as_str()).unwrap_or("");
+            self.seen_anchors.lock().unwrap().push(prompt.to_owned());
+            if prompt.contains(&self.fail_id) {
+                return Err(LlmError::Parse("deterministic schema failure".into()));
+            }
+            Ok(LlmResponse {
+                text: r#"{"action":"none","reason":"ok"}"#.into(),
+                usage: TokenUsage::default(),
+                replay: None,
+                tool_calls: Vec::new(),
+            })
+        }
+    }
+
+    let fail_anchor = std::cmp::min(bad_a.id.clone(), bad_b.id.clone());
+    let model = Arc::new(SelectiveDreamModel {
+        fail_id: fail_anchor.clone(),
+        seen_anchors: std::sync::Mutex::new(Vec::new()),
+    });
+    let client: Option<(Arc<dyn LlmClient>, ModelId)> =
+        Some((model.clone(), ModelId::new("dream-test")));
+
+    // Pass 1: hits the failing cluster, records anchor-level failure & backoff,
+    // and leaves global next_run ready for other healthy anchors.
+    assert!(service.dream_once(client.clone()).await.unwrap());
+    let failures: i64 = sqlx::query_scalar(
+        "SELECT failures FROM memory_dream_anchor_failures WHERE memory_id=?",
+    )
+    .bind(&fail_anchor)
+    .fetch_one(&service.store.pool)
+    .await
+    .unwrap();
+    assert_eq!(failures, 1);
+
+    // Subsequent passes immediately advance to healthy anchors AND manual user_preference anchors
+    // without being head-of-line blocked by fail_anchor.
+    for _ in 0..6 {
+        let _ = service.dream_once(client.clone()).await.unwrap();
+    }
+    let prompts = model.seen_anchors.lock().unwrap().clone();
+    assert!(
+        prompts.iter().any(|p| p.contains(&good_a.id) || p.contains(&good_b.id)),
+        "expected healthy cluster to be processed despite failing anchor"
+    );
+    assert!(
+        prompts.iter().any(|p| p.contains(&manual_pref_1.id)),
+        "expected source-less manual user_preference to be eligible as dream anchor"
+    );
+}
+
+#[tokio::test]
+async fn dreaming_continues_polling_top_k_unreviewed_peers_before_sealing_anchor() {
+    let (tmp, service, t1) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let t2 = task(&service, project).await;
+    let t3 = task(&service, project).await;
+    let mut settings = service.store.load_app_settings().await.unwrap();
+    settings.tuning.dream_semantic_pct = 0;
+    service.store.save_app_settings(&settings).await.unwrap();
+
+    let a = dream_record(&service, t1, project, "peer-a").await;
+    let b = dream_record(&service, t2, project, "peer-b").await;
+    let c = dream_record(&service, t3, project, "peer-c").await;
+    for tid in [t1, t2, t3] {
+        service
+            .store
+            .set_task_status(tid, TaskStatus::Succeeded)
+            .await
+            .unwrap();
+    }
+
+    let mut ids = vec![a.id.clone(), b.id.clone(), c.id.clone()];
+    ids.sort();
+    let anchor_id = ids[0].clone();
+
+    // Model always returns noop with continue_review omitted (false).
+    let model = Arc::new(DreamModel {
+        answer: serde_json::json!({"action":"none","reason":"distinct details"}),
+        calls: 0.into(),
+        start_task: None,
+    });
+
+    // Pass 1 reviews (anchor, peer_1): anchor must NOT be sealed yet because peer_2 is unreviewed.
+    assert!(service.dream_once(model.client()).await.unwrap());
+    let sealed_after_first: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM memory_dream_reviews WHERE memory_id=?)",
+    )
+    .bind(&anchor_id)
+    .fetch_one(&service.store.pool)
+    .await
+    .unwrap();
+    assert!(
+        !sealed_after_first,
+        "anchor must not be sealed after reviewing only Top-1 peer"
+    );
+
+    // Pass 2 reviews (anchor, peer_2): now all Top-K peers for anchor are reviewed, so anchor seals.
+    assert!(service.dream_once(model.client()).await.unwrap());
+    let sealed_after_second: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM memory_dream_reviews WHERE memory_id=?)",
+    )
+    .bind(&anchor_id)
+    .fetch_one(&service.store.pool)
+    .await
+    .unwrap();
+    assert!(
+        sealed_after_second,
+        "anchor should be sealed after exhausting Top-K unreviewed peers"
+    );
+}
+
+#[tokio::test]
+async fn capture_semantic_chat_correction_upgrades_coarse_match_merges_rules_and_keeps_summary_under_budget() {
+    let (tmp, service, _) = setup().await;
+    let project = tmp.path().to_str().unwrap();
+    let tid = service
+        .store
+        .queue_task("验证规则升级与合并".into(), project, true)
+        .await
+        .unwrap();
+    let root = service.store.agents(tid).await.unwrap()[0].id;
+    let msg_id = Uuid::new_v4();
+    let text = "以后每次提交前必须运行 cargo test，而且不要修改 crates/polaris-server 目录下的代码。";
+    service
+        .store
+        .submit_user_message(crate::chat::UserMessage {
+            task: tid,
+            id: msg_id,
+            content: text.into(),
+            recipients: vec![root],
+            broadcast: false,
+            confirmation: None,
+            private: false,
+            quote: None,
+            images: vec![],
+            files: vec![],
+        })
+        .await
+        .unwrap();
+
+    // Coarse heuristic auto-capture already created chat-correction:{msg_id}.
+    let rec_id = format!("chat-correction:{msg_id}");
+    let coarse = service.store.memory_record(&rec_id).await.unwrap();
+    assert_eq!(coarse.version, 1);
+
+    // 1. Semantic capture upgrades coarse record with first structured rule.
+    let upgraded = service
+        .store
+        .capture_semantic_chat_correction(
+            tid,
+            root,
+            msg_id,
+            &[("必须运行 cargo test", "Run cargo test before every commit")],
+        )
+        .await
+        .unwrap();
+    assert!(upgraded);
+    let after_first = service.store.memory_record(&rec_id).await.unwrap();
+    assert_eq!(after_first.version, 2);
+    assert!(after_first.title.contains("Run cargo test before every commit"));
+    assert!(after_first.content.contains("Retrieval description: Run cargo test before every commit"));
+
+    // 2. Second semantic capture on the SAME source message merges the second rule instead of dropping it.
+    let merged = service
+        .store
+        .capture_semantic_chat_correction(
+            tid,
+            root,
+            msg_id,
+            &[(
+                "不要修改 crates/polaris-server 目录下的代码",
+                "Do not edit files under crates/polaris-server",
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(merged);
+    let after_second = service.store.memory_record(&rec_id).await.unwrap();
+    assert_eq!(after_second.version, 3);
+    assert!(after_second.content.contains("Run cargo test before every commit"));
+    assert!(after_second.content.contains("Do not edit files under crates/polaris-server"));
+
+    // Replaying the same rule is idempotent.
+    assert!(!service
+        .store
+        .capture_semantic_chat_correction(
+            tid,
+            root,
+            msg_id,
+            &[("必须运行 cargo test", "Run cargo test before every commit")],
+        )
+        .await
+        .unwrap());
+
+    // 3. Budget trimming keeps a non-empty summary for chat-correction:* instead of clearing to empty shell.
+    let content_text = "Original user wording: ".to_owned() + &"Rule details ".repeat(40);
+    let content_total = content_text.chars().count() as u32;
+    let mut packet = ContextPacket {
+        scope: after_second.scope.clone(),
+        role: AgentRole::Executor,
+        items: vec![ContextItem {
+            memory_id: rec_id.clone(),
+            version: after_second.version,
+            title: after_second.title.clone(),
+            content: content_text,
+            content_start: 0,
+            content_total,
+            confidence: 1.0,
+            status: "active".into(),
+            source_ids: vec![msg_id.to_string()],
+            purpose: "user_preference".into(),
+            reason: "standing rule".into(),
+        }],
+        estimated_chars: 600,
+    };
+    let full = packet_message(&packet).unwrap();
+    let tight = Room {
+        bytes: (full.len() - 200) as u32,
+        chars: (full.chars().count() - 200) as u32,
+    };
+    RecallProjection::Packet.fit(&mut packet, tight).unwrap();
+    assert_eq!(packet.items.len(), 1);
+    assert!(
+        !packet.items[0].content.is_empty(),
+        "tight budget should keep a shortened summary instead of an empty shell"
+    );
+    assert!(packet.items[0].content.starts_with("Original user wording:"));
+    assert!(packet.items[0].content.len() < content_total as usize);
+}
+
 #[path = "maintenance_tests.rs"]
 mod maintenance_tests;
 

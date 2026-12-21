@@ -144,36 +144,44 @@ impl Store {
                         .bind(&artifact.sha256)
                         .fetch_optional(&self.pool)
                         .await?;
-                if let Some(bytes) = bytes {
-                    let write_dir = dir.clone();
-                    let write_path = path.clone();
-                    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-                        use std::io::Write;
-                        std::fs::create_dir_all(&write_dir)?;
-                        if write_path.exists() {
-                            return Ok(());
+                let Some(bytes) = bytes else {
+                    tracing::warn!(
+                        task_id = %task,
+                        artifact_id = %artifact.id,
+                        sha256 = %artifact.sha256,
+                        name = %artifact.name,
+                        "Skipping user artifact with missing blob"
+                    );
+                    continue;
+                };
+                let write_dir = dir.clone();
+                let write_path = path.clone();
+                tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+                    use std::io::Write;
+                    std::fs::create_dir_all(&write_dir)?;
+                    if write_path.exists() {
+                        return Ok(());
+                    }
+                    let tmp = write_dir.join(format!(".{}.tmp", Uuid::new_v4()));
+                    let res = (|| -> std::io::Result<()> {
+                        let mut file = std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&tmp)?;
+                        file.write_all(&bytes)?;
+                        file.sync_all()?;
+                        match std::fs::hard_link(&tmp, &write_path) {
+                            Ok(()) => Ok(()),
+                            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+                            Err(_) => std::fs::rename(&tmp, &write_path),
                         }
-                        let tmp = write_dir.join(format!(".{}.tmp", Uuid::new_v4()));
-                        let res = (|| -> std::io::Result<()> {
-                            let mut file = std::fs::OpenOptions::new()
-                                .write(true)
-                                .create_new(true)
-                                .open(&tmp)?;
-                            file.write_all(&bytes)?;
-                            file.sync_all()?;
-                            match std::fs::hard_link(&tmp, &write_path) {
-                                Ok(()) => Ok(()),
-                                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
-                                Err(_) => std::fs::rename(&tmp, &write_path),
-                            }
-                        })();
-                        let _ = std::fs::remove_file(&tmp);
-                        res
-                    })
-                    .await
-                    .map_err(|e| invalid(e.to_string()))?
-                    .map_err(|e| invalid(format!("Could not materialize attachment: {e}")))?;
-                }
+                    })();
+                    let _ = std::fs::remove_file(&tmp);
+                    res
+                })
+                .await
+                .map_err(|e| invalid(e.to_string()))?
+                .map_err(|e| invalid(format!("Could not materialize attachment: {e}")))?;
             }
             materialized.push((artifact.clone(), path));
         }
@@ -202,6 +210,19 @@ fn extension_mime(ext: &str) -> &'static str {
     }
 }
 
+fn decode_bounded_raster_image(bytes: &[u8], format: image::ImageFormat) -> bool {
+    if image::guess_format(bytes).ok() != Some(format) {
+        return false;
+    }
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().is_ok()
+}
+
 fn infer_user_file_mime(name: &str, bytes: &[u8]) -> String {
     let ext = Path::new(name)
         .extension()
@@ -215,7 +236,7 @@ fn infer_user_file_mime(name: &str, bytes: &[u8]) -> String {
         _ => None,
     };
     if let Some(format) = expected {
-        if image::guess_format(bytes).ok() == Some(format) {
+        if decode_bounded_raster_image(bytes, format) {
             return format.to_mime_type().to_owned();
         }
         return "application/octet-stream".to_owned();
@@ -264,17 +285,11 @@ fn mime(name: &str, bytes: &[u8]) -> Result<String> {
                 "Attachment {name} image format does not match its extension"
             )));
         }
-        let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
-        let mut limits = image::Limits::default();
-        limits.max_image_width = Some(8192);
-        limits.max_image_height = Some(8192);
-        limits.max_alloc = Some(128 * 1024 * 1024);
-        reader.limits(limits);
-        reader.decode().map_err(|_| {
-            invalid(format!(
+        if !decode_bounded_raster_image(bytes, format) {
+            return Err(invalid(format!(
                 "Attachment {name} is not a decodable image or exceeds image bounds"
-            ))
-        })?;
+            )));
+        }
         return Ok(format.to_mime_type().to_owned());
     }
     // Only decoded raster formats render inline in the core app. Active
@@ -668,5 +683,79 @@ mod tests {
             .unwrap();
         store.delete_task(task_id).await.unwrap();
         assert!(!root.exists());
+    }
+
+    #[test]
+    fn infer_user_file_mime_validates_raster_images_with_limits() {
+        let valid_png = STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+            .unwrap();
+        assert_eq!(infer_user_file_mime("ok.png", &valid_png), "image/png");
+
+        // Corrupt PNG with valid magic bytes must fall back to application/octet-stream.
+        let mut truncated_png = valid_png[..16].to_vec();
+        assert_eq!(
+            infer_user_file_mime("truncated.png", &truncated_png),
+            "application/octet-stream"
+        );
+
+        // PNG header declaring 16384x16384 (exceeding 8192x8192 limit) must fall back.
+        let mut bomb_png = valid_png.clone();
+        bomb_png[16..20].copy_from_slice(&16384u32.to_be_bytes());
+        bomb_png[20..24].copy_from_slice(&16384u32.to_be_bytes());
+        assert_eq!(
+            infer_user_file_mime("bomb.png", &bomb_png),
+            "application/octet-stream"
+        );
+        // Keep truncated_png mutable borrow warning-free
+        truncated_png.clear();
+    }
+
+    #[tokio::test]
+    async fn materialize_user_artifacts_skips_missing_blob_without_dangling_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
+
+        let existing_file = UserFileAttachment {
+            name: "keep.txt".into(),
+            data: STANDARD.encode(b"present"),
+        };
+        let missing_file = UserFileAttachment {
+            name: "gone.txt".into(),
+            data: STANDARD.encode(b"will-be-deleted"),
+        };
+        let files = [existing_file, missing_file];
+        let digest = crate::store::InitialImages::Pasted(&[])
+            .digest_with_files("Check missing blob handling", &files);
+        let task_id = store
+            .create_submitted_task_with_attachments(
+                TaskId::new(),
+                &digest,
+                "Check missing blob handling".into(),
+                &workspace.path().display().to_string(),
+                false,
+                false,
+                polaris_core::TaskStatus::Pending,
+                crate::store::InitialImages::Pasted(&[]),
+                &files,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut artifacts = store.initial_artifacts(task_id).await.unwrap();
+        assert_eq!(artifacts.len(), 2);
+
+        // Simulate a missing blob row for the second artifact (e.g. corrupt/pruned storage).
+        let gone = artifacts.iter_mut().find(|a| a.name == "gone.txt").unwrap();
+        gone.sha256 = "0".repeat(64);
+
+        let materialized = store
+            .materialize_user_artifacts(task_id, &artifacts)
+            .await
+            .unwrap();
+        assert_eq!(materialized.len(), 1);
+        assert_eq!(materialized[0].0.name, "keep.txt");
+        assert!(materialized[0].1.exists());
     }
 }
