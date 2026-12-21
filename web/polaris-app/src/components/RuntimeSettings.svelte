@@ -7,7 +7,15 @@
   import InfoHint from "./InfoHint.svelte";
   import ModelBehaviorPanel from "./ModelBehaviorPanel.svelte";
 
-  let { session, settings = $bindable() }: { session: Session; settings: AppSettings } = $props();
+  let {
+    session,
+    settings = $bindable(),
+    revealGroup = null,
+  }: {
+    session: Session;
+    settings: AppSettings;
+    revealGroup?: { groupKey: string; token: number } | null;
+  } = $props();
   const defaults = DEFAULT_SETTINGS.tuning;
   const profiles = $derived<Record<PromptProfile, string>>({
     auto: t("common.auto"), generic: t("tuning.profile.generic"),
@@ -18,6 +26,16 @@
   let expanded = $state<Record<string, boolean>>({ tools: true });
   let search = $state("");
   let modifiedOnly = $state(false);
+  let lastRevealToken = 0;
+
+  $effect(() => {
+    if (revealGroup && revealGroup.token > lastRevealToken) {
+      lastRevealToken = revealGroup.token;
+      search = "";
+      modifiedOnly = false;
+      expanded[revealGroup.groupKey] = true;
+    }
+  });
   const query = $derived(search.trim().toLowerCase());
   const filtering = $derived(!!query || modifiedOnly);
   const profileChanged = $derived(settings.tuning.prompt_profile !== defaults.prompt_profile ||
@@ -81,7 +99,9 @@
   </button>
 {/snippet}
 
-<ModelBehaviorPanel {session} bind:settings />
+<div data-settings-anchor="runtime-behavior">
+  <ModelBehaviorPanel {session} bind:settings />
+</div>
 
 <div class="runtime-controls">
   <input type="search" aria-label={t("tuning.search")} placeholder={t("tuning.search")} bind:value={search} />

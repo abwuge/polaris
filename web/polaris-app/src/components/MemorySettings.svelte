@@ -22,21 +22,30 @@
     agentConflict,
     providers,
     embeddingPlugins,
+    revealLimitsToken = 0,
   }: {
     config: MemorySettings;
     agentConflict: boolean;
     providers: ProviderListItem[];
     embeddingPlugins: PluginManifest[];
+    revealLimitsToken?: number;
   } = $props();
 
   const invalidTimeout = $derived(!validReflectionTimeout(config.reflection_timeout_secs));
   let limitsOpen = $state(false);
+  let lastRevealToken = 0;
   $effect(() => {
     if (agentConflict || invalidTimeout) limitsOpen = true;
   });
+  $effect(() => {
+    if (revealLimitsToken > lastRevealToken) {
+      lastRevealToken = revealLimitsToken;
+      limitsOpen = true;
+    }
+  });
 </script>
 
-<section class="surface-card settings-card">
+<section class="surface-card settings-card" data-settings-anchor="memory-toggle">
   <div class="card-head">
     <h2>{t("memorySettings.title")}</h2>
   </div>
@@ -68,7 +77,7 @@
   </div>
 </section>
 
-<section class="surface-card settings-card">
+<section class="surface-card settings-card" data-settings-anchor="memory-embedding">
   <div class="card-head">
     <h2>{t("memorySettings.semanticTitle")}</h2>
   </div>
@@ -148,7 +157,7 @@
   {/if}
 </section>
 
-<details class="disclosure" bind:open={limitsOpen}>
+<details class="disclosure" bind:open={limitsOpen} data-settings-anchor="memory-limits">
   <summary>
     <span class="row-gap">
       <SlidersHorizontal size={14} />

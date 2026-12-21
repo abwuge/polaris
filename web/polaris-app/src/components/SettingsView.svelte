@@ -16,6 +16,7 @@
     Moon,
     Orbit,
     RotateCcw,
+    Search,
     X,
   } from "@lucide/svelte";
   import { tick } from "svelte";
@@ -23,9 +24,21 @@
   import type { AppSettings } from "../lib/protocol/generated";
   import { i18n, t } from "../lib/i18n";
   import { compactPercent, formatResetCountdown, primaryBucket, quotaTone } from "../lib/agent-usage";
+  import { protectComposition } from "../lib/composition";
   import { protocolLabel, providerPlugins, providerPluginFor } from "../lib/provider-plugin";
   import InfoHint from "./InfoHint.svelte";
   import { invalidSection } from "../lib/runtime-settings";
+  import {
+    countDirtySettingsByTab,
+    dirtySettingsTabs,
+    discardSettingsTab,
+    invalidSettingsTabs,
+    isEditableSettingsTab,
+    searchSettingsIndex,
+    settingsTabMessageKey,
+    totalDirtySettingsCount,
+    type SettingsSearchMatch,
+  } from "../lib/settings-workbench";
   import AutonomousSettings from "./AutonomousSettings.svelte";
   import RuntimeSettings from "./RuntimeSettings.svelte";
   import PluginSettings from "./PluginSettings.svelte";
@@ -56,6 +69,28 @@
   let selected = $state("");
   let editorPluginId = $state("");
   let busy = $state(false);
+  let confirmExit = $state(false);
+  let rolesOpen = $state(false);
+  let limitsOpen = $state(false);
+  let memoryRevealToken = $state(0);
+  let runtimeReveal = $state<{ groupKey: string; token: number } | null>(null);
+  let revealSeq = 0;
+
+  let searchQuery = $state("");
+  let searchOpen = $state(false);
+  let activeResultIndex = $state(0);
+  let searchInput = $state<HTMLInputElement | undefined>(undefined);
+  let searchContainer = $state<HTMLDivElement | undefined>(undefined);
+  let searchList = $state<HTMLDivElement | undefined>(undefined);
+  let keepEditingBtn = $state<HTMLButtonElement | undefined>(undefined);
+
+  let highlightedEl: HTMLElement | null = null;
+  let highlightTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const isMac =
+    typeof navigator !== "undefined" &&
+    /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+  const saveShortcutLabel = isMac ? "⌘S" : "Ctrl+S";
 
   const tab = $derived(session.settingsTab);
   const effectiveTab = $derived<SettingsTab>(
@@ -72,8 +107,18 @@
     }
   });
 
+  $effect(() => {
+    if (
+      session.settings?.task_budget.max_tokens != null &&
+      (session.primaryIsAgent || Boolean(session.cappedAgentRoles(session.settings)))
+    ) {
+      limitsOpen = true;
+    }
+  });
+
   async function reviewInvalid() {
     if (!invalid) return;
+    confirmExit = false;
     setTab(invalid);
     await tick();
     pane.querySelector<HTMLInputElement>('input[aria-invalid="true"]')?.focus();
@@ -107,13 +152,181 @@
     }
   });
 
+  const dirtyCounts = $derived.by(() =>
+    countDirtySettingsByTab(
+      draft ? $state.snapshot(draft) : null,
+      session.settings ? $state.snapshot(session.settings) : null,
+    ),
+  );
+  const dirtyTabs = $derived(dirtySettingsTabs(dirtyCounts));
+  const totalDirtyCount = $derived(totalDirtySettingsCount(dirtyCounts));
+  const invalidTabsSet = $derived(
+    new Set(invalidSettingsTabs(draft ? $state.snapshot(draft) : null)),
+  );
+
   const isDirty = $derived.by(() => {
     if (!draft || !session.settings) return false;
+    if (totalDirtyCount > 0) return true;
     return (
       JSON.stringify($state.snapshot(draft)) !==
       JSON.stringify($state.snapshot(session.settings))
     );
   });
+
+  const currentTabDirtyCount = $derived(
+    isEditableSettingsTab(effectiveTab) ? dirtyCounts[effectiveTab] : 0,
+  );
+  const canRevertCurrentTab = $derived(dirtyTabs.length > 1 && currentTabDirtyCount > 0);
+
+  const searchResults = $derived.by(() => {
+    void i18n.locale;
+    return searchSettingsIndex(searchQuery, { connected: session.connected, translate: t });
+  });
+  const searchDropdownOpen = $derived(searchOpen && searchQuery.trim().length > 0);
+  const activeSearchOptionId = $derived(
+    searchDropdownOpen && searchResults[activeResultIndex]
+      ? `settings-search-opt-${activeResultIndex}`
+      : undefined,
+  );
+
+  $effect(() => {
+    if (searchResults.length === 0) {
+      activeResultIndex = 0;
+    } else if (activeResultIndex >= searchResults.length) {
+      activeResultIndex = 0;
+    }
+  });
+
+  function isTextEditingTarget(target: EventTarget | null): boolean {
+    if (!(target instanceof HTMLElement)) return false;
+    if (target.isContentEditable) return true;
+    const tag = target.tagName;
+    return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  }
+
+  function focusSearch(): void {
+    searchInput?.focus();
+    searchInput?.select();
+    if (searchQuery.trim()) {
+      searchOpen = true;
+    }
+  }
+
+  function clearSearch(): void {
+    searchQuery = "";
+    searchOpen = false;
+    activeResultIndex = 0;
+    searchInput?.focus();
+  }
+
+  function scrollActiveOptionIntoView(): void {
+    void tick().then(() => {
+      const active = searchList?.querySelector<HTMLElement>('[aria-selected="true"]');
+      active?.scrollIntoView({ block: "nearest" });
+    });
+  }
+
+  function handleSearchKeydown(event: KeyboardEvent): void {
+    if (event.key === "ArrowDown") {
+      if (searchResults.length === 0) return;
+      event.preventDefault();
+      searchOpen = true;
+      activeResultIndex = (activeResultIndex + 1) % searchResults.length;
+      scrollActiveOptionIntoView();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      if (searchResults.length === 0) return;
+      event.preventDefault();
+      searchOpen = true;
+      activeResultIndex = (activeResultIndex - 1 + searchResults.length) % searchResults.length;
+      scrollActiveOptionIntoView();
+      return;
+    }
+    if (event.key === "Enter") {
+      if (searchDropdownOpen && searchResults[activeResultIndex]) {
+        event.preventDefault();
+        void selectSearchResult(searchResults[activeResultIndex]);
+      }
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      event.stopPropagation();
+      if (searchOpen || searchQuery) {
+        searchOpen = false;
+        searchQuery = "";
+        activeResultIndex = 0;
+      } else {
+        searchInput?.blur();
+      }
+    }
+  }
+
+  function applySearchHighlight(element: HTMLElement): void {
+    if (highlightTimer !== null) {
+      clearTimeout(highlightTimer);
+      highlightTimer = null;
+    }
+    if (highlightedEl) {
+      highlightedEl.classList.remove("is-search-target");
+      highlightedEl = null;
+    }
+    element.classList.remove("is-search-target");
+    void element.offsetWidth;
+    element.classList.add("is-search-target");
+    highlightedEl = element;
+    highlightTimer = setTimeout(() => {
+      element.classList.remove("is-search-target");
+      if (highlightedEl === element) highlightedEl = null;
+      highlightTimer = null;
+    }, 1800);
+  }
+
+  async function selectSearchResult(match: SettingsSearchMatch): Promise<void> {
+    const { entry } = match;
+    searchOpen = false;
+    searchQuery = "";
+    activeResultIndex = 0;
+
+    setTab(entry.tab);
+
+    if (entry.disclosure?.kind === "roles") {
+      rolesOpen = true;
+    } else if (entry.disclosure?.kind === "task-limits") {
+      limitsOpen = true;
+    } else if (entry.disclosure?.kind === "memory-limits") {
+      revealSeq += 1;
+      memoryRevealToken = revealSeq;
+    } else if (entry.disclosure?.kind === "runtime-group") {
+      revealSeq += 1;
+      runtimeReveal = { groupKey: entry.disclosure.groupKey, token: revealSeq };
+    }
+
+    await tick();
+    await tick();
+
+    const target = pane?.querySelector<HTMLElement>(entry.targetSelector) ?? null;
+    if (!target) return;
+
+    const highlightTarget = entry.isField
+      ? (target.closest<HTMLElement>(".field") ?? target)
+      : target;
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    highlightTarget.scrollIntoView({
+      behavior: reducedMotion ? "auto" : "smooth",
+      block: "center",
+    });
+    applySearchHighlight(highlightTarget);
+
+    if (entry.focusSelector) {
+      const focusTarget = pane?.querySelector<HTMLElement>(entry.focusSelector);
+      focusTarget?.focus({ preventScroll: true });
+    }
+  }
 
   function providerStatus(
     p: (typeof session.providers)[number],
@@ -154,10 +367,20 @@
   function discard(): void {
     if (!session.settings) return;
     draft = structuredClone($state.snapshot(session.settings));
+    confirmExit = false;
   }
 
-  async function save(): Promise<void> {
-    if (!draft || invalid) return;
+  function revertCurrentTab(): void {
+    if (!draft || !session.settings || !isEditableSettingsTab(effectiveTab)) return;
+    draft = discardSettingsTab(
+      $state.snapshot(draft),
+      $state.snapshot(session.settings),
+      effectiveTab,
+    );
+  }
+
+  async function save(): Promise<boolean> {
+    if (!draft || invalid) return false;
     busy = true;
     const ok = await session.perform(
       () => session.saveSettings($state.snapshot(draft!)),
@@ -165,8 +388,33 @@
     );
     if (ok && session.settings) {
       draft = structuredClone($state.snapshot(session.settings));
+      confirmExit = false;
     }
     busy = false;
+    return ok;
+  }
+
+  function requestBack(): void {
+    if (!onBack) return;
+    if (showSaveFooter) {
+      confirmExit = true;
+      void tick().then(() => keepEditingBtn?.focus());
+      return;
+    }
+    onBack();
+  }
+
+  function discardAndExit(): void {
+    discard();
+    onBack?.();
+  }
+
+  async function saveAndExit(): Promise<void> {
+    const ok = await save();
+    if (ok) {
+      confirmExit = false;
+      onBack?.();
+    }
   }
 
   async function restoreDefaults(): Promise<void> {
@@ -202,16 +450,85 @@
   }
 
   const showSaveFooter = $derived(
-    session.connected &&
-      !session.settingsError &&
-      Boolean(draft) &&
-      isDirty &&
-      (effectiveTab === "models" ||
-        effectiveTab === "execution" ||
-        effectiveTab === "runtime" ||
-        effectiveTab === "memory" ||
-        effectiveTab === "autonomous"),
+    session.connected && !session.settingsError && Boolean(draft) && isDirty,
   );
+
+  $effect(() => {
+    if (!showSaveFooter && confirmExit) {
+      confirmExit = false;
+    }
+  });
+
+  $effect(() => {
+    const onWindowKeydown = (event: KeyboardEvent) => {
+      if (document.querySelector("dialog[open]") || document.querySelector(".command-palette")) {
+        return;
+      }
+      const key = event.key.toLowerCase();
+
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === "s") {
+        event.preventDefault();
+        event.stopPropagation();
+        if (showSaveFooter && !invalid && !busy) {
+          void save();
+        }
+        return;
+      }
+
+      const isSlashShortcut =
+        event.key === "/" && !event.metaKey && !event.ctrlKey && !event.altKey;
+      const isFindShortcut =
+        (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && key === "f";
+      if ((isSlashShortcut || isFindShortcut) && !isTextEditingTarget(event.target)) {
+        event.preventDefault();
+        event.stopPropagation();
+        focusSearch();
+        return;
+      }
+
+      if (event.key === "Escape" && confirmExit) {
+        event.preventDefault();
+        event.stopPropagation();
+        confirmExit = false;
+        return;
+      }
+
+      if (
+        event.key === "Escape" &&
+        !confirmExit &&
+        !searchDropdownOpen &&
+        showSaveFooter &&
+        onBack &&
+        !isTextEditingTarget(event.target)
+      ) {
+        event.preventDefault();
+        event.stopPropagation();
+        requestBack();
+      }
+    };
+
+    const onPointerDown = (event: PointerEvent) => {
+      if (
+        searchOpen &&
+        searchContainer &&
+        event.target instanceof Node &&
+        !searchContainer.contains(event.target)
+      ) {
+        searchOpen = false;
+      }
+    };
+
+    window.addEventListener("keydown", onWindowKeydown, true);
+    document.addEventListener("pointerdown", onPointerDown);
+    return () => {
+      window.removeEventListener("keydown", onWindowKeydown, true);
+      document.removeEventListener("pointerdown", onPointerDown);
+      if (highlightTimer !== null) {
+        clearTimeout(highlightTimer);
+        highlightTimer = null;
+      }
+    };
+  });
 
   const navItems = $derived<Array<{ id: SettingsTab; label: string }>>([
     { id: "models", label: t("settings.tab.models") },
@@ -232,20 +549,123 @@
     { mode: "dark", title: t("settings.theme.dark") },
     { mode: "light", title: t("settings.theme.light") },
   ]);
+
+  const unsavedSummaryText = $derived(
+    totalDirtyCount === 1
+      ? t("settings.unsavedCountOne")
+      : totalDirtyCount > 1
+        ? t("settings.unsavedCount", { count: totalDirtyCount })
+        : t("settings.unsaved"),
+  );
+
+  const exitConfirmText = $derived(
+    totalDirtyCount === 1
+      ? t("settings.exitConfirm.promptOne")
+      : t("settings.exitConfirm.prompt", { count: Math.max(1, totalDirtyCount) }),
+  );
 </script>
 
 <div class="settings-studio">
   <div class="settings-body">
     <aside class="settings-sidebar">
       <div class="rail-heading">{t("settings.title")}</div>
+      <div class="settings-search" bind:this={searchContainer}>
+        <div class="settings-search-box">
+          <Search size={13} class="settings-search-icon" aria-hidden="true" />
+          <input
+            bind:this={searchInput}
+            type="text"
+            role="combobox"
+            autocomplete="off"
+            spellcheck="false"
+            aria-label={t("settings.search.aria")}
+            placeholder={t("settings.search.placeholder")}
+            aria-autocomplete="list"
+            aria-expanded={searchDropdownOpen}
+            aria-controls="settings-search-results"
+            aria-activedescendant={activeSearchOptionId}
+            use:protectComposition
+            bind:value={searchQuery}
+            onfocus={() => {
+              if (searchQuery.trim()) searchOpen = true;
+            }}
+            oninput={() => {
+              searchOpen = true;
+              activeResultIndex = 0;
+            }}
+            onkeydown={handleSearchKeydown}
+          />
+          {#if searchQuery}
+            <button
+              type="button"
+              class="search-clear-btn"
+              aria-label={t("settings.search.clear")}
+              onclick={clearSearch}
+            >
+              <X size={12} />
+            </button>
+          {:else}
+            <kbd class="search-hint-kbd" aria-hidden="true">/</kbd>
+          {/if}
+        </div>
+
+        {#if searchDropdownOpen}
+          <div
+            bind:this={searchList}
+            id="settings-search-results"
+            class="settings-search-dropdown"
+            role="listbox"
+            aria-label={t("settings.search.aria")}
+          >
+            {#each searchResults as match, index (match.entry.id)}
+              <button
+                type="button"
+                id={`settings-search-opt-${index}`}
+                role="option"
+                class="settings-search-option"
+                class:active={index === activeResultIndex}
+                aria-selected={index === activeResultIndex}
+                onpointerdown={(event) => event.preventDefault()}
+                onmouseenter={() => {
+                  activeResultIndex = index;
+                }}
+                onclick={() => void selectSearchResult(match)}
+              >
+                <span class="search-opt-text">
+                  <span class="search-opt-title">{match.title}</span>
+                  {#if match.subtitle}
+                    <span class="search-opt-sub">{match.subtitle}</span>
+                  {/if}
+                </span>
+                <span class="search-opt-tab">{match.tabLabel}</span>
+              </button>
+            {:else}
+              <div class="settings-search-empty">{t("settings.search.noMatches")}</div>
+            {/each}
+          </div>
+        {/if}
+      </div>
+
       <nav bind:this={rail} class="settings-rail" aria-label={t("settings.navLabel")}>
         {#each navItems as nav}
+          {@const dirtyCount =
+            session.connected && !session.settingsError && isEditableSettingsTab(nav.id)
+              ? dirtyCounts[nav.id]
+              : 0}
+          {@const tabInvalid =
+            session.connected &&
+            !session.settingsError &&
+            isEditableSettingsTab(nav.id) &&
+            invalidTabsSet.has(nav.id)}
           <button
             type="button"
             class="settings-nav-btn"
             data-settings-tab={nav.id}
             aria-current={effectiveTab === nav.id ? "page" : undefined}
             class:active={effectiveTab === nav.id}
+            title={dirtyCount > 0
+              ? t("settings.dirtyTabTitle", { count: dirtyCount, section: nav.label })
+              : undefined}
             onclick={() => setTab(nav.id)}
           >
             {#if nav.id === "models"}
@@ -263,7 +683,19 @@
             {:else}
               <Plug size={15} />
             {/if}
-            <span>{nav.label}</span>
+            <span class="nav-label">{nav.label}</span>
+            {#if tabInvalid || dirtyCount > 0}
+              <span class="nav-indicators" aria-hidden="true">
+                {#if tabInvalid}
+                  <span class="nav-error-dot" data-tab-invalid={nav.id}></span>
+                {/if}
+                {#if dirtyCount > 0}
+                  <span class="nav-dirty-badge tabular" data-dirty-count={dirtyCount}>
+                    {dirtyCount}
+                  </span>
+                {/if}
+              </span>
+            {/if}
           </button>
         {/each}
       </nav>
@@ -280,16 +712,18 @@
                 class="icon-btn"
                 aria-label={t("common.back")}
                 title={t("settings.closeTitle")}
-                onclick={onBack}
+                onclick={requestBack}
               >
                 <X size={16} />
               </button>
             {/if}
           </div>
           {#if effectiveTab === "plugins"}
-            <PluginSettings {session} />
+            <div class="anchor-block" data-settings-anchor="plugins">
+              <PluginSettings {session} />
+            </div>
           {:else if effectiveTab === "connection"}
-            <section class="surface-card settings-card">
+            <section class="surface-card settings-card" data-settings-anchor="theme">
               <div class="card-head">
                 <h2>{t("settings.theme.title")}</h2>
               </div>
@@ -327,7 +761,7 @@
               </div>
             </section>
 
-            <section class="surface-card settings-card">
+            <section class="surface-card settings-card" data-settings-anchor="language">
               <div class="card-head">
                 <h2>{t("settings.language.title")}</h2>
               </div>
@@ -347,7 +781,7 @@
               </div>
             </section>
 
-            <section class="surface-card settings-card">
+            <section class="surface-card settings-card" data-settings-anchor="steps">
               <div class="card-head">
                 <h2>{t("settings.steps.title")}</h2>
               </div>
@@ -376,7 +810,9 @@
               </div>
             </section>
 
-            <ConnectionSettings {session} />
+            <div class="anchor-block" data-settings-anchor="connection">
+              <ConnectionSettings {session} />
+            </div>
           {:else if session.settingsError}
             <section class="surface-card settings-card error-recovery">
               <div class="row-gap">
@@ -394,15 +830,17 @@
             </section>
           {:else if effectiveTab === "models"}
             {#if draft && session.providers.some((p) => p.ready)}
-              <PrimaryModel
-                {session}
-                onSaved={(id) => {
-                  if (draft) draft.primary_provider = id;
-                }}
-              />
+              <div class="anchor-block" data-settings-anchor="primary-model">
+                <PrimaryModel
+                  {session}
+                  onSaved={(id) => {
+                    if (draft) draft.primary_provider = id;
+                  }}
+                />
+              </div>
             {/if}
 
-            <section class="surface-card settings-card">
+            <section class="surface-card settings-card" data-settings-anchor="providers">
               <div class="setup-actions">
                 {#each enabledPlugins as plugin (plugin.id)}
                   <plugin.Setup
@@ -535,7 +973,11 @@
             {/if}
 
             {#if draft}
-              <details class="disclosure">
+              <details
+                class="disclosure"
+                bind:open={rolesOpen}
+                data-settings-anchor="advanced-roles"
+              >
                 <summary>
                   <span>{t("settings.advancedRoles")}</span>
                   <ChevronDown size={14} />
@@ -583,7 +1025,7 @@
                     />
                   </div>
                   <div class="setting-rows">
-                    <label class="setting-row">
+                    <label class="setting-row" data-settings-anchor="cross-service-warning">
                       <div class="setting-info">
                         <span class="setting-title">
                           <strong>{t("runtimeModel.settingsWarnCrossService")}</strong>
@@ -613,7 +1055,7 @@
             {/if}
           {:else if draft}
             {#if effectiveTab === "execution"}
-              <section class="surface-card settings-card">
+              <section class="surface-card settings-card" data-settings-anchor="workspace">
                 <div class="card-head">
                   <h2>{t("settings.workspace.title")}</h2>
                 </div>
@@ -631,12 +1073,19 @@
                 </div>
               </section>
 
-              <TaskNotificationSettings {session} />
+              <div class="anchor-block" data-settings-anchor="task-notifications">
+                <TaskNotificationSettings {session} />
+              </div>
 
-              <ContextSettings bind:config={draft.context} bind:files={draft.files} />
+              <div class="anchor-block" data-settings-anchor="context-files">
+                <ContextSettings bind:config={draft.context} bind:files={draft.files} />
+              </div>
 
-              <details class="disclosure" open={session.settings?.task_budget.max_tokens != null &&
-                (session.primaryIsAgent || Boolean(session.cappedAgentRoles(session.settings)))}>
+              <details
+                class="disclosure"
+                bind:open={limitsOpen}
+                data-settings-anchor="task-limits"
+              >
                 <summary>
                   <span class="row-gap">
                     <SlidersHorizontal size={14} />
@@ -677,9 +1126,11 @@
                 </div>
               </details>
             {:else if effectiveTab === "autonomous"}
-              <AutonomousSettings bind:config={draft.autonomous} snapshot={session.autonomous} {session} />
+              <div class="anchor-block" data-settings-anchor="autonomous">
+                <AutonomousSettings bind:config={draft.autonomous} snapshot={session.autonomous} {session} />
+              </div>
             {:else if effectiveTab === "runtime"}
-              <RuntimeSettings {session} bind:settings={draft} />
+              <RuntimeSettings {session} bind:settings={draft} revealGroup={runtimeReveal} />
             {:else}
               <MemorySettings
                 bind:config={draft.memory}
@@ -688,6 +1139,7 @@
                 embeddingPlugins={session.plugins
                   .filter((plugin) => !plugin.incompatible && plugin.enabled && plugin.manifest.kind === "embedding")
                   .map((plugin) => plugin.manifest)}
+                revealLimitsToken={memoryRevealToken}
               />
             {/if}
           {:else}
@@ -697,24 +1149,101 @@
       </div>
 
       {#if showSaveFooter}
-        <footer class="settings-footer">
-          {#if invalid}
-            <button class="sm ghost invalid" type="button" onclick={reviewInvalid}>
-              {t("settings.invalidSection", { section: t(`settings.tab.${invalid}`) })}
-            </button>
+        <footer class="settings-footer" class:is-exit-confirm={confirmExit} data-exit-confirm={confirmExit ? "true" : undefined}>
+          {#if confirmExit}
+            <div class="footer-status footer-confirm-status">
+              <AlertTriangle size={15} class="confirm-icon" aria-hidden="true" />
+              <span class="confirm-prompt">{exitConfirmText}</span>
+              {#if invalid}
+                <button class="sm ghost invalid" type="button" onclick={reviewInvalid}>
+                  {t("settings.invalidSection", { section: t(`settings.tab.${invalid}`) })}
+                </button>
+              {/if}
+            </div>
+            <div class="footer-actions">
+              <button
+                bind:this={keepEditingBtn}
+                type="button"
+                class="sm ghost"
+                disabled={busy}
+                onclick={() => {
+                  confirmExit = false;
+                }}
+              >
+                <span>{t("settings.exitConfirm.keepEditing")}</span>
+              </button>
+              <button
+                type="button"
+                class="sm ghost danger-hover"
+                disabled={busy}
+                onclick={discardAndExit}
+              >
+                <span>{t("settings.exitConfirm.discardAndExit")}</span>
+              </button>
+              <button
+                type="button"
+                class="primary sm"
+                disabled={busy || Boolean(invalid)}
+                onclick={saveAndExit}
+              >
+                <Check size={14} />
+                <span>{busy ? t("common.saving") : t("settings.exitConfirm.saveAndExit")}</span>
+              </button>
+            </div>
           {:else}
-            <span class="dirty-label">{t("settings.unsaved")}</span>
+            <div class="footer-status">
+              {#if invalid}
+                <button class="sm ghost invalid" type="button" onclick={reviewInvalid}>
+                  {t("settings.invalidSection", { section: t(`settings.tab.${invalid}`) })}
+                </button>
+              {:else}
+                <span class="dirty-label">{unsavedSummaryText}</span>
+              {/if}
+              {#if dirtyTabs.length > 0}
+                <div class="dirty-tab-chips">
+                  {#each dirtyTabs as dirtyTab (dirtyTab)}
+                    {@const label = t(settingsTabMessageKey(dirtyTab))}
+                    <button
+                      type="button"
+                      class="dirty-tab-chip"
+                      class:current={effectiveTab === dirtyTab}
+                      class:has-error={invalidTabsSet.has(dirtyTab)}
+                      data-dirty-tab-jump={dirtyTab}
+                      title={t("settings.dirtyTabTitle", { count: dirtyCounts[dirtyTab], section: label })}
+                      onclick={() => setTab(dirtyTab)}
+                    >
+                      <span>{label}</span>
+                      <span class="chip-count tabular" aria-hidden="true">{dirtyCounts[dirtyTab]}</span>
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
+            <div class="footer-actions">
+              {#if canRevertCurrentTab}
+                <button
+                  type="button"
+                  class="sm ghost"
+                  disabled={busy}
+                  title={t("settings.revertTabTitle", { section: activeNavLabel })}
+                  onclick={revertCurrentTab}
+                >
+                  <span>{t("settings.revertTab")}</span>
+                </button>
+              {/if}
+              <button type="button" class="sm ghost" disabled={busy} onclick={discard}>
+                <RotateCcw size={13} />
+                <span>{t("settings.discard")}</span>
+              </button>
+              <button type="button" class="primary sm" disabled={busy || Boolean(invalid)} onclick={save}>
+                <Check size={14} />
+                <span>{busy ? t("common.saving") : t("settings.save")}</span>
+                {#if !busy}
+                  <kbd class="shortcut-kbd" aria-hidden="true">{saveShortcutLabel}</kbd>
+                {/if}
+              </button>
+            </div>
           {/if}
-          <div class="row-gap">
-            <button type="button" class="sm ghost" disabled={busy} onclick={discard}>
-              <RotateCcw size={13} />
-              <span>{t("settings.discard")}</span>
-            </button>
-            <button type="button" class="primary sm" disabled={busy || Boolean(invalid)} onclick={save}>
-              <Check size={14} />
-              <span>{busy ? t("common.saving") : t("settings.save")}</span>
-            </button>
-          </div>
         </footer>
       {/if}
     </div>
@@ -744,12 +1273,15 @@
     background: var(--bg-rail);
     display: flex;
     flex-direction: column;
-    gap: 4px;
-    overflow-y: auto;
+    gap: 8px;
+    min-height: 0;
+    overflow: visible;
+    position: relative;
+    z-index: 20;
   }
 
   .rail-heading {
-    padding: 2px 10px 4px;
+    padding: 2px 10px 0;
     font-size: 11px;
     font-weight: 600;
     letter-spacing: 0.05em;
@@ -757,10 +1289,179 @@
     text-transform: uppercase;
   }
 
+  .settings-search {
+    position: relative;
+    min-width: 0;
+  }
+
+  .settings-search-box {
+    position: relative;
+    display: flex;
+    align-items: center;
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    transition: border-color 0.14s ease, box-shadow 0.14s ease;
+  }
+
+  .settings-search-box:focus-within {
+    border-color: var(--link-color);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--link-color) 18%, transparent);
+  }
+
+  .settings-search-box :global(.settings-search-icon) {
+    position: absolute;
+    left: 9px;
+    color: var(--text-muted);
+    pointer-events: none;
+    flex-shrink: 0;
+  }
+
+  .settings-search-box input {
+    width: 100%;
+    min-width: 0;
+    height: 31px;
+    padding: 0 28px 0 28px;
+    border: 0;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 12.5px;
+    box-shadow: none;
+  }
+
+  .settings-search-box input:focus {
+    outline: none;
+    box-shadow: none;
+  }
+
+  .search-clear-btn {
+    position: absolute;
+    right: 4px;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-muted);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  .search-clear-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .search-hint-kbd {
+    position: absolute;
+    right: 7px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    background: var(--bg-surface-2);
+    color: var(--text-muted);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.3;
+    pointer-events: none;
+  }
+
+  .settings-search-dropdown {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    width: max(100%, 312px);
+    max-width: calc(100vw - 24px);
+    max-height: min(360px, 55vh);
+    overflow-y: auto;
+    padding: 5px;
+    border-radius: var(--radius-md);
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    z-index: 40;
+  }
+
+  .settings-search-option {
+    width: 100%;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 9px;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--text-primary);
+    text-align: left;
+    white-space: normal;
+  }
+
+  .settings-search-option:hover,
+  .settings-search-option.active {
+    background: var(--bg-surface-2);
+    border-color: var(--border-subtle);
+  }
+
+  .settings-search-option.active {
+    border-color: color-mix(in srgb, var(--link-color) 42%, var(--border));
+  }
+
+  .search-opt-text {
+    min-width: 0;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 1px;
+  }
+
+  .search-opt-title {
+    font-size: 12.5px;
+    font-weight: 550;
+    color: var(--text-primary);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .search-opt-sub {
+    font-size: 11px;
+    color: var(--text-muted);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .search-opt-tab {
+    flex-shrink: 0;
+    font-size: 10.5px;
+    font-weight: 550;
+    color: var(--text-secondary);
+    background: var(--bg-rail);
+    border: 1px solid var(--border-subtle);
+    border-radius: 999px;
+    padding: 2px 7px;
+    white-space: nowrap;
+  }
+
+  .settings-search-empty {
+    padding: 14px 10px;
+    text-align: center;
+    font-size: 12.5px;
+    color: var(--text-muted);
+  }
+
   .settings-rail {
     display: flex;
     flex-direction: column;
     gap: 3px;
+    overflow-y: auto;
+    min-height: 0;
   }
 
   .pane-head {
@@ -790,12 +1491,52 @@
 
   .settings-nav-btn {
     justify-content: flex-start;
+    gap: 8px;
     padding: 8px 11px;
     border: 1px solid transparent;
     background: transparent;
     color: var(--text-secondary);
     border-radius: 8px;
     font-size: 13px;
+  }
+
+  .nav-label {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .nav-indicators {
+    margin-left: auto;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    flex-shrink: 0;
+  }
+
+  .nav-dirty-badge {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    padding: 0 5px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 650;
+    line-height: 1;
+    background: var(--status-warn-soft);
+    color: var(--status-warn);
+    border: 1px solid color-mix(in srgb, var(--status-warn) 36%, transparent);
+  }
+
+  .nav-error-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 999px;
+    background: var(--status-danger);
+    flex-shrink: 0;
   }
 
   .settings-nav-btn:hover:not(:disabled) {
@@ -831,6 +1572,38 @@
     display: flex;
     flex-direction: column;
     gap: 16px;
+  }
+
+  .anchor-block {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    min-width: 0;
+    border-radius: var(--radius-md);
+  }
+
+  .settings-scroll :global(.is-search-target) {
+    border-radius: var(--radius-md);
+    box-shadow: 0 0 0 2px var(--link-color), 0 0 0 5px color-mix(in srgb, var(--link-color) 20%, transparent);
+    animation: settings-search-pulse 1.6s ease-out;
+  }
+
+  @keyframes settings-search-pulse {
+    0% {
+      box-shadow: 0 0 0 2px var(--link-color), 0 0 0 7px color-mix(in srgb, var(--link-color) 28%, transparent);
+    }
+    65% {
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--link-color) 75%, transparent), 0 0 0 4px color-mix(in srgb, var(--link-color) 14%, transparent);
+    }
+    100% {
+      box-shadow: 0 0 0 0 transparent;
+    }
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .settings-scroll :global(.is-search-target) {
+      animation: none;
+    }
   }
 
   .settings-card {
@@ -886,7 +1659,8 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 12px;
+    flex-wrap: wrap;
+    gap: 8px 14px;
     padding: 10px 26px;
     border-top: 1px solid var(--border);
     background: var(--bg-surface);
@@ -894,10 +1668,99 @@
     flex-shrink: 0;
   }
 
+  .settings-footer.is-exit-confirm {
+    border-top-color: color-mix(in srgb, var(--status-warn) 48%, var(--border));
+    background: color-mix(in srgb, var(--status-warn-soft) 45%, var(--bg-surface));
+  }
+
+  .footer-status {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 8px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+
+  .footer-confirm-status :global(.confirm-icon) {
+    color: var(--status-warn);
+    flex-shrink: 0;
+  }
+
+  .confirm-prompt {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--text-primary);
+  }
+
   .dirty-label {
     font-size: 12.5px;
     color: var(--text-secondary);
     font-weight: 500;
+    white-space: nowrap;
+  }
+
+  .dirty-tab-chips {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+
+  .dirty-tab-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    font-size: 11.5px;
+    font-weight: 550;
+    color: var(--status-warn);
+    background: var(--status-warn-soft);
+    border: 1px solid color-mix(in srgb, var(--status-warn) 34%, transparent);
+    line-height: 1.2;
+  }
+
+  .dirty-tab-chip:hover:not(:disabled) {
+    border-color: color-mix(in srgb, var(--status-warn) 58%, transparent);
+    background: color-mix(in srgb, var(--status-warn) 18%, transparent);
+  }
+
+  .dirty-tab-chip.current {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--status-warn) 45%, transparent);
+    font-weight: 650;
+  }
+
+  .dirty-tab-chip.has-error {
+    color: var(--status-danger);
+    background: var(--status-danger-soft);
+    border-color: color-mix(in srgb, var(--status-danger) 36%, transparent);
+  }
+
+  .chip-count {
+    font-size: 10.5px;
+    font-weight: 700;
+    opacity: 0.9;
+  }
+
+  .footer-actions {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-left: auto;
+  }
+
+  .shortcut-kbd {
+    margin-left: 2px;
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 1.25;
+    background: color-mix(in srgb, currentColor 16%, transparent);
+    border: 1px solid color-mix(in srgb, currentColor 24%, transparent);
+    opacity: 0.9;
   }
 
   /* Appearance Theme Cards */
@@ -1205,27 +2068,49 @@
 
   @media (max-width: 900px) {
     .settings-body {
-      grid-template-columns: 1fr;
+      grid-template-columns: minmax(0, 1fr);
     }
     .settings-sidebar {
+      min-width: 0;
+      width: 100%;
       border-right: 0;
       border-bottom: 1px solid var(--border-subtle);
       padding: 8px 12px;
       gap: 6px;
+      overflow: visible;
     }
     .rail-heading {
       display: none;
     }
-    .settings-nav-btn { flex-shrink: 0; }
+    .settings-search-dropdown {
+      width: 100%;
+    }
+    .settings-nav-btn {
+      flex-shrink: 0;
+    }
     .settings-rail {
+      min-width: 0;
+      max-width: 100%;
       flex-direction: row;
       overflow-x: auto;
+      overflow-y: visible;
     }
     .settings-scroll {
       padding: 16px 14px 28px;
     }
     .settings-footer {
       padding: 10px 14px;
+    }
+  }
+
+  @media (max-width: 640px) {
+    .shortcut-kbd,
+    .search-hint-kbd {
+      display: none;
+    }
+    .footer-actions {
+      width: 100%;
+      justify-content: flex-end;
     }
   }
 
