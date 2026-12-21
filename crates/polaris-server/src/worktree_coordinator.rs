@@ -30,12 +30,40 @@ use crate::maintenance::Phase;
 
 const DEFAULT_WATCH_INTERVAL: Duration = Duration::from_millis(1500);
 const BUSY_LOCK_RETRY_CAP: Duration = Duration::from_millis(100);
+const RESUME_BACKOFF_MAX: Duration = Duration::from_secs(60);
+
+fn resume_backoff_delay(base: Duration, attempts: u32) -> Duration {
+    let shift = attempts.saturating_sub(1).min(6);
+    let factor = 1u32 << shift;
+    base.saturating_mul(factor).min(RESUME_BACKOFF_MAX.max(base))
+}
+
+fn sync_resume_backoff(
+    backoff: &mut HashMap<PathBuf, (u32, Instant)>,
+    failed: &HashSet<PathBuf>,
+    attempted: Option<&Path>,
+    base: Duration,
+) {
+    backoff.retain(|repo, _| failed.contains(repo));
+    let now = Instant::now();
+    for repo in failed {
+        if let Some(target) = attempted {
+            if repo.as_path() != target {
+                continue;
+            }
+        }
+        let entry = backoff.entry(repo.clone()).or_insert((0, now));
+        entry.0 = entry.0.saturating_add(1);
+        entry.1 = now + resume_backoff_delay(base, entry.0);
+    }
+}
 
 #[derive(Default)]
 struct ProcessReport {
     handled: usize,
     busy: HashSet<PathBuf>,
     blocked: HashMap<PathBuf, Checkout>,
+    resume_failed: HashSet<PathBuf>,
     retry: bool,
 }
 
@@ -44,8 +72,10 @@ impl ProcessReport {
         let checked = process_pending_integrations_detailed(state, Some(repo)).await;
         self.busy.remove(repo);
         self.blocked.remove(repo);
+        self.resume_failed.remove(repo);
         self.busy.extend(checked.busy);
         self.blocked.extend(checked.blocked);
+        self.resume_failed.extend(checked.resume_failed);
         self.retry |= checked.retry;
     }
 }
@@ -92,13 +122,22 @@ impl WorktreeIntegrationCoordinator {
         let mut worktree_rx = self.state.store.subscribe_worktree_events();
         let mut settled = self.state.store.subscribe_task_settled();
         let mut changes = self.state.global_tx.subscribe();
+        let mut resume_backoff: HashMap<PathBuf, (u32, Instant)> = HashMap::new();
         let mut report = process_pending_integrations_detailed(&self.state, None).await;
+        sync_resume_backoff(&mut resume_backoff, &report.resume_failed, None, self.watch_interval);
         let mut next_check = Instant::now() + self.watch_interval;
 
         while !*stop.borrow() {
-            let watching = report.retry || !report.busy.is_empty() || !report.blocked.is_empty();
+            let watching = report.retry
+                || !report.busy.is_empty()
+                || !report.blocked.is_empty()
+                || !report.resume_failed.is_empty();
+            let mut sleep_target = next_check;
             if !report.busy.is_empty() {
-                next_check = next_check.min(Instant::now() + BUSY_LOCK_RETRY_CAP);
+                sleep_target = sleep_target.min(Instant::now() + BUSY_LOCK_RETRY_CAP);
+            }
+            for &(_, due_at) in resume_backoff.values() {
+                sleep_target = sleep_target.min(due_at);
             }
             if !watching {
                 settled.borrow_and_update();
@@ -114,9 +153,21 @@ impl WorktreeIntegrationCoordinator {
                         Ok(WorktreeEvent::IntegrationPending { repo_root, .. })
                         | Ok(WorktreeEvent::Integrated { repo_root, .. }) => {
                             report.refresh_repo(&self.state, &repo_root).await;
+                            sync_resume_backoff(
+                                &mut resume_backoff,
+                                &report.resume_failed,
+                                Some(&repo_root),
+                                self.watch_interval,
+                            );
                         }
                         Err(broadcast::error::RecvError::Lagged(_)) => {
                             report = process_pending_integrations_detailed(&self.state, None).await;
+                            sync_resume_backoff(
+                                &mut resume_backoff,
+                                &report.resume_failed,
+                                None,
+                                self.watch_interval,
+                            );
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                     }
@@ -130,6 +181,12 @@ impl WorktreeIntegrationCoordinator {
                             | ServerEvent::TaskModelsChanged { .. })
                         | Err(broadcast::error::RecvError::Lagged(_)) => {
                             report = process_pending_integrations_detailed(&self.state, None).await;
+                            sync_resume_backoff(
+                                &mut resume_backoff,
+                                &report.resume_failed,
+                                None,
+                                self.watch_interval,
+                            );
                         }
                         Err(broadcast::error::RecvError::Closed) => break,
                         Ok(_) => {}
@@ -140,22 +197,49 @@ impl WorktreeIntegrationCoordinator {
                         break;
                     }
                     report = process_pending_integrations_detailed(&self.state, None).await;
+                    sync_resume_backoff(
+                        &mut resume_backoff,
+                        &report.resume_failed,
+                        None,
+                        self.watch_interval,
+                    );
                 }
-                () = tokio::time::sleep_until(next_check), if watching => {
+                () = tokio::time::sleep_until(sleep_target), if watching => {
+                    let now = Instant::now();
                     if report.retry {
                         report = process_pending_integrations_detailed(&self.state, None).await;
+                        sync_resume_backoff(
+                            &mut resume_backoff,
+                            &report.resume_failed,
+                            None,
+                            self.watch_interval,
+                        );
+                        next_check = Instant::now() + self.watch_interval;
                     } else {
                         let mut due = std::mem::take(&mut report.busy);
-                        for (repo, previous) in &report.blocked {
-                            if !due.contains(repo) && previous.changed(repo).await {
+                        for (repo, &(_, due_at)) in &resume_backoff {
+                            if due_at <= now {
                                 due.insert(repo.clone());
                             }
                         }
+                        if now >= next_check {
+                            for (repo, previous) in &report.blocked {
+                                if !due.contains(repo) && previous.changed(repo).await {
+                                    due.insert(repo.clone());
+                                }
+                            }
+                            next_check = Instant::now() + self.watch_interval;
+                        }
                         for repo in due {
                             report.refresh_repo(&self.state, &repo).await;
+                            sync_resume_backoff(
+                                &mut resume_backoff,
+                                &report.resume_failed,
+                                Some(&repo),
+                                self.watch_interval,
+                            );
                         }
                     }
-                    next_check = Instant::now() + self.watch_interval;
                 }
             }
         }
@@ -370,8 +454,9 @@ async fn process_pending_integrations_detailed(
                                 "failed to auto-resume task for new messages after worktree landed"
                             );
                             // The runner owns clearing the pending record after
-                            // successful admission. Keep it across provider outages.
-                            report.blocked.entry(repo_root).or_insert(checkout);
+                            // successful admission. Retry with independent exponential
+                            // backoff rather than waiting on a Git fingerprint change.
+                            report.resume_failed.insert(repo_root);
                             state.pool.prune_chat_lock(task_id).await;
                         }
                     }
@@ -411,11 +496,12 @@ async fn process_pending_integrations_detailed(
                     Err(error) => {
                         pending.approval = approval;
                         warn!(%task_id, %error, "failed to auto-resume task for rebase conflict; keeping queued quietly");
+                        let _ = state.store.set_worktree_conflict_notice(task_id, None).await;
                         let _ = state
                             .store
                             .requeue_worktree_pending_integration_quiet(task_id, &pending)
                             .await;
-                        report.blocked.entry(repo_root).or_insert(checkout);
+                        report.resume_failed.insert(repo_root);
                         state.pool.prune_chat_lock(task_id).await;
                     }
                 }
@@ -1528,5 +1614,94 @@ mod tests {
         assert_eq!(pending_a.detail, pending_b.detail);
         assert!(wt_a.worktree_root.is_dir());
         assert!(wt_b.worktree_root.is_dir());
+    }
+
+    #[test]
+    fn resume_backoff_delay_grows_exponentially_and_caps() {
+        let base = Duration::from_secs(2);
+        assert_eq!(resume_backoff_delay(base, 1), Duration::from_secs(2));
+        assert_eq!(resume_backoff_delay(base, 2), Duration::from_secs(4));
+        assert_eq!(resume_backoff_delay(base, 3), Duration::from_secs(8));
+        assert_eq!(resume_backoff_delay(base, 4), Duration::from_secs(16));
+        assert_eq!(resume_backoff_delay(base, 5), Duration::from_secs(32));
+        assert_eq!(resume_backoff_delay(base, 6), RESUME_BACKOFF_MAX);
+        assert_eq!(resume_backoff_delay(base, 20), RESUME_BACKOFF_MAX);
+    }
+
+    #[tokio::test]
+    async fn failed_auto_resume_retries_via_exponential_backoff_without_git_or_provider_events() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let model = Arc::new(ScriptModel {
+            repo: repo.clone(),
+            turns: Mutex::new(VecDeque::from([json!({
+                "step": "done",
+                "summary": "指数退避重试自动恢复完成"
+            })])),
+            saw_conflict_notice: Mutex::new(false),
+        });
+        let (state, store) = build_state(dir.path(), Some(model)).await;
+
+        // Remove provider so the initial auto-resume attempt fails deterministically.
+        let profile = store.list_providers().await.unwrap().remove(0);
+        store.delete_provider(&profile.id).await.unwrap();
+
+        std::fs::write(repo.join("shared.txt"), "peer edit\n").unwrap();
+        let (task_id, wt) = run_task_into_main_dirty_conflict(
+            &store,
+            &repo,
+            "worktree edit\n",
+            "feat: backoff retry test",
+        )
+        .await;
+        // Send a follow-up message so landing requires auto-resume.
+        store
+            .send_user_message(
+                task_id,
+                Uuid::new_v4(),
+                "请继续处理".into(),
+                vec![],
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+        // Clean dirty file so integration lands cleanly, then auto-resume fails due to missing provider.
+        git(&repo, &["checkout", "--", "shared.txt"]);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let handle = WorktreeIntegrationCoordinator::new(state.clone())
+            .with_watch_interval(Duration::from_millis(40))
+            .start_until(stop_rx);
+
+        // Wait for the initial attempt to fail and enter exponential backoff.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(store.has_pending_worktree_integration(task_id).await.unwrap());
+        assert_eq!(
+            store.get_task(task_id).await.unwrap().0.status,
+            TaskStatus::Halted
+        );
+
+        // Restore provider WITHOUT broadcasting ProvidersChanged and WITHOUT touching Git.
+        // Only the independent exponential backoff timer can wake and recover the task.
+        store.put_provider(&profile).await.unwrap();
+
+        timeout(Duration::from_secs(5), async {
+            while store.get_task(task_id).await.unwrap().0.status != TaskStatus::Succeeded {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("task must recover via independent exponential backoff even with unchanged Git");
+
+        timeout(Duration::from_secs(5), state.pool.maintenance.idle())
+            .await
+            .expect("background auto-resume round should finish cleanly");
+
+        stop_tx.send_replace(true);
+        let _ = handle.await;
+        assert!(!store.has_pending_worktree_integration(task_id).await.unwrap());
+        assert!(!wt.worktree_root.exists());
     }
 }

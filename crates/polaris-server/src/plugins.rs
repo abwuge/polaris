@@ -10,7 +10,7 @@ use std::{
     io::{Read, Seek, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 
@@ -156,7 +156,7 @@ pub struct Plugins {
     endpoint: SocketAddr,
     token: String,
     entries: Mutex<BTreeMap<String, Entry>>,
-    operations: Mutex<BTreeMap<String, Arc<Mutex<()>>>>,
+    operations: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
     agent_usage_cache: Arc<Mutex<AgentUsageCache>>,
     base: Vec<Arc<dyn ModelProvider>>,
     models: Arc<Models>,
@@ -233,9 +233,21 @@ impl Plugins {
         self.home.join("plugin-data").join(id)
     }
 
-    async fn operation(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        let lock = self.operations.lock().await.entry(id.to_owned()).or_default().clone();
-        lock.lock_owned().await
+    async fn operation(&self, id: &str) -> Result<tokio::sync::OwnedMutexGuard<()>> {
+        anyhow::ensure!(valid_id(id), "无效插件名称");
+        let lock = {
+            let mut ops = self.operations.lock().await;
+            ops.retain(|_, weak| weak.strong_count() > 0);
+            match ops.get(id).and_then(Weak::upgrade) {
+                Some(existing) => existing,
+                None => {
+                    let created = Arc::new(Mutex::new(()));
+                    ops.insert(id.to_owned(), Arc::downgrade(&created));
+                    created
+                }
+            }
+        };
+        Ok(lock.lock_owned().await)
     }
 
     async fn read_installed(&self, path: &Path, name: &str) -> Result<Entry> {
@@ -330,7 +342,7 @@ impl Plugins {
         let (manifest, source) = tokio::task::spawn_blocking(move || unpack_package(file, &path)).await??;
         let web_sha256 = source.as_deref().map(polaris_runtime::util::hash);
         let id = &manifest.id;
-        let _operation = self.operation(id).await;
+        let _operation = self.operation(id).await?;
         let data = self.data_path(id);
         let config = load_merged_config(&data, &manifest)?;
         let settings = Settings { enabled: true, config };
@@ -451,7 +463,7 @@ impl Plugins {
     }
 
     pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<()> {
-        let _operation = self.operation(id).await;
+        let _operation = self.operation(id).await?;
         let entry = self.entries.lock().await.get(id).cloned().context("Plugin not found")?;
         anyhow::ensure!(!entry.incompatible, "此插件与当前版本不兼容，无法启用，请使用新版 ZIP 替换更新或卸载");
         if entry.manifest.kind.has_worker() {
@@ -489,7 +501,7 @@ impl Plugins {
     }
 
     pub async fn configure_settings(&self, id: &str, config: BTreeMap<String, String>) -> Result<()> {
-        let _operation = self.operation(id).await;
+        let _operation = self.operation(id).await?;
         let entry = self.entries.lock().await.get(id).cloned().context("找不到此插件")?;
         anyhow::ensure!(!entry.incompatible, "此插件与当前版本不兼容，无法修改配置，请使用新版 ZIP 替换更新或卸载");
         validate_config(&entry.manifest, &config)?;
@@ -523,8 +535,7 @@ impl Plugins {
     }
 
     pub async fn remove(&self, id: &str) -> Result<()> {
-        let _operation = self.operation(id).await;
-        anyhow::ensure!(valid_id(id), "无效插件名称");
+        let _operation = self.operation(id).await?;
         let installed = self.root.join(id);
         let staged = tempfile::Builder::new().prefix(".remove-").tempdir_in(&self.root)?;
         let mut entries = self.entries.lock().await;
@@ -543,7 +554,7 @@ impl Plugins {
     }
 
     pub async fn web_source(&self, id: &str) -> Result<String> {
-        let _operation = self.operation(id).await;
+        let _operation = self.operation(id).await?;
         let entries = self.entries.lock().await;
         let entry = entries.get(id).context("找不到此插件")?;
         anyhow::ensure!(!entry.incompatible, "此插件与当前版本不兼容，请先替换更新或卸载");
@@ -784,8 +795,21 @@ impl Plugins {
             &self.home.join("credentials"),
             self.models.tuning().into(),
         )?;
-        let (version, id): (u32, String) = worker.call_with_timeout("describe", (), worker.policy().setup).await.context("插件握手失败")?;
-        anyhow::ensure!(version == VERSION && id == manifest.id, "插件程序与清单不匹配");
+        let (version, id): (u32, String) = match worker
+            .call_with_timeout("describe", (), worker.policy().setup)
+            .await
+            .context("插件握手失败")
+        {
+            Ok(pair) => pair,
+            Err(error) => {
+                worker.stop();
+                return Err(error);
+            }
+        };
+        if version != VERSION || id != manifest.id {
+            worker.stop();
+            anyhow::bail!("插件程序与清单不匹配");
+        }
         if manifest.browser_extension || !manifest.settings.is_empty() {
             if let Err(error) = self.configure(&worker, manifest, config).await {
                 worker.stop();
@@ -2653,5 +2677,106 @@ for line in sys.stdin:
             .await
             .expect("entry with future reset_time should be returned");
         assert_eq!(cached[0].buckets[0].remaining_fraction, Some(0.95));
+    }
+
+    #[tokio::test]
+    async fn operation_rejects_invalid_ids_and_reclaims_dropped_locks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+
+        for bad in ["", "../escape", "UPPER", "has space", "a/b"] {
+            assert!(
+                plugins.operation(bad).await.is_err(),
+                "invalid plugin id {bad:?} must be rejected before locking"
+            );
+        }
+        assert!(
+            plugins.operations.lock().await.is_empty(),
+            "rejected ids must not allocate entries in operations lock map"
+        );
+
+        {
+            let _guard_a = plugins.operation("plugin-a").await.unwrap();
+            assert!(plugins.operations.lock().await.contains_key("plugin-a"));
+        }
+        // After guard_a drops, the next operation prunes stale weak references.
+        let _guard_b = plugins.operation("plugin-b").await.unwrap();
+        let ops = plugins.operations.lock().await;
+        assert!(!ops.contains_key("plugin-a"));
+        assert_eq!(ops.len(), 1);
+        assert!(ops.contains_key("plugin-b"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_stops_worker_on_describe_failure_and_id_mismatch() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (plugins, _, _) = setup(tmp.path()).await;
+
+        let check_stops = |case_name: &str, response_line: &str| {
+            let pkg_dir = tmp.path().join(format!("fake-{case_name}"));
+            fs::create_dir_all(&pkg_dir).unwrap();
+            let pid_file = pkg_dir.join("worker.pid");
+            let worker_path = pkg_dir.join(worker_name());
+            // Script writes its own PID, reads one JSON-RPC request line, writes
+            // the scripted reply, and then blocks on sleep so it would linger as
+            // an orphan unless `worker.stop()` kills it.
+            let script = format!(
+                "#!/bin/sh\necho $$ > \"{}\"\nread line\nprintf '%s\\n' '{}'\nsleep 30\n",
+                pid_file.display(),
+                response_line
+            );
+            fs::write(&worker_path, script).unwrap();
+            fs::set_permissions(&worker_path, fs::Permissions::from_mode(0o700)).unwrap();
+            let manifest: PluginManifest = serde_json::from_value(json!({
+                "id": format!("fake-{case_name}"),
+                "name": "Fake",
+                "version": VERSION,
+                "kind": "tool",
+                "description": "",
+                "browser_extension": false,
+                "settings": []
+            }))
+            .unwrap();
+            (pkg_dir, pid_file, manifest)
+        };
+
+        // Case 1: describe returns RPC error
+        let (pkg_err, pid_err, manifest_err) = check_stops(
+            "err",
+            r#"{"id":1,"error":"boom"}"#,
+        );
+        assert!(plugins.start(&pkg_err, &manifest_err, &BTreeMap::new()).await.is_err());
+
+        // Case 2: describe returns mismatched plugin id
+        let (pkg_mis, pid_mis, manifest_mis) = check_stops(
+            "mismatch",
+            &format!(r#"{{"id":1,"result":[{VERSION},"wrong-plugin-id"]}}"#),
+        );
+        assert!(plugins.start(&pkg_mis, &manifest_mis, &BTreeMap::new()).await.is_err());
+
+        for pid_file in [pid_err, pid_mis] {
+            let pid: u32 = fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let alive = std::process::Command::new("kill")
+                    .args(["-0", &pid.to_string()])
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !alive {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "worker pid {pid} leaked after Plugins::start early failure"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }
     }
 }

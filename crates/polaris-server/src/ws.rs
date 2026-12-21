@@ -1,6 +1,8 @@
 //! WebSocket connection handler.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::extract::ws::{Message, WebSocket};
@@ -15,7 +17,7 @@ use polaris_runtime::{
     ConversationSearchMatchKind as RuntimeSearchMatchKind, Orchestrator, OrchestratorConfig,
     RoleClients, Store, UiConversationSearch,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, OwnedSemaphorePermit};
 use tokio::task::JoinHandle;
 use tracing::{info, warn};
 
@@ -28,8 +30,16 @@ mod task_stream;
 mod agent_tests;
 use task_stream::{build_snapshot, stream_task_updates, task_models};
 
+pub const MAX_PRE_AUTH_TEXT_BYTES: usize = 16 * 1024;
+
 type Outbound = (Option<u64>, ServerEvent);
 type Output = mpsc::Sender<Outbound>;
+
+enum InboundFrame {
+    Text(String),
+    Binary,
+    OversizedPreAuth,
+}
 
 struct Reply<'a> {
     permit: mpsc::Permit<'a, Outbound>,
@@ -53,11 +63,21 @@ impl Reply<'_> {
 }
 
 pub async fn handle_ws(ws: WebSocket, state: AppState) {
+    handle_ws_with_permit(ws, state, None).await;
+}
+
+pub async fn handle_ws_with_permit(
+    ws: WebSocket,
+    state: AppState,
+    pre_auth_permit: Option<OwnedSemaphorePermit>,
+) {
     let write_timeout = Duration::from_secs(state.store.tuning().client_write_secs.into());
     let (mut sender, mut receiver) = ws.split();
     // At most one encoded frame per direction. Snapshot frames can carry images.
-    let (in_tx, in_rx) = mpsc::channel::<String>(1);
+    let (in_tx, in_rx) = mpsc::channel::<InboundFrame>(1);
     let (raw_out_tx, mut raw_out_rx) = mpsc::channel::<String>(1);
+    let authed_flag = Arc::new(AtomicBool::new(false));
+    let reader_authed = authed_flag.clone();
 
     let writer = tokio::spawn(async move {
         while let Some(text) = raw_out_rx.recv().await {
@@ -79,18 +99,27 @@ pub async fn handle_ws(ws: WebSocket, state: AppState) {
             };
             match msg {
                 Message::Text(t) => {
-                    if in_tx.send(t).await.is_err() {
+                    if !reader_authed.load(Ordering::Acquire) && t.len() > MAX_PRE_AUTH_TEXT_BYTES {
+                        let _ = in_tx.send(InboundFrame::OversizedPreAuth).await;
+                        break;
+                    }
+                    if in_tx.send(InboundFrame::Text(t)).await.is_err() {
                         break;
                     }
                 }
-                Message::Binary(_) => {}
+                Message::Binary(_) => {
+                    if !reader_authed.load(Ordering::Acquire) {
+                        let _ = in_tx.send(InboundFrame::Binary).await;
+                        break;
+                    }
+                }
                 Message::Ping(_) | Message::Pong(_) => {}
                 Message::Close(_) => break,
             }
         }
     });
 
-    handle_text_connection(in_rx, raw_out_tx, state, "ws").await;
+    handle_inbound_connection(in_rx, raw_out_tx, state, "ws", authed_flag, pre_auth_permit).await;
     reader.abort();
     let _ = writer.await;
 }
@@ -102,6 +131,27 @@ pub async fn handle_text_connection(
     state: AppState,
     label: &'static str,
 ) {
+    let (in_tx, in_rx) = mpsc::channel::<InboundFrame>(1);
+    let pump = tokio::spawn(async move {
+        while let Some(text) = receiver.recv().await {
+            if in_tx.send(InboundFrame::Text(text)).await.is_err() {
+                break;
+            }
+        }
+    });
+    let authed_flag = Arc::new(AtomicBool::new(false));
+    handle_inbound_connection(in_rx, raw_out_tx, state, label, authed_flag, None).await;
+    pump.abort();
+}
+
+async fn handle_inbound_connection(
+    mut receiver: mpsc::Receiver<InboundFrame>,
+    raw_out_tx: mpsc::Sender<String>,
+    state: AppState,
+    label: &'static str,
+    authed_flag: Arc<AtomicBool>,
+    mut pre_auth_permit: Option<OwnedSemaphorePermit>,
+) {
     let conn_started = Instant::now();
 
     let mut provider_requests = tokio::task::JoinSet::new();
@@ -109,6 +159,7 @@ pub async fn handle_text_connection(
     let tuning = state.store.tuning();
     let write_timeout = Duration::from_secs(tuning.client_write_secs.into());
     let hello_timeout = Duration::from_secs(tuning.client_hello_secs.into());
+    let hello_deadline = tokio::time::Instant::now() + hello_timeout;
     let (out_tx, mut out_rx) = mpsc::channel::<Outbound>(tuning.client_event_queue as usize);
     let writer = tokio::spawn(async move {
         let mut seq = 0;
@@ -144,16 +195,17 @@ pub async fn handle_text_connection(
     let mut package_upload: Option<PackageUpload> = None;
 
     let mut closing = state.pool.maintenance.closing();
-    while let Some(text) = tokio::select! {
+    while let Some(inbound) = tokio::select! {
         biased;
         _ = closing.wait_for(|closing| *closing) => None,
         _ = out_tx.closed() => None,
-        text = async { if authed {
+        inbound = async { if authed {
         receiver.recv().await
     } else {
-        match tokio::time::timeout(hello_timeout, receiver.recv()).await {
+        match tokio::time::timeout_at(hello_deadline, receiver.recv()).await {
             Ok(msg) => msg,
             Err(_) => {
+                state.pool.pre_auth.record_failure();
                 let _ = out_tx.send((
                     None,
                     ServerEvent::HelloRejected {
@@ -163,15 +215,54 @@ pub async fn handle_text_connection(
                 None
             }
         }
-    } } => text,
+    } } => inbound,
     } {
         // Apply backpressure before command execution, never while holding a
         // task admission guard or the login mutex.
         let Ok(permit) = out_tx.reserve().await else { break };
+        let text = match inbound {
+            InboundFrame::Binary => {
+                if !authed {
+                    state.pool.pre_auth.record_failure();
+                    Reply { permit, correlation: 0 }.send(ServerEvent::HelloRejected {
+                        reason: "binary frames are not allowed before hello".into(),
+                    });
+                    break;
+                }
+                continue;
+            }
+            InboundFrame::OversizedPreAuth => {
+                state.pool.pre_auth.record_failure();
+                Reply { permit, correlation: 0 }.send(ServerEvent::HelloRejected {
+                    reason: format!(
+                        "pre-auth frame exceeds {} byte limit",
+                        MAX_PRE_AUTH_TEXT_BYTES
+                    ),
+                });
+                break;
+            }
+            InboundFrame::Text(t) => {
+                if !authed && t.len() > MAX_PRE_AUTH_TEXT_BYTES {
+                    state.pool.pre_auth.record_failure();
+                    Reply { permit, correlation: 0 }.send(ServerEvent::HelloRejected {
+                        reason: format!(
+                            "pre-auth frame exceeds {} byte limit",
+                            MAX_PRE_AUTH_TEXT_BYTES
+                        ),
+                    });
+                    break;
+                }
+                t
+            }
+        };
         let frame: Frame<Command> = match serde_json::from_str(&text) {
             Ok(f) => f,
             Err(e) => {
                 Reply { permit, correlation: 0 }.error(format_args!("decode error: {e}"));
+                if !authed {
+                    state.pool.pre_auth.record_failure();
+                    break;
+                }
                 continue;
             }
         };
@@ -187,12 +278,14 @@ pub async fn handle_text_connection(
                     ..
                 } => {
                     if !constant_time_eq(&token, &state.token) {
+                        state.pool.pre_auth.record_failure();
                         reply.send(ServerEvent::HelloRejected {
                             reason: "invalid token".into(),
                         });
                         break;
                     }
                     if protocol_version != PROTOCOL_VERSION {
+                        state.pool.pre_auth.record_failure();
                         reply.send(ServerEvent::HelloRejected {
                             reason: format!(
                                 "protocol version mismatch: expected {PROTOCOL_VERSION}"
@@ -202,6 +295,9 @@ pub async fn handle_text_connection(
                     }
                     info!("client authed: kind={:?}", client_kind);
                     authed = true;
+                    authed_flag.store(true, Ordering::Release);
+                    state.pool.pre_auth.record_success();
+                    pre_auth_permit.take();
                     reply.send(ServerEvent::HelloAccepted {
                         server_version: state.server_version.clone(),
                         server_id: state.server_id,
@@ -238,6 +334,7 @@ pub async fn handle_text_connection(
                     continue;
                 }
                 _ => {
+                    state.pool.pre_auth.record_failure();
                     reply.send(ServerEvent::HelloRejected {
                         reason: "first frame must be Hello".into(),
                     });
@@ -450,8 +547,9 @@ pub async fn handle_text_connection(
                 provider_id,
                 mode,
             } => {
-                let mut login = state.login.lock().await;
-                if let Some(prev) = login.take() {
+                let attempt_seq = state.pool.next_login_seq();
+                let prev = state.login.lock().await.take();
+                if let Some(prev) = prev {
                     if let Some(aid) = &prev.attempt_id {
                         if let Ok(provider) = state.models.provider(&prev.connection.protocol) {
                             let _ = provider.cancel_login(aid).await;
@@ -489,61 +587,86 @@ pub async fn handle_text_connection(
                         let needs_code = attempt.needs_code.then_some(true);
                         let detected_email = attempt.detected_email;
                         let worker_attempt_id = attempt.attempt_id;
-                        reply.send(ServerEvent::AccountLoginStarted {
-                            url: url.clone(),
-                            needs_code,
-                            detected_email: detected_email.clone(),
-                        });
-                        let app = state.clone();
-                        let task = tokio::spawn(async move {
-                            let result = async {
-                                let connected = attempt.finish.await?;
-                                let mut profile = connected.profile;
-                                let id = profile.id.clone();
-                                if let Some(existing) = app.store.get_provider(&id).await? {
-                                    if connected.models.is_none_or(|models| {
-                                        models
-                                            .iter()
-                                            .any(|model| model.id == existing.default_model)
-                                    }) {
-                                        profile.default_model = existing.default_model;
+
+                        // Re-acquire lock briefly and compare against the latest attempt sequence
+                        // so a newer BeginAccountLogin or CancelAccountLogin is never overwritten.
+                        let superseded = {
+                            let mut login = state.login.lock().await;
+                            if state.pool.current_login_seq() != attempt_seq {
+                                true
+                            } else {
+                                let app = state.clone();
+                                let finish = attempt.finish;
+                                let task = tokio::spawn(async move {
+                                    let result = async {
+                                        let connected = finish.await?;
+                                        let mut profile = connected.profile;
+                                        let id = profile.id.clone();
+                                        if let Some(existing) = app.store.get_provider(&id).await? {
+                                            if connected.models.is_none_or(|models| {
+                                                models
+                                                    .iter()
+                                                    .any(|model| model.id == existing.default_model)
+                                            }) {
+                                                profile.default_model = existing.default_model;
+                                            }
+                                        }
+                                        app.store.put_provider(&profile).await?;
+                                        app.store.invalidate_secret_cache().await;
+                                        app.models.invalidate_provider(&id);
+                                        if let Some(plugins) = &app.plugins {
+                                            plugins.invalidate_agent_usage(&id).await;
+                                        }
+                                        Ok::<_, anyhow::Error>(id)
                                     }
-                                }
-                                app.store.put_provider(&profile).await?;
-                                app.store.invalidate_secret_cache().await;
-                                app.models.invalidate_provider(&id);
-                                if let Some(plugins) = &app.plugins {
-                                    plugins.invalidate_agent_usage(&id).await;
-                                }
-                                Ok::<_, anyhow::Error>(id)
+                                    .await;
+                                    let (provider_id, error) = match result {
+                                        Ok(id) => (Some(id), None),
+                                        Err(e) => (None, Some(e.to_string())),
+                                    };
+                                    let mut slot = app.login.lock().await;
+                                    if slot.as_ref().is_some_and(|pending| {
+                                        pending.id == attempt_id && pending.seq == attempt_seq
+                                    }) {
+                                        slot.take();
+                                    }
+                                    drop(slot);
+                                    app.broadcast_global(ServerEvent::ProvidersChanged);
+                                    app.broadcast_global(ServerEvent::AccountLoginFinished {
+                                        provider_id,
+                                        error,
+                                    });
+                                });
+                                *login = Some(PendingLogin {
+                                    id: attempt_id,
+                                    seq: attempt_seq,
+                                    attempt_id: worker_attempt_id.clone(),
+                                    connection: PendingAccountLogin {
+                                        protocol: protocol.clone(),
+                                        url: url.clone(),
+                                        needs_code,
+                                        detected_email: detected_email.clone(),
+                                    },
+                                    task,
+                                });
+                                false
                             }
-                            .await;
-                            let (provider_id, error) = match result {
-                                Ok(id) => (Some(id), None),
-                                Err(e) => (None, Some(e.to_string())),
-                            };
-                            let mut slot = app.login.lock().await;
-                            if slot.as_ref().is_some_and(|pending| pending.id == attempt_id) {
-                                slot.take();
+                        };
+
+                        if superseded {
+                            if let Some(aid) = &worker_attempt_id {
+                                if let Ok(provider) = state.models.provider(&protocol) {
+                                    let _ = provider.cancel_login(aid).await;
+                                }
                             }
-                            drop(slot);
-                            app.broadcast_global(ServerEvent::ProvidersChanged);
-                            app.broadcast_global(ServerEvent::AccountLoginFinished {
-                                provider_id,
-                                error,
-                            });
-                        });
-                        *login = Some(PendingLogin {
-                            id: attempt_id,
-                            attempt_id: worker_attempt_id,
-                            connection: PendingAccountLogin {
-                                protocol,
+                            reply.error("登录请求已被更新的操作取代");
+                        } else {
+                            reply.send(ServerEvent::AccountLoginStarted {
                                 url,
                                 needs_code,
                                 detected_email,
-                            },
-                            task,
-                        });
+                            });
+                        }
                     }
                     Err(e) => reply.error(e),
                 }
@@ -577,7 +700,9 @@ pub async fn handle_text_connection(
                 }
             }
             Command::CancelAccountLogin => {
-                if let Some(login) = state.login.lock().await.take() {
+                state.pool.next_login_seq();
+                let prev = state.login.lock().await.take();
+                if let Some(login) = prev {
                     if let Some(aid) = &login.attempt_id {
                         if let Ok(provider) = state.models.provider(&login.connection.protocol) {
                             let _ = provider.cancel_login(aid).await;
@@ -810,15 +935,24 @@ pub async fn handle_text_connection(
                 }
             }
             Command::ResolveGitCommits { workspace, hashes } => {
-                drop(reply);
                 while git_requests.try_join_next().is_some() {}
                 if git_requests.len() >= 4 {
-                    git_requests.join_next().await;
+                    reply.send(ServerEvent::GitCommitsResolved {
+                        workspace,
+                        commits: BTreeMap::new(),
+                    });
+                    continue;
                 }
+                drop(reply);
                 let cache = state.git_commits.clone();
+                let store = state.store.clone();
                 let out_tx = out_tx.clone();
                 git_requests.spawn(async move {
-                    let commits = cache.resolve(&workspace, hashes).await;
+                    let commits = if is_known_task_workspace(&store, &workspace).await {
+                        cache.resolve(&workspace, hashes).await
+                    } else {
+                        BTreeMap::new()
+                    };
                     let Ok(permit) = out_tx.reserve().await else { return };
                     let reply = Reply { permit, correlation };
                     reply.send(ServerEvent::GitCommitsResolved { workspace, commits });
@@ -1353,6 +1487,34 @@ fn constant_time_eq(a: &str, b: &str) -> bool {
         diff |= usize::from(ba ^ bb);
     }
     diff == 0
+}
+
+async fn is_known_task_workspace(store: &Store, workspace: &str) -> bool {
+    let requested = workspace.trim();
+    if requested.is_empty() {
+        return false;
+    }
+    let Ok(tasks) = store.list_tasks().await else {
+        return false;
+    };
+    if tasks.iter().any(|(_, ws)| ws.trim() == requested) {
+        return true;
+    }
+    let Ok(req_canon) = tokio::fs::canonicalize(requested).await else {
+        return false;
+    };
+    for (_, ws) in tasks {
+        let trimmed = ws.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(known_canon) = tokio::fs::canonicalize(trimmed).await {
+            if known_canon == req_canon {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 async fn build_task_list(store: &Store) -> anyhow::Result<Vec<TaskRow>> {
@@ -2497,7 +2659,7 @@ mod memory_protocol_tests {
         let state = AppState {
             models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
             memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
-            store,
+            store: store.clone(),
             plugins: None,
             login: Default::default(),
             pool: Default::default(),
@@ -2526,14 +2688,52 @@ mod memory_protocol_tests {
             ServerEvent::HelloAccepted { .. }
         ));
 
+        // Before any task uses this workspace, ResolveGitCommits must refuse to inspect it.
         let workspace = repo.display().to_string();
+        let ServerEvent::GitCommitsResolved {
+            workspace: unknown_ws,
+            commits: unknown_commits,
+        } = roundtrip(
+            &tx,
+            &mut rx,
+            2,
+            Command::ResolveGitCommits {
+                workspace: workspace.clone(),
+                hashes: vec![short.clone()],
+            },
+        )
+        .await
+        else {
+            panic!("expected GitCommitsResolved");
+        };
+        assert_eq!(unknown_ws, workspace);
+        assert!(
+            unknown_commits.is_empty(),
+            "unknown workspace outside known tasks must not resolve git commits"
+        );
+
+        // Register a task in this workspace; now commit resolution succeeds.
+        store
+            .create_submitted_task(
+                TaskId::new(),
+                "git-ws-req",
+                "inspect repo".into(),
+                &workspace,
+                true,
+                TaskStatus::Running,
+                InitialImages::Pasted(&[]),
+                None,
+            )
+            .await
+            .unwrap();
+
         let ServerEvent::GitCommitsResolved {
             workspace: returned_ws,
             commits,
         } = roundtrip(
             &tx,
             &mut rx,
-            2,
+            3,
             Command::ResolveGitCommits {
                 workspace: workspace.clone(),
                 hashes: vec![short.clone(), "deadbeef".into()],
@@ -2552,6 +2752,268 @@ mod memory_protocol_tests {
 
         drop(tx);
         connection.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pre_auth_rejects_oversized_binary_and_malformed_frames_and_disconnects() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("preauth.db")).await.unwrap());
+        let state = AppState {
+            models: Arc::new(polaris_runtime::llm::models::Models::new(store.clone(), vec![])),
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store,
+            plugins: None,
+            login: Default::default(),
+            pool: Default::default(),
+            git_commits: Default::default(),
+            tools: polaris_runtime::ToolRegistry::new(),
+            global_tx: broadcast::channel(16).0,
+            token: "secret-token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+
+        // 1. Malformed JSON before Hello replies with Err and closes immediately.
+        {
+            let (tx, receiver) = mpsc::channel(4);
+            let (out, mut rx) = mpsc::channel(8);
+            let conn = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "bad-json"));
+            tx.send("{not valid json".into()).await.unwrap();
+            let raw = rx.recv().await.expect("should reply with decode error");
+            let frame: Frame<ServerEvent> = serde_json::from_str(&raw).unwrap();
+            assert!(matches!(frame.payload, ServerEvent::Err { .. }));
+            // Connection closes without waiting for tx drop or hello timeout.
+            tokio::time::timeout(Duration::from_secs(1), conn)
+                .await
+                .expect("pre-auth malformed json must disconnect immediately")
+                .unwrap();
+            assert!(matches!(
+                state.pool.pre_auth.try_acquire(),
+                Err(crate::runtime_pool::PreAuthReject::Backoff(_))
+            ));
+            state.pool.pre_auth.record_success();
+        }
+
+        // 2. Oversized text (> 16 KiB) before Hello replies with HelloRejected and closes immediately.
+        {
+            let (tx, receiver) = mpsc::channel(4);
+            let (out, mut rx) = mpsc::channel(8);
+            let conn = tokio::spawn(handle_text_connection(receiver, out, state.clone(), "oversized"));
+            tx.send("x".repeat(MAX_PRE_AUTH_TEXT_BYTES + 1)).await.unwrap();
+            let raw = rx.recv().await.expect("should reply with HelloRejected");
+            let frame: Frame<ServerEvent> = serde_json::from_str(&raw).unwrap();
+            assert!(matches!(frame.payload, ServerEvent::HelloRejected { .. }));
+            tokio::time::timeout(Duration::from_secs(1), conn)
+                .await
+                .expect("oversized pre-auth frame must disconnect immediately")
+                .unwrap();
+            state.pool.pre_auth.record_success();
+        }
+
+        // 3. Binary frame before Hello replies with HelloRejected and closes immediately.
+        {
+            let (tx, receiver) = mpsc::channel::<InboundFrame>(4);
+            let (out, mut rx) = mpsc::channel(8);
+            let permit = state.pool.pre_auth.try_acquire().unwrap();
+            let conn = tokio::spawn(handle_inbound_connection(
+                receiver,
+                out,
+                state.clone(),
+                "binary-preauth",
+                Arc::new(AtomicBool::new(false)),
+                Some(permit),
+            ));
+            tx.send(InboundFrame::Binary).await.unwrap();
+            let raw = rx.recv().await.expect("should reply with HelloRejected");
+            let frame: Frame<ServerEvent> = serde_json::from_str(&raw).unwrap();
+            assert!(matches!(frame.payload, ServerEvent::HelloRejected { .. }));
+            tokio::time::timeout(Duration::from_secs(1), conn)
+                .await
+                .expect("binary pre-auth frame must disconnect immediately")
+                .unwrap();
+            assert_eq!(
+                state.pool.pre_auth.available_permits(),
+                crate::runtime_pool::MAX_UNAUTHED_WS_CONNS
+            );
+            state.pool.pre_auth.record_success();
+        }
+
+        // 4. Concurrency permit cap rejects above MAX_UNAUTHED_WS_CONNS and releases on auth.
+        {
+            let gate = crate::runtime_pool::PreAuthGate::new(2);
+            let p1 = gate.try_acquire().unwrap();
+            let p2 = gate.try_acquire().unwrap();
+            assert_eq!(
+                gate.try_acquire().unwrap_err(),
+                crate::runtime_pool::PreAuthReject::TooManyPending
+            );
+            drop(p1);
+            assert!(gate.try_acquire().is_ok());
+            drop(p2);
+        }
+    }
+
+    #[tokio::test]
+    async fn begin_account_login_releases_lock_during_plugin_call_and_rejects_stale_writeback() {
+        use polaris_plugin_sdk::llm::models::{
+            AccountLogin, AccountLoginMode, ConnectedAccount, ModelProvider,
+        };
+        use tokio::sync::Notify;
+
+        struct SlowLoginProvider {
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+            cancelled: Arc<std::sync::Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl ModelProvider for SlowLoginProvider {
+            fn protocols(&self) -> Vec<&str> {
+                vec!["slow-oauth"]
+            }
+
+            async fn client(
+                &self,
+                _profile: &polaris_core::ProviderProfile,
+            ) -> anyhow::Result<Arc<dyn polaris_runtime::llm::LlmClient>> {
+                anyhow::bail!("unused")
+            }
+
+            async fn begin_with_mode(
+                &self,
+                _profile_id: Option<String>,
+                _mode: Option<AccountLoginMode>,
+            ) -> anyhow::Result<AccountLogin> {
+                self.started.notify_one();
+                self.release.notified().await;
+                let (_tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<ConnectedAccount>>();
+                Ok(AccountLogin {
+                    url: "https://example.invalid/login".into(),
+                    attempt_id: Some("stale-attempt".into()),
+                    needs_code: false,
+                    detected_email: None,
+                    finish: Box::pin(async move {
+                        rx.await
+                            .unwrap_or_else(|_| Err(anyhow::anyhow!("cancelled")))
+                    }),
+                })
+            }
+
+            async fn cancel_login(&self, attempt_id: &str) -> anyhow::Result<()> {
+                self.cancelled.lock().unwrap().push(attempt_id.to_owned());
+                Ok(())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(Store::open(dir.path().join("login.db")).await.unwrap());
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let cancelled = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let provider: Arc<dyn ModelProvider> = Arc::new(SlowLoginProvider {
+            started: started.clone(),
+            release: release.clone(),
+            cancelled: cancelled.clone(),
+        });
+        let models = Arc::new(polaris_runtime::llm::models::Models::new(
+            store.clone(),
+            vec![provider],
+        ));
+        let state = AppState {
+            models,
+            memory: polaris_runtime::memory::MemoryService::new(store.clone(), dir.path().into()),
+            store,
+            plugins: None,
+            login: Default::default(),
+            pool: Default::default(),
+            git_commits: Default::default(),
+            tools: polaris_runtime::ToolRegistry::new(),
+            global_tx: broadcast::channel(16).0,
+            token: "token".into(),
+            server_id: Uuid::new_v4(),
+            server_version: "test".into(),
+        };
+
+        let (tx1, receiver1) = mpsc::channel(4);
+        let (out1, mut rx1) = mpsc::channel(8);
+        let conn1 = tokio::spawn(handle_text_connection(receiver1, out1, state.clone(), "login-1"));
+        assert!(matches!(
+            roundtrip(
+                &tx1,
+                &mut rx1,
+                1,
+                Command::Hello {
+                    token: "token".into(),
+                    client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web,
+                    protocol_version: PROTOCOL_VERSION.into(),
+                }
+            )
+            .await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+
+        let (tx2, receiver2) = mpsc::channel(4);
+        let (out2, mut rx2) = mpsc::channel(8);
+        let conn2 = tokio::spawn(handle_text_connection(receiver2, out2, state.clone(), "login-2"));
+        assert!(matches!(
+            roundtrip(
+                &tx2,
+                &mut rx2,
+                1,
+                Command::Hello {
+                    token: "token".into(),
+                    client_id: Uuid::new_v4(),
+                    client_kind: polaris_protocol::ClientKind::Web,
+                    protocol_version: PROTOCOL_VERSION.into(),
+                }
+            )
+            .await,
+            ServerEvent::HelloAccepted { .. }
+        ));
+
+        // Client 1 starts slow BeginAccountLogin; wait until it enters begin_with_mode.
+        let begin_frame = serde_json::to_string(&Frame {
+            seq: 2,
+            correlation: None,
+            payload: Command::BeginAccountLogin {
+                protocol: "slow-oauth".into(),
+                provider_id: None,
+                mode: None,
+            },
+        })
+        .unwrap();
+        tx1.send(begin_frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("begin_with_mode should start");
+
+        // While client 1 is awaiting begin_with_mode, client 2 calls CancelAccountLogin.
+        // Because state.login is NOT held across begin_with_mode, CancelAccountLogin completes immediately!
+        let cancel_ev = tokio::time::timeout(
+            Duration::from_secs(1),
+            roundtrip(&tx2, &mut rx2, 2, Command::CancelAccountLogin),
+        )
+        .await
+        .expect("CancelAccountLogin must not block while BeginAccountLogin awaits plugin");
+        assert!(matches!(cancel_ev, ServerEvent::Ok { correlation: 2 }));
+
+        // Now release client 1's stale BeginAccountLogin; it must detect superseding seq,
+        // cancel the orphaned attempt, leave state.login empty, and reply Err.
+        release.notify_one();
+        let raw = tokio::time::timeout(Duration::from_secs(2), rx1.recv())
+            .await
+            .expect("client 1 should receive response")
+            .unwrap();
+        let frame: Frame<ServerEvent> = serde_json::from_str(&raw).unwrap();
+        assert!(matches!(frame.payload, ServerEvent::Err { correlation: 2, .. }));
+        assert!(state.login.lock().await.is_none());
+        assert_eq!(cancelled.lock().unwrap().as_slice(), &["stale-attempt"]);
+
+        drop(tx1);
+        drop(tx2);
+        conn1.await.unwrap();
+        conn2.await.unwrap();
     }
 
     async fn start_checked_fixture(
@@ -4308,8 +4770,13 @@ mod memory_protocol_tests {
                         json!({"step":"conversation","action":"send","task_id":read["task_id"],"content":"Please confirm the result.","intent":"ask the earlier assistant"})
                     }
                     [_, _, sent] => {
-                        assert_eq!(sent["status"], "queued");
-                        json!({"step":"done","summary":"The violet result is 42. Confirmation requested."})
+                        assert!(
+                            sent["error"]
+                                .as_str()
+                                .is_some_and(|e| e.contains("终结")),
+                            "sending to a terminal conversation must be rejected, got: {sent}"
+                        );
+                        json!({"step":"done","summary":"The violet result is 42. Terminal target not re-awakened."})
                     }
                     _ => panic!("unexpected conversation action"),
                 }
@@ -4635,21 +5102,22 @@ mod memory_protocol_tests {
         let source_messages = wait_for_delivery(
             &store,
             source,
-            "The violet result is 42. Confirmation requested.",
+            "The violet result is 42. Terminal target not re-awakened.",
         )
         .await;
         assert!(source_messages
             .iter()
             .filter(|m| m.kind == ChatKind::Tool)
             .all(|m| { !m.content.contains("The violet result is 42.") }));
-        let target_messages = wait_for_delivery(&store, target, "Confirmed: 42.").await;
+        let target_messages = store.chat_messages(target).await.unwrap();
         let sent: Vec<_> = target_messages
             .iter()
             .filter(|m| m.kind == ChatKind::Message)
             .collect();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].sender, polaris_core::ChatSender::Conversation { task_id: source });
-        assert_eq!(sent[0].deliveries[0].status, DeliveryStatus::Delivered);
+        assert!(
+            sent.is_empty(),
+            "terminal historical conversation must not receive cross-conversation wakeups"
+        );
         assert_eq!(store.list_tasks().await.unwrap().len(), 2);
 
         let workspace = dir.path().join("workspace").canonicalize().unwrap();

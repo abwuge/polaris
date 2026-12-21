@@ -1,11 +1,15 @@
 use std::collections::{HashMap, HashSet};
+use std::time::Duration;
 
 use polaris_core::{EventKind, EventSeq, TaskId, TaskStatus};
 use polaris_protocol::{ModelAssignment, ProgressView, ServerEvent};
 use polaris_runtime::{store::TaskUpdate, Store};
 use tokio::sync::broadcast;
+use tokio::time::Instant;
 
 use crate::app::AppState;
+
+const LAGGED_REBUILD_DEBOUNCE: Duration = Duration::from_millis(150);
 
 pub(super) struct TaskProjection {
     cursor: EventSeq,
@@ -139,23 +143,53 @@ pub(super) async fn stream_task_updates(
     state: AppState,
     out: super::Output,
     task: TaskId,
+    projection: TaskProjection,
+    updates: broadcast::Receiver<TaskUpdate>,
+) -> anyhow::Result<()> {
+    stream_task_updates_with_debounce(state, out, task, projection, updates, LAGGED_REBUILD_DEBOUNCE)
+        .await
+}
+
+async fn stream_task_updates_with_debounce(
+    state: AppState,
+    out: super::Output,
+    task: TaskId,
     mut projection: TaskProjection,
     mut updates: broadcast::Receiver<TaskUpdate>,
+    lagged_debounce: Duration,
 ) -> anyhow::Result<()> {
     let store = &state.store;
     let send = async |event| out.send((None, event)).await.is_ok();
+    let mut pending_rebuild: Option<Instant> = None;
     loop {
-        let update = match updates.recv().await {
-            Ok(update) => update,
-            Err(broadcast::error::RecvError::Closed) => break,
-            Err(broadcast::error::RecvError::Lagged(_)) => {
-                updates = store.subscribe_updates();
-                let (snapshot, rebuilt) = build_snapshot(&state, task).await?;
-                projection = rebuilt;
-                if !send(snapshot).await {
-                    break;
+        let update = if let Some(deadline) = pending_rebuild {
+            tokio::select! {
+                () = tokio::time::sleep_until(deadline) => {
+                    pending_rebuild = None;
+                    updates = store.subscribe_updates();
+                    let (snapshot, rebuilt) = build_snapshot(&state, task).await?;
+                    projection = rebuilt;
+                    if !send(snapshot).await {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                res = updates.recv() => match res {
+                    // Coalesce all lagged bursts and intermediate updates until the
+                    // debounced snapshot rebuild fires, preventing storm rebuilds
+                    // from high-frequency unrelated task traffic.
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        } else {
+            match updates.recv().await {
+                Ok(update) => update,
+                Err(broadcast::error::RecvError::Closed) => break,
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    pending_rebuild = Some(Instant::now() + lagged_debounce);
+                    continue;
+                }
             }
         };
         let previous = projection.progress.clone();
@@ -296,4 +330,86 @@ async fn task_models_only_reports_efforts_known_to_the_plan() {
     assert_eq!(efforts, [
         ("assistant", Some("deep")), ("executor", Some("quick")), ("reflection", None),
     ]);
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn stream_task_updates_debounces_lagged_bursts_into_single_snapshot() {
+    use std::sync::Arc;
+    use polaris_runtime::{llm::models::Models, memory::MemoryService, store::InitialImages, ToolRegistry};
+    use tokio::sync::mpsc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(Store::open(dir.path().join("lagged.db")).await.unwrap());
+    let task_id = store
+        .create_submitted_task(
+            TaskId::new(),
+            "req-1",
+            "goal".into(),
+            dir.path().to_str().unwrap(),
+            true,
+            TaskStatus::Running,
+            InitialImages::Pasted(&[]),
+            None,
+        )
+        .await
+        .unwrap();
+
+    let models = Arc::new(Models::new(store.clone(), vec![]));
+    let memory = MemoryService::new(store.clone(), dir.path().to_path_buf())
+        .with_models(models.clone());
+    let (global_tx, _) = broadcast::channel(32);
+    let state = AppState {
+        plugins: None,
+        models,
+        login: Arc::new(tokio::sync::Mutex::new(None)),
+        memory,
+        tools: ToolRegistry::new(),
+        store: store.clone(),
+        pool: Arc::new(crate::runtime_pool::RuntimePool::new()),
+        git_commits: Arc::new(crate::git_commits::GitCommitCache::new()),
+        global_tx,
+        token: "test".into(),
+        server_id: uuid::Uuid::new_v4(),
+        server_version: "test".into(),
+    };
+
+    let (_, projection) = build_snapshot(&state, task_id).await.unwrap();
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    // Tiny capacity broadcast channel to trigger repeated RecvError::Lagged from unrelated tasks.
+    let (upd_tx, upd_rx) = broadcast::channel(2);
+
+    let stream = tokio::spawn(stream_task_updates_with_debounce(
+        state,
+        out_tx,
+        task_id,
+        projection,
+        upd_rx,
+        Duration::from_millis(80),
+    ));
+
+    // Emit multiple bursts of unrelated task events that overflow the capacity-2 channel.
+    let unrelated = TaskId::new();
+    for burst in 0..5u64 {
+        for step in 0..8u64 {
+            let _ = upd_tx.send(TaskUpdate::Progress(unrelated, (burst * 10 + step, 0, 0, 0)));
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // Wait past the 80ms debounce window and check how many snapshots were emitted.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(upd_tx);
+    stream.abort();
+
+    let mut snapshots = 0usize;
+    while let Ok((_, ev)) = out_rx.try_recv() {
+        if matches!(ev, ServerEvent::TaskSnapshot { .. }) {
+            snapshots += 1;
+        }
+    }
+    assert_eq!(
+        snapshots, 1,
+        "repeated Lagged bursts within debounce window must coalesce into one snapshot rebuild"
+    );
 }

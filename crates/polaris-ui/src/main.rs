@@ -86,7 +86,7 @@ fn main() -> Result<()> {
     let session = ensure_server()?;
     let profile = desktop_profile_script(&session.server);
     let home = session.home;
-    let manages_server = session.manages_server;
+    let managed_server = session.managed_server;
     let initial_visible = session.restore_visible;
 
     let event_loop = EventLoopBuilder::<DesktopEvent>::with_user_event().build();
@@ -413,7 +413,7 @@ fn main() -> Result<()> {
             Event::LoopDestroyed => {
                 info!(
                     exiting_for_restart = exiting_for_restart.load(Ordering::Acquire),
-                    manages_server,
+                    manages_server = managed_server.is_some(),
                     "desktop event loop destroyed"
                 );
                 if let Some(guard) = desktop_control.as_ref() {
@@ -425,8 +425,10 @@ fn main() -> Result<()> {
                 if let Some(tray) = windows_tray.as_ref() {
                     tray.remove();
                 }
-                if manages_server && !exiting_for_restart.load(Ordering::Acquire) {
-                    stop_managed_server(&home);
+                if let Some(managed) = managed_server.as_ref() {
+                    if !exiting_for_restart.load(Ordering::Acquire) {
+                        stop_managed_server(&home, managed);
+                    }
                 }
             }
             _ => {}

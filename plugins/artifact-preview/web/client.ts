@@ -83,6 +83,19 @@ function parsePositiveInt(value: string | undefined, fallback: number): number {
 
 export const DEFAULT_CSV_MAX_ROWS = 1000;
 export const DEFAULT_TEXT_MAX_LINES = 2000;
+export const DEFAULT_JSON_MAX_NODES = 2000;
+export const JSON_SEARCH_DEBOUNCE_MS = 120;
+
+const RAW_TEXT_TAGS = new Set([
+  "script",
+  "style",
+  "textarea",
+  "title",
+  "xmp",
+  "iframe",
+  "noembed",
+  "noframes",
+]);
 
 function isAsciiWhitespace(ch: string): boolean {
   return ch === " " || ch === "\t" || ch === "\n" || ch === "\r" || ch === "\f";
@@ -141,78 +154,246 @@ function findCommentEnd(html: string, i: number): number {
   return closeBang + 4;
 }
 
-export function injectHtmlCsp(html: string, allowScripts: boolean): string {
-  const policy = allowScripts
-    ? "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
-    : "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
-  const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
+function decodeHtmlAttrEntities(value: string): string {
+  return value.replace(/&#x([0-9a-f]+);?|&#([0-9]+);?|&(amp|lt|gt|quot|apos);/gi, (match, hex, dec, named) => {
+    if (hex) {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    if (dec) {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : match;
+    }
+    switch ((named as string).toLowerCase()) {
+      case "amp":
+        return "&";
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      case "quot":
+        return '"';
+      case "apos":
+        return "'";
+      default:
+        return match;
+    }
+  });
+}
 
+function isMetaRefreshTag(tagContent: string): boolean {
+  // tagContent is the slice after "<meta" up to (not including) the closing ">"
+  const len = tagContent.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && (isAsciiWhitespace(tagContent[i]) || tagContent[i] === "/")) i++;
+    if (i >= len) break;
+    const nameStart = i;
+    while (
+      i < len &&
+      !isAsciiWhitespace(tagContent[i]) &&
+      tagContent[i] !== "=" &&
+      tagContent[i] !== "/" &&
+      tagContent[i] !== ">"
+    ) {
+      i++;
+    }
+    const name = tagContent.slice(nameStart, i).toLowerCase();
+    while (i < len && isAsciiWhitespace(tagContent[i])) i++;
+    let value = "";
+    if (i < len && tagContent[i] === "=") {
+      i++;
+      while (i < len && isAsciiWhitespace(tagContent[i])) i++;
+      if (i < len && (tagContent[i] === '"' || tagContent[i] === "'")) {
+        const quote = tagContent[i++];
+        const valStart = i;
+        const close = tagContent.indexOf(quote, i);
+        if (close === -1) {
+          value = tagContent.slice(valStart);
+          i = len;
+        } else {
+          value = tagContent.slice(valStart, close);
+          i = close + 1;
+        }
+      } else {
+        const valStart = i;
+        while (i < len && !isAsciiWhitespace(tagContent[i]) && tagContent[i] !== ">") {
+          i++;
+        }
+        value = tagContent.slice(valStart, i);
+      }
+    }
+    if (name === "http-equiv" && decodeHtmlAttrEntities(value).trim().toLowerCase() === "refresh") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findRawTextCloseEnd(html: string, from: number, tagName: string): number {
   const len = html.length;
-  const bomOffset = html.startsWith("\uFEFF") ? 1 : 0;
-  let i = bomOffset;
-  let doctypeEnd: number | null = null;
-  let htmlTagEnd: number | null = null;
+  const closePrefix = `</${tagName}`;
+  let pos = from;
+  while (pos < len) {
+    const idx = html.indexOf("</", pos);
+    if (idx === -1) return len;
+    if (
+      html.slice(idx, idx + closePrefix.length).toLowerCase() === closePrefix &&
+      isTagNameDelimiter(html[idx + closePrefix.length])
+    ) {
+      const end = html.indexOf(">", idx + closePrefix.length);
+      return end === -1 ? len : end + 1;
+    }
+    pos = idx + 2;
+  }
+  return len;
+}
+
+function stripMetaRefreshTags(html: string): string {
+  const len = html.length;
+  let out = "";
+  let copyFrom = 0;
+  let i = 0;
 
   while (i < len) {
-    while (i < len && isAsciiWhitespace(html[i])) i++;
-    if (i >= len) break;
-
-    if (html[i] !== "<") {
-      break;
-    }
+    const lt = html.indexOf("<", i);
+    if (lt === -1) break;
+    i = lt;
 
     if (html.startsWith("<!--", i)) {
       const end = findCommentEnd(html, i);
-      if (end === -1) break;
-      i = end;
+      i = end === -1 ? len : end;
+      continue;
+    }
+
+    if (html.slice(i, i + 9).toUpperCase() === "<![CDATA[") {
+      const end = html.indexOf("]]>", i + 9);
+      i = end === -1 ? len : end + 3;
       continue;
     }
 
     if (html.startsWith("<?", i)) {
       const end = html.indexOf(">", i + 2);
+      i = end === -1 ? len : end + 1;
+      continue;
+    }
+
+    // Parse ASCII tag name after "<"
+    const nameStart = i + 1;
+    if (nameStart < len && /[a-zA-Z]/.test(html[nameStart])) {
+      let nameEnd = nameStart + 1;
+      while (nameEnd < len && /[a-zA-Z0-9-]/.test(html[nameEnd])) {
+        nameEnd++;
+      }
+      if (isTagNameDelimiter(html[nameEnd])) {
+        const tagName = html.slice(nameStart, nameEnd).toLowerCase();
+        const tagEnd = findStartTagEnd(html, nameEnd);
+        if (tagEnd === -1) {
+          i = len;
+          break;
+        }
+        if (tagName === "plaintext") {
+          i = len;
+          break;
+        }
+        if (RAW_TEXT_TAGS.has(tagName)) {
+          i = findRawTextCloseEnd(html, tagEnd, tagName);
+          continue;
+        }
+        if (tagName === "meta") {
+          const attrsSlice = html.slice(nameEnd, tagEnd - 1);
+          if (isMetaRefreshTag(attrsSlice)) {
+            out += html.slice(copyFrom, i);
+            copyFrom = tagEnd;
+          }
+          i = tagEnd;
+          continue;
+        }
+        i = tagEnd;
+        continue;
+      }
+    }
+
+    i = lt + 1;
+  }
+
+  if (copyFrom === 0) return html;
+  return out + html.slice(copyFrom);
+}
+
+export function injectHtmlCsp(html: string, allowScripts: boolean): string {
+  const sanitized = stripMetaRefreshTags(html);
+  const policy = allowScripts
+    ? "default-src 'none'; style-src 'unsafe-inline' data:; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    : "default-src 'none'; style-src 'unsafe-inline' data:; img-src data: blob:; font-src data:; media-src data: blob:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';";
+  const meta = `<meta http-equiv="Content-Security-Policy" content="${policy}">`;
+
+  const len = sanitized.length;
+  const bomOffset = sanitized.startsWith("\uFEFF") ? 1 : 0;
+  let i = bomOffset;
+  let doctypeEnd: number | null = null;
+  let htmlTagEnd: number | null = null;
+
+  while (i < len) {
+    while (i < len && isAsciiWhitespace(sanitized[i])) i++;
+    if (i >= len) break;
+
+    if (sanitized[i] !== "<") {
+      break;
+    }
+
+    if (sanitized.startsWith("<!--", i)) {
+      const end = findCommentEnd(sanitized, i);
+      if (end === -1) break;
+      i = end;
+      continue;
+    }
+
+    if (sanitized.startsWith("<?", i)) {
+      const end = sanitized.indexOf(">", i + 2);
       if (end === -1) break;
       i = end + 1;
       continue;
     }
 
-    if (html.slice(i, i + 9).toUpperCase() === "<![CDATA[") {
+    if (sanitized.slice(i, i + 9).toUpperCase() === "<![CDATA[") {
       break;
     }
 
-    if (html.slice(i, i + 9).toLowerCase() === "<!doctype" && isTagNameDelimiter(html[i + 9])) {
+    if (sanitized.slice(i, i + 9).toLowerCase() === "<!doctype" && isTagNameDelimiter(sanitized[i + 9])) {
       if (doctypeEnd !== null || htmlTagEnd !== null) break;
-      const end = html.indexOf(">", i + 9);
+      const end = sanitized.indexOf(">", i + 9);
       if (end === -1) break;
       doctypeEnd = end + 1;
       i = end + 1;
       continue;
     }
 
-    if (html.slice(i, i + 5).toLowerCase() === "<html" && isTagNameDelimiter(html[i + 5])) {
+    if (sanitized.slice(i, i + 5).toLowerCase() === "<html" && isTagNameDelimiter(sanitized[i + 5])) {
       if (htmlTagEnd !== null) break;
-      const end = findStartTagEnd(html, i + 5);
+      const end = findStartTagEnd(sanitized, i + 5);
       if (end === -1) break;
       htmlTagEnd = end;
       i = end;
       continue;
     }
 
-    if (html.slice(i, i + 5).toLowerCase() === "<head" && isTagNameDelimiter(html[i + 5])) {
-      const end = findStartTagEnd(html, i + 5);
+    if (sanitized.slice(i, i + 5).toLowerCase() === "<head" && isTagNameDelimiter(sanitized[i + 5])) {
+      const end = findStartTagEnd(sanitized, i + 5);
       if (end === -1) break;
-      return html.slice(0, end) + meta + html.slice(end);
+      return sanitized.slice(0, end) + meta + sanitized.slice(end);
     }
 
     break;
   }
 
   if (htmlTagEnd !== null) {
-    return html.slice(0, htmlTagEnd) + `<head>${meta}</head>` + html.slice(htmlTagEnd);
+    return sanitized.slice(0, htmlTagEnd) + `<head>${meta}</head>` + sanitized.slice(htmlTagEnd);
   }
   if (doctypeEnd !== null) {
-    return html.slice(0, doctypeEnd) + meta + html.slice(doctypeEnd);
+    return sanitized.slice(0, doctypeEnd) + meta + sanitized.slice(doctypeEnd);
   }
-  return html.slice(0, bomOffset) + meta + html.slice(bomOffset);
+  return sanitized.slice(0, bomOffset) + meta + sanitized.slice(bomOffset);
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -753,8 +934,28 @@ function mountHtml(
   };
 }
 
+function bytesToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, Math.min(i + chunkSize, bytes.length));
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
 function mountSvg(root: HTMLElement, ctx: PreviewContext): () => void {
-  const rawSvg = new TextDecoder("utf-8", { fatal: false }).decode(ctx.bytes);
+  const svgDataUrl = `data:image/svg+xml;base64,${bytesToBase64(ctx.bytes.slice())}`;
+  const safeAlt = escapeHtmlAttr(ctx.artifact.name);
   let zoom = 100;
   let bg: "checker" | "light" | "dark" = "checker";
 
@@ -780,7 +981,7 @@ function mountSvg(root: HTMLElement, ctx: PreviewContext): () => void {
           ? "background:#ffffff;"
           : "background:#111318;";
     const scale = (zoom / 100).toFixed(2);
-    iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;"><style>html,body{margin:0;width:100%;height:100%;${bgCss}display:grid;place-items:center;overflow:auto;}.box{transform:scale(${scale});transform-origin:center center;padding:20px;line-height:0;}svg{max-width:90vw;max-height:85vh;height:auto;}</style></head><body><div class="box">${rawSvg}</div></body></html>`;
+    iframe.srcdoc = `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:;"><style>html,body{margin:0;width:100%;height:100%;${bgCss}display:grid;place-items:center;overflow:auto;}.box{transform:scale(${scale});transform-origin:center center;padding:20px;line-height:0;}.svg-img{display:block;max-width:90vw;max-height:85vh;height:auto;}</style></head><body><div class="box"><img class="svg-img" src="${svgDataUrl}" alt="${safeAlt}"></div></body></html>`;
   };
 
   const btnOut = iconButton(ICONS.zoomOut, "Zoom out", () => {
@@ -1140,6 +1341,28 @@ function mountMarkdown(root: HTMLElement, ctx: PreviewContext, hostWidth = 0): (
   return () => {};
 }
 
+function countJsonNodes(root: unknown): number {
+  let count = 0;
+  const stack: unknown[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    count++;
+    if (cur !== null && typeof cur === "object") {
+      if (Array.isArray(cur)) {
+        for (let i = cur.length - 1; i >= 0; i--) {
+          stack.push(cur[i]);
+        }
+      } else {
+        const vals = Object.values(cur as Record<string, unknown>);
+        for (let i = vals.length - 1; i >= 0; i--) {
+          stack.push(vals[i]);
+        }
+      }
+    }
+  }
+  return count;
+}
+
 function mountJson(root: HTMLElement, ctx: PreviewContext): () => void {
   const source = new TextDecoder("utf-8", { fatal: false }).decode(ctx.bytes);
   let parsed: unknown;
@@ -1163,9 +1386,25 @@ function mountJson(root: HTMLElement, ctx: PreviewContext): () => void {
     return () => {};
   }
 
+  const maxNodes = parsePositiveInt(ctx.config["json-max-nodes"], DEFAULT_JSON_MAX_NODES);
+  const totalNodes = countJsonNodes(parsed);
+
   let defaultExpanded = 2;
   let query = "";
+  let noticeEl: HTMLElement | null = null;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
   const wrap = el("div", { class: "json-wrap" });
+
+  const syncNotice = (rendered: number, truncated: boolean) => {
+    if (noticeEl) {
+      noticeEl.remove();
+      noticeEl = null;
+    }
+    if (truncated) {
+      noticeEl = createTruncationNotice(rendered, totalNodes, "nodes", ctx.onDownload);
+      root.insertBefore(noticeEl, stage);
+    }
+  };
 
   const matchesQuery = (key: string | null, value: unknown, q: string): boolean => {
     if (!q) return false;
@@ -1176,7 +1415,25 @@ function mountJson(root: HTMLElement, ctx: PreviewContext): () => void {
     return false;
   };
 
-  const renderNode = (key: string | null, value: unknown, depth: number, q: string): HTMLElement => {
+  interface RenderBudget {
+    rendered: number;
+    limit: number;
+    truncated: boolean;
+  }
+
+  const renderNode = (
+    key: string | null,
+    value: unknown,
+    depth: number,
+    q: string,
+    budget: RenderBudget,
+  ): HTMLElement | null => {
+    if (budget.rendered >= budget.limit) {
+      budget.truncated = true;
+      return null;
+    }
+    budget.rendered++;
+
     const container = el("div", { class: depth > 0 ? "json-node" : "" });
     const isObj = value !== null && typeof value === "object";
     const row = el("div", { class: matchesQuery(key, value, q) ? "json-row match" : "json-row" });
@@ -1218,40 +1475,68 @@ function mountJson(root: HTMLElement, ctx: PreviewContext): () => void {
     container.appendChild(row);
 
     const childrenBox = el("div");
-    const renderChildren = () => {
+    const renderChildren = (activeBudget: RenderBudget) => {
       childrenBox.replaceChildren();
       toggle.textContent = expanded ? "▾" : "▸";
       if (!expanded) return;
       for (const [k, v] of entries) {
-        childrenBox.appendChild(renderNode(isArr ? null : k, v, depth + 1, q));
+        const child = renderNode(isArr ? null : k, v, depth + 1, q, activeBudget);
+        if (!child) break;
+        childrenBox.appendChild(child);
       }
     };
     toggle.addEventListener("click", () => {
       expanded = !expanded;
-      renderChildren();
+      const expandBudget: RenderBudget = { rendered: 0, limit: maxNodes, truncated: false };
+      renderChildren(expandBudget);
+      if (expandBudget.truncated) {
+        syncNotice(maxNodes, true);
+      }
     });
-    renderChildren();
+    renderChildren(budget);
     container.appendChild(childrenBox);
     return container;
   };
 
   const rerender = () => {
-    wrap.replaceChildren(renderNode(null, parsed, 0, query.trim().toLowerCase()));
+    const budget: RenderBudget = { rendered: 0, limit: maxNodes, truncated: false };
+    const tree = renderNode(null, parsed, 0, query.trim().toLowerCase(), budget);
+    if (tree) {
+      wrap.replaceChildren(tree);
+    } else {
+      wrap.replaceChildren();
+    }
+    syncNotice(budget.rendered, budget.truncated);
+  };
+
+  const cancelPendingSearch = () => {
+    if (searchTimer !== null) {
+      clearTimeout(searchTimer);
+      searchTimer = null;
+    }
   };
 
   const search = el("input", { class: "tb-input", type: "search", placeholder: "Filter JSON…", "aria-label": "Filter JSON" });
   search.addEventListener("input", () => {
-    query = search.value;
-    rerender();
+    cancelPendingSearch();
+    searchTimer = setTimeout(() => {
+      searchTimer = null;
+      query = search.value;
+      rerender();
+    }, JSON_SEARCH_DEBOUNCE_MS);
   });
 
   const btnExpandAll = el("button", { type: "button", class: "tb-btn", title: "Expand all" }, "Expand");
   btnExpandAll.addEventListener("click", () => {
+    cancelPendingSearch();
+    query = search.value;
     defaultExpanded = 99;
     rerender();
   });
   const btnCollapseAll = el("button", { type: "button", class: "tb-btn", title: "Collapse all" }, "Collapse");
   btnCollapseAll.addEventListener("click", () => {
+    cancelPendingSearch();
+    query = search.value;
     defaultExpanded = 1;
     rerender();
   });
@@ -1268,7 +1553,9 @@ function mountJson(root: HTMLElement, ctx: PreviewContext): () => void {
   stage.appendChild(wrap);
   root.append(toolbar, stage);
   rerender();
-  return () => {};
+  return () => {
+    cancelPendingSearch();
+  };
 }
 
 function parseCsv(text: string): string[][] {
@@ -1314,7 +1601,7 @@ function parseCsv(text: string): string[][] {
 function createTruncationNotice(
   rendered: number,
   total: number,
-  unit: "rows" | "lines",
+  unit: "rows" | "lines" | "nodes",
   onDownload?: () => void,
 ): HTMLElement {
   const notice = el("div", {

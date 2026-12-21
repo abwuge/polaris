@@ -1,12 +1,87 @@
 //! Task cancellation and chat admission. Live state is published by the Store.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Weak};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, Weak};
+use std::time::{Duration, Instant};
 use uuid::Uuid;
 use crate::maintenance::Maintenance;
 use polaris_core::{AutonomousDecisionSummary, TaskId};
 use polaris_runtime::CancelHandle;
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
+
+pub const MAX_UNAUTHED_WS_CONNS: usize = 16;
+const PRE_AUTH_BACKOFF_BASE: Duration = Duration::from_millis(50);
+const PRE_AUTH_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreAuthReject {
+    TooManyPending,
+    Backoff(Duration),
+}
+
+#[derive(Default)]
+struct PreAuthBackoff {
+    consecutive_failures: u32,
+    retry_after: Option<Instant>,
+}
+
+pub struct PreAuthGate {
+    permits: Arc<Semaphore>,
+    backoff: StdMutex<PreAuthBackoff>,
+}
+
+impl Default for PreAuthGate {
+    fn default() -> Self {
+        Self::new(MAX_UNAUTHED_WS_CONNS)
+    }
+}
+
+impl PreAuthGate {
+    pub fn new(max_pending: usize) -> Self {
+        Self {
+            permits: Arc::new(Semaphore::new(max_pending)),
+            backoff: StdMutex::new(PreAuthBackoff::default()),
+        }
+    }
+
+    pub fn try_acquire(&self) -> Result<OwnedSemaphorePermit, PreAuthReject> {
+        {
+            let guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(until) = guard.retry_after {
+                let now = Instant::now();
+                if until > now {
+                    return Err(PreAuthReject::Backoff(until - now));
+                }
+            }
+        }
+        self.permits
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| PreAuthReject::TooManyPending)
+    }
+
+    pub fn record_failure(&self) {
+        let mut guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        guard.consecutive_failures = guard.consecutive_failures.saturating_add(1);
+        let shift = guard.consecutive_failures.saturating_sub(1).min(6);
+        let delay = PRE_AUTH_BACKOFF_BASE
+            .saturating_mul(1u32 << shift)
+            .min(PRE_AUTH_BACKOFF_MAX);
+        guard.retry_after = Some(Instant::now() + delay);
+    }
+
+    pub fn record_success(&self) {
+        let mut guard = self.backoff.lock().unwrap_or_else(|e| e.into_inner());
+        guard.consecutive_failures = 0;
+        guard.retry_after = None;
+    }
+
+    #[cfg(test)]
+    pub fn available_permits(&self) -> usize {
+        self.permits.available_permits()
+    }
+}
 
 #[derive(Default)]
 pub struct RuntimePool {
@@ -17,10 +92,20 @@ pub struct RuntimePool {
     pub(crate) autonomous_cycle_lock: Mutex<()>,
     card_actions: Mutex<HashMap<Uuid, Weak<Mutex<()>>>>,
     pub maintenance: Arc<Maintenance>,
+    pub pre_auth: PreAuthGate,
+    login_seq: AtomicU64,
 }
 
 impl RuntimePool {
     pub fn new() -> Self { Self::default() }
+
+    pub fn next_login_seq(&self) -> u64 {
+        self.login_seq.fetch_add(1, Ordering::AcqRel) + 1
+    }
+
+    pub fn current_login_seq(&self) -> u64 {
+        self.login_seq.load(Ordering::Acquire)
+    }
 
     pub async fn set_last_autonomous_decision(&self, summary: AutonomousDecisionSummary) {
         *self.last_autonomous_decision.write().await = Some(summary);

@@ -253,8 +253,18 @@ impl Store {
     /// A single server worker handles restart catch-up, task settlement and
     /// delay changes. There are no per-task timers and no idle polling.
     pub async fn maintain_archives(self: Arc<Self>) {
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        self.maintain_archives_until(rx).await;
+    }
+
+    /// Runs temporary-conversation archiving until `stop` becomes `true` (or its
+    /// sender drops), allowing graceful shutdown and updates to drain cleanly.
+    pub async fn maintain_archives_until(
+        self: Arc<Self>,
+        mut stop: tokio::sync::watch::Receiver<bool>,
+    ) {
         let mut settings = self.subscribe_tuning();
-        loop {
+        while !*stop.borrow() {
             let delay = settings.borrow_and_update().temporary_archive_secs;
             let next = match self.archive_pass(delay).await {
                 Ok(wait) => wait,
@@ -263,7 +273,15 @@ impl Store {
                     Some(Duration::from_secs(delay.into()))
                 }
             };
+            if *stop.borrow() {
+                break;
+            }
             tokio::select! {
+                res = stop.changed() => {
+                    if res.is_err() || *stop.borrow() {
+                        break;
+                    }
+                }
                 _ = self.archive_work.notified() => {}
                 _ = settings.changed() => {}
                 _ = tokio::time::sleep(next.unwrap_or_default()), if next.is_some() => {}

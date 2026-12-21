@@ -1,37 +1,151 @@
 //! Lightweight cached Git commit subject resolver for human-readable UI badges.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use polaris_protocol::GitCommitSummary;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 const MAX_BATCH_HASHES: usize = 64;
 const MAX_POSITIVE_ENTRIES: usize = 2048;
 const MAX_MISS_ENTRIES: usize = 2048;
 const MAX_NON_GIT_ENTRIES: usize = 256;
+const POSITIVE_TTL: Duration = Duration::from_secs(300);
 const NEGATIVE_TTL: Duration = Duration::from_secs(30);
 const RESOLVE_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[derive(Clone)]
+struct PositiveEntry {
+    summary: GitCommitSummary,
+    inserted_at: Instant,
+    last_used_tick: u64,
+}
+
 #[derive(Default)]
 struct CacheState {
-    positive: HashMap<(String, String), GitCommitSummary>,
+    lru_tick: u64,
+    positive: HashMap<(String, String), PositiveEntry>,
     misses: HashMap<(String, String), Instant>,
     non_git_dirs: HashMap<String, Instant>,
 }
 
+impl CacheState {
+    fn next_tick(&mut self) -> u64 {
+        self.lru_tick = self.lru_tick.wrapping_add(1);
+        self.lru_tick
+    }
+
+    fn insert_positive(
+        &mut self,
+        key: (String, String),
+        summary: GitCommitSummary,
+        now: Instant,
+        max_entries: usize,
+        ttl: Duration,
+    ) {
+        if !self.positive.contains_key(&key) && self.positive.len() >= max_entries {
+            self.positive
+                .retain(|_, entry| now.saturating_duration_since(entry.inserted_at) < ttl);
+            if self.positive.len() >= max_entries {
+                let evict_count = (max_entries / 8).max(1);
+                let mut by_age: Vec<((String, String), u64)> = self
+                    .positive
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.last_used_tick))
+                    .collect();
+                by_age.sort_unstable_by_key(|(_, tick)| *tick);
+                for (old_key, _) in by_age.into_iter().take(evict_count) {
+                    self.positive.remove(&old_key);
+                }
+            }
+        }
+        let tick = self.next_tick();
+        self.positive.insert(
+            key,
+            PositiveEntry {
+                summary,
+                inserted_at: now,
+                last_used_tick: tick,
+            },
+        );
+    }
+
+    fn insert_miss(&mut self, key: (String, String), now: Instant) {
+        if !self.misses.contains_key(&key) && self.misses.len() >= MAX_MISS_ENTRIES {
+            self.misses
+                .retain(|_, seen| now.saturating_duration_since(*seen) < NEGATIVE_TTL);
+            if self.misses.len() >= MAX_MISS_ENTRIES {
+                let evict_count = (MAX_MISS_ENTRIES / 8).max(1);
+                let mut by_age: Vec<((String, String), Instant)> = self
+                    .misses
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                by_age.sort_unstable_by_key(|(_, seen)| *seen);
+                for (old_key, _) in by_age.into_iter().take(evict_count) {
+                    self.misses.remove(&old_key);
+                }
+            }
+        }
+        self.misses.insert(key, now);
+    }
+
+    fn insert_non_git_dir(&mut self, dir_key: String, now: Instant) {
+        if !self.non_git_dirs.contains_key(&dir_key)
+            && self.non_git_dirs.len() >= MAX_NON_GIT_ENTRIES
+        {
+            self.non_git_dirs
+                .retain(|_, seen| now.saturating_duration_since(*seen) < NEGATIVE_TTL);
+            if self.non_git_dirs.len() >= MAX_NON_GIT_ENTRIES {
+                let evict_count = (MAX_NON_GIT_ENTRIES / 8).max(1);
+                let mut by_age: Vec<(String, Instant)> = self
+                    .non_git_dirs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), *v))
+                    .collect();
+                by_age.sort_unstable_by_key(|(_, seen)| *seen);
+                for (old_key, _) in by_age.into_iter().take(evict_count) {
+                    self.non_git_dirs.remove(&old_key);
+                }
+            }
+        }
+        self.non_git_dirs.insert(dir_key, now);
+    }
+}
+
 /// Process-local in-memory cache for resolving Git commit hashes to commit subjects.
-#[derive(Default)]
 pub struct GitCommitCache {
     state: Mutex<CacheState>,
+    max_positive_entries: usize,
+    positive_ttl: Duration,
+}
+
+impl Default for GitCommitCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GitCommitCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            state: Mutex::new(CacheState::default()),
+            max_positive_entries: MAX_POSITIVE_ENTRIES,
+            positive_ttl: POSITIVE_TTL,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_limits(max_positive_entries: usize, positive_ttl: Duration) -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            max_positive_entries,
+            positive_ttl,
+        }
     }
 
     /// Batch-resolves candidate 7..=40 hex commit hashes within `workspace`.
@@ -49,24 +163,28 @@ impl GitCommitCache {
         if normalized.is_empty() {
             return BTreeMap::new();
         }
-        let cache = Arc::clone(self);
-        let fut = tokio::task::spawn_blocking(move || cache.resolve_blocking(&workspace, &normalized));
-        match tokio::time::timeout(RESOLVE_TIMEOUT, fut).await {
-            Ok(Ok(map)) => map,
-            _ => BTreeMap::new(),
+        match tokio::time::timeout(RESOLVE_TIMEOUT, self.resolve_inner(&workspace, &normalized)).await
+        {
+            Ok(map) => map,
+            Err(_) => BTreeMap::new(),
         }
     }
 
-    fn resolve_blocking(
+    async fn resolve_inner(
         &self,
         workspace: &str,
         hashes: &[String],
     ) -> BTreeMap<String, GitCommitSummary> {
         let dir = Path::new(workspace);
-        if !dir.is_dir() {
+        let Ok(meta) = tokio::fs::metadata(dir).await else {
+            return BTreeMap::new();
+        };
+        if !meta.is_dir() {
             return BTreeMap::new();
         }
-        let canonical_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        let canonical_dir = tokio::fs::canonicalize(dir)
+            .await
+            .unwrap_or_else(|_| dir.to_path_buf());
         let dir_key = canonical_dir.to_string_lossy().into_owned();
         let now = Instant::now();
 
@@ -80,12 +198,9 @@ impl GitCommitCache {
             }
         }
 
-        let Some(repo_key) = resolve_git_common_dir(&canonical_dir) else {
+        let Some(repo_key) = resolve_git_common_dir(&canonical_dir).await else {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if guard.non_git_dirs.len() >= MAX_NON_GIT_ENTRIES {
-                guard.non_git_dirs.clear();
-            }
-            guard.non_git_dirs.insert(dir_key, now);
+            guard.insert_non_git_dir(dir_key, now);
             return BTreeMap::new();
         };
 
@@ -95,9 +210,22 @@ impl GitCommitCache {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             for hash in hashes {
                 let key = (repo_key.clone(), hash.clone());
-                if let Some(summary) = guard.positive.get(&key) {
-                    resolved.insert(hash.clone(), summary.clone());
-                    continue;
+                let cached_valid = guard.positive.get(&key).map(|entry| {
+                    now.saturating_duration_since(entry.inserted_at) < self.positive_ttl
+                });
+                match cached_valid {
+                    Some(true) => {
+                        let tick = guard.next_tick();
+                        if let Some(entry) = guard.positive.get_mut(&key) {
+                            entry.last_used_tick = tick;
+                            resolved.insert(hash.clone(), entry.summary.clone());
+                            continue;
+                        }
+                    }
+                    Some(false) => {
+                        guard.positive.remove(&key);
+                    }
+                    None => {}
                 }
                 if let Some(seen) = guard.misses.get(&key).copied() {
                     if now.saturating_duration_since(seen) < NEGATIVE_TTL {
@@ -113,7 +241,7 @@ impl GitCommitCache {
             return resolved;
         }
 
-        let matched_full = batch_check_commits(&canonical_dir, &uncached);
+        let matched_full = batch_check_commits(&canonical_dir, &uncached).await;
         let unique_full: Vec<String> = {
             let mut seen = HashSet::new();
             let mut list = Vec::new();
@@ -127,7 +255,7 @@ impl GitCommitCache {
         let summaries_by_full = if unique_full.is_empty() {
             HashMap::new()
         } else {
-            fetch_commit_summaries(&canonical_dir, &unique_full)
+            fetch_commit_summaries(&canonical_dir, &unique_full).await
         };
 
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,16 +266,16 @@ impl GitCommitCache {
                 .get(&hash)
                 .and_then(|full| summaries_by_full.get(full))
             {
-                if guard.positive.len() >= MAX_POSITIVE_ENTRIES {
-                    guard.positive.clear();
-                }
-                guard.positive.insert(key, summary.clone());
+                guard.insert_positive(
+                    key,
+                    summary.clone(),
+                    fetched_at,
+                    self.max_positive_entries,
+                    self.positive_ttl,
+                );
                 resolved.insert(hash, summary.clone());
             } else {
-                if guard.misses.len() >= MAX_MISS_ENTRIES {
-                    guard.misses.clear();
-                }
-                guard.misses.insert(key, fetched_at);
+                guard.insert_miss(key, fetched_at);
             }
         }
 
@@ -176,19 +304,26 @@ fn is_valid_candidate_hash(hash: &str) -> bool {
 
 fn git_command(dir: &Path) -> Command {
     let mut cmd = Command::new("git");
+    for (key, _) in std::env::vars_os() {
+        if key.to_string_lossy().starts_with("GIT_") {
+            cmd.env_remove(key);
+        }
+    }
     cmd.arg("-C")
         .arg(dir)
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
     cmd
 }
 
-fn resolve_git_common_dir(dir: &Path) -> Option<String> {
+async fn resolve_git_common_dir(dir: &Path) -> Option<String> {
     let output = git_command(dir)
         .args(["rev-parse", "--git-common-dir"])
         .output()
+        .await
         .ok()?;
     if !output.status.success() {
         return None;
@@ -203,19 +338,14 @@ fn resolve_git_common_dir(dir: &Path) -> Option<String> {
     } else {
         dir.join(path)
     };
-    let canonical = std::fs::canonicalize(&resolved).unwrap_or(resolved);
+    let canonical = tokio::fs::canonicalize(&resolved).await.unwrap_or(resolved);
     Some(canonical.to_string_lossy().into_owned())
 }
 
-fn batch_check_commits(dir: &Path, hashes: &[String]) -> HashMap<String, String> {
-    let Ok(mut child) = Command::new("git")
-        .arg("-C")
-        .arg(dir)
+async fn batch_check_commits(dir: &Path, hashes: &[String]) -> HashMap<String, String> {
+    let Ok(mut child) = git_command(dir)
         .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
-        .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
     else {
         return HashMap::new();
@@ -227,14 +357,15 @@ fn batch_check_commits(dir: &Path, hashes: &[String]) -> HashMap<String, String>
             payload.push_str(hash);
             payload.push('\n');
         }
-        if stdin.write_all(payload.as_bytes()).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
+        if stdin.write_all(payload.as_bytes()).await.is_err() {
+            let _ = child.start_kill();
+            let _ = child.wait().await;
             return HashMap::new();
         }
+        let _ = stdin.shutdown().await;
     }
 
-    let Ok(output) = child.wait_with_output() else {
+    let Ok(output) = child.wait_with_output().await else {
         return HashMap::new();
     };
     if !output.status.success() {
@@ -263,7 +394,10 @@ fn batch_check_commits(dir: &Path, hashes: &[String]) -> HashMap<String, String>
     matched
 }
 
-fn fetch_commit_summaries(dir: &Path, full_hashes: &[String]) -> HashMap<String, GitCommitSummary> {
+async fn fetch_commit_summaries(
+    dir: &Path,
+    full_hashes: &[String],
+) -> HashMap<String, GitCommitSummary> {
     let mut cmd = git_command(dir);
     cmd.args(["log", "--no-walk=unsorted", "--format=%H%x1f%h%x1f%s"]);
     for full in full_hashes {
@@ -271,7 +405,7 @@ fn fetch_commit_summaries(dir: &Path, full_hashes: &[String]) -> HashMap<String,
     }
     cmd.arg("--");
 
-    let Ok(output) = cmd.output() else {
+    let Ok(output) = cmd.output().await else {
         return HashMap::new();
     };
     if !output.status.success() {
@@ -311,7 +445,7 @@ mod tests {
     use super::*;
 
     fn git(dir: &Path, args: &[&str]) -> String {
-        let output = Command::new("git")
+        let output = std::process::Command::new("git")
             .arg("-C")
             .arg(dir)
             .args(args)
@@ -389,5 +523,78 @@ mod tests {
             .resolve(dir.path().to_str().unwrap(), vec!["eea64a7".into()])
             .await;
         assert!(result.is_empty());
+    }
+
+    #[tokio::test]
+    async fn positive_cache_uses_lru_eviction_and_short_ttl_instead_of_clearing_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let (c1, _, _) = init_repo(dir.path());
+        std::fs::write(dir.path().join("hello.txt"), "two\n").unwrap();
+        git(dir.path(), &["add", "hello.txt"]);
+        git(dir.path(), &["commit", "-m", "second"]);
+        let c2 = git(dir.path(), &["rev-parse", "HEAD"]);
+        std::fs::write(dir.path().join("hello.txt"), "three\n").unwrap();
+        git(dir.path(), &["add", "hello.txt"]);
+        git(dir.path(), &["commit", "-m", "third"]);
+        let c3 = git(dir.path(), &["rev-parse", "HEAD"]);
+
+        // 1. LRU eviction with generous TTL so slow CI/parallel git calls never expire mid-test.
+        let cache = Arc::new(GitCommitCache::with_limits(2, Duration::from_secs(60)));
+        let ws = dir.path().to_str().unwrap();
+
+        // Populate c1 then c2.
+        assert_eq!(cache.resolve(ws, vec![c1.clone()]).await.len(), 1);
+        assert_eq!(cache.resolve(ws, vec![c2.clone()]).await.len(), 1);
+        // Touch c1 so c2 becomes least recently used.
+        assert_eq!(cache.resolve(ws, vec![c1.clone()]).await.len(), 1);
+        // Insert c3 -> must evict c2 only, keeping c1 + c3 (no full clear).
+        assert_eq!(cache.resolve(ws, vec![c3.clone()]).await.len(), 1);
+        {
+            let guard = cache.state.lock().unwrap();
+            assert_eq!(guard.positive.len(), 2);
+            assert!(guard.positive.keys().any(|(_, h)| h == &c1));
+            assert!(guard.positive.keys().any(|(_, h)| h == &c3));
+            assert!(!guard.positive.keys().any(|(_, h)| h == &c2));
+        }
+
+        // 2. Short TTL expires entries and transparently re-resolves them.
+        let short_ttl = Arc::new(GitCommitCache::with_limits(8, Duration::from_millis(50)));
+        assert_eq!(short_ttl.resolve(ws, vec![c1.clone()]).await.len(), 1);
+        let first_inserted_at = {
+            let guard = short_ttl.state.lock().unwrap();
+            guard.positive.values().next().unwrap().inserted_at
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(short_ttl.resolve(ws, vec![c1.clone()]).await.len(), 1);
+        let refreshed_at = {
+            let guard = short_ttl.state.lock().unwrap();
+            guard.positive.values().next().unwrap().inserted_at
+        };
+        assert!(
+            refreshed_at > first_inserted_at,
+            "expired positive cache entry must be re-fetched after TTL"
+        );
+    }
+
+    #[test]
+    fn git_command_strips_inherited_git_env_and_disables_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cmd = git_command(dir.path());
+        let std_cmd = cmd.as_std();
+        let envs: HashMap<_, _> = std_cmd.get_envs().collect();
+        assert_eq!(
+            envs.get(std::ffi::OsStr::new("GIT_TERMINAL_PROMPT")),
+            Some(&Some(std::ffi::OsStr::new("0")))
+        );
+        // Any inherited GIT_* env variable present in the current process must be explicitly removed.
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") && key != "GIT_TERMINAL_PROMPT" {
+                assert_eq!(
+                    envs.get(key.as_os_str()),
+                    Some(&None),
+                    "inherited {key:?} must be removed"
+                );
+            }
+        }
     }
 }

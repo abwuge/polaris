@@ -4,8 +4,10 @@ import plugin, {
   appendInlineMarkdown,
   createPdfBlob,
   DEFAULT_CSV_MAX_ROWS,
+  DEFAULT_JSON_MAX_NODES,
   DEFAULT_TEXT_MAX_LINES,
   injectHtmlCsp,
+  JSON_SEARCH_DEBOUNCE_MS,
   renderMarkdownDom,
   type PreviewContext,
 } from "./client.ts";
@@ -616,3 +618,161 @@ describe("Text and CSV preview render caps and truncation notices", () => {
     assert.equal(shadow.querySelector(".truncation-notice"), null);
   });
 });
+
+describe("Offline HTML meta refresh stripping", () => {
+  it("strips meta http-equiv=refresh variants while keeping other meta tags and CSP", () => {
+    const html = [
+      "<!doctype html><html><head>",
+      '<meta charset="utf-8">',
+      '<meta http-equiv="refresh" content="0;url=https://evil.example/1">',
+      "<META HTTP-EQUIV = 'Refresh' CONTENT='1;url=https://evil.example/2'/>",
+      '<meta content="0;url=https://evil.example/3" http-equiv=REFRESH>',
+      '<meta http-equiv="&#114;efresh" content="0;url=https://evil.example/4">',
+      "</head><body>ok</body></html>",
+    ].join("");
+    const out = injectHtmlCsp(html, false);
+    assert.match(out, CSP_META_RE);
+    assert.ok(out.includes('<meta charset="utf-8">'));
+    assert.ok(!out.includes("evil.example"), `expected all refresh tags stripped, got: ${out}`);
+  });
+
+  it("does not strip meta refresh text inside comments, CDATA, PI, or raw text elements", () => {
+    const html = [
+      "<!doctype html><html><head>",
+      '<title><meta http-equiv="refresh" content="0;url=https://keep-title.example"></title>',
+      '<!-- <meta http-equiv="refresh" content="0;url=https://keep-comment.example"> -->',
+      '<?pi <meta http-equiv="refresh" content="0;url=https://keep-pi.example"> ?>',
+      '<style>/* <meta http-equiv="refresh" content="0;url=https://keep-style.example"> */</style>',
+      '<script>const s = \'<meta http-equiv="refresh" content="0;url=https://keep-script.example">\';</script>',
+      '<meta http-equiv="refresh" content="0;url=https://strip-real.example">',
+      "</head><body>",
+      '<textarea><meta http-equiv="refresh" content="0;url=https://keep-textarea.example"></textarea>',
+      '<![CDATA[<meta http-equiv="refresh" content="0;url=https://keep-cdata.example">]]>',
+      "</body></html>",
+    ].join("");
+    const out = injectHtmlCsp(html, false);
+    assert.ok(!out.includes("strip-real.example"));
+    assert.ok(out.includes("keep-title.example"));
+    assert.ok(out.includes("keep-comment.example"));
+    assert.ok(out.includes("keep-pi.example"));
+    assert.ok(out.includes("keep-style.example"));
+    assert.ok(out.includes("keep-script.example"));
+    assert.ok(out.includes("keep-textarea.example"));
+    assert.ok(out.includes("keep-cdata.example"));
+  });
+});
+
+describe("SVG safe base64 image rendering", () => {
+  it("renders SVG via data:image/svg+xml;base64 img inside srcdoc preventing HTML5 breakout", () => {
+    installFakeDom();
+    const maliciousSvg =
+      '<svg xmlns="http://www.w3.org/2000/svg"></div><meta http-equiv="refresh" content="0;url=https://evil.example"><script>alert(1)</script></svg>';
+    const bytes = new TextEncoder().encode(maliciousSvg);
+    const host = new FakeElement("div");
+    const unmount = plugin.mount(
+      host as unknown as HTMLElement,
+      makeCtx('bad"name<.svg', "image/svg+xml", bytes),
+    );
+
+    const shadow = host.shadowRoot!;
+    const iframe = shadow.querySelector("iframe") as unknown as { srcdoc: string } | null;
+    assert.ok(iframe, "SVG preview must render inside sandboxed iframe");
+    const srcdoc = iframe.srcdoc;
+
+    assert.ok(!srcdoc.includes("evil.example"), "raw SVG payload must not appear in srcdoc HTML");
+    assert.ok(!srcdoc.includes("<script>"), "raw script tag must not appear in srcdoc HTML");
+    assert.ok(srcdoc.includes('alt="bad&quot;name&lt;.svg"'), "alt attribute must be HTML-escaped");
+
+    const imgMatch = srcdoc.match(/<img\b[^>]*\bsrc="data:image\/svg\+xml;base64,([A-Za-z0-9+/=]+)"/);
+    assert.ok(imgMatch, "srcdoc must contain base64 SVG data URL img");
+    const decoded = Buffer.from(imgMatch[1], "base64").toString("utf-8");
+    assert.equal(decoded, maliciousSvg);
+
+    unmount();
+    assert.equal(iframe.srcdoc, "");
+  });
+});
+
+describe("JSON render cap, truncation notice, and debounced search", () => {
+  it("truncates oversized JSON trees with a notice and download trigger", () => {
+    installFakeDom();
+    const totalItems = DEFAULT_JSON_MAX_NODES + 50;
+    const payload = Array.from({ length: totalItems }, (_, i) => i);
+    let downloads = 0;
+
+    const host = new FakeElement("div");
+    const unmount = plugin.mount(
+      host as unknown as HTMLElement,
+      makeCtx("large.json", "application/json", new TextEncoder().encode(JSON.stringify(payload)), {
+        onDownload: () => {
+          downloads++;
+        },
+      }),
+    );
+
+    const shadow = host.shadowRoot!;
+    const rows = shadow.querySelectorAll(".json-row");
+    assert.equal(rows.length, DEFAULT_JSON_MAX_NODES);
+
+    const notice = shadow.querySelector(".truncation-notice");
+    assert.ok(notice, "truncation notice should be rendered for oversized JSON");
+    assert.ok(notice.textContent.includes(DEFAULT_JSON_MAX_NODES.toLocaleString("en-US")));
+    assert.ok(notice.textContent.includes((totalItems + 1).toLocaleString("en-US")));
+    assert.match(notice.textContent, /download/i);
+
+    const btn = notice.querySelector("button");
+    assert.ok(btn, "download button should be present when onDownload is provided");
+    btn.dispatchEvent(new FakeEvent("click"));
+    assert.equal(downloads, 1);
+    unmount();
+  });
+
+  it("does not show a truncation notice for small JSON trees", () => {
+    installFakeDom();
+    const host = new FakeElement("div");
+    const unmount = plugin.mount(
+      host as unknown as HTMLElement,
+      makeCtx("small.json", "application/json", new TextEncoder().encode(JSON.stringify({ a: 1, b: [2, 3] }))),
+    );
+    const shadow = host.shadowRoot!;
+    assert.equal(shadow.querySelector(".truncation-notice"), null);
+    unmount();
+  });
+
+  it("debounces JSON search input and cancels pending timer on unmount", async () => {
+    installFakeDom();
+    const host = new FakeElement("div");
+    const unmount = plugin.mount(
+      host as unknown as HTMLElement,
+      makeCtx(
+        "search.json",
+        "application/json",
+        new TextEncoder().encode(JSON.stringify({ alpha: "one", beta: "target-token" })),
+      ),
+    );
+
+    const shadow = host.shadowRoot!;
+    const search = shadow.querySelector("input")!;
+    assert.equal(shadow.querySelectorAll(".match").length, 0);
+
+    // Input should not apply immediately before debounce elapses
+    search.value = "target-token";
+    search.dispatchEvent(new FakeEvent("input"));
+    assert.equal(shadow.querySelectorAll(".match").length, 0);
+
+    await new Promise((resolve) => setTimeout(resolve, JSON_SEARCH_DEBOUNCE_MS + 40));
+    assert.equal(shadow.querySelectorAll(".match").length, 1);
+
+    // Trigger another search and unmount before debounce fires; detached wrap must not be updated afterward
+    const wrapBeforeUnmount = shadow.querySelector(".json-wrap")!;
+    search.value = "alpha";
+    search.dispatchEvent(new FakeEvent("input"));
+    unmount();
+    await new Promise((resolve) => setTimeout(resolve, JSON_SEARCH_DEBOUNCE_MS + 40));
+    // Matches inside detached wrap remain from prior render (still "target-token", not updated to "alpha")
+    const matched = wrapBeforeUnmount.querySelectorAll(".match");
+    assert.equal(matched.length, 1);
+    assert.ok(matched[0].textContent.includes("target-token"));
+  });
+});
+

@@ -11,6 +11,7 @@ use crate::runtime_pool::RuntimePool;
 
 pub struct PendingLogin {
     pub id: uuid::Uuid,
+    pub seq: u64,
     pub attempt_id: Option<String>,
     pub connection: PendingAccountLogin,
     pub task: tokio::task::JoinHandle<()>,

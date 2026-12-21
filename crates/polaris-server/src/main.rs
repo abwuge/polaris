@@ -24,8 +24,8 @@ use tracing_subscriber::EnvFilter;
 
 use polaris_server::app::AppState;
 use polaris_server::maintenance::{Maintenance, Phase};
-use polaris_server::runtime_pool::RuntimePool;
-use polaris_server::ws::{handle_ws, restore_queued_work};
+use polaris_server::runtime_pool::{PreAuthReject, RuntimePool};
+use polaris_server::ws::{handle_ws_with_permit, restore_queued_work};
 use polaris_server::{paths, plugins::Plugins};
 
 #[derive(Parser, Debug)]
@@ -238,8 +238,10 @@ fn main() -> Result<()> {
 
     let default_home = paths::polaris_home();
     let home = args.data_dir.clone().unwrap_or_else(|| default_home.clone());
-    std::fs::create_dir_all(&home)?;
-    std::fs::create_dir_all(home.join("logs")).ok();
+    ensure_private_dir(&home)?;
+    ensure_private_dir(&home.join("logs")).ok();
+    ensure_private_dir(&home.join("artifact-staging")).ok();
+    ensure_private_dir(&home.join("user-attachments")).ok();
 
     match &args.command {
         Some(ServerCommand::Status) => return status_command(&home),
@@ -331,7 +333,8 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
         Err(e) => tracing::warn!("reconciling orphaned tasks failed: {e}"),
     }
 
-    tokio::spawn(store.clone().maintain_archives());
+    let (mut archive_stop, archive_rx) = watch::channel(false);
+    let mut archive_job = tokio::spawn(store.clone().maintain_archives_until(archive_rx));
 
     let (global_tx, _) = broadcast::channel(store.tuning().system_event_queue as usize);
     let server_id = uuid::Uuid::new_v4();
@@ -380,11 +383,10 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     let mut autonomous_job = autonomous.start_until(autonomous_rx);
     polaris_server::autonomous::spawn_autonomous_watcher(state.clone());
 
-    let (_worktree_stop, worktree_rx) = watch::channel(false);
-    let _worktree_coordinator = polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(
-        state.clone(),
-    )
-    .start_until(worktree_rx);
+    let (mut worktree_stop, worktree_rx) = watch::channel(false);
+    let mut worktree_job =
+        polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(state.clone())
+            .start_until(worktree_rx);
 
     if let Some(plugins) = state.plugins.clone() {
         let events = state.global_tx.clone();
@@ -488,197 +490,305 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
     let replacement_home = home.clone();
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            let update_shutdown = async {
-                let mut deferred: Option<DeferredUpdate> = None;
-                while let Some(PendingUpdate {
+            let sig = signal_shutdown();
+            tokio::pin!(sig);
+            let mut deferred: Option<DeferredUpdate> = None;
+            loop {
+                let pending = tokio::select! {
+                    _ = &mut sig => {
+                        let control_timeout =
+                            Duration::from_secs(store.tuning().control_timeout_secs.into());
+                        cooperative_signal_shutdown(
+                            &gate,
+                            &memory_stop,
+                            &mut memory_job,
+                            &autonomous_stop,
+                            &mut autonomous_job,
+                            &worktree_stop,
+                            &mut worktree_job,
+                            &archive_stop,
+                            &mut archive_job,
+                            control_timeout,
+                        )
+                        .await;
+                        return;
+                    }
+                    req = next_update_request(
+                        &mut requested,
+                        &mut deferred,
+                        &gate,
+                        &state.global_tx,
+                        IDLE_UPDATE_RETRY_BACKOFF,
+                    ) => match req {
+                        Some(pending) => pending,
+                        None => {
+                            (&mut sig).await;
+                            let control_timeout =
+                                Duration::from_secs(store.tuning().control_timeout_secs.into());
+                            cooperative_signal_shutdown(
+                                &gate,
+                                &memory_stop,
+                                &mut memory_job,
+                                &autonomous_stop,
+                                &mut autonomous_job,
+                                &worktree_stop,
+                                &mut worktree_job,
+                                &archive_stop,
+                                &mut archive_job,
+                                control_timeout,
+                            )
+                            .await;
+                            return;
+                        }
+                    },
+                };
+
+                let PendingUpdate {
                     binary,
                     restart_ui,
                     admitted_at,
                     idle_retries,
-                }) = next_update_request(
-                    &mut requested,
-                    &mut deferred,
-                    &gate,
-                    &state.global_tx,
-                    IDLE_UPDATE_RETRY_BACKOFF,
-                )
-                .await
-                {
-                    info!(binary = %binary.display(), restart_ui, "draining for server update");
-                    let background_stop_at = Instant::now();
-                    memory_stop.send_replace(true);
-                    autonomous_stop.send_replace(true);
-                    let drained = gate.wait_for_update(
+                } = pending;
+                info!(binary = %binary.display(), restart_ui, "draining for server update");
+                let background_stop_at = Instant::now();
+                memory_stop.send_replace(true);
+                autonomous_stop.send_replace(true);
+                worktree_stop.send_replace(true);
+                archive_stop.send_replace(true);
+                let drained = gate
+                    .wait_for_update(
                         &mut memory_job,
                         &mut autonomous_job,
+                        &mut worktree_job,
+                        &mut archive_job,
                         admitted_at,
                         background_stop_at,
                         Duration::from_secs(store.tuning().update_drain_secs.into()),
-                    ).await;
-                    if !drained.ready() {
-                        // Keep the old stop signal asserted. A maintenance or autonomous iteration
-                        // may still own durable writes. Chain replacement loops AFTER those workers
-                        // join rather than running duplicate background workers.
-                        let (next_stop, next_rx) = watch::channel(false);
-                        memory_stop = next_stop;
-                        if drained.memory_joined {
-                            memory_job = memory.start_until(next_rx);
-                        } else {
-                            let service = memory.clone();
-                            let previous = memory_job;
-                            memory_job = tokio::spawn(async move {
-                                let _ = previous.await;
-                                if !*next_rx.borrow() {
-                                    let _ = service.start_until(next_rx).await;
-                                }
-                            });
+                    )
+                    .await;
+                if !drained.ready() {
+                    // Keep the old stop signal asserted. A maintenance, autonomous, worktree,
+                    // or archive iteration may still own durable writes. Chain replacement
+                    // loops AFTER those workers join rather than running duplicate workers.
+                    let (next_stop, next_rx) = watch::channel(false);
+                    memory_stop = next_stop;
+                    if drained.memory_joined {
+                        memory_job = memory.start_until(next_rx);
+                    } else {
+                        let service = memory.clone();
+                        let previous = memory_job;
+                        memory_job = tokio::spawn(async move {
+                            let _ = previous.await;
+                            if !*next_rx.borrow() {
+                                let _ = service.start_until(next_rx).await;
+                            }
+                        });
+                    }
+                    let (next_auto_stop, next_auto_rx) = watch::channel(false);
+                    autonomous_stop = next_auto_stop;
+                    if drained.autonomous_joined {
+                        autonomous_job = autonomous.start_until(next_auto_rx);
+                    } else {
+                        let service = autonomous.clone();
+                        let previous = autonomous_job;
+                        autonomous_job = tokio::spawn(async move {
+                            let _ = previous.await;
+                            if !*next_auto_rx.borrow() {
+                                let _ = service.start_until(next_auto_rx).await;
+                            }
+                        });
+                    }
+                    let (next_wt_stop, next_wt_rx) = watch::channel(false);
+                    worktree_stop = next_wt_stop;
+                    if drained.worktree_joined {
+                        worktree_job =
+                            polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(
+                                state.clone(),
+                            )
+                            .start_until(next_wt_rx);
+                    } else {
+                        let st = state.clone();
+                        let previous = worktree_job;
+                        worktree_job = tokio::spawn(async move {
+                            let _ = previous.await;
+                            if !*next_wt_rx.borrow() {
+                                let _ = polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(st)
+                                    .start_until(next_wt_rx)
+                                    .await;
+                            }
+                        });
+                    }
+                    let (next_archive_stop, next_archive_rx) = watch::channel(false);
+                    archive_stop = next_archive_stop;
+                    if drained.archive_joined {
+                        archive_job =
+                            tokio::spawn(store.clone().maintain_archives_until(next_archive_rx));
+                    } else {
+                        let st = store.clone();
+                        let previous = archive_job;
+                        archive_job = tokio::spawn(async move {
+                            let _ = previous.await;
+                            if !*next_archive_rx.borrow() {
+                                st.maintain_archives_until(next_archive_rx).await;
+                            }
+                        });
+                    }
+                    let mut admission = gate.admission().await;
+                    gate.set_draining(&mut admission, false);
+                    let _ = state
+                        .global_tx
+                        .send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
+                    drop(admission);
+                    if let Err(error) = restore_queued_work(&state).await {
+                        tracing::error!(%error, "could not restore work after update timeout");
+                    }
+                    if !drained.work_drained {
+                        info!(
+                            binary = %binary.display(),
+                            restart_ui,
+                            "armed deferred server update; will apply automatically once active work finishes"
+                        );
+                        deferred = Some(DeferredUpdate {
+                            binary,
+                            restart_ui,
+                            idle_retries: 0,
+                        });
+                    } else if idle_retries < MAX_IDLE_UPDATE_RETRIES {
+                        info!(
+                            binary = %binary.display(),
+                            restart_ui,
+                            next_attempt = idle_retries + 1,
+                            "background worker still draining; retrying deferred server update shortly"
+                        );
+                        deferred = Some(DeferredUpdate {
+                            binary,
+                            restart_ui,
+                            idle_retries: idle_retries + 1,
+                        });
+                    } else {
+                        tracing::warn!(
+                            binary = %binary.display(),
+                            "giving up deferred server update after repeated background drain timeouts"
+                        );
+                    }
+                    continue;
+                }
+                let spawn_started = Instant::now();
+                let mut admission = gate.admission().await;
+                let validated = canonical_executable(&binary).and_then(|path| {
+                    anyhow::ensure!(
+                        path.as_os_str() == binary.as_os_str(),
+                        "replacement path changed during drain"
+                    );
+                    Ok(path)
+                });
+                match validated {
+                    Ok(path) => {
+                        if restart_ui {
+                            let control_timeout =
+                                Duration::from_secs(store.tuning().control_timeout_secs.into());
+                            if let Some(target) = try_desktop_coordinated_handoff(
+                                &replacement_home,
+                                &path,
+                                local,
+                                control_timeout,
+                            )
+                            .await
+                            {
+                                gate.seal(admission);
+                                info!(
+                                    target = %target.display(),
+                                    spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                    elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                    "desktop graceful restart launched; shutting down"
+                                );
+                                return;
+                            }
                         }
-                        let (next_auto_stop, next_auto_rx) = watch::channel(false);
-                        autonomous_stop = next_auto_stop;
-                        if drained.autonomous_joined {
-                            autonomous_job = autonomous.start_until(next_auto_rx);
-                        } else {
-                            let service = autonomous.clone();
-                            let previous = autonomous_job;
-                            autonomous_job = tokio::spawn(async move {
-                                let _ = previous.await;
-                                if !*next_auto_rx.borrow() {
-                                    let _ = service.start_until(next_auto_rx).await;
+                        match spawn_server(
+                            &path,
+                            &replacement_home,
+                            &local.to_string(),
+                            false,
+                            true,
+                        ) {
+                            Ok(child) => {
+                                gate.seal(admission);
+                                info!(
+                                    pid = child.id(),
+                                    spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                    elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                    "replacement spawned; shutting down"
+                                );
+                                return;
+                            }
+                            Err(error) => {
+                                tracing::error!(
+                                    %error,
+                                    spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                                    elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                                    "server update failed; resuming service"
+                                );
+                                memory_stop.send_replace(false);
+                                memory_job = memory.start_until(memory_stop.subscribe());
+                                autonomous_stop.send_replace(false);
+                                autonomous_job = autonomous.start_until(autonomous_stop.subscribe());
+                                worktree_stop.send_replace(false);
+                                worktree_job =
+                                    polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(
+                                        state.clone(),
+                                    )
+                                    .start_until(worktree_stop.subscribe());
+                                archive_stop.send_replace(false);
+                                archive_job = tokio::spawn(
+                                    store
+                                        .clone()
+                                        .maintain_archives_until(archive_stop.subscribe()),
+                                );
+                                gate.set_draining(&mut admission, false);
+                                let _ = state.global_tx.send(
+                                    polaris_protocol::ServerEvent::UpdateStatus { updating: false },
+                                );
+                                drop(admission);
+                                if let Err(error) = restore_queued_work(&state).await {
+                                    tracing::error!(%error, "could not restore queued work");
                                 }
-                            });
+                            }
                         }
-                        let mut admission = gate.admission().await;
+                    }
+                    Err(error) => {
+                        tracing::error!(
+                            %error,
+                            spawn_ms = spawn_started.elapsed().as_millis() as u64,
+                            elapsed_ms = admitted_at.elapsed().as_millis() as u64,
+                            "server update failed; resuming service"
+                        );
+                        memory_stop.send_replace(false);
+                        memory_job = memory.start_until(memory_stop.subscribe());
+                        autonomous_stop.send_replace(false);
+                        autonomous_job = autonomous.start_until(autonomous_stop.subscribe());
+                        worktree_stop.send_replace(false);
+                        worktree_job =
+                            polaris_server::worktree_coordinator::WorktreeIntegrationCoordinator::new(
+                                state.clone(),
+                            )
+                            .start_until(worktree_stop.subscribe());
+                        archive_stop.send_replace(false);
+                        archive_job = tokio::spawn(
+                            store
+                                .clone()
+                                .maintain_archives_until(archive_stop.subscribe()),
+                        );
                         gate.set_draining(&mut admission, false);
-                        let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
+                        let _ = state.global_tx.send(
+                            polaris_protocol::ServerEvent::UpdateStatus { updating: false },
+                        );
                         drop(admission);
                         if let Err(error) = restore_queued_work(&state).await {
-                            tracing::error!(%error, "could not restore work after update timeout");
-                        }
-                        if !drained.work_drained {
-                            info!(
-                                binary = %binary.display(),
-                                restart_ui,
-                                "armed deferred server update; will apply automatically once active work finishes"
-                            );
-                            deferred = Some(DeferredUpdate {
-                                binary,
-                                restart_ui,
-                                idle_retries: 0,
-                            });
-                        } else if idle_retries < MAX_IDLE_UPDATE_RETRIES {
-                            info!(
-                                binary = %binary.display(),
-                                restart_ui,
-                                next_attempt = idle_retries + 1,
-                                "background worker still draining; retrying deferred server update shortly"
-                            );
-                            deferred = Some(DeferredUpdate {
-                                binary,
-                                restart_ui,
-                                idle_retries: idle_retries + 1,
-                            });
-                        } else {
-                            tracing::warn!(
-                                binary = %binary.display(),
-                                "giving up deferred server update after repeated background drain timeouts"
-                            );
-                        }
-                        continue;
-                    }
-                    let spawn_started = Instant::now();
-                    let mut admission = gate.admission().await;
-                    let validated = canonical_executable(&binary).and_then(|path| {
-                        anyhow::ensure!(
-                            path.as_os_str() == binary.as_os_str(),
-                            "replacement path changed during drain"
-                        );
-                        Ok(path)
-                    });
-                    match validated {
-                        Ok(path) => {
-                            if restart_ui {
-                                let control_timeout =
-                                    Duration::from_secs(store.tuning().control_timeout_secs.into());
-                                if let Some(target) = try_desktop_coordinated_handoff(
-                                    &replacement_home,
-                                    &path,
-                                    local,
-                                    control_timeout,
-                                )
-                                .await
-                                {
-                                    gate.seal(admission);
-                                    info!(
-                                        target = %target.display(),
-                                        spawn_ms = spawn_started.elapsed().as_millis() as u64,
-                                        elapsed_ms = admitted_at.elapsed().as_millis() as u64,
-                                        "desktop graceful restart launched; shutting down"
-                                    );
-                                    return;
-                                }
-                            }
-                            match spawn_server(
-                                &path,
-                                &replacement_home,
-                                &local.to_string(),
-                                false,
-                                true,
-                            ) {
-                                Ok(child) => {
-                                    gate.seal(admission);
-                                    info!(
-                                        pid = child.id(),
-                                        spawn_ms = spawn_started.elapsed().as_millis() as u64,
-                                        elapsed_ms = admitted_at.elapsed().as_millis() as u64,
-                                        "replacement spawned; shutting down"
-                                    );
-                                    return;
-                                }
-                                Err(error) => {
-                                    tracing::error!(
-                                        %error,
-                                        spawn_ms = spawn_started.elapsed().as_millis() as u64,
-                                        elapsed_ms = admitted_at.elapsed().as_millis() as u64,
-                                        "server update failed; resuming service"
-                                    );
-                                    memory_stop.send_replace(false);
-                                    memory_job = memory.start_until(memory_stop.subscribe());
-                                    autonomous_stop.send_replace(false);
-                                    autonomous_job = autonomous.start_until(autonomous_stop.subscribe());
-                                    gate.set_draining(&mut admission, false);
-                                    let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
-                                    drop(admission);
-                                    if let Err(error) = restore_queued_work(&state).await {
-                                        tracing::error!(%error, "could not restore queued work");
-                                    }
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            tracing::error!(
-                                %error,
-                                spawn_ms = spawn_started.elapsed().as_millis() as u64,
-                                elapsed_ms = admitted_at.elapsed().as_millis() as u64,
-                                "server update failed; resuming service"
-                            );
-                            memory_stop.send_replace(false);
-                            memory_job = memory.start_until(memory_stop.subscribe());
-                            autonomous_stop.send_replace(false);
-                            autonomous_job = autonomous.start_until(autonomous_stop.subscribe());
-                            gate.set_draining(&mut admission, false);
-                            let _ = state.global_tx.send(polaris_protocol::ServerEvent::UpdateStatus { updating: false });
-                            drop(admission);
-                            if let Err(error) = restore_queued_work(&state).await {
-                                tracing::error!(%error, "could not restore queued work");
-                            }
+                            tracing::error!(%error, "could not restore queued work");
                         }
                     }
                 }
-                std::future::pending::<()>().await;
-            };
-            tokio::select! {
-                _ = signal_shutdown() => {},
-                _ = update_shutdown => {},
             }
         })
         .await;
@@ -691,6 +801,42 @@ async fn serve(args: Args, home: PathBuf, startup: std::fs::File) -> Result<()> 
         .context("joining update listener")?
         .context("update listener")?;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn cooperative_signal_shutdown(
+    gate: &Maintenance,
+    memory_stop: &watch::Sender<bool>,
+    memory_job: &mut tokio::task::JoinHandle<()>,
+    autonomous_stop: &watch::Sender<bool>,
+    autonomous_job: &mut tokio::task::JoinHandle<()>,
+    worktree_stop: &watch::Sender<bool>,
+    worktree_job: &mut tokio::task::JoinHandle<()>,
+    archive_stop: &watch::Sender<bool>,
+    archive_job: &mut tokio::task::JoinHandle<()>,
+    timeout: Duration,
+) -> polaris_server::maintenance::DrainOutcome {
+    info!("received shutdown signal; draining active work and background jobs");
+    let shutdown_at = Instant::now();
+    {
+        let mut admission = gate.admission().await;
+        gate.set_draining(&mut admission, true);
+        gate.seal(admission);
+    }
+    memory_stop.send_replace(true);
+    autonomous_stop.send_replace(true);
+    worktree_stop.send_replace(true);
+    archive_stop.send_replace(true);
+    gate.wait_for_update(
+        memory_job,
+        autonomous_job,
+        worktree_job,
+        archive_job,
+        shutdown_at,
+        shutdown_at,
+        timeout,
+    )
+    .await
 }
 
 async fn signal_shutdown() {
@@ -1155,13 +1301,99 @@ fn status_command(home: &Path) -> Result<()> {
     Ok(())
 }
 
+const MAX_INFO_PROBE_BYTES: usize = 64 * 1024;
+
+fn ensure_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("setting 0700 permissions on {}", path.display()))?;
+    }
+    Ok(())
+}
+
+fn server_lock_is_held(home: &Path) -> Result<bool> {
+    let lock = open_lock(&paths::server_lock_path(home))?;
+    match FileExt::try_lock_exclusive(&lock) {
+        Ok(()) => {
+            let _ = FileExt::unlock(&lock);
+            Ok(false)
+        }
+        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+            Ok(true)
+        }
+        Err(error) => Err(error).context("probing server.lock"),
+    }
+}
+
+fn probe_server_identity(info: &ServerJson, timeout: Duration) -> Result<bool> {
+    use std::io::{Read, Write};
+
+    let addr = SocketAddr::new(info.host, info.port);
+    let deadline = Instant::now() + timeout;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, timeout)?;
+    let write_rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .context("timed out before writing /info probe")?;
+    stream.set_write_timeout(Some(write_rem))?;
+    write!(
+        stream,
+        "GET /info HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    stream.flush()?;
+
+    let mut response = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let rem = deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .context("timed out reading /info response")?;
+        stream.set_read_timeout(Some(rem))?;
+        let n = stream.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        anyhow::ensure!(
+            response.len() + n <= MAX_INFO_PROBE_BYTES,
+            "/info response exceeded {MAX_INFO_PROBE_BYTES} byte limit"
+        );
+        response.extend_from_slice(&chunk[..n]);
+    }
+    let Some((head, body)) = std::str::from_utf8(&response)?.split_once("\r\n\r\n") else {
+        return Ok(false);
+    };
+    if !head.starts_with("HTTP/1.1 200 ") {
+        return Ok(false);
+    }
+    let parsed: serde_json::Value = serde_json::from_str(body)?;
+    Ok(parsed["server_id"] == info.server_id)
+}
+
 fn stop_command(home: &Path) -> Result<()> {
+    stop_command_with(home, terminate_pid, pid_alive, wait_for_stop)
+}
+
+fn stop_command_with<F, P, W>(
+    home: &Path,
+    terminate: F,
+    is_alive: P,
+    wait_stop: W,
+) -> Result<()>
+where
+    F: FnOnce(u32) -> Result<()>,
+    P: Fn(u32) -> bool,
+    W: FnOnce(&Path, Duration) -> Result<bool>,
+{
     let Some(info) = read_server_json(home)? else {
         println!("polaris-server: already stopped");
         return Ok(());
     };
 
-    if !pid_alive(info.pid) {
+    if !is_alive(info.pid) {
         let _ = std::fs::remove_file(paths::server_json_path(home));
         println!(
             "polaris-server: removed stale server.json for pid {}",
@@ -1170,8 +1402,26 @@ fn stop_command(home: &Path) -> Result<()> {
         return Ok(());
     }
 
-    terminate_pid(info.pid).with_context(|| format!("stopping pid {}", info.pid))?;
-    if wait_for_stop(home, info.control_timeout())? {
+    if !server_lock_is_held(home)? {
+        let _ = std::fs::remove_file(paths::server_json_path(home));
+        println!(
+            "polaris-server: server.lock is not held; removed stale server.json without signaling pid {}",
+            info.pid
+        );
+        return Ok(());
+    }
+
+    let probe_timeout = info.control_timeout().min(Duration::from_secs(2));
+    if !probe_server_identity(&info, probe_timeout).unwrap_or(false) {
+        anyhow::bail!(
+            "refusing to stop pid {}: /info server_id did not match server.json ({})",
+            info.pid,
+            info.server_id
+        );
+    }
+
+    terminate(info.pid).with_context(|| format!("stopping pid {}", info.pid))?;
+    if wait_stop(home, info.control_timeout())? {
         println!("polaris-server: stopped pid {}", info.pid);
     } else {
         println!("polaris-server: stop requested for pid {}, still shutting down", info.pid);
@@ -1208,7 +1458,7 @@ fn spawn_server(
     print_endpoint: bool,
     wait_for_lock: bool,
 ) -> Result<std::process::Child> {
-    std::fs::create_dir_all(home.join("logs")).ok();
+    ensure_private_dir(&home.join("logs")).ok();
     let log_file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -1325,9 +1575,23 @@ async fn info_handler(State(state): State<AppState>) -> impl IntoResponse {
 const MAX_WS_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
 
 async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
-    ws.max_frame_size(MAX_WS_PAYLOAD_BYTES)
-        .max_message_size(MAX_WS_PAYLOAD_BYTES)
-        .on_upgrade(move |socket| handle_ws(socket, state))
+    match state.pool.pre_auth.try_acquire() {
+        Ok(permit) => ws
+            .max_frame_size(MAX_WS_PAYLOAD_BYTES)
+            .max_message_size(MAX_WS_PAYLOAD_BYTES)
+            .on_upgrade(move |socket| handle_ws_with_permit(socket, state, Some(permit)))
+            .into_response(),
+        Err(PreAuthReject::TooManyPending) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many unauthenticated websocket connections",
+        )
+            .into_response(),
+        Err(PreAuthReject::Backoff(_)) => (
+            StatusCode::TOO_MANY_REQUESTS,
+            "authentication backoff in effect",
+        )
+            .into_response(),
+    }
 }
 
 fn init_tracing() {
@@ -1818,6 +2082,144 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn ensure_private_dir_sets_0700_for_home_and_subdirs() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("polaris-home");
+        std::fs::create_dir_all(&home)?;
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755))?;
+
+        for target in [
+            home.clone(),
+            home.join("logs"),
+            home.join("artifact-staging"),
+            home.join("user-attachments"),
+        ] {
+            ensure_private_dir(&target)?;
+            let mode = std::fs::metadata(&target)?.permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "expected 0700 on {}", target.display());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn stop_command_requires_held_server_lock_and_matching_info_server_id() -> Result<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let port = listener.local_addr()?.port();
+
+        let write_srv_json = |server_id: &str| {
+            let payload = json!({
+                "host": "127.0.0.1",
+                "token": "0".repeat(64),
+                "bound_ip": "127.0.0.1",
+                "port": port,
+                "pid": 42424u32,
+                "server_id": server_id,
+                "version": "0.1.0",
+                "started_at": "2026-01-01T00:00:00Z",
+                "control_timeout_secs": 2,
+                "update": {
+                    "host": "127.0.0.1",
+                    "port": 1,
+                    "token": "1".repeat(64)
+                }
+            });
+            std::fs::write(paths::server_json_path(home), payload.to_string()).unwrap();
+        };
+
+        // 1. server.lock is NOT held -> must remove stale server.json and NOT signal PID.
+        write_srv_json("srv-expected");
+        let mut killed = Vec::new();
+        stop_command_with(
+            home,
+            |pid| {
+                killed.push(pid);
+                Ok(())
+            },
+            |_| true,
+            |_, _| Ok(true),
+        )?;
+        assert!(killed.is_empty());
+        assert!(!paths::server_json_path(home).exists());
+
+        // Hold server.lock exclusively from here on.
+        let lock = open_lock(&paths::server_lock_path(home))?;
+        FileExt::lock_exclusive(&lock)?;
+
+        // 2. server.lock IS held, but /info returns mismatched server_id -> must fail and NOT signal.
+        write_srv_json("srv-expected");
+        let l_mismatch = listener.try_clone()?;
+        let t_mismatch = std::thread::spawn(move || {
+            let (mut stream, _) = l_mismatch.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let body = json!({"server_id": "srv-other", "protocol": "v1"}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+        assert!(stop_command_with(
+            home,
+            |pid| {
+                killed.push(pid);
+                Ok(())
+            },
+            |_| true,
+            |_, _| Ok(true),
+        )
+        .is_err());
+        t_mismatch.join().unwrap();
+        assert!(killed.is_empty());
+
+        // 3. server.lock IS held AND /info returns matching server_id -> terminates exact PID.
+        let t_match = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let body = json!({"server_id": "srv-expected", "protocol": "v1"}).to_string();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+            stream.flush().unwrap();
+        });
+        stop_command_with(
+            home,
+            |pid| {
+                killed.push(pid);
+                Ok(())
+            },
+            |_| true,
+            |_, _| Ok(true),
+        )?;
+        t_match.join().unwrap();
+        assert_eq!(killed, vec![42424u32]);
+        drop(lock);
+        Ok(())
+    }
+
     #[tokio::test]
     async fn explicit_update_request_supersedes_deferred_update() -> Result<()> {
         let gate = Maintenance::default();
@@ -1855,5 +2257,58 @@ mod tests {
         assert!(next.restart_ui);
         assert!(deferred.is_none());
         Ok(())
+    }
+
+    #[tokio::test]
+    async fn cooperative_signal_shutdown_drains_all_four_background_jobs_and_broadcasts_closing() {
+        let gate = Maintenance::default();
+        let mut closing_rx = gate.closing();
+        let activity = gate.activity();
+
+        let (memory_stop, mut memory_rx) = watch::channel(false);
+        let (autonomous_stop, mut autonomous_rx) = watch::channel(false);
+        let (worktree_stop, mut worktree_rx) = watch::channel(false);
+        let (archive_stop, mut archive_rx) = watch::channel(false);
+
+        let mut memory_job = tokio::spawn(async move {
+            let _ = memory_rx.wait_for(|v| *v).await;
+        });
+        let mut autonomous_job = tokio::spawn(async move {
+            let _ = autonomous_rx.wait_for(|v| *v).await;
+        });
+        let mut worktree_job = tokio::spawn(async move {
+            let _ = worktree_rx.wait_for(|v| *v).await;
+        });
+        let mut archive_job = tokio::spawn(async move {
+            let _ = archive_rx.wait_for(|v| *v).await;
+        });
+
+        let release = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(activity);
+        });
+
+        let outcome = cooperative_signal_shutdown(
+            &gate,
+            &memory_stop,
+            &mut memory_job,
+            &autonomous_stop,
+            &mut autonomous_job,
+            &worktree_stop,
+            &mut worktree_job,
+            &archive_stop,
+            &mut archive_job,
+            Duration::from_secs(2),
+        )
+        .await;
+        release.await.unwrap();
+
+        assert!(outcome.ready());
+        assert_eq!(*gate.admission().await, Phase::Closing);
+        assert!(*closing_rx.borrow_and_update());
+        assert!(*memory_stop.borrow());
+        assert!(*autonomous_stop.borrow());
+        assert!(*worktree_stop.borrow());
+        assert!(*archive_stop.borrow());
     }
 }
