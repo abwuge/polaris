@@ -5,7 +5,9 @@
     Archive,
     BrainCircuit,
     CheckSquare,
+    Copy,
     Folder,
+    Keyboard,
     PanelLeft,
     Plus,
     Search,
@@ -36,7 +38,7 @@
     label: string;
     keywords: string;
     shortcut?: string;
-    icon: "new" | "find" | "sidebar" | "memory" | "todos" | "settings" | "theme";
+    icon: "new" | "find" | "copy" | "sidebar" | "memory" | "todos" | "settings" | "theme" | "shortcuts";
     run: () => void;
   }
 
@@ -56,28 +58,34 @@
     open = false,
     session,
     shortcutMod = "⌘",
+    canCopyLatestReply = false,
     onClose,
     onSelectHit,
     onNewTask,
     onFindInConversation,
+    onCopyLatestReply,
     onToggleSidebar,
     onOpenMemory,
     onOpenTodos,
     onOpenSettings,
     onToggleTheme,
+    onOpenShortcuts,
   }: {
     open: boolean;
     session: Session;
     shortcutMod?: string;
+    canCopyLatestReply?: boolean;
     onClose: () => void;
     onSelectHit: (taskId: string, messageId: string | null, findQuery: string | null) => void;
     onNewTask: () => void;
     onFindInConversation: () => void;
+    onCopyLatestReply?: () => void;
     onToggleSidebar: () => void;
     onOpenMemory: () => void;
     onOpenTodos: () => void;
     onOpenSettings: () => void;
     onToggleTheme: () => void;
+    onOpenShortcuts?: () => void;
   } = $props();
 
   let query = $state("");
@@ -156,6 +164,20 @@
           onFindInConversation();
         },
       });
+      if (canCopyLatestReply && onCopyLatestReply) {
+        items.push({
+          kind: "action",
+          id: "copy-latest-reply",
+          label: t("palette.action.copyLatestReply"),
+          keywords: "copy latest reply assistant response answer 复制 最新 回复 助手 答案",
+          shortcut: isMac ? "⌘⇧C" : "Ctrl+Shift+C",
+          icon: "copy",
+          run: () => {
+            closePalette(true);
+            onCopyLatestReply();
+          },
+        });
+      }
     }
     items.push(
       {
@@ -215,6 +237,20 @@
         },
       },
     );
+    if (onOpenShortcuts) {
+      items.push({
+        kind: "action",
+        id: "open-shortcuts",
+        label: t("palette.action.shortcuts"),
+        keywords: "keyboard shortcuts hotkeys keybindings help 快捷键 速查 帮助 键位",
+        shortcut: `${shortcutMod}/`,
+        icon: "shortcuts",
+        run: () => {
+          closePalette(false);
+          onOpenShortcuts();
+        },
+      });
+    }
     return items;
   });
 
@@ -740,6 +776,8 @@
                     <Plus size={14} />
                   {:else if action.icon === "find"}
                     <Search size={14} />
+                  {:else if action.icon === "copy"}
+                    <Copy size={14} />
                   {:else if action.icon === "sidebar"}
                     <PanelLeft size={14} />
                   {:else if action.icon === "memory"}
@@ -748,6 +786,8 @@
                     <CheckSquare size={14} />
                   {:else if action.icon === "settings"}
                     <Settings size={14} />
+                  {:else if action.icon === "shortcuts"}
+                    <Keyboard size={14} />
                   {:else}
                     <SunMoon size={14} />
                   {/if}

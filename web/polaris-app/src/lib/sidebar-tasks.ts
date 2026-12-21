@@ -6,6 +6,15 @@ const AUTONOMOUS_CYCLE_MARKER = "[AUTONOMOUS_CYCLE]";
 const LEGACY_ONBOARDING_NOTE_PREFIX = "The user started this alignment conversation with:\n> ";
 const LEGACY_ONBOARDING_NOTE_SUFFIX = "\n\nRespond directly and naturally";
 
+export type SidebarStatusFilter = "running" | "unread" | "attention" | "pinned";
+
+export interface SidebarStatusCounts {
+  running: number;
+  unread: number;
+  attention: number;
+  pinned: number;
+}
+
 export interface SidebarTaskEntry {
   task: TaskRow;
   children: TaskRow[];
@@ -13,6 +22,7 @@ export interface SidebarTaskEntry {
   pinnedAtMs: number;
   unread: boolean;
   hasRunning: boolean;
+  hasAttention: boolean;
   hasFocus: boolean;
   focusRank: number;
 }
@@ -33,10 +43,27 @@ export interface SidebarTaskSections {
   all: SidebarTaskEntry[];
   totalRootCount: number;
   matchedRootCount: number;
+  statusCounts: SidebarStatusCounts;
 }
 
 export function isRunningStatus(status: TaskStatus): boolean {
   return status === "running" || status === "pending";
+}
+
+export function isAttentionStatus(status: TaskStatus): boolean {
+  return status === "failed" || status === "halted";
+}
+
+export function matchesSidebarStatusFilter(
+  entry: SidebarTaskEntry,
+  filter: SidebarStatusFilter | null,
+): boolean {
+  if (!filter) return true;
+  if (filter === "running") return entry.hasRunning;
+  if (filter === "unread") return entry.unread;
+  if (filter === "attention") return entry.hasAttention;
+  if (filter === "pinned") return entry.pinnedAtMs > 0;
+  return true;
 }
 
 export function isFocusStatus(status: TaskStatus): boolean {
@@ -198,6 +225,7 @@ export function buildSidebarTaskSections(
   query: string,
   archived = false,
   recentRows = DEFAULT_SETTINGS.tuning.recent_tasks_limit,
+  statusFilter: SidebarStatusFilter | null = null,
 ): SidebarTaskSections {
   const byId = new Map(tasks.map((task) => [task.id, task]));
   const roots: TaskRow[] = [];
@@ -240,6 +268,7 @@ export function buildSidebarTaskSections(
       ...children.map((child) => child.status),
     ];
     const hasRunning = allStatuses.some(isRunningStatus);
+    const hasAttention = allStatuses.some(isAttentionStatus);
     const unread = Boolean(task.unread || children.some((child) => child.unread));
     const hasFocus = unread || allStatuses.some(isFocusStatus);
     const focusRank = unread ? -1 : Math.min(...allStatuses.map(statusFocusRank));
@@ -250,21 +279,39 @@ export function buildSidebarTaskSections(
       pinnedAtMs,
       unread,
       hasRunning,
+      hasAttention,
       hasFocus,
       focusRank,
     };
   });
 
+  const statusCounts: SidebarStatusCounts = archived
+    ? { running: 0, unread: 0, attention: 0, pinned: 0 }
+    : {
+        running: entries.filter((entry) => entry.hasRunning).length,
+        unread: entries.filter((entry) => entry.unread).length,
+        attention: entries.filter((entry) => entry.hasAttention).length,
+        pinned: entries.filter((entry) => entry.pinnedAtMs > 0).length,
+      };
+
+  const activeStatusFilter = archived ? null : statusFilter;
   const normalizedQuery = query.trim().toLowerCase();
-  const filtered = normalizedQuery
-    ? entries.filter((entry) => matchesQuery(entry, normalizedQuery))
-    : entries;
+  const filtered = entries.filter((entry) => {
+    if (activeStatusFilter && !matchesSidebarStatusFilter(entry, activeStatusFilter)) {
+      return false;
+    }
+    if (normalizedQuery && !matchesQuery(entry, normalizedQuery)) {
+      return false;
+    }
+    return true;
+  });
 
   if (archived) {
     return {
       pinned: [], recent: [], recentFocusBoundary: -1, projects: [],
       all: filtered.sort(compareTimeDesc),
       totalRootCount: entries.length, matchedRootCount: filtered.length,
+      statusCounts,
     };
   }
 
@@ -275,7 +322,7 @@ export function buildSidebarTaskSections(
   // Unread results stay ahead of ongoing work. Neither can be displaced by the limit.
   const recentOrdered = [...filtered].sort(compareFocusThenTime);
   const focusPinnedCount = recentOrdered.filter((entry) => entry.unread || entry.hasRunning).length;
-  const recentLimit = normalizedQuery
+  const recentLimit = normalizedQuery || activeStatusFilter
     ? recentOrdered.length
     : Math.max(focusPinnedCount, recentRows);
   const recent = recentOrdered.slice(0, recentLimit);
@@ -325,5 +372,6 @@ export function buildSidebarTaskSections(
     all,
     totalRootCount: entries.length,
     matchedRootCount: filtered.length,
+    statusCounts,
   };
 }

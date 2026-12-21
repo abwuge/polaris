@@ -34,7 +34,16 @@
   } from "@lucide/svelte";
   import { type SettingsTab, Session } from "./lib/session.svelte";
   import { compactPercent, primaryBucket, quotaTone } from "./lib/agent-usage";
-  import { buildSidebarTaskSections, taskDisplayTitle } from "./lib/sidebar-tasks";
+  import {
+    buildSidebarTaskSections,
+    taskDisplayTitle,
+    type SidebarStatusFilter,
+  } from "./lib/sidebar-tasks";
+  import {
+    TaskNavigationHistory,
+    chatScrollMemory,
+    latestAssistantReplyText,
+  } from "./lib/navigation-history";
   import { uiPreferences } from "./lib/ui-preferences.svelte";
   import {
     assistantMainMessages,
@@ -59,6 +68,7 @@
   import SettingsView from "./components/SettingsView.svelte";
   import MemoryPanel from "./MemoryPanel.svelte";
   import CommandPalette from "./components/CommandPalette.svelte";
+  import KeyboardShortcutsModal from "./components/KeyboardShortcutsModal.svelte";
 
   const session = new Session();
   $effect(() => window.__POLARIS_FIND_TITLE__?.(t("find.barLabel")));
@@ -82,8 +92,15 @@
   let pendingConversation = $state<string | null>(null);
   let routedConversation = false;
   let taskQuery = $state("");
+  let taskStatusFilter = $state<SidebarStatusFilter | null>(null);
   let paletteOpen = $state(false);
   let paletteRef = $state<CommandPalette>();
+  let shortcutsOpen = $state(false);
+  let shortcutsRef = $state<KeyboardShortcutsModal>();
+  const navHistory = new TaskNavigationHistory();
+  let navHistoryVersion = $state(0);
+  let suppressHistoryPushFor: string | null = null;
+  let lastNavProfileId = "";
   let sidebarSearchInput = $state<HTMLInputElement>();
   let sidebarSearchIndex = $state(-1);
   let isMobileViewport = $state(
@@ -440,13 +457,38 @@
     !isFullStage && !isMobileViewport && uiPreferences.sidebarCollapsed,
   );
 
+  const sidebarStatusCounts = $derived(
+    session.archiveOpen
+      ? { running: 0, unread: 0, attention: 0, pinned: 0 }
+      : buildSidebarTaskSections(
+          session.tasks,
+          "",
+          false,
+          session.settings?.tuning.recent_tasks_limit,
+        ).statusCounts,
+  );
+
+  const visibleStatusFilterChips = $derived.by(() => {
+    if (session.archiveOpen) return [];
+    const order: { key: SidebarStatusFilter; label: string }[] = [
+      { key: "running", label: t("sidebar.filter.running") },
+      { key: "unread", label: t("sidebar.filter.unread") },
+      { key: "attention", label: t("sidebar.filter.attention") },
+      { key: "pinned", label: t("sidebar.filter.pinned") },
+    ];
+    return order
+      .map((item) => ({ ...item, count: sidebarStatusCounts[item.key] }))
+      .filter((item) => item.count > 0 || taskStatusFilter === item.key);
+  });
+
   const sidebarFilteredEntries = $derived(
-    taskQuery.trim()
+    taskQuery.trim() || (!session.archiveOpen && taskStatusFilter !== null)
       ? buildSidebarTaskSections(
           session.tasks,
           taskQuery,
           session.archiveOpen,
           session.settings?.tuning.recent_tasks_limit,
+          session.archiveOpen ? null : taskStatusFilter,
         ).all
       : [],
   );
@@ -457,16 +499,126 @@
       : null,
   );
 
+  const validTaskIdSet = $derived(
+    session.tasks.length > 0 ? new Set(session.tasks.map((task) => task.id)) : null,
+  );
+
+  const navBackId = $derived.by(() => {
+    navHistoryVersion;
+    return navHistory.peekBack(validTaskIdSet, session.selected);
+  });
+
+  const navForwardId = $derived.by(() => {
+    navHistoryVersion;
+    return navHistory.peekForward(validTaskIdSet, session.selected);
+  });
+
+  const navBackTitle = $derived(navBackId ? (session.conversationTitle(navBackId) ?? null) : null);
+  const navForwardTitle = $derived(
+    navForwardId ? (session.conversationTitle(navForwardId) ?? null) : null,
+  );
+
+  const latestReplyText = $derived(
+    session.selected && session.view === "tasks"
+      ? latestAssistantReplyText(session.messages, session.agents)
+      : null,
+  );
+
   $effect(() => {
     taskQuery;
+    taskStatusFilter;
     session.archiveOpen;
     sidebarSearchIndex = -1;
   });
+
+  $effect(() => {
+    if (session.archiveOpen && taskStatusFilter !== null) {
+      taskStatusFilter = null;
+    }
+  });
+
+  $effect(() => {
+    const profileId = session.connectionProfileId;
+    if (!profileId) return;
+    if (lastNavProfileId && lastNavProfileId !== profileId) {
+      navHistory.clear();
+      chatScrollMemory.clear();
+      navHistoryVersion++;
+    }
+    lastNavProfileId = profileId;
+  });
+
+  $effect(() => {
+    const id = session.selected;
+    if (!id) return;
+    untrack(() => {
+      if (suppressHistoryPushFor === id) {
+        suppressHistoryPushFor = null;
+        return;
+      }
+      suppressHistoryPushFor = null;
+      navHistory.visit(id);
+      navHistoryVersion++;
+    });
+  });
+
+  $effect(() => {
+    if (!validTaskIdSet) return;
+    untrack(() => {
+      const before = navHistory.snapshot().entries;
+      if (navHistory.prune(validTaskIdSet)) {
+        for (const id of before) {
+          if (!validTaskIdSet.has(id)) chatScrollMemory.deleteTask(id);
+        }
+        navHistoryVersion++;
+      }
+    });
+  });
+
+  function toggleSidebarStatusFilter(filter: SidebarStatusFilter | null): void {
+    if (filter === null || taskStatusFilter === filter) {
+      taskStatusFilter = null;
+    } else {
+      taskStatusFilter = filter;
+    }
+  }
+
+  function clearSidebarFilters(): void {
+    taskStatusFilter = null;
+    taskQuery = "";
+    sidebarSearchIndex = -1;
+  }
+
+  function navigateHistory(direction: "back" | "forward"): boolean {
+    const targetId =
+      direction === "back"
+        ? navHistory.back(validTaskIdSet, session.selected)
+        : navHistory.forward(validTaskIdSet, session.selected);
+    if (!targetId) return false;
+    navHistoryVersion++;
+    suppressHistoryPushFor = targetId;
+    selectTask(targetId);
+    return true;
+  }
+
+  async function copyLatestAssistantReply(): Promise<void> {
+    if (!session.selected || session.view !== "tasks") return;
+    const text = latestReplyText;
+    if (!text) {
+      session.notice = t("app.notice.noReplyToCopy");
+      return;
+    }
+    await session.perform(
+      () => copyPlainText(text),
+      t("app.notice.latestReplyCopied"),
+    );
+  }
 
   function showConversations(archive: boolean): void {
     const switching = archive !== session.archiveOpen;
     session.view = "tasks";
     session.archiveOpen = archive;
+    if (archive) taskStatusFilter = null;
     if (!switching) mobileNavOpen = false;
   }
 
@@ -477,12 +629,15 @@
       if (taskQuery) {
         taskQuery = "";
         sidebarSearchIndex = -1;
+      } else if (taskStatusFilter) {
+        taskStatusFilter = null;
+        sidebarSearchIndex = -1;
       } else {
         sidebarSearchInput?.blur();
       }
       return;
     }
-    if (!taskQuery.trim() || sidebarFilteredEntries.length === 0) return;
+    if ((!taskQuery.trim() && !taskStatusFilter) || sidebarFilteredEntries.length === 0) return;
     if (event.key === "ArrowDown") {
       event.preventDefault();
       sidebarSearchIndex = (sidebarSearchIndex + 1) % sidebarFilteredEntries.length;
@@ -565,6 +720,16 @@
     window.__POLARIS_CONVERSATION_READY__?.();
     void session.init();
 
+    const isEditableTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof Element)) return false;
+      if ((target as HTMLElement).isContentEditable) return true;
+      return Boolean(
+        target.closest(
+          "input, textarea, select, [contenteditable=''], [contenteditable='true'], [contenteditable='plaintext-only']",
+        ),
+      );
+    };
+
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape" && taskMenu) {
         e.preventDefault();
@@ -572,13 +737,83 @@
         return;
       }
       if (e.isComposing) return;
+      if (e.key === "Escape" && shortcutsOpen) {
+        e.preventDefault();
+        if (shortcutsRef) shortcutsRef.close(true);
+        else shortcutsOpen = false;
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === "/" || e.code === "Slash")
+      ) {
+        if (document.querySelector("dialog[open]") || paletteOpen) return;
+        e.preventDefault();
+        closeTaskMenu();
+        if (shortcutsOpen) {
+          if (shortcutsRef) shortcutsRef.close(true);
+          else shortcutsOpen = false;
+        } else {
+          shortcutsOpen = true;
+        }
+        return;
+      }
+      if (
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        e.key === "?"
+      ) {
+        if (
+          document.querySelector("dialog[open]") ||
+          paletteOpen ||
+          shortcutsOpen ||
+          taskMenu ||
+          isEditableTarget(e.target)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        shortcutsOpen = true;
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        (e.key === "[" ||
+          e.key === "]" ||
+          e.code === "BracketLeft" ||
+          e.code === "BracketRight")
+      ) {
+        if (document.querySelector("dialog[open]") || paletteOpen || shortcutsOpen) return;
+        const direction = e.key === "[" || e.code === "BracketLeft" ? "back" : "forward";
+        e.preventDefault();
+        navigateHistory(direction);
+        return;
+      }
+      if (
+        (e.metaKey || e.ctrlKey) &&
+        e.shiftKey &&
+        !e.altKey &&
+        e.key.toLowerCase() === "c"
+      ) {
+        if (document.querySelector("dialog[open]") || paletteOpen || shortcutsOpen) return;
+        if (session.view === "tasks" && session.selected) {
+          e.preventDefault();
+          void copyLatestAssistantReply();
+        }
+        return;
+      }
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.altKey &&
         !e.shiftKey &&
         e.key.toLowerCase() === "k"
       ) {
-        if (document.querySelector("dialog[open]")) return;
+        if (document.querySelector("dialog[open]") || shortcutsOpen) return;
         e.preventDefault();
         closeTaskMenu();
         if (paletteOpen) {
@@ -595,7 +830,14 @@
         !e.shiftKey &&
         e.key.toLowerCase() === "b"
       ) {
-        if (document.querySelector("dialog[open]") || paletteOpen || isFullStage) return;
+        if (
+          document.querySelector("dialog[open]") ||
+          paletteOpen ||
+          shortcutsOpen ||
+          isFullStage
+        ) {
+          return;
+        }
         e.preventDefault();
         if (isMobileViewport) {
           mobileNavOpen = !mobileNavOpen;
@@ -618,13 +860,24 @@
         closeFullStage();
         return;
       }
+      if (e.key === "Escape" && taskStatusFilter && !e.defaultPrevented) {
+        if (
+          document.querySelector("dialog[open], .find-bar, .export-popover") ||
+          isEditableTarget(e.target)
+        ) {
+          return;
+        }
+        e.preventDefault();
+        taskStatusFilter = null;
+        return;
+      }
       if (
         (e.metaKey || e.ctrlKey) &&
         !e.altKey &&
         !e.shiftKey &&
         e.key.toLowerCase() === "n"
       ) {
-        if (document.querySelector("dialog[open]")) return;
+        if (document.querySelector("dialog[open]") || shortcutsOpen) return;
         e.preventDefault();
         if (paletteOpen) {
           if (paletteRef) paletteRef.close(false);
@@ -989,12 +1242,50 @@
       </div>
     {/if}
 
+    {#if !session.archiveOpen && visibleStatusFilterChips.length > 0}
+      <div
+        class="sidebar-status-filters"
+        role="group"
+        aria-label={t("sidebar.filter.label")}
+        data-sidebar-status-filters
+      >
+        <button
+          type="button"
+          class="status-filter-chip"
+          class:active={taskStatusFilter === null}
+          aria-pressed={taskStatusFilter === null}
+          data-status-filter="all"
+          onclick={() => toggleSidebarStatusFilter(null)}
+        >
+          <span class="status-filter-label">{t("sidebar.filter.all")}</span>
+        </button>
+        {#each visibleStatusFilterChips as chip (chip.key)}
+          <button
+            type="button"
+            class="status-filter-chip"
+            class:active={taskStatusFilter === chip.key}
+            class:tone-running={chip.key === "running"}
+            class:tone-unread={chip.key === "unread"}
+            class:tone-attention={chip.key === "attention"}
+            class:tone-pinned={chip.key === "pinned"}
+            aria-pressed={taskStatusFilter === chip.key}
+            data-status-filter={chip.key}
+            onclick={() => toggleSidebarStatusFilter(chip.key)}
+          >
+            <span class="status-filter-label">{chip.label}</span>
+            <span class="status-filter-count tabular">{chip.count}</span>
+          </button>
+        {/each}
+      </div>
+    {/if}
+
     <SidebarTaskList
       tasks={session.tasks}
       archived={session.archiveOpen}
       recentRows={session.settings?.tuning.recent_tasks_limit}
       groupRows={session.settings?.tuning.task_group_rows}
       query={taskQuery}
+      statusFilter={session.archiveOpen ? null : taskStatusFilter}
       selectedTaskId={session.selected}
       selectedRootId={session.selectedRoot?.id}
       tasksViewActive={session.view === "tasks"}
@@ -1003,6 +1294,7 @@
       onSelectTask={(id) => selectTask(id)}
       onOpenTaskMenu={(task, event) => void openTaskMenu(task, event)}
       onNewTaskInWorkspace={openNewTaskInWorkspace}
+      onClearFilter={clearSidebarFilters}
     />
 
     {#if sidebarAgentQuotas.length > 0}
@@ -1217,6 +1509,12 @@
         {shortcutMod}
         onExpandSidebar={() => uiPreferences.setSidebarCollapsed(false)}
         onOpenPalette={() => (paletteOpen = true)}
+        canGoBack={Boolean(navBackId)}
+        canGoForward={Boolean(navForwardId)}
+        backTitle={navBackTitle}
+        forwardTitle={navForwardTitle}
+        onNavigateBack={() => navigateHistory("back")}
+        onNavigateForward={() => navigateHistory("forward")}
       />
     {/if}
 
@@ -1229,10 +1527,12 @@
   open={paletteOpen}
   {session}
   {shortcutMod}
+  canCopyLatestReply={Boolean(latestReplyText)}
   onClose={() => (paletteOpen = false)}
   onSelectHit={(taskId, messageId, findQuery) => selectTask(taskId, messageId, findQuery)}
   onNewTask={openNewTask}
   onFindInConversation={() => window.dispatchEvent(new CustomEvent("polaris-find"))}
+  onCopyLatestReply={() => void copyLatestAssistantReply()}
   onToggleSidebar={() => {
     if (isMobileViewport) mobileNavOpen = !mobileNavOpen;
     else uiPreferences.toggleSidebarCollapsed();
@@ -1244,6 +1544,14 @@
   }}
   onOpenSettings={() => openSettings()}
   onToggleTheme={toggleThemeMode}
+  onOpenShortcuts={() => (shortcutsOpen = true)}
+/>
+
+<KeyboardShortcutsModal
+  bind:this={shortcutsRef}
+  open={shortcutsOpen}
+  {shortcutMod}
+  onClose={() => (shortcutsOpen = false)}
 />
 
 
@@ -1510,6 +1818,67 @@
     align-items: center;
     gap: 6px;
     flex-shrink: 0;
+  }
+
+  .sidebar-status-filters {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    padding: 0 14px 8px;
+    flex-shrink: 0;
+  }
+
+  .status-filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 8px;
+    height: 22px;
+    border-radius: var(--radius-pill);
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 520;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+
+  .status-filter-chip:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+
+  .status-filter-chip.active {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+
+  .status-filter-count {
+    font-size: 10px;
+    font-weight: 620;
+    color: var(--text-muted);
+  }
+
+  .status-filter-chip.active .status-filter-count {
+    color: var(--text-primary);
+  }
+
+  .status-filter-chip.tone-running:not(.active) .status-filter-count {
+    color: var(--accent);
+  }
+
+  .status-filter-chip.tone-unread:not(.active) .status-filter-count {
+    color: var(--link-color);
+  }
+
+  .status-filter-chip.tone-attention:not(.active) .status-filter-count {
+    color: var(--status-danger);
   }
 
   @media (max-width: 640px) {

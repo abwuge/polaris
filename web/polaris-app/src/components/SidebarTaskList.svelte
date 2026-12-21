@@ -19,6 +19,7 @@
     formatRelativeTime,
     taskDisplayTitle,
     workspaceShortName,
+    type SidebarStatusFilter,
     type SidebarTaskEntry,
     type WorkspaceTaskGroup,
   } from "../lib/sidebar-tasks";
@@ -29,6 +30,7 @@
     recentRows,
     groupRows = DEFAULT_SETTINGS.tuning.task_group_rows,
     query = "",
+    statusFilter = null,
     selectedTaskId = null,
     selectedRootId = null,
     tasksViewActive = true,
@@ -37,12 +39,14 @@
     onSelectTask,
     onOpenTaskMenu,
     onNewTaskInWorkspace,
+    onClearFilter,
   }: {
     tasks: TaskRow[];
     archived?: boolean;
     recentRows?: number;
     groupRows?: number;
     query?: string;
+    statusFilter?: SidebarStatusFilter | null;
     selectedTaskId?: string | null;
     selectedRootId?: string | null;
     tasksViewActive?: boolean;
@@ -51,6 +55,7 @@
     onSelectTask: (id: string) => void;
     onOpenTaskMenu: (task: TaskRow, event: MouseEvent) => void;
     onNewTaskInWorkspace: (workspace: string) => void;
+    onClearFilter?: () => void;
   } = $props();
 
   const unreadLabel = $props.id();
@@ -67,7 +72,11 @@
   });
 
   const isSearching = $derived(query.trim().length > 0);
-  const sections = $derived(buildSidebarTaskSections(tasks, query, archived, recentRows));
+  const hasStatusFilter = $derived(!archived && statusFilter !== null);
+  const isFiltering = $derived(isSearching || hasStatusFilter);
+  const sections = $derived(
+    buildSidebarTaskSections(tasks, query, archived, recentRows, statusFilter),
+  );
 
   function toggleSection(key: string): void {
     collapsedSections = { ...collapsedSections, [key]: !collapsedSections[key] };
@@ -83,7 +92,7 @@
   }
 
   function isSubtasksOpen(key: string, entry: SidebarTaskEntry): boolean {
-    if (isSearching) return true;
+    if (isFiltering) return true;
     const explicit = expandedSubtasks[key];
     if (explicit !== undefined) return explicit;
     return (
@@ -230,8 +239,8 @@
 
 {#snippet workspaceGroup(group: WorkspaceTaskGroup)}
   {@const key = `ws:${group.workspace}`}
-  {@const collapsed = !isSearching && Boolean(collapsedSections[key])}
-  {@const expanded = isSearching || Boolean(expandedGroups[key])}
+  {@const collapsed = !isFiltering && Boolean(collapsedSections[key])}
+  {@const expanded = isFiltering || Boolean(expandedGroups[key])}
   {@const visible = expanded ? group.items : group.items.slice(0, groupRows)}
   {@const hiddenCount = group.items.length - visible.length}
 
@@ -275,7 +284,7 @@
         {#each visible as entry (entry.task.id)}
           {@render taskRow(entry, key)}
         {/each}
-        {#if !isSearching && group.items.length > groupRows}
+        {#if !isFiltering && group.items.length > groupRows}
           {@render moreButton(key, expanded, hiddenCount)}
         {/if}
       </div>
@@ -286,8 +295,27 @@
 <span hidden id={unreadLabel}>{t("sidebar.unread")}</span>
 <div class="sidebar-tasks" aria-label={t("sidebar.tasksLabel")}>
   {#if sections.matchedRootCount === 0}
-    {#if isSearching || archived}
-      <div class="sidebar-empty">{t(isSearching ? "sidebar.empty" : "sidebar.archiveEmpty")}</div>
+    {#if isFiltering || archived}
+      <div class="sidebar-empty" data-sidebar-empty>
+        <p class="sidebar-empty-text">
+          {t(
+            archived
+              ? (isSearching ? "sidebar.empty" : "sidebar.archiveEmpty")
+              : hasStatusFilter
+                ? "sidebar.filter.empty"
+                : "sidebar.empty",
+          )}
+        </p>
+        {#if hasStatusFilter && onClearFilter}
+          <button
+            type="button"
+            class="sm ghost sidebar-clear-filter-btn"
+            onclick={() => onClearFilter()}
+          >
+            {t("sidebar.clearFilter")}
+          </button>
+        {/if}
+      </div>
     {/if}
   {:else if archived}
     <div class="major-list" data-section="archive" role="list" aria-label={t("app.nav.archive")}>
@@ -297,7 +325,7 @@
     </div>
   {:else}
     {#if sections.pinned.length > 0}
-      {@const pinnedCollapsed = !isSearching && Boolean(collapsedSections["sec:pinned"])}
+      {@const pinnedCollapsed = !isFiltering && Boolean(collapsedSections["sec:pinned"])}
       <section class="major-section" data-section="pinned" aria-label={t("sidebar.pinnedLabel")}>
         <button
           type="button"
@@ -327,7 +355,7 @@
       </section>
     {/if}
 
-    {@const recentCollapsed = !isSearching && Boolean(collapsedSections["sec:recent"])}
+    {@const recentCollapsed = !isFiltering && Boolean(collapsedSections["sec:recent"])}
     <section class="major-section" data-section="recent" aria-label={t("sidebar.recentLabel")}>
       <button
         type="button"
@@ -358,7 +386,7 @@
       {/if}
     </section>
 
-    {@const projectsCollapsed = !isSearching && Boolean(collapsedSections["sec:projects"])}
+    {@const projectsCollapsed = !isFiltering && Boolean(collapsedSections["sec:projects"])}
     <section class="major-section" data-section="projects" aria-label={t("sidebar.projectsLabel")}>
       <button
         type="button"
@@ -387,8 +415,8 @@
       {/if}
     </section>
 
-    {@const allCollapsed = !isSearching && Boolean(collapsedSections["sec:all"])}
-    {@const allExpanded = isSearching || Boolean(expandedGroups["sec:all"])}
+    {@const allCollapsed = !isFiltering && Boolean(collapsedSections["sec:all"])}
+    {@const allExpanded = isFiltering || Boolean(expandedGroups["sec:all"])}
     {@const allVisible = allExpanded
       ? sections.all
       : sections.all.slice(0, groupRows)}
@@ -417,7 +445,7 @@
           {#each allVisible as entry (entry.task.id)}
             {@render taskRow(entry, "all")}
           {/each}
-          {#if !isSearching && sections.all.length > groupRows}
+          {#if !isFiltering && sections.all.length > groupRows}
             {@render moreButton("sec:all", allExpanded, allHidden)}
           {/if}
         </div>
@@ -812,5 +840,27 @@
     background: var(--bg-surface);
     border-color: transparent;
     color: var(--text-primary);
+  }
+
+  .sidebar-empty {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 18px 10px;
+    text-align: center;
+  }
+
+  .sidebar-empty-text {
+    margin: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    line-height: 1.45;
+  }
+
+  .sidebar-clear-filter-btn {
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: var(--radius-pill);
   }
 </style>

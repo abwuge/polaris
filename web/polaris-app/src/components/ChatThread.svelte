@@ -28,6 +28,7 @@
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
   import { copyPlainText } from "../lib/conversation-link";
+  import { chatScrollMemory } from "../lib/navigation-history";
   import {
     applyDomSearchHighlight,
     buildConversationOutline,
@@ -210,9 +211,18 @@
   let messageList: HTMLDivElement;
   let detailViewport = $state<HTMLPreElement>();
   const qualityDM = $derived(mode === "dm" && agentNode?.role === "quality_gate");
+  const initialSavedScroll = untrack(() => chatScrollMemory.get(taskId, channel));
+  const shouldRestoreSavedScroll = Boolean(
+    initialSavedScroll &&
+      !initialSavedScroll.follow &&
+      initialSavedScroll.scrollTop > 0 &&
+      !untrack(() => session.sourceMessage) &&
+      !untrack(() => session.pendingFindQuery) &&
+      !untrack(() => activeSearchMatch),
+  );
   // A new channel mounts a new thread. Start quality DMs at the report until
   // the reader scrolls to the conversation or sends a follow-up.
-  let follow = $state<boolean>();
+  let follow = $state<boolean | undefined>(shouldRestoreSavedScroll ? false : undefined);
   const following = $derived(follow ?? !qualityDM);
   const followDistance = 90;
   let moreBelow = $state(false);
@@ -222,12 +232,71 @@
   let autoScrollingToBottom = false;
   let autoScrollGuardTimer: number | null = null;
   let autoScrollLastTop = 0;
+  let pendingScrollRestore: number | null = shouldRestoreSavedScroll
+    ? initialSavedScroll!.scrollTop
+    : null;
+  let restoreSettleTimer: number | null = null;
 
   function clearAutoScrollToBottom(): void {
     autoScrollingToBottom = false;
     if (autoScrollGuardTimer !== null) {
       window.clearTimeout(autoScrollGuardTimer);
       autoScrollGuardTimer = null;
+    }
+  }
+
+  function clearPendingScrollRestore(): void {
+    pendingScrollRestore = null;
+    if (restoreSettleTimer !== null) {
+      window.clearTimeout(restoreSettleTimer);
+      restoreSettleTimer = null;
+    }
+  }
+
+  function persistScrollPosition(): void {
+    if (!viewport || pendingScrollRestore !== null) return;
+    const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (maxScroll === 0 && !following) return;
+    chatScrollMemory.set(taskId, channel, {
+      scrollTop: viewport.scrollTop,
+      follow: following,
+    });
+  }
+
+  function tryRestoreScrollPosition(): void {
+    if (pendingScrollRestore === null || !viewport) return;
+    if (
+      session.sourceMessage ||
+      session.pendingFindQuery ||
+      activeSearchMatch ||
+      sourceAnchor
+    ) {
+      clearPendingScrollRestore();
+      return;
+    }
+    const maxScroll = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (maxScroll <= 0) return;
+    const desired = pendingScrollRestore;
+    const target = Math.min(desired, maxScroll);
+    clearAutoScrollToBottom();
+    follow = false;
+    viewport.scrollTop = target;
+    updateScrollPosition();
+    if (maxScroll >= desired) {
+      clearPendingScrollRestore();
+      persistScrollPosition();
+    } else if (restoreSettleTimer === null) {
+      restoreSettleTimer = window.setTimeout(() => {
+        restoreSettleTimer = null;
+        if (pendingScrollRestore === null || !viewport) return;
+        const settledMax = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+        if (settledMax > 0) {
+          viewport.scrollTop = Math.min(pendingScrollRestore, settledMax);
+          updateScrollPosition();
+        }
+        pendingScrollRestore = null;
+        persistScrollPosition();
+      }, 300);
     }
   }
 
@@ -292,12 +361,14 @@
       const target = document.getElementById(`chat-message-${id}`);
       if (!target || !viewport?.contains(target)) return;
       clearAutoScrollToBottom();
+      clearPendingScrollRestore();
       follow = false;
       sourceAnchor = target;
       target.focus({ preventScroll: true });
       revealSource(target);
       flashElement(target);
       session.sourceMessage = null;
+      persistScrollPosition();
     });
   });
 
@@ -330,8 +401,15 @@
   }
 
   onMount(() => {
+    if (pendingScrollRestore !== null) {
+      void tick().then(() => tryRestoreScrollPosition());
+    }
     const observer = new ResizeObserver((entries) => {
       if (!viewport) return;
+      if (pendingScrollRestore !== null) {
+        tryRestoreScrollPosition();
+        return;
+      }
       if (!contextMenu && !selectionToolbar && !isPointerSelecting) {
         if (sourceAnchor && document.activeElement === sourceAnchor && viewport.scrollTop === lastScrollTop) {
           revealSource(sourceAnchor);
@@ -350,11 +428,17 @@
     observer.observe(messageList);
     observer.observe(viewport);
     const onWheel = (event: WheelEvent) => {
+      if (pendingScrollRestore !== null) {
+        clearPendingScrollRestore();
+      }
       if (autoScrollingToBottom && event.deltaY < 0) {
         clearAutoScrollToBottom();
       }
     };
     const onTouchStart = () => {
+      if (pendingScrollRestore !== null) {
+        clearPendingScrollRestore();
+      }
       if (autoScrollingToBottom) {
         clearAutoScrollToBottom();
       }
@@ -364,12 +448,15 @@
       clearAutoScrollToBottom();
       if (following && viewport) {
         pinLatest();
+        persistScrollPosition();
       }
     };
     viewport.addEventListener("wheel", onWheel, { passive: true });
     viewport.addEventListener("touchstart", onTouchStart, { passive: true });
     viewport.addEventListener("scrollend", onScrollEnd, { passive: true });
     return () => {
+      persistScrollPosition();
+      clearPendingScrollRestore();
       observer.disconnect();
       viewport?.removeEventListener("wheel", onWheel);
       viewport?.removeEventListener("touchstart", onTouchStart);
@@ -382,6 +469,7 @@
     if (event.target instanceof Element && event.target.closest("summary, [aria-expanded]")) {
       // Opening a section is an explicit request to read it from the start.
       clearAutoScrollToBottom();
+      clearPendingScrollRestore();
       sourceAnchor = null;
       follow = false;
     }
@@ -400,7 +488,9 @@
     failedTask;
     failure;
     retryError;
-    if (untrack(() => following)) {
+    if (pendingScrollRestore !== null) {
+      void tick().then(() => tryRestoreScrollPosition());
+    } else if (untrack(() => following)) {
       stickToBottom();
     }
   });
@@ -519,6 +609,7 @@
       if (shouldScroll && (applied.article || applied.range)) {
         lastAppliedNavNonce = navNonce;
         clearAutoScrollToBottom();
+        clearPendingScrollRestore();
         follow = false;
         sourceAnchor = null;
         scrollSearchMatchIntoView(viewport, applied.article, applied.range, "auto");
@@ -526,6 +617,7 @@
           flashElement(applied.article);
         }
         updateScrollPosition();
+        persistScrollPosition();
       }
     });
 
@@ -536,12 +628,14 @@
   });
 
   function scrollToBottom(): void {
+    clearPendingScrollRestore();
     sourceAnchor = null;
     follow = true;
     if (!viewport) return;
     const end = viewport.scrollHeight - viewport.clientHeight;
     if (end - viewport.scrollTop < followDistance) {
       pinLatest();
+      persistScrollPosition();
       return;
     }
     autoScrollingToBottom = true;
@@ -553,6 +647,7 @@
       autoScrollingToBottom = false;
       if (following) {
         pinLatest();
+        persistScrollPosition();
       }
     }, 1200);
     viewport.scrollTo({ top: viewport.scrollHeight, behavior: "smooth" });
@@ -1516,6 +1611,9 @@
           if (contextMenu && (viewport.scrollTop !== contextMenu.scrollTop ||
             viewport.scrollLeft !== contextMenu.scrollLeft)) closeMessageMenu();
           if (viewport.scrollTop === lastScrollTop) return;
+          if (pendingScrollRestore !== null) {
+            clearPendingScrollRestore();
+          }
           if (autoScrollingToBottom) {
             // Release guard if the reader scrolls back upward mid-animation.
             if (viewport.scrollTop < autoScrollLastTop - 2) {
@@ -1523,6 +1621,7 @@
               sourceAnchor = null;
               updateScrollPosition();
               follow = !moreBelow;
+              persistScrollPosition();
               return;
             }
             autoScrollLastTop = Math.max(autoScrollLastTop, viewport.scrollTop);
@@ -1532,6 +1631,7 @@
             if (!moreBelow) {
               clearAutoScrollToBottom();
             }
+            persistScrollPosition();
             return;
           }
           // A loading placeholder can disappear and clamp scrollTop, then an
@@ -1541,6 +1641,7 @@
           sourceAnchor = null;
           updateScrollPosition();
           follow = stayedNearEnd || !moreBelow;
+          persistScrollPosition();
         }}
       >
         <div class="chat-content" bind:this={messageList}>{@render threadContent()}</div>

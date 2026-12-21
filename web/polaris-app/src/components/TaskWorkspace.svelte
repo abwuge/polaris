@@ -18,6 +18,8 @@
     Search,
     ListTree,
     PanelLeftOpen,
+    ChevronLeft,
+    ChevronRight,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
   import { DEFAULT_SETTINGS, type AgentId, type ArtifactRef } from "../lib/protocol/generated";
@@ -90,13 +92,35 @@
     sidebarCollapsed = false,
     shortcutMod = "⌘",
     onExpandSidebar,
+    canGoBack = false,
+    canGoForward = false,
+    backTitle = null,
+    forwardTitle = null,
+    onNavigateBack,
+    onNavigateForward,
   }: {
     session: Session;
     onOpen: (id: string) => void;
     sidebarCollapsed?: boolean;
     shortcutMod?: string;
     onExpandSidebar?: () => void;
+    canGoBack?: boolean;
+    canGoForward?: boolean;
+    backTitle?: string | null;
+    forwardTitle?: string | null;
+    onNavigateBack?: () => void;
+    onNavigateForward?: () => void;
   } = $props();
+  const navBackLabel = $derived(
+    backTitle
+      ? t("ws.nav.backTo", { title: backTitle, shortcut: `${shortcutMod}[` })
+      : t("ws.nav.back", { shortcut: `${shortcutMod}[` }),
+  );
+  const navForwardLabel = $derived(
+    forwardTitle
+      ? t("ws.nav.forwardTo", { title: forwardTitle, shortcut: `${shortcutMod}]` })
+      : t("ws.nav.forward", { shortcut: `${shortcutMod}]` }),
+  );
   const ownTask = $derived(session.tasks.find((task) => task.id === session.selected));
   const parentTask = $derived(session.tasks.find((task) => task.id === ownTask?.owner?.task_id));
   const ownedTasks = $derived(session.tasks.filter((task) => task.owner?.task_id === session.selected));
@@ -1174,6 +1198,37 @@
             <PanelLeftOpen size={15} />
           </button>
         {/if}
+        {#if (canGoBack || canGoForward) && (onNavigateBack || onNavigateForward)}
+          <div
+            class="ws-nav-history"
+            role="group"
+            aria-label={t("ws.nav.group")}
+            data-nav-history
+          >
+            <button
+              type="button"
+              class="icon-btn ws-nav-btn"
+              disabled={!canGoBack}
+              aria-label={navBackLabel}
+              title={navBackLabel}
+              data-nav-back
+              onclick={() => onNavigateBack?.()}
+            >
+              <ChevronLeft size={14} />
+            </button>
+            <button
+              type="button"
+              class="icon-btn ws-nav-btn"
+              disabled={!canGoForward}
+              aria-label={navForwardLabel}
+              title={navForwardLabel}
+              data-nav-forward
+              onclick={() => onNavigateForward?.()}
+            >
+              <ChevronRight size={14} />
+            </button>
+          </div>
+        {/if}
         {#if isAbnormalTaskStatus}
           <span
             class="pill ws-status-pill"
@@ -1896,6 +1951,35 @@
     align-items: center;
     gap: 8px;
     min-width: 0;
+  }
+
+  .ws-nav-history {
+    display: inline-flex;
+    align-items: center;
+    gap: 1px;
+    padding: 1px;
+    border-radius: 7px;
+    background: var(--bg-rail);
+    border: 1px solid var(--border-subtle);
+    flex-shrink: 0;
+  }
+
+  .ws-nav-btn {
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border-radius: 5px;
+    color: var(--text-secondary);
+  }
+
+  .ws-nav-btn:hover:not(:disabled) {
+    color: var(--text-primary);
+    background: var(--bg-surface);
+  }
+
+  .ws-nav-btn:disabled {
+    opacity: 0.34;
+    cursor: default;
   }
 
   .ws-status-pill {

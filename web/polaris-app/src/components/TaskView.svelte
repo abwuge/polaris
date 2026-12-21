@@ -38,6 +38,12 @@
     shortcutMod = "⌘",
     onExpandSidebar,
     onOpenPalette,
+    canGoBack = false,
+    canGoForward = false,
+    backTitle = null,
+    forwardTitle = null,
+    onNavigateBack,
+    onNavigateForward,
   }: {
     session: Session;
     onOpen: (id: string) => void;
@@ -45,6 +51,12 @@
     shortcutMod?: string;
     onExpandSidebar?: () => void;
     onOpenPalette?: () => void;
+    canGoBack?: boolean;
+    canGoForward?: boolean;
+    backTitle?: string | null;
+    forwardTitle?: string | null;
+    onNavigateBack?: () => void;
+    onNavigateForward?: () => void;
   } = $props();
 
   const temporaryHintId = $props.id();
@@ -242,6 +254,12 @@
       {sidebarCollapsed}
       {shortcutMod}
       {onExpandSidebar}
+      {canGoBack}
+      {canGoForward}
+      {backTitle}
+      {forwardTitle}
+      {onNavigateBack}
+      {onNavigateForward}
     />
   {/key}
 {:else}
