@@ -671,7 +671,8 @@ mod tests {
             .await
             .unwrap();
         assert!(req.messages[0].content.contains("spec.pdf"));
-        assert!(req.messages[0].content.contains(&pdf_path.display().to_string()));
+        let pdf_path_json = serde_json::to_string(&pdf_path.display().to_string()).unwrap();
+        assert!(req.messages[0].content.contains(&pdf_path_json));
         assert!(req.messages.iter().skip(1).any(|m| {
             m.content.contains("attached_files") && m.content.contains("metrics.csv")
         }));

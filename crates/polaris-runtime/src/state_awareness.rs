@@ -935,6 +935,7 @@ mod tests {
         git(dir, &["config", "user.name", "Polaris Test"]);
         git(dir, &["config", "user.email", "test@example.invalid"]);
         git(dir, &["config", "commit.gpgSign", "false"]);
+        git(dir, &["config", "core.autocrlf", "false"]);
         std::fs::write(dir.join("README.md"), "hello\n").unwrap();
         git(dir, &["add", "README.md"]);
         git(dir, &["commit", "-m", "initial commit"]);

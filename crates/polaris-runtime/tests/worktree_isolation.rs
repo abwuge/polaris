@@ -98,6 +98,7 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "user.name", "Polaris Test"]);
     git(dir, &["config", "user.email", "test@example.invalid"]);
     git(dir, &["config", "commit.gpgSign", "false"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(dir.join("shared.txt"), "base line\n").unwrap();
     git(dir, &["add", "shared.txt"]);
     git(dir, &["commit", "-m", "initial commit"]);

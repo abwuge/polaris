@@ -124,6 +124,7 @@ fn init_repo(dir: &Path) {
     git(dir, &["config", "user.name", "Polaris Test"]);
     git(dir, &["config", "user.email", "test@example.invalid"]);
     git(dir, &["config", "commit.gpgSign", "false"]);
+    git(dir, &["config", "core.autocrlf", "false"]);
     std::fs::write(dir.join("README.md"), "version 1\n").unwrap();
     git(dir, &["add", "README.md"]);
     git(dir, &["commit", "-m", "initial commit"]);
