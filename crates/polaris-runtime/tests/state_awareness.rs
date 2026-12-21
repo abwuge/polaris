@@ -138,7 +138,7 @@ async fn resumed_task_receives_state_delta_after_external_changes_and_preserves_
     let script = Script::new(vec![
         json!({"step": "read", "file": "README.md", "intent": "inspect readme"}),
         json!({"step": "blocked", "reason": "waiting for external update"}),
-        json!({"step": "done", "summary": "handled updated workspace state"}),
+        json!({"step": "done", "summary": "handled updated workspace state", "commit_message": "docs: update readme"}),
     ]);
     let (runner, store) = setup(work.path(), &db, script.clone()).await;
 
