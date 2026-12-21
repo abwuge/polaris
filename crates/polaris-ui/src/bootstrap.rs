@@ -14,9 +14,9 @@ const HANDOFF_MAX_AGE_SECS: i64 = 120;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 const STARTUP_LINE_MAX_BYTES: usize = 8 * 1024;
 const MAX_INFO_RESPONSE_BYTES: usize = 64 * 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(target_os = "macos")]
 const LOGIN_SHELL_PATH_TIMEOUT: Duration = Duration::from_secs(3);
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 const MAX_SHELL_STDOUT_BYTES: usize = 64 * 1024;
 
 #[derive(serde::Deserialize)]
@@ -446,7 +446,7 @@ fn terminate_pid(pid: u32) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", all(unix, test)))]
 fn run_command_stdout_with_timeout(
     cmd: &mut std::process::Command,
     timeout: Duration,
