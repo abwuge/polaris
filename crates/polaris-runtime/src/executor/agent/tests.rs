@@ -1134,3 +1134,75 @@ async fn session_close_event_draining_obeys_agent_capability_flag() {
         "expected raw AGENT_SESSION_CLOSED when capability disabled, got: {err}"
     );
 }
+
+#[tokio::test]
+async fn external_agent_send_update_and_commentary_continue_same_turn() {
+    let (work, script, executor) = setup(vec![
+        // Step 1: external CLI agent sends an immediate non-terminal estimate via MCP send_update.
+        tool(
+            "upd-1",
+            "send_update",
+            json!({"message": "初步猜测是路径配置问题（猜测，正在核实），我先读 README。"}),
+        ),
+        // Step 2: still in the same turn, agent emits accompanying text before calling read.
+        AgentEvent::Text("正在读取 README 核对具体内容。".into()),
+        tool(
+            "read-1",
+            "read",
+            json!({"file": "README.md", "intent": "verify readme"}),
+        ),
+        // Step 3: agent finishes with done.
+        tool("done-1", "done", json!({"summary": "已核实 README 内容为 hello。"})),
+        finish(),
+    ]);
+    let mut executor = executor.with_role(AgentRole::Assistant);
+    std::fs::write(work.path().join("README.md"), "hello").unwrap();
+
+    // Step 1: send_update must NOT close the turn and must produce a public Reply.
+    let (mut plan1, _) = executor.decide_step(None).await.unwrap();
+    assert!(plan1.assistant_text.is_none());
+    assert!(matches!(
+        plan1.steps.as_slice(),
+        [ExecutorStep::SendUpdate { message }] if message.contains("初步猜测")
+    ));
+    let ev1 = executor.execute_step(plan1.steps.remove(0), None).await.unwrap();
+    assert!(matches!(
+        ev1.kind,
+        EventKind::SelfReport { ref current_action, self_assessment: None, .. }
+            if current_action.contains("初步猜测")
+    ));
+    assert_eq!(
+        executor.latest_chat(),
+        Some((
+            polaris_core::ChatKind::Reply,
+            "初步猜测是路径配置问题（猜测，正在核实），我先读 README。".into()
+        ))
+    );
+
+    // Step 2: tool result delivered back in the same session, and accompanying text becomes assistant_text.
+    let (mut plan2, _) = executor.decide_step(None).await.unwrap();
+    assert_eq!(
+        plan2.assistant_text.as_deref(),
+        Some("正在读取 README 核对具体内容。")
+    );
+    assert!(matches!(plan2.steps.as_slice(), [ExecutorStep::Read { .. }]));
+    executor.execute_step(plan2.steps.remove(0), None).await.unwrap();
+
+    // Step 3: done closes the turn normally.
+    let (plan3, _) = executor.decide_step(None).await.unwrap();
+    assert!(matches!(
+        plan3.steps.as_slice(),
+        [ExecutorStep::Done { summary }] if summary.contains("hello")
+    ));
+
+    assert_eq!(script.assignments.lock().unwrap().len(), 1);
+    let inputs = script.replies.lock().unwrap();
+    assert!(
+        inputs.iter().any(|input| matches!(
+            input,
+            AgentInput::ToolResult { call_id, content, is_error: false, .. }
+                if call_id == "upd-1" && content.contains("(update sent to user; continue working)")
+        )),
+        "expected non-terminal tool result for send_update, got: {inputs:?}"
+    );
+}

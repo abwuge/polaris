@@ -159,6 +159,7 @@ fn tool_action_label(name: &str) -> &'static str {
         "deliver" => "交付文件",
         "done" => "整理结果",
         "report" => "汇报进度",
+        "send_update" => "回复用户",
         "blocked" => "说明阻塞",
         "handoff" => "回复与交接",
         n if n.starts_with("conversation_") => "处理对话与待办",
@@ -499,7 +500,7 @@ fn render_tool_preview(
                 (None, None) => None,
             }
         }
-        "done" | "deliver" | "blocked" | "handoff" => None,
+        "done" | "deliver" | "blocked" | "handoff" | "send_update" => None,
         // A draft peer message is prose, not evidence that the tool ran.
         "conversation_send" if !show_draft => None,
         _ => fields.remove("query")
@@ -512,6 +513,8 @@ fn render_tool_preview(
 
     let text = match name {
         "done" | "deliver" => fields.remove("summary")
+            .filter(|s| !s.trim().is_empty()),
+        "send_update" => fields.remove("message")
             .filter(|s| !s.trim().is_empty()),
         "blocked" => fields.remove("reason")
             .filter(|s| !s.trim().is_empty()),
@@ -821,6 +824,37 @@ impl Executor {
         // No call was committed. Preserve the preceding tool's output and
         // any original messages without manufacturing a new callback.
         self.append_context(NOTICE.into());
+        Ok(())
+    }
+
+    pub(crate) async fn settle_pending_stream(&mut self) -> Result<()> {
+        let Some(pending) = self.pending_stream.take() else {
+            return Ok(());
+        };
+        let future = pending.future.into_inner().expect("unshared stream");
+        let charge = Arc::new(std::sync::OnceLock::new());
+        self.stream_charge = Some(charge.clone());
+        let (response, mut usage, compacted) = future.await;
+        let billed = match &response {
+            Ok(response) => Some(response.usage),
+            Err(error) => error.reported_usage(),
+        };
+        if let Some(billed) = billed {
+            usage.add(billed);
+        }
+        let _ = charge.set(usage);
+        self.collect_stream_charge();
+        self.context_changed |= compacted;
+        let response = response?;
+        self.observe_response(&response, pending.context);
+        if response.tool_calls.as_slice() != [pending.call] {
+            self.state.pending_call = response.tool_calls.first().map(|call| PendingCall {
+                id: call.call_id.clone(),
+                observation: self.history.len(),
+                feedback: None,
+            });
+        }
+        self.state.inflight = None;
         Ok(())
     }
 

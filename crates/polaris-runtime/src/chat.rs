@@ -1908,6 +1908,32 @@ impl Store {
         .await?;
         Ok(seq.unwrap_or(0) as u64)
     }
+
+    /// Whether an addressed user message arrived after `after_seq` and is still
+    /// `pending` (not yet delivered into the role's model context).
+    pub(crate) async fn has_unseen_user_message_after(
+        &self,
+        task: TaskId,
+        role: AgentId,
+        after_seq: u64,
+    ) -> Result<bool> {
+        let found: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM chat_messages m
+             JOIN chat_deliveries d ON d.message_id = m.id
+             WHERE m.task_id = ?
+               AND m.seq > ?
+               AND m.sender_type = 'user'
+               AND d.role = ?
+               AND d.status = 'pending'
+             LIMIT 1",
+        )
+        .bind(task.0.to_string())
+        .bind(after_seq as i64)
+        .bind(serde_json::to_string(&role)?)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(found.is_some())
+    }
 }
 
 fn chat_kind_str(kind: ChatKind) -> &'static str {

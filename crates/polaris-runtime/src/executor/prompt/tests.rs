@@ -76,6 +76,8 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
             assert!(!worker.contains("conversation_send"));
             assert!(!worker.contains("Use deliver"));
             assert!(controller.contains("project_rules"));
+            assert!(controller.contains("Respond promptly to the human user"));
+            assert!(controller.contains("send_update"));
             assert!(technical.contains("integration_checks"));
             assert!(technical.contains("to the parent with done"));
             for child in [&technical, &worker] {
@@ -84,6 +86,8 @@ fn only_the_transport_selects_syntax_and_only_the_role_selects_actions() {
                     "project_rules",
                     "task_title",
                     "preserve_prior",
+                    "send_update",
+                    "Respond promptly to the human user",
                 ] {
                     assert!(!child.contains(field), "{field} leaked into a child prompt");
                 }

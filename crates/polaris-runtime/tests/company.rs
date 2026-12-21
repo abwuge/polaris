@@ -22,6 +22,8 @@ mod command_timeout;
 mod interrupted_usage;
 #[path = "company/read_ranges.rs"]
 mod read_ranges;
+#[path = "company/user_interaction.rs"]
+mod user_interaction;
 
 fn response(value: Value) -> LlmResponse {
     LlmResponse { tool_calls: vec![], replay: None,

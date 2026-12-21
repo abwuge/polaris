@@ -46,6 +46,7 @@ pub fn is_reserved_tool_name(name: &str) -> bool {
             | "list_models"
             | "generate_image"
             | "report"
+            | "send_update"
             | "done"
             | "reply"
             | "blocked"

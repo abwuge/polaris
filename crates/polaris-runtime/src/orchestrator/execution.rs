@@ -2016,6 +2016,7 @@ impl RunContext {
                             let read_only = plan.steps.iter().all(|step| matches!(step,
                                 ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } |
                                 ExecutorStep::Recall { .. } | ExecutorStep::Report { .. } |
+                                ExecutorStep::SendUpdate { .. } |
                                 ExecutorStep::ListModels { .. } | ExecutorStep::Conversation {
                                     action: ConversationAction::GetTodo { .. } | ConversationAction::Read { .. } |
                                         ConversationAction::LocateMessages { .. } | ConversationAction::Search { .. } |
@@ -2213,6 +2214,53 @@ impl RunContext {
             _ => None,
         };
         control.review.apply_review_preferences(plan.review_criteria, effort);
+        use crate::executor::ExecutorStep;
+        let deferrable_for_user_message = !waiting
+            && node.id == self.root
+            && !plan.steps.is_empty()
+            && plan.steps.iter().all(|step| {
+                !matches!(
+                    step,
+                    ExecutorStep::Done { .. }
+                        | ExecutorStep::Deliver { .. }
+                        | ExecutorStep::Reply { .. }
+                        | ExecutorStep::Blocked { .. }
+                        | ExecutorStep::SendUpdate { .. }
+                )
+            });
+        if deferrable_for_user_message
+            && self
+                .runner
+                .store
+                .has_unseen_user_message_after(self.task, node.id, user_seq)
+                .await?
+        {
+            if let Err(error) = executor.settle_pending_stream().await {
+                usage.add(executor.take_usage());
+                self.charge(usage, 0).await?;
+                let model = executor.model().clone();
+                self.role_event(
+                    node,
+                    &model,
+                    RoleStatus::Failed,
+                    crate::util::scrub(&error.to_string()),
+                    usage,
+                )
+                .await?;
+                return Err(RoleError::new(error.to_string()).into());
+            }
+            usage.add(executor.take_usage());
+            if usage.total() > 0 {
+                self.charge(usage, 0).await?;
+            }
+            executor.clear_preview();
+            executor.defer_unexecuted_plan(
+                "Skipped before execution because a new user message arrived while you were deciding. Prioritize replying to the user's latest message promptly (with a concise initial answer or estimate if verification is still needed) before resuming or retrying other work."
+                    .into(),
+            );
+            executor.checkpoint(Some(control), None).await?;
+            return Ok(None);
+        }
         if let Some(commentary) = plan.assistant_text.filter(|text| !text.trim().is_empty()) {
             let recipients = node.parent_id.into_iter().collect();
             self.runner
@@ -2220,7 +2268,6 @@ impl RunContext {
                 .role_message(self.task, node.id, recipients, ChatKind::Reply, commentary, None)
                 .await?;
         }
-        use crate::executor::ExecutorStep;
         let count = plan.steps.len();
         let can_mutate = |step: &ExecutorStep| matches!(step,
             ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. });
@@ -2231,7 +2278,12 @@ impl RunContext {
                 self.check_budget().await?;
                 self.check_request_admission()?;
                 if self.request_revision(node).await? != user_seq {
-                    executor.inject_intervention("New addressed guidance arrived; the unexecuted batch suffix was discarded. Reassess using actual receipts.".into());
+                    let notice = if node.id == self.root {
+                        "New user message arrived; the unexecuted batch suffix was discarded. Prioritize replying to the user's latest message promptly (with a concise initial answer or estimate if verification is still needed) before continuing other work."
+                    } else {
+                        "New addressed guidance arrived; the unexecuted batch suffix was discarded. Reassess using actual receipts."
+                    };
+                    executor.inject_intervention(notice.into());
                     executor.checkpoint(Some(control), None).await?;
                     return Ok(None);
                 }
@@ -2264,6 +2316,20 @@ impl RunContext {
                     }
                 }
             }
+        }
+        if !waiting
+            && node.id == self.root
+            && self
+                .runner
+                .store
+                .has_unseen_user_message_after(self.task, node.id, user_seq)
+                .await?
+        {
+            executor.inject_intervention(
+                "New user message arrived while the previous operation was running. Prioritize replying to the user's latest message promptly (with a concise initial answer or estimate if verification is still needed) before continuing other work."
+                    .into(),
+            );
+            executor.checkpoint(Some(control), None).await?;
         }
         Ok(None)
     }

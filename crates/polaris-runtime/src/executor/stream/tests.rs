@@ -818,3 +818,59 @@ async fn burst_of_tool_deltas_keeps_final_preview_authoritative() {
     eprintln!("64 KiB tool replay, 128-byte chunks: {elapsed:?}, {frames} frames");
     assert!(final_detail.unwrap().ends_with("end"));
 }
+
+#[tokio::test]
+async fn send_update_streams_live_preview_and_deduplicates_assistant_text() {
+    let tuning = polaris_core::RuntimeTuning::default();
+    let (status, text, detail) = render_tool_preview(
+        "send_update",
+        r#"{"message":"初步猜测问题在索引重建（猜测，正在核实）。"}"#,
+        false,
+        &tuning,
+        true,
+    );
+    assert!(status.contains("回复用户"));
+    assert_eq!(
+        text.as_deref(),
+        Some("初步猜测问题在索引重建（猜测，正在核实）。")
+    );
+    assert!(detail.is_none());
+
+    struct DuplicateUpdateModel;
+    #[async_trait::async_trait]
+    impl LlmClient for DuplicateUpdateModel {
+        fn supports_native_tools(&self) -> bool {
+            true
+        }
+        async fn complete(&self, _request: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
+            let args = r#"{"message":"初步估计是配置未生效，正在核实。"}"#;
+            let call = FunctionCall {
+                call_id: "call_update".into(),
+                name: "send_update".into(),
+                arguments: args.into(),
+            };
+            Ok(LlmResponse {
+                tool_calls: vec![call],
+                text: "初步估计是配置未生效，正在核实。".into(),
+                usage: TokenUsage {
+                    input_tokens: 10,
+                    output_tokens: 8,
+                    ..Default::default()
+                },
+                replay: None,
+            })
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut ex = executor(Arc::new(DuplicateUpdateModel), dir.path());
+    let (plan, _) = ex.decide_step(None).await.unwrap();
+    assert!(
+        plan.assistant_text.is_none(),
+        "send_update must not also publish duplicate assistant_text"
+    );
+    assert!(matches!(
+        plan.steps.as_slice(),
+        [ExecutorStep::SendUpdate { message }] if message == "初步估计是配置未生效，正在核实。"
+    ));
+}

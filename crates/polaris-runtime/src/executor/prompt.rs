@@ -246,7 +246,7 @@ impl Policy {
         } else {
             text.push_str("Never print a tool invocation in a message. Group small independent lookups in read.also or inspect.also (8 KiB shared). Wait for the receipt before a dependent action.\n");
             if root {
-                text.push_str("Answer ordinary questions with a plain assistant message.\n");
+                text.push_str("Answer ordinary questions with a plain assistant message. To send a non-terminal initial reply or progress update while continuing work, either include brief user-facing text alongside a tool call or call send_update (do not duplicate the same message in both).\n");
             }
             if controller {
                 text.push_str("Use handoff only for an addressed message or supervision alert during delegation. An empty handoffs list is valid.\n");

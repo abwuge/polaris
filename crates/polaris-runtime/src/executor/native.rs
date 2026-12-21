@@ -75,7 +75,7 @@ fn catalog(
     let mut definitions = Vec::new();
     let mut add = |name: &str, description: &str, mut fields: Value, required: &[&str]| {
         let mut required = required.to_vec();
-        if !matches!(name, "report" | "done" | "deliver" | "blocked" | "handoff") {
+        if !matches!(name, "report" | "send_update" | "done" | "deliver" | "blocked" | "handoff") {
             // Their meaning is shared across tools in the stable role prompt.
             fields["intent"] = string();
             required.push("intent");
@@ -210,6 +210,12 @@ fn catalog(
             &["tasks"],
         );
         if root {
+            add(
+                "send_update",
+                "Send a brief non-terminal reply or progress update to the human user (such as an immediate initial estimate labeled as unverified, or an on-demand milestone update) and continue working. Never use this for final delivery or internal status dumps.",
+                json!({"message":string()}),
+                &["message"],
+            );
             add(
                 "deliver",
                 "Deliver existing files from the workspace or turn output directory. When leaving verified Git changes for Polaris to commit from an isolated worktree, supply commit_message following recalled commit conventions or repository style.",

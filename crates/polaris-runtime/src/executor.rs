@@ -166,6 +166,10 @@ pub enum ExecutorStep {
         completed: Vec<String>,
         self_assessment: String,
     },
+    /// Non-terminal human-facing reply or progress update from the root assistant.
+    SendUpdate {
+        message: String,
+    },
     /// Reply to the current request while preserving an earlier task outcome, if any.
     Reply {
         summary: String,
@@ -1468,6 +1472,16 @@ impl Executor {
         self.state.pending_intervention = Some(instruction);
     }
 
+    /// Defer an unexecuted decision before step 0 (for example when a new user
+    /// message arrives mid-decision) while preserving valid tool callback framing.
+    pub(crate) fn defer_unexecuted_plan(&mut self, notice: String) {
+        if let Some(call) = &mut self.state.pending_call {
+            call.feedback = Some(notice);
+        } else {
+            self.inject_intervention(notice);
+        }
+    }
+
     /// Decide and execute one operation, returning its typed event.
     pub async fn step(&mut self) -> Result<StepEvent> {
         let (mut plan, _) = self.decide_step(None).await?;
@@ -1782,6 +1796,7 @@ impl Executor {
                                                 | ExecutorStep::Deliver { .. }
                                                 | ExecutorStep::Reply { .. }
                                                 | ExecutorStep::Blocked { .. }
+                                                | ExecutorStep::SendUpdate { .. }
                                         )
                                     }) {
                                         plan.assistant_text = Some(commentary.to_owned());
@@ -2177,6 +2192,7 @@ impl Executor {
                 "{current_action}\n{}\n{self_assessment}",
                 completed.join("\n")
             ),
+            ExecutorStep::SendUpdate { message } => message.clone(),
             ExecutorStep::Blocked { reason } => reason.clone(),
             ExecutorStep::Done { summary, .. } | ExecutorStep::Reply { summary } | ExecutorStep::Deliver { summary, .. } => summary.clone(),
         };
@@ -2632,6 +2648,14 @@ impl Executor {
             }
         }
 
+        if let ExecutorStep::SendUpdate { message } = step {
+            if self.role != AgentRole::Assistant {
+                return Err("Only the root assistant can use send_update to message the user.".into());
+            }
+            if message.trim().is_empty() {
+                return Err("send_update requires a nonempty message".into());
+            }
+        }
         if let ExecutorStep::Deliver { summary, files, .. } = step {
             // Artifact preparation enforces the configured count and byte limits
             // together and returns a recoverable correction on failure.
@@ -3083,6 +3107,19 @@ impl Executor {
                 let line = StepEvent::report((self.history.len()) as u64 + 1,
                     current_action, completed.clone(), self_assessment);
                 Ok(("(reported)".into(), line, false))
+            }
+            ExecutorStep::SendUpdate { message } => {
+                let line = StepEvent {
+                    kind: EventKind::SelfReport {
+                        step: (self.history.len()) as u64 + 1,
+                        current_action: message.clone(),
+                        completed: Vec::new(),
+                        blocked: None,
+                        self_assessment: None,
+                    },
+                    intent: None,
+                };
+                Ok(("(update sent to user; continue working)".into(), line, false))
             }
             ExecutorStep::Blocked { reason } => {
                 let line = StepEvent::exit(1, reason);
@@ -3927,6 +3964,7 @@ fn build_tool_step(
         ExecutorStep::Delegate { .. }
         | ExecutorStep::Recall { .. }
         | ExecutorStep::Report { .. }
+        | ExecutorStep::SendUpdate { .. }
         | ExecutorStep::Blocked { .. }
         | ExecutorStep::Reply { .. }
         | ExecutorStep::Deliver { .. }

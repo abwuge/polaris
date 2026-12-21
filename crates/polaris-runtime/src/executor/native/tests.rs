@@ -149,11 +149,15 @@ fn advertised_calls_match_executor_operations() {
             "handoff",
             json!({"reply":"Assigned","handoffs":[{"recipients":[id],"content":"Test"}]}),
         ),
+        (
+            "send_update",
+            json!({"message":"初步猜测问题在配置加载，正在核实。"}),
+        ),
     ];
 
     assert_eq!(all.len(), samples.len());
     for (name, mut args) in samples {
-        if !matches!(name, "report" | "done" | "blocked" | "deliver" | "handoff") {
+        if !matches!(name, "report" | "send_update" | "done" | "blocked" | "deliver" | "handoff") {
             args["intent"] = "verify".into();
         }
         let value = builtin_decision(&call(name, args), &all).unwrap();
@@ -523,4 +527,79 @@ fn ordinary_root_assistant_hides_patrol_tools_and_cross_task_long_term_target() 
         .as_object()
         .unwrap()
         .contains_key("task_id"));
+}
+
+#[test]
+fn send_update_is_root_only_and_rejects_empty_message() {
+    assert!(crate::tools::is_reserved_tool_name("send_update"));
+
+    let root_tools = builtin_tools(AgentRole::Assistant, true, false, false, false);
+    assert!(root_tools.iter().any(|t| t["name"] == "send_update"));
+    for role in [AgentRole::Executor, AgentRole::TechDirector] {
+        let non_root = builtin_tools(role, true, false, false, false);
+        assert!(
+            non_root.iter().all(|t| t["name"] != "send_update"),
+            "non-root role {role:?} must not expose send_update"
+        );
+    }
+
+    let decoded = builtin_decision(
+        &call(
+            "send_update",
+            json!({"message": "初步估计是缓存未刷新（猜测，正在核实）。"}),
+        ),
+        &root_tools,
+    )
+    .unwrap();
+    assert_eq!(decoded["step"], "send_update");
+    assert!(matches!(
+        serde_json::from_value::<ExecutorStep>(decoded).unwrap(),
+        ExecutorStep::SendUpdate { message } if message.contains("初步估计")
+    ));
+
+    let dir = tempfile::tempdir().unwrap();
+    let client: std::sync::Arc<dyn crate::llm::LlmClient> = std::sync::Arc::new(DummyClient);
+    let root_ex = crate::Executor::new(
+        client.clone(),
+        crate::llm::ModelId::new("mock"),
+        dir.path().to_path_buf(),
+        "root".into(),
+        vec![],
+    )
+    .with_role(AgentRole::Assistant);
+    assert!(root_ex
+        .validate_step(&ExecutorStep::SendUpdate {
+            message: "初步猜测，正在核实".into(),
+        })
+        .is_ok());
+    assert!(root_ex
+        .validate_step(&ExecutorStep::SendUpdate {
+            message: "   ".into(),
+        })
+        .is_err());
+
+    let child_ex = crate::Executor::new(
+        client,
+        crate::llm::ModelId::new("mock"),
+        dir.path().to_path_buf(),
+        "worker".into(),
+        vec![],
+    )
+    .with_role(AgentRole::Executor);
+    assert!(child_ex
+        .validate_step(&ExecutorStep::SendUpdate {
+            message: "worker update".into(),
+        })
+        .is_err());
+}
+
+struct DummyClient;
+#[async_trait::async_trait]
+impl crate::llm::LlmClient for DummyClient {
+    async fn complete(
+        &self,
+        _request: crate::llm::LlmRequest,
+    ) -> std::result::Result<crate::llm::LlmResponse, crate::llm::LlmError> {
+        unreachable!("not called in schema validation test")
+    }
 }
