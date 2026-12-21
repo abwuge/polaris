@@ -30,7 +30,7 @@ impl WorktreeApproval {
         Self { head, files: None, index: None }
     }
 
-    pub(super) fn dirty(&self) -> bool {
+    pub(crate) fn dirty(&self) -> bool {
         self.files.is_some()
     }
 

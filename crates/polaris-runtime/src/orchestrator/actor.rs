@@ -1152,6 +1152,23 @@ impl RunContext {
                     } else {
                         None
                     };
+                    if approval
+                        .as_ref()
+                        .is_some_and(crate::worktree::WorktreeApproval::dirty)
+                        && executor
+                            .commit_message()
+                            .map(str::trim)
+                            .filter(|m| !m.is_empty())
+                            .is_none()
+                    {
+                        executor.clear_preview();
+                        executor.inject_intervention(
+                            "This isolated worktree has uncommitted Git changes that Polaris will commit during integration, so done/deliver requires a non-empty commit_message (separate from task_title). Follow any recalled user commit guidelines (or check recall / recent repository commit style if needed), then submit done/deliver again with commit_message.".into(),
+                        );
+                        control.review.clear_proposal();
+                        executor.checkpoint(Some(&control), None).await?;
+                        continue;
+                    }
                     let evidence = executor.workspace_evidence().await?;
                     let artifacts = if let Some(files) = executor.delivery_files() {
                         if !is_root {
@@ -1211,8 +1228,7 @@ impl RunContext {
                             .commit_message()
                             .map(str::trim)
                             .filter(|m| !m.is_empty())
-                            .or_else(|| title.as_deref().map(str::trim).filter(|t| !t.is_empty()))
-                            .unwrap_or(&self.goal.text);
+                            .unwrap_or("");
                         match crate::worktree::integrate_reviewed_worktree(
                             &self.runner.store,
                             wt,

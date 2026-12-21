@@ -163,7 +163,8 @@ async fn concurrent_orchestrator_task_runs_in_isolated_worktree_and_lands_as_lin
         }),
         json!({
             "step": "done",
-            "summary": "已完成特性 B"
+            "summary": "已完成特性 B",
+            "commit_message": "feat: add feature B via worktree"
         }),
     ]);
     let runner = orchestrator_for(store.clone(), ws.path(), script.clone());
@@ -278,7 +279,8 @@ async fn orchestrator_feeds_back_rebase_conflict_and_lands_linear_commit_after_r
                     git(&self.repo, &["commit", "-m", "feat: peer A change"]);
                     Ok(response(json!({
                         "step": "done",
-                        "summary": "初次提交完成"
+                        "summary": "初次提交完成",
+                        "commit_message": "feat: task B edit"
                     })))
                 }
                 2 => {
@@ -313,7 +315,8 @@ async fn orchestrator_feeds_back_rebase_conflict_and_lands_linear_commit_after_r
                 }))),
                 5 => Ok(response(json!({
                     "step": "done",
-                    "summary": "已解决冲突并完成合入"
+                    "summary": "已解决冲突并完成合入",
+                    "commit_message": "feat: task B edit"
                 }))),
                 other => panic!("unexpected turn {other}"),
             }
@@ -374,7 +377,8 @@ async fn faster_second_task_lands_first_without_waiting_for_slower_first_task() 
         }),
         json!({
             "step": "done",
-            "summary": "慢任务收尾完成"
+            "summary": "慢任务收尾完成",
+            "commit_message": "feat: slow task A"
         }),
     ]);
     let slow_runner = orchestrator_for(store.clone(), ws.path(), slow_script);
@@ -399,7 +403,8 @@ async fn faster_second_task_lands_first_without_waiting_for_slower_first_task() 
         }),
         json!({
             "step": "done",
-            "summary": "快任务先收尾完成"
+            "summary": "快任务先收尾完成",
+            "commit_message": "feat: fast task B"
         }),
     ]);
     let fast_runner = orchestrator_for(store.clone(), ws.path(), fast_script);
@@ -443,7 +448,7 @@ async fn unavailable_worktree_halts_before_inference_and_resumes_the_saved_edit(
             "intent": "edit shared.txt"
         }),
         json!({"step": "blocked", "reason": "waiting for verification"}),
-        json!({"step": "done", "summary": "verified saved changes"}),
+        json!({"step": "done", "summary": "verified saved changes", "commit_message": "fix: update shared text"}),
     ]);
     let runner = orchestrator_for(store.clone(), ws.path(), script.clone());
     let first = runner.run("edit shared.txt".into()).await.unwrap();
@@ -512,7 +517,8 @@ async fn main_dirty_conflict_queues_event_driven_wakeup_without_peer_or_user_dep
         }),
         json!({
             "step": "done",
-            "summary": "已完成 shared.txt 修复"
+            "summary": "已完成 shared.txt 修复",
+            "commit_message": "feat: task B queued integration"
         }),
     ]);
     let runner = orchestrator_for(store.clone(), ws.path(), script.clone());
@@ -569,5 +575,81 @@ async fn main_dirty_conflict_queues_event_driven_wakeup_without_peer_or_user_dep
     assert_eq!(
         std::fs::read_to_string(ws.path().join("shared.txt")).unwrap(),
         "task B verified change\n"
+    );
+}
+
+#[tokio::test]
+async fn dirty_worktree_submission_without_commit_message_is_rejected_until_supplied() {
+    let ws = tempfile::tempdir().unwrap();
+    let db = tempfile::tempdir().unwrap();
+    init_repo(ws.path());
+    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
+
+    // Activate a peer task so this task runs in an isolated worktree.
+    let peer_goal = Goal {
+        id: GoalId::new(),
+        text: "Peer task running in main checkout".into(),
+    };
+    store.put_goal(&peer_goal).await.unwrap();
+    let peer_id = TaskId::new();
+    store
+        .put_task(
+            &TaskState {
+                id: peer_id,
+                goal_id: peer_goal.id,
+                status: TaskStatus::Running,
+            },
+            ws.path().to_str().unwrap(),
+        )
+        .await
+        .unwrap();
+
+    let script = Script::new(vec![
+        json!({
+            "step": "edit",
+            "file": "feature_c.txt",
+            "contents": "verified feature\n",
+            "intent": "写入特性文件",
+            "task_title": "升级工作树自动合并体验"
+        }),
+        // First done omits commit_message: Polaris must reject it rather than committing with the Chinese task_title.
+        json!({
+            "step": "done",
+            "summary": "已完成修改"
+        }),
+        // Second done supplies commit_message: Polaris commits with that exact message.
+        json!({
+            "step": "done",
+            "summary": "已完成修改",
+            "commit_message": "feat: add feature file"
+        }),
+    ]);
+    let runner = orchestrator_for(store.clone(), ws.path(), script.clone());
+    let report = runner.run("实现特性 C".into()).await.unwrap();
+    assert_eq!(report.status, TaskStatus::Succeeded);
+
+    let third_prompt = {
+        let calls = script.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3, "missing commit_message must trigger one retry turn");
+        calls[2]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(
+        third_prompt.contains("requires a non-empty commit_message"),
+        "expected commit_message intervention in prompt: {third_prompt}"
+    );
+
+    let subjects: Vec<String> = git(ws.path(), &["log", "--format=%s"])
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(subjects, vec!["feat: add feature file", "initial commit"]);
+    assert_eq!(
+        store.task_title(report.task_id).await.unwrap().as_deref(),
+        Some("升级工作树自动合并体验")
     );
 }

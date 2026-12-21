@@ -698,7 +698,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .pop_front()
-                .unwrap_or_else(|| json!({"step": "done", "summary": "resolved"}));
+                .unwrap_or_else(|| {
+                    json!({"step": "done", "summary": "resolved", "commit_message": "fix: resolve test change"})
+                });
             let next = if next == json!("__RESET_TO_MAIN__") {
                 let main_head = git(&self.repo, &["rev-parse", "HEAD"]);
                 json!({
@@ -810,7 +812,8 @@ mod tests {
                 }),
                 json!({
                     "step": "done",
-                    "summary": format!("已完成：{subject}")
+                    "summary": format!("已完成：{subject}"),
+                    "commit_message": subject
                 }),
             ])),
             saw_conflict_notice: Mutex::new(false),
@@ -1176,7 +1179,8 @@ mod tests {
                 }),
                 json!({
                     "step": "done",
-                    "summary": "已由事件唤醒自动解决冲突并完成合入"
+                    "summary": "已由事件唤醒自动解决冲突并完成合入",
+                    "commit_message": "fix: resolve conflict change"
                 }),
             ])),
             saw_conflict_notice: Mutex::new(false),
@@ -1516,7 +1520,8 @@ mod tests {
                 }),
                 json!({
                     "step": "done",
-                    "summary": format!("已完成：{subject}")
+                    "summary": format!("已完成：{subject}"),
+                    "commit_message": subject
                 }),
             ])),
             saw_conflict_notice: Mutex::new(false),

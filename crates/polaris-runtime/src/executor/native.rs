@@ -155,7 +155,7 @@ fn catalog(
     );
     add(
         "done",
-        "Submit completed work for verification with the full answer and supporting evidence. When leaving verified Git changes for Polaris to commit from an isolated worktree, supply commit_message following recalled commit conventions or repository style.",
+        "Submit completed work for verification with the full answer and supporting evidence. When leaving uncommitted Git changes in an isolated worktree for Polaris to commit, commit_message is required (separate from task_title) and must follow recalled commit guidelines or repository style.",
         json!({"summary":string(),"commit_message":optional_string()}),
         &["summary"],
     );
@@ -250,7 +250,7 @@ fn catalog(
             );
             add(
                 "deliver",
-                "Deliver existing files from the workspace or turn output directory. When leaving verified Git changes for Polaris to commit from an isolated worktree, supply commit_message following recalled commit conventions or repository style.",
+                "Deliver existing files from the workspace or turn output directory. When leaving uncommitted Git changes in an isolated worktree for Polaris to commit, commit_message is required (separate from task_title) and must follow recalled commit guidelines or repository style.",
                 json!({"summary":string(),"files":strings(),"preserve_prior":boolean(),"commit_message":optional_string()}),
                 &["summary", "files"],
             );
