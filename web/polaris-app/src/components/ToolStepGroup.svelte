@@ -1,11 +1,14 @@
 <script lang="ts">
-  import { getContext, untrack } from "svelte";
+  import { getContext, tick, untrack } from "svelte";
+  import { SvelteMap } from "svelte/reactivity";
   import type { ToolGroupState } from "../lib/session.svelte";
   import type { AutoCollapsePauseReason, RecentRunTracker } from "../lib/recent-runs.svelte";
   import {
     ArrowRight,
     Check,
     ChevronDown,
+    ChevronsDownUp,
+    ChevronsUpDown,
     FilePenLine,
     FileText,
     FolderSearch,
@@ -17,8 +20,10 @@
     Plug,
     Search,
     Terminal,
+    X,
   } from "@lucide/svelte";
   import type { ChatMessage, ChatQuoteSource, ToolStepKind } from "../lib/protocol/generated";
+  import { protectComposition } from "../lib/composition";
   import { formatShortTime } from "../lib/format";
   import {
     conversationReferenceContext,
@@ -33,12 +38,17 @@
   import { t } from "../lib/i18n";
   import { uiPreferences } from "../lib/ui-preferences.svelte";
   import {
+    countToolCategories,
     formatCommandTimeoutSummary,
     runExitLabel,
     groupToolChapters,
     hasNamedPhases,
+    matchesToolCategory,
+    matchesToolQuery,
+    shouldShowToolFilterBar,
     toStepView,
     type PhaseChapter,
+    type ToolStepFilterCategory,
     type ToolStepView,
   } from "../lib/tool-steps";
   import EntityText from "./EntityText.svelte";
@@ -216,11 +226,11 @@
   }
 
   function handleSummaryClick(event: MouseEvent): void {
-    if (event.target instanceof Element && event.target.closest("a, button")) {
-      return;
-    }
     if (suppressSummaryClick) {
       suppressSummaryClick = false;
+      return;
+    }
+    if (event.target instanceof Element && event.target.closest("a, button")) {
       return;
     }
     toggleRoot();
@@ -231,6 +241,143 @@
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       toggleRoot();
+    }
+  }
+
+  let railRevealEl = $state<HTMLDivElement>();
+  let highlightedChapterKey = $state<string | null>(null);
+  let highlightTimer = 0;
+
+  let filterCategory = $state<ToolStepFilterCategory>("all");
+  let filterQuery = $state("");
+  const filterChapterOverrides = new SvelteMap<string, boolean>();
+  let filterInputEl = $state<HTMLInputElement>();
+
+  const showFilterBar = $derived(shouldShowToolFilterBar(views));
+  const categoryCounts = $derived(countToolCategories(views));
+  const normalizedQuery = $derived(filterQuery.trim());
+  const isFiltering = $derived(
+    showFilterBar && (filterCategory !== "all" || normalizedQuery.length > 0),
+  );
+
+  type FilterChipDef = {
+    id: ToolStepFilterCategory;
+    label: string;
+    count: number;
+    isErr?: boolean;
+  };
+
+  const filterChips = $derived.by<FilterChipDef[]>(() => {
+    const defs: FilterChipDef[] = [
+      { id: "all", label: t("tool.filterAll"), count: categoryCounts.all },
+    ];
+    if (categoryCounts.errors > 0) {
+      defs.push({
+        id: "errors",
+        label: t("tool.filterErrors"),
+        count: categoryCounts.errors,
+        isErr: true,
+      });
+    }
+    if (categoryCounts.edits > 0) {
+      defs.push({ id: "edits", label: t("tool.filterEdits"), count: categoryCounts.edits });
+    }
+    if (categoryCounts.commands > 0) {
+      defs.push({
+        id: "commands",
+        label: t("tool.filterCommands"),
+        count: categoryCounts.commands,
+      });
+    }
+    if (categoryCounts.reads > 0) {
+      defs.push({ id: "reads", label: t("tool.filterReads"), count: categoryCounts.reads });
+    }
+    return defs;
+  });
+
+  type DisplayChapter = {
+    chapter: PhaseChapter;
+    index: number;
+    steps: ToolStepView[];
+  };
+
+  const visibleChapters = $derived.by<DisplayChapter[]>(() => {
+    if (!phaseMode) return [];
+    if (!isFiltering) {
+      return chapters.map((chapter, index) => ({
+        chapter,
+        index,
+        steps: chapter.steps,
+      }));
+    }
+    const result: DisplayChapter[] = [];
+    chapters.forEach((chapter, index) => {
+      const matched = chapter.steps.filter(
+        (step) =>
+          matchesToolCategory(step, filterCategory) &&
+          matchesToolQuery(step, normalizedQuery, chapter.label),
+      );
+      if (matched.length > 0) {
+        result.push({ chapter, index, steps: matched });
+      }
+    });
+    return result;
+  });
+
+  const visibleFlatSteps = $derived.by<ToolStepView[]>(() => {
+    if (phaseMode) return [];
+    if (!isFiltering) return views;
+    return views.filter(
+      (step) =>
+        matchesToolCategory(step, filterCategory) &&
+        matchesToolQuery(step, normalizedQuery),
+    );
+  });
+
+  const visibleStepEntries = $derived.by<Array<{ step: ToolStepView; chapterKey?: string }>>(() => {
+    if (phaseMode) {
+      return visibleChapters.flatMap(({ chapter, steps }) =>
+        steps.map((step) => ({ step, chapterKey: chapter.key })),
+      );
+    }
+    return visibleFlatSteps.map((step) => ({ step }));
+  });
+
+  const hasVisibleSteps = $derived(visibleStepEntries.length > 0);
+
+  $effect(() => {
+    if (filterCategory !== "all" && categoryCounts[filterCategory] === 0) {
+      filterCategory = "all";
+    }
+  });
+
+  $effect(() => {
+    void filterCategory;
+    void normalizedQuery;
+    void isFiltering;
+    untrack(() => {
+      filterChapterOverrides.clear();
+    });
+  });
+
+  $effect(() => {
+    return () => {
+      window.clearTimeout(highlightTimer);
+    };
+  });
+
+  function resetFilters(): void {
+    filterCategory = "all";
+    filterQuery = "";
+    filterChapterOverrides.clear();
+  }
+
+  function handleFilterKeydown(event: KeyboardEvent): void {
+    if (event.isComposing || event.keyCode === 229) return;
+    if (event.key === "Escape" && filterQuery.length > 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      filterQuery = "";
     }
   }
 
@@ -346,6 +493,117 @@
     );
   }
 
+  function isEffectiveChapterOpen(chapter: PhaseChapter, index: number): boolean {
+    if (isFiltering) {
+      return filterChapterOverrides.get(chapter.key) ?? true;
+    }
+    return isChapterOpen(chapter, index);
+  }
+
+  const allVisibleExpanded = $derived.by(() => {
+    if (!hasVisibleSteps) return false;
+    if (phaseMode) {
+      return (
+        visibleChapters.every(({ chapter, index }) => isEffectiveChapterOpen(chapter, index)) &&
+        visibleStepEntries.every(({ step, chapterKey }) => isStepOpen(step.message.id, chapterKey))
+      );
+    }
+    return visibleStepEntries.every(({ step }) => isStepOpen(step.message.id));
+  });
+
+  function toggleExpandAllVisible(): void {
+    if (!hasVisibleSteps) return;
+    const expand = !allVisibleExpanded;
+    if (expand) {
+      if (phaseMode) {
+        for (const { chapter } of visibleChapters) {
+          if (isFiltering) {
+            filterChapterOverrides.set(chapter.key, true);
+          } else {
+            expansion.chapters.set(chapter.key, true);
+            expansion.peek.delete(chapter.key);
+          }
+        }
+      }
+      for (const { step } of visibleStepEntries) {
+        expansion.steps.add(step.message.id);
+      }
+    } else {
+      for (const { step } of visibleStepEntries) {
+        dismissAutoStep(step.message.id);
+        expansion.steps.delete(step.message.id);
+      }
+      if (phaseMode) {
+        for (const { chapter } of visibleChapters) {
+          if (isFiltering) {
+            filterChapterOverrides.set(chapter.key, false);
+          } else {
+            expansion.chapters.set(chapter.key, false);
+            expansion.peek.delete(chapter.key);
+          }
+        }
+      }
+    }
+    expansion.save();
+  }
+
+  function handleBreadcrumbClick(chapter: PhaseChapter, event: MouseEvent): void {
+    event.stopPropagation();
+    if (suppressSummaryClick) {
+      suppressSummaryClick = false;
+      return;
+    }
+    void jumpToChapter(chapter);
+  }
+
+  async function jumpToChapter(chapter: PhaseChapter): Promise<void> {
+    const hiddenByFilter =
+      isFiltering && !visibleChapters.some((entry) => entry.chapter.key === chapter.key);
+    if (hiddenByFilter) {
+      resetFilters();
+    }
+
+    if (expansion.root === false && uiPreferences.cascadeCollapse && phaseMode) {
+      for (const item of chapters) {
+        if (!expansion.chapters.has(item.key)) {
+          expansion.chapters.set(item.key, false);
+        }
+      }
+    }
+
+    expansion.root = true;
+    if (isFiltering && !hiddenByFilter) {
+      filterChapterOverrides.set(chapter.key, true);
+    }
+    expansion.chapters.set(chapter.key, true);
+    expansion.peek.delete(chapter.key);
+    expansion.save();
+
+    highlightedChapterKey = null;
+    await tick();
+
+    const targetEl = railRevealEl?.querySelector<HTMLElement>(
+      `section.chapter-item[data-chapter-key="${CSS.escape(chapter.key)}"]`,
+    );
+    if (targetEl) {
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      targetEl.scrollIntoView({
+        behavior: reducedMotion ? "auto" : "smooth",
+        block: "nearest",
+      });
+    }
+
+    highlightedChapterKey = chapter.key;
+    window.clearTimeout(highlightTimer);
+    highlightTimer = window.setTimeout(() => {
+      if (highlightedChapterKey === chapter.key) {
+        highlightedChapterKey = null;
+      }
+    }, 1400);
+  }
+
   // Respect explicit user collapse: a run that finishes inside an already
   // collapsed root or chapter must not queue a pending auto-expansion.
   $effect(() => {
@@ -377,7 +635,7 @@
     if (!rootOpen) return;
     let changed = expansion.root === undefined;
     if (changed) expansion.root = true;
-    if (phaseMode) {
+    if (phaseMode && !isFiltering) {
       chapters.forEach((chapter, index) => {
         if (!expansion.chapters.has(chapter.key) && isChapterOpen(chapter, index)) {
           expansion.chapters.set(chapter.key, true);
@@ -416,6 +674,14 @@
   }
 
   function toggleChapter(chapter: PhaseChapter, index: number): void {
+    if (isFiltering) {
+      const next = !isEffectiveChapterOpen(chapter, index);
+      filterChapterOverrides.set(chapter.key, next);
+      if (!next) {
+        for (const step of chapter.steps) dismissAutoStep(step.message.id);
+      }
+      return;
+    }
     const next = !isChapterOpen(chapter, index);
     expansion.chapters.set(chapter.key, next);
     if (next) {
@@ -672,16 +938,22 @@
               onscroll={onBreadcrumbsScroll}
             >
               {#each chapters as chapter, idx (chapter.key)}
+                {@const chapterTitle = chapter.label ?? t("tool.chapter.other")}
                 {#if idx > 0}
                   <span class="crumb-sep" aria-hidden="true"><ArrowRight size={10} /></span>
                 {/if}
-                <span
+                <button
+                  type="button"
                   class="crumb-item"
                   class:is-live={isRunning && idx === chapters.length - 1}
+                  class:is-err={chapter.unhealed}
+                  data-chapter-key={chapter.key}
+                  title={t("tool.jumpToChapter", { chapter: chapterTitle })}
+                  onclick={(event) => handleBreadcrumbClick(chapter, event)}
                 >
-                  {chapter.label ?? t("tool.chapter.other")}
+                  {chapterTitle}
                   <span class="crumb-count tabular">({chapter.steps.length})</span>
-                </span>
+                </button>
               {/each}
             </div>
           {:else}
@@ -710,8 +982,87 @@
 
       <!-- Expandable Rail Content -->
       {#if rootOpen}
-        <div class="rail-reveal">
-          {#if phaseMode}
+        <div class="rail-reveal" bind:this={railRevealEl}>
+          {#if showFilterBar}
+            <div class="rail-filter-bar" role="toolbar" aria-label={t("tool.filterToolbar")}>
+              <div class="filter-chips" role="group" aria-label={t("tool.filterToolbar")}>
+                {#each filterChips as chip (chip.id)}
+                  <button
+                    type="button"
+                    class="filter-chip"
+                    class:is-active={filterCategory === chip.id}
+                    class:is-err={Boolean(chip.isErr)}
+                    data-filter-category={chip.id}
+                    aria-pressed={filterCategory === chip.id}
+                    onclick={() => (filterCategory = chip.id)}
+                  >
+                    <span>{chip.label}</span>
+                    <span class="filter-chip-count tabular">{chip.count}</span>
+                  </button>
+                {/each}
+              </div>
+
+              <div class="filter-controls">
+                <div class="filter-search">
+                  <span class="filter-search-icon" aria-hidden="true">
+                    <Search size={12} />
+                  </span>
+                  <input
+                    bind:this={filterInputEl}
+                    bind:value={filterQuery}
+                    use:protectComposition
+                    type="text"
+                    class="filter-search-input"
+                    placeholder={t("tool.filterPlaceholder")}
+                    aria-label={t("tool.filterPlaceholder")}
+                    autocomplete="off"
+                    spellcheck="false"
+                    onkeydown={handleFilterKeydown}
+                  />
+                  {#if filterQuery.length > 0}
+                    <button
+                      type="button"
+                      class="filter-clear-btn"
+                      aria-label={t("tool.filterClear")}
+                      title={t("tool.filterClear")}
+                      onclick={() => {
+                        filterQuery = "";
+                        filterInputEl?.focus();
+                      }}
+                    >
+                      <X size={11} />
+                    </button>
+                  {/if}
+                </div>
+
+                <button
+                  type="button"
+                  class="filter-expand-btn"
+                  disabled={!hasVisibleSteps}
+                  aria-pressed={allVisibleExpanded}
+                  title={allVisibleExpanded ? t("tool.collapseAllSteps") : t("tool.expandAllSteps")}
+                  onclick={toggleExpandAllVisible}
+                >
+                  {#if allVisibleExpanded}
+                    <ChevronsDownUp size={12} />
+                    <span>{t("tool.collapseAllSteps")}</span>
+                  {:else}
+                    <ChevronsUpDown size={12} />
+                    <span>{t("tool.expandAllSteps")}</span>
+                  {/if}
+                </button>
+              </div>
+            </div>
+          {/if}
+
+          {#if isFiltering && !hasVisibleSteps}
+            <div class="filter-empty" aria-live="polite">
+              <span class="filter-empty-text">{t("tool.filterNoMatches")}</span>
+              <button type="button" class="filter-reset-btn" onclick={resetFilters}>
+                {t("tool.filterReset")}
+              </button>
+            </div>
+          {:else if phaseMode}
             <div class="outer-rail">
               <div class="rail-track" aria-hidden="true">
                 {#if isRunning}
@@ -719,17 +1070,17 @@
                 {/if}
               </div>
 
-              {#each chapters as chapter, idx (chapter.key)}
+              {#each visibleChapters as { chapter, index: idx, steps: displaySteps } (chapter.key)}
                 {@const isLast = idx === chapters.length - 1}
                 {@const isLiveChapter = isRunning && isLast}
-                {@const expanded = isChapterOpen(chapter, idx)}
+                {@const expanded = isEffectiveChapterOpen(chapter, idx)}
                 {@const peekId = !expanded ? expansion.peek.get(chapter.key) : undefined}
                 {@const peekStep = peekId
-                  ? chapter.steps.find((s) => s.message.id === peekId)
+                  ? displaySteps.find((s) => s.message.id === peekId)
                   : undefined}
-                {@const lastStep = chapter.steps.at(-1)}
+                {@const lastStep = displaySteps.at(-1)}
 
-                <section class="chapter-item">
+                <section class="chapter-item" data-chapter-key={chapter.key}>
                   <span
                     class="chapter-node"
                     data-tone={chapterTone(chapter, isLiveChapter)}
@@ -745,6 +1096,7 @@
                     class="chapter-shell"
                     class:is-live={isLiveChapter}
                     class:is-framed={expanded || Boolean(peekStep)}
+                    class:is-highlighted={highlightedChapterKey === chapter.key}
                   >
                     <div class="chapter-head">
                       <button
@@ -754,7 +1106,13 @@
                         onclick={() => toggleChapter(chapter, idx)}
                       >
                         <span class="chapter-title">{chapter.label ?? t("tool.chapter.steps")}</span>
-                        <span class="chapter-count tabular">{t("tool.stepCount", { count: chapter.steps.length })}</span>
+                        <span class="chapter-count tabular">
+                          {#if isFiltering && displaySteps.length !== chapter.steps.length}
+                            {displaySteps.length}/{chapter.steps.length}
+                          {:else}
+                            {t("tool.stepCount", { count: chapter.steps.length })}
+                          {/if}
+                        </span>
                         {#if chapter.linesChanged > 0}
                           <span class="step-badge tabular" data-tone="accent">
                             {t("tool.linesCount", { count: chapter.linesChanged })}
@@ -771,7 +1129,7 @@
 
                       {#if !expanded}
                         <div class="chapter-chips">
-                          {#each chapter.steps as step (step.message.id)}
+                          {#each displaySteps as step (step.message.id)}
                             {@const targetConv = resolveTargetConversationChip(step)}
                             {@const chipLabel = targetConv
                               ? targetConv.label
@@ -839,10 +1197,10 @@
                             <span class="rail-flow"></span>
                           {/if}
                         </div>
-                        {#each chapter.steps as step (step.message.id)}
+                        {#each displaySteps as step (step.message.id)}
                           {@render railStepRow(step, true, chapter.key)}
                         {/each}
-                        {#if isLiveChapter && liveSummary}
+                        {#if !isFiltering && isLiveChapter && liveSummary}
                           {@render liveStepRow(liveSummary, true)}
                         {/if}
                       </div>
@@ -858,10 +1216,10 @@
                   <span class="rail-flow"></span>
                 {/if}
               </div>
-              {#each views as step (step.message.id)}
+              {#each visibleFlatSteps as step (step.message.id)}
                 {@render railStepRow(step, false)}
               {/each}
-              {#if isRunning && liveSummary}
+              {#if !isFiltering && isRunning && liveSummary}
                 {@render liveStepRow(liveSummary, false)}
               {/if}
             </div>
@@ -1047,6 +1405,26 @@
     gap: 2px;
     flex-shrink: 0;
     white-space: nowrap;
+    border: none;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    padding: 1px 5px;
+    border-radius: 5px;
+    cursor: pointer;
+    box-sizing: border-box;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .crumb-item:hover,
+  .crumb-item:focus-visible {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+    outline: none;
+  }
+
+  .crumb-item:focus-visible {
+    box-shadow: 0 0 0 1.5px var(--accent);
   }
 
   .crumb-item.is-live {
@@ -1054,10 +1432,222 @@
     font-weight: 550;
   }
 
+  .crumb-item.is-err {
+    color: var(--status-danger);
+  }
+
+  .summary-breadcrumbs.is-dragging .crumb-item {
+    cursor: grabbing;
+  }
+
   .crumb-count {
     opacity: 0.72;
     font-size: 11px;
     flex-shrink: 0;
+  }
+
+  /* Inline filter toolbar for long tool groups */
+  .rail-filter-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 4px 0 6px 8px;
+    padding: 5px 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    min-width: 0;
+  }
+
+  .filter-chips {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px;
+    min-width: 0;
+  }
+
+  .filter-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-pill);
+    padding: 2px 8px;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11px;
+    font-weight: 500;
+    line-height: 1.4;
+    cursor: pointer;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .filter-chip:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .filter-chip.is-active {
+    background: var(--bg-surface-2);
+    border-color: var(--border-strong, var(--border-subtle));
+    color: var(--text-primary);
+    font-weight: 550;
+  }
+
+  .filter-chip.is-err {
+    color: var(--status-danger);
+    background: color-mix(in srgb, var(--status-danger) 8%, transparent);
+  }
+
+  .filter-chip.is-err:hover {
+    background: color-mix(in srgb, var(--status-danger) 14%, transparent);
+    color: var(--status-danger);
+  }
+
+  .filter-chip.is-err.is-active {
+    background: var(--status-danger-soft);
+    border-color: color-mix(in srgb, var(--status-danger) 40%, transparent);
+    color: var(--status-danger);
+  }
+
+  .filter-chip-count {
+    font-size: 10.5px;
+    opacity: 0.78;
+  }
+
+  .filter-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    min-width: 0;
+    flex: 1 1 180px;
+    justify-content: flex-end;
+  }
+
+  .filter-search {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    min-width: 110px;
+    max-width: 220px;
+    flex: 1 1 130px;
+    height: 24px;
+    padding: 0 6px;
+    gap: 5px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: var(--bg-code);
+    transition: border-color 0.14s ease;
+  }
+
+  .filter-search:focus-within {
+    border-color: var(--accent);
+  }
+
+  .filter-search-icon {
+    display: inline-flex;
+    color: var(--text-muted);
+    flex-shrink: 0;
+  }
+
+  .filter-search-input {
+    border: none;
+    background: transparent;
+    color: var(--text-primary);
+    font-size: 11.5px;
+    min-width: 0;
+    width: 100%;
+    padding: 0;
+    outline: none;
+  }
+
+  .filter-search-input::placeholder {
+    color: var(--text-muted);
+    opacity: 0.8;
+  }
+
+  .filter-clear-btn {
+    display: inline-grid;
+    place-items: center;
+    width: 16px;
+    height: 16px;
+    border: none;
+    border-radius: 4px;
+    padding: 0;
+    background: transparent;
+    color: var(--text-muted);
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease;
+  }
+
+  .filter-clear-btn:hover {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .filter-expand-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 24px;
+    padding: 0 8px;
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 11px;
+    font-weight: 500;
+    white-space: nowrap;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  }
+
+  .filter-expand-btn:hover:not(:disabled) {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+
+  .filter-expand-btn:disabled {
+    opacity: 0.45;
+    cursor: default;
+  }
+
+  .filter-empty {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin: 2px 0 4px 8px;
+    padding: 9px 12px;
+    border: 1px dashed var(--border-subtle);
+    border-radius: var(--radius-sm);
+    background: var(--bg-surface);
+    font-size: 12px;
+    color: var(--text-muted);
+  }
+
+  .filter-reset-btn {
+    border: 1px solid var(--border-subtle);
+    border-radius: 6px;
+    padding: 3px 9px;
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+    flex-shrink: 0;
+    transition: background 0.14s ease, border-color 0.14s ease;
+  }
+
+  .filter-reset-btn:hover {
+    background: var(--bg-elevated);
+    border-color: var(--border-strong, var(--border-subtle));
   }
 
   /* Outer & flat rails */
@@ -1149,7 +1739,7 @@
   .chapter-shell {
     border: 1px solid transparent;
     border-radius: var(--radius-md);
-    transition: border-color 0.18s ease, background 0.18s ease;
+    transition: border-color 0.24s ease, background 0.24s ease, box-shadow 0.24s ease;
     min-width: 0;
   }
 
@@ -1165,6 +1755,12 @@
   .chapter-shell.is-live {
     border-color: color-mix(in srgb, var(--status-running) 34%, var(--border-subtle));
     background: color-mix(in srgb, var(--status-running) 3.5%, var(--bg-surface));
+  }
+
+  .chapter-shell.is-highlighted {
+    border-color: color-mix(in srgb, var(--accent) 65%, var(--border-subtle));
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 20%, transparent);
+    background: color-mix(in srgb, var(--accent) 5%, var(--bg-surface));
   }
 
   .chapter-head {

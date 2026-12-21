@@ -22,7 +22,14 @@ export interface DiffStats {
 export interface DiffLine {
   kind: "hunk" | "add" | "del" | "ctx" | "meta";
   text: string;
+  oldLine?: number | null;
+  newLine?: number | null;
 }
+
+export type ToolStepFilterCategory = "all" | "errors" | "edits" | "commands" | "reads";
+
+export const TOOL_FILTER_MIN_STEPS = 6;
+export const TOOL_FILTER_ERROR_MIN_STEPS = 3;
 
 export interface ToolStepView {
   message: ChatMessage;
@@ -48,22 +55,112 @@ export interface PhaseChapter {
   linesChanged: number;
 }
 
+const HUNK_HEADER_RE = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
 export function parseDiffLines(diff: string): DiffLine[] {
+  let oldLine: number | null = null;
+  let newLine: number | null = null;
+
   return diff.split("\n").map((line) => {
     if (line.startsWith("@@ ") && line.includes(" @@")) {
-      return { kind: "hunk", text: line };
+      const match = HUNK_HEADER_RE.exec(line);
+      if (match) {
+        oldLine = Number.parseInt(match[1], 10);
+        newLine = Number.parseInt(match[2], 10);
+      } else {
+        oldLine = null;
+        newLine = null;
+      }
+      return { kind: "hunk", text: line, oldLine: null, newLine: null };
     }
-    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("... (")) {
-      return { kind: "meta", text: line };
+    if (
+      line.startsWith("+++") ||
+      line.startsWith("---") ||
+      line.startsWith("... (") ||
+      line.startsWith("\\ No newline")
+    ) {
+      return { kind: "meta", text: line, oldLine: null, newLine: null };
     }
     if (line.startsWith("+")) {
-      return { kind: "add", text: line };
+      const currentNew = newLine;
+      if (newLine !== null) newLine += 1;
+      return { kind: "add", text: line, oldLine: null, newLine: currentNew };
     }
     if (line.startsWith("-")) {
-      return { kind: "del", text: line };
+      const currentOld = oldLine;
+      if (oldLine !== null) oldLine += 1;
+      return { kind: "del", text: line, oldLine: currentOld, newLine: null };
     }
-    return { kind: "ctx", text: line };
+    if (oldLine !== null && newLine !== null) {
+      const currentOld = oldLine;
+      const currentNew = newLine;
+      oldLine += 1;
+      newLine += 1;
+      return { kind: "ctx", text: line, oldLine: currentOld, newLine: currentNew };
+    }
+    return { kind: "ctx", text: line, oldLine: null, newLine: null };
   });
+}
+
+export function shouldShowToolFilterBar(views: ToolStepView[]): boolean {
+  if (views.length >= TOOL_FILTER_MIN_STEPS) return true;
+  return views.length >= TOOL_FILTER_ERROR_MIN_STEPS && views.some((step) => step.failed);
+}
+
+export function matchesToolCategory(
+  step: ToolStepView,
+  category: ToolStepFilterCategory,
+): boolean {
+  switch (category) {
+    case "all":
+      return true;
+    case "errors":
+      return step.failed;
+    case "edits":
+      return step.kind === "edit" || step.kind === "replace" || Boolean(step.tool?.diff);
+    case "commands":
+      return step.kind === "run";
+    case "reads":
+      return step.kind === "inspect" || step.kind === "read";
+  }
+}
+
+export function countToolCategories(
+  views: ToolStepView[],
+): Record<ToolStepFilterCategory, number> {
+  const counts: Record<ToolStepFilterCategory, number> = {
+    all: views.length,
+    errors: 0,
+    edits: 0,
+    commands: 0,
+    reads: 0,
+  };
+  for (const step of views) {
+    if (matchesToolCategory(step, "errors")) counts.errors += 1;
+    if (matchesToolCategory(step, "edits")) counts.edits += 1;
+    if (matchesToolCategory(step, "commands")) counts.commands += 1;
+    if (matchesToolCategory(step, "reads")) counts.reads += 1;
+  }
+  return counts;
+}
+
+export function matchesToolQuery(
+  step: ToolStepView,
+  query: string,
+  chapterLabel?: string | null,
+): boolean {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return true;
+  const fields = [
+    step.intent,
+    step.chip,
+    step.tool?.target,
+    step.tool?.command,
+    step.phase,
+    chapterLabel ?? null,
+    step.tool?.error,
+  ];
+  return fields.some((value) => Boolean(value && value.toLowerCase().includes(needle)));
 }
 
 export function computeDiffStats(diff?: string): DiffStats | null {

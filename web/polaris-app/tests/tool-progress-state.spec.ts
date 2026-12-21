@@ -575,7 +575,7 @@ test('expansion state persists across same-conversation remounts and single-to-g
   await expect(page.locator(`#chat-message-${messages[0].id} .stream-out`)).toContainText('initial file contents');
 
   // Explicit user collapse also persists across channel remount.
-  await summaryBar.click();
+  await summaryBar.locator('.summary-count').click();
   await expect(summaryBar).toHaveAttribute('aria-expanded', 'false');
   await channelTabs.getByRole('tab', { name: /Group/ }).click();
   await channelTabs.getByRole('tab', { name: 'Assistant' }).click();
@@ -861,7 +861,7 @@ test('collapsing parent cascades to children by default and can be toggled in se
     messages: [lateFailed],
   });
 
-  await summaryBar.click();
+  await summaryBar.locator('.summary-count').click();
   await expect(summaryBar).toHaveAttribute('aria-expanded', 'true');
   await expect(firstChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
   await expect(secondChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'false');
@@ -905,8 +905,8 @@ test('collapsing parent cascades to children by default and can be toggled in se
   await expect(step1).toHaveAttribute('aria-expanded', 'true');
 
   // Collapsing & reopening Root preserves Chapter 0, Step 1, Chapter 1 peek, and Chapter 2.
-  await summaryBar.click();
-  await summaryBar.click();
+  await summaryBar.locator('.summary-count').click();
+  await summaryBar.locator('.summary-count').click();
   await expect(firstChapter.locator('.chapter-title-btn')).toHaveAttribute('aria-expanded', 'true');
   await expect(step1).toHaveAttribute('aria-expanded', 'true');
   await expect(secondChapter.locator('.chapter-peek')).toContainText('peekable config output');
