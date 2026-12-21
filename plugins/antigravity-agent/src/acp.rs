@@ -717,10 +717,11 @@ fn classify_http_status(rest: &str, final_flush: bool) -> Option<bool> {
             }
             return None;
         }
-        if !final_flush && bytes.iter().all(|b| b.is_ascii_digit()) {
-            if bytes.is_empty() || matches!(bytes[0], b'4' | b'5') {
-                return Some(false);
-            }
+        if !final_flush
+            && bytes.iter().all(|b| b.is_ascii_digit())
+            && (bytes.is_empty() || matches!(bytes[0], b'4' | b'5'))
+        {
+            return Some(false);
         }
         return None;
     }

@@ -8,7 +8,6 @@
 //!   `--disallowedTools <built-ins>`, and `--allowedTools mcp__polaris__*` so every workspace,
 //!   memory, and conversation action passes through Polaris's scoped MCP ledger.
 use std::{
-    fs,
     io::Write,
     path::Path,
     process::Stdio,
@@ -124,6 +123,7 @@ fn write_mcp_config(dir: &Path, server: &Server) -> Result<tempfile::NamedTempFi
         .tempfile_in(dir)?;
     #[cfg(unix)]
     {
+        use std::fs;
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(file.path(), fs::Permissions::from_mode(0o600));
     }

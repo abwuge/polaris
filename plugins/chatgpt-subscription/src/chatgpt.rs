@@ -807,6 +807,19 @@ async fn reply(
     let head = format!("HTTP/1.1 {status} {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'; style-src 'unsafe-inline'\r\nConnection: close\r\n\r\n", if status == 200 {"OK"} else {"Bad Request"}, body.len());
     socket.write_all(head.as_bytes()).await?;
     socket.write_all(body.as_bytes()).await?;
+    let _ = socket.shutdown().await;
+    // Drain residual unread request bytes briefly so Windows TCP closes with FIN instead of RST.
+    let mut drain = [0u8; 2048];
+    let _ = tokio::time::timeout(Duration::from_millis(100), async {
+        let mut drained = 0usize;
+        while drained < 65_536 {
+            match socket.read(&mut drain).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => drained += n,
+            }
+        }
+    })
+    .await;
     Ok(())
 }
 use polaris_core::ProviderProfile;

@@ -710,10 +710,10 @@ fn cleanup_stale_artifacts(dir: &Path, sweep_parts: bool) {
             } else {
                 cleanup_stale_artifacts(&path, sweep_parts);
             }
-        } else if meta.is_file() {
-            if is_staging_artifact(&name) || (sweep_parts && is_part_artifact(&name)) {
-                let _ = std::fs::remove_file(&path);
-            }
+        } else if meta.is_file()
+            && (is_staging_artifact(&name) || (sweep_parts && is_part_artifact(&name)))
+        {
+            let _ = std::fs::remove_file(&path);
         }
     }
 }

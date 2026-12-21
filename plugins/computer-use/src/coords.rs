@@ -362,6 +362,7 @@ pub fn select_display(displays: &[DisplayInfo], display_id: Option<u32>) -> Opti
 }
 
 /// Finds the display containing `point`, falling back to the main/first display.
+#[cfg(any(target_os = "macos", test))]
 pub fn display_for_point(displays: &[DisplayInfo], point: LogicalPoint) -> Option<&DisplayInfo> {
     displays
         .iter()
