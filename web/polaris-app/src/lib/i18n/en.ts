@@ -320,6 +320,7 @@ export const enMessages = {
   // ---- Chat Thread & Message Row & Composer ----
   "chat.nextStep": "Next step",
   "chat.fromConversation": "From conversation {id}",
+  "chat.fromConversationPrefix": "From conversation",
   "chat.toolOutput": "Tool output",
   "chat.briefAndResult": "Assignment & result",
   "chat.stopping": "Stopping…",

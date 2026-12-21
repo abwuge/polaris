@@ -14,6 +14,8 @@
   import type { AutonomousFeedbackKind, AutonomousItem } from "../lib/protocol/generated";
   import { isEditableEventTarget } from "../lib/autonomous-triage";
   import { assistantMainMessages, rootAssistant } from "../lib/chat";
+  import { copyPlainText } from "../lib/conversation-link";
+  import { normalizeCommitSubject } from "../lib/git-commits";
   import { t } from "../lib/i18n";
   import {
     composeAutonomousSubmission,
@@ -76,6 +78,42 @@
     return session.autonomous?.items.find((item) => item.id === target.item.id);
   });
   const liveItem = $derived(target.mode === "item" ? snapshotItem ?? target.item : null);
+  const itemCommitWorkspace = $derived(liveItem?.workspace?.trim() || session.activeWorkspace);
+  const resolvedItemCommit = $derived.by(() => {
+    const sha = liveItem?.commit_sha?.trim();
+    const ws = itemCommitWorkspace;
+    if (!sha || !ws) return null;
+    return session.getGitCommit(ws, sha) ?? null;
+  });
+  const itemCommitSubject = $derived(normalizeCommitSubject(resolvedItemCommit?.subject));
+  let copiedCommit = $state(false);
+  let copiedCommitTimer = 0;
+
+  $effect(() => {
+    const sha = liveItem?.commit_sha?.trim();
+    const ws = itemCommitWorkspace;
+    if (!sha || !ws || !session.connected) return;
+    untrack(() => session.requestGitCommits(ws, [sha]));
+  });
+
+  onDestroy(() => {
+    if (copiedCommitTimer) window.clearTimeout(copiedCommitTimer);
+  });
+
+  async function copyItemCommitSha(sha: string, shortHash?: string): Promise<void> {
+    try {
+      await copyPlainText(sha);
+      copiedCommit = true;
+      if (copiedCommitTimer) window.clearTimeout(copiedCommitTimer);
+      copiedCommitTimer = window.setTimeout(() => {
+        copiedCommit = false;
+        copiedCommitTimer = 0;
+      }, 1500);
+      session.notifyCommitCopied(shortHash || sha.slice(0, 8));
+    } catch {
+      // Ignore clipboard failures in restricted contexts.
+    }
+  }
   const noLongerActive = $derived(
     target.mode === "item" && target.item.status === "active" && !overrideTaskId &&
     !busy && session.autonomous != null && snapshotItem?.status !== "active",
@@ -772,9 +810,18 @@
               </span>
             {/if}
             {#if liveItem.commit_sha}
-              <code class="meta-sha" title={liveItem.commit_sha}>
-                {liveItem.commit_sha.slice(0, 8)}
-              </code>
+              {@const sha = liveItem.commit_sha}
+              {@const shortHash = resolvedItemCommit?.short_hash || sha.slice(0, 8)}
+              <button
+                type="button"
+                class="entity-chip entity-chip-commit entity-chip-compact meta-commit-btn"
+                title={t("markdown.commitBadgeTooltip", { hash: shortHash })}
+                data-commit-hash={shortHash}
+                data-copied={copiedCommit ? "1" : undefined}
+                onclick={() => void copyItemCommitSha(sha, shortHash)}
+              >
+                {itemCommitSubject || shortHash}
+              </button>
             {/if}
           </div>
         {/if}

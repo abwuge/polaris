@@ -1,5 +1,6 @@
 <script lang="ts">
-  import { Check, Copy, X } from "@lucide/svelte";
+  import { getContext } from "svelte";
+  import { Check, Copy, Link2, X } from "@lucide/svelte";
   import type { ToolStepView } from "../lib/tool-steps";
   import {
     formatCommandTimeoutSummary,
@@ -7,8 +8,21 @@
     parseDiffLines,
     toolKindLabel,
   } from "../lib/tool-steps";
+  import {
+    conversationTitleContext,
+    followConversationLink,
+    parseConversationTarget,
+    resolveConversationLink,
+    type ConversationTitleResolver,
+  } from "../lib/conversation-link";
   import { formatShortTime } from "../lib/format";
   import { t } from "../lib/i18n";
+  import EntityText from "./EntityText.svelte";
+
+  const resolveConversationTitle = getContext<ConversationTitleResolver | undefined>(
+    conversationTitleContext,
+  );
+  const desktop = typeof window !== "undefined" && Boolean(window.__POLARIS_BOOTSTRAP__);
 
   let {
     step,
@@ -28,6 +42,22 @@
   let stderrViewport = $state<HTMLPreElement>();
 
   const diffLines = $derived(step.tool?.diff ? parseDiffLines(step.tool.diff) : []);
+  const targetConversation = $derived.by(() => {
+    const parsed = parseConversationTarget(step.tool?.target);
+    if (!parsed) return null;
+    const link = resolveConversationLink(
+      parsed.taskId,
+      window.location,
+      desktop,
+      resolveConversationTitle,
+    );
+    if (!link) return null;
+    return {
+      ...parsed,
+      ...link,
+      tooltip: `${link.title} (${t("markdown.taskIdTooltip", { id: link.id })})`,
+    };
+  });
 
   $effect(() => {
     if (!stickToBottom) return;
@@ -54,7 +84,7 @@
   {#if showHeader}
     <div class="detail-head">
       <div class="detail-head-main">
-        <span class="detail-intent" data-quote-content>{step.intent}</span>
+        <span class="detail-intent" data-quote-content><EntityText text={step.intent} compact /></span>
         <span class="detail-meta tabular">
           {toolKindLabel(step.kind)} · {formatShortTime(step.message.timestamp)}{#if step.durationLabel} · {step.durationLabel}{/if}
         </span>
@@ -138,7 +168,34 @@
     <div class="code-box">
       {#if step.tool.target || step.tool.lines_changed !== undefined || step.diffStats}
         <div class="code-bar">
-          <span class="target-path" title={step.tool.target ?? ""}>{step.tool.target ?? toolKindLabel(step.kind)}</span>
+          {#if targetConversation}
+            <span class="target-path target-conv-wrap">
+              {#if targetConversation.prefix}
+                <span class="target-conv-prefix">{targetConversation.prefix}</span>
+              {/if}
+              <a
+                class="conversation-link entity-chip entity-chip-conv entity-chip-compact target-conv-link"
+                href={targetConversation.href}
+                title={targetConversation.tooltip}
+                data-conversation-id={targetConversation.id}
+                onclick={(event) => followConversationLink(event, targetConversation.href)}
+              >
+                <Link2 size={11} aria-hidden="true" />
+                <span>{targetConversation.title}</span>
+              </a>
+              {#if targetConversation.suffix}
+                <span class="target-conv-suffix">{targetConversation.suffix}</span>
+              {/if}
+            </span>
+          {:else}
+            <span class="target-path" title={step.tool.target ?? ""}>
+              {#if step.tool.target}
+                <EntityText text={step.tool.target} compact />
+              {:else}
+                {toolKindLabel(step.kind)}
+              {/if}
+            </span>
+          {/if}
           <div class="bar-right">
             {#if step.diffStats}
               <span class="diff-counts tabular">
@@ -317,6 +374,26 @@
     overflow-wrap: anywhere;
     white-space: pre-wrap;
     line-height: 1.48;
+  }
+
+  .target-conv-wrap {
+    font-family: inherit;
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .target-conv-prefix,
+  .target-conv-suffix {
+    color: var(--text-secondary);
+    font-weight: 520;
+  }
+
+  .target-conv-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
   }
 
   .copy-btn {

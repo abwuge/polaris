@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
   import type { ToolGroupState } from "../lib/session.svelte";
   import type { AutoCollapsePauseReason, RecentRunTracker } from "../lib/recent-runs.svelte";
   import {
@@ -12,6 +12,7 @@
     GitBranch,
     Image,
     Layers,
+    Link2,
     MessageSquare,
     Plug,
     Search,
@@ -19,6 +20,16 @@
   } from "@lucide/svelte";
   import type { ChatMessage, ChatQuoteSource, ToolStepKind } from "../lib/protocol/generated";
   import { formatShortTime } from "../lib/format";
+  import {
+    conversationReferenceContext,
+    conversationTitleContext,
+    followConversationLink,
+    formatDocumentEntitiesPlainText,
+    parseConversationTarget,
+    resolveConversationLink,
+    type ConversationReferenceResolver,
+    type ConversationTitleResolver,
+  } from "../lib/conversation-link";
   import { t } from "../lib/i18n";
   import { uiPreferences } from "../lib/ui-preferences.svelte";
   import {
@@ -30,6 +41,7 @@
     type PhaseChapter,
     type ToolStepView,
   } from "../lib/tool-steps";
+  import EntityText from "./EntityText.svelte";
   import ToolStepDetail from "./ToolStepDetail.svelte";
 
   let {
@@ -158,7 +170,55 @@
     };
   }
 
-  function handleSummaryClick(): void {
+  const resolveConversationTitle = getContext<ConversationTitleResolver | undefined>(
+    conversationTitleContext,
+  );
+  const resolveConversationReference = getContext<ConversationReferenceResolver | undefined>(
+    conversationReferenceContext,
+  );
+  const desktop = typeof window !== "undefined" && Boolean(window.__POLARIS_BOOTSTRAP__);
+
+  type ResolvedTargetChip = {
+    id: string;
+    href: string;
+    label: string;
+    tooltip: string;
+  };
+
+  function resolveTargetConversationChip(step: ToolStepView): ResolvedTargetChip | null {
+    const target = step.tool?.target;
+    if (!target) return null;
+    const parsed = parseConversationTarget(target);
+    if (!parsed) return null;
+    const link = resolveConversationLink(
+      parsed.taskId,
+      window.location,
+      desktop,
+      resolveConversationTitle,
+    );
+    if (!link) return null;
+    const parts = [parsed.prefix, link.title, parsed.suffix].filter(Boolean);
+    const label = parts.length > 1 ? `${parts[0]} · ${parts.slice(1).join(" ")}` : link.title;
+    return {
+      id: link.id,
+      href: link.href,
+      label,
+      tooltip: `${link.title} (${t("markdown.taskIdTooltip", { id: link.id })})`,
+    };
+  }
+
+  function formatPlainEntityText(value: string): string {
+    return formatDocumentEntitiesPlainText(value, window.location, {
+      desktop,
+      resolveTitle: resolveConversationTitle,
+      resolveReference: resolveConversationReference,
+    });
+  }
+
+  function handleSummaryClick(event: MouseEvent): void {
+    if (event.target instanceof Element && event.target.closest("a, button")) {
+      return;
+    }
     if (suppressSummaryClick) {
       suppressSummaryClick = false;
       return;
@@ -167,6 +227,7 @@
   }
 
   function handleSummaryKeydown(event: KeyboardEvent): void {
+    if (event.target !== event.currentTarget) return;
     if (event.key === "Enter" || event.key === " ") {
       event.preventDefault();
       toggleRoot();
@@ -453,6 +514,7 @@
   {@const autoExpanded = isAutoExpanded(step.message.id, chapterKey)}
   {@const expanded = expansion.steps.has(step.message.id) || autoExpanded}
   {@const tone = stepTone(step)}
+  {@const targetConv = resolveTargetConversationChip(step)}
   <article
     class="msg is-tool rail-step"
     class:is-sub={subRail}
@@ -469,16 +531,45 @@
       class:is-open={expanded}
       use:holdAutoCollapse={{ id: step.message.id, chapterKey }}
     >
-      <button
-        type="button"
+      <div
+        role="button"
+        tabindex="0"
         class="rail-step-head"
         aria-expanded={expanded}
-        onclick={() => toggleStep(step.message.id, chapterKey)}
+        onclick={(event) => {
+          if (event.target instanceof Element && event.target.closest("a, button")) return;
+          toggleStep(step.message.id, chapterKey);
+        }}
+        onkeydown={(event) => {
+          if (event.target !== event.currentTarget) return;
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            toggleStep(step.message.id, chapterKey);
+          }
+        }}
       >
         <span class="rail-step-left">
-          <span class="rail-step-intent" data-quote-content>{step.intent}</span>
-          {#if step.chip}
-            <span class="step-chip" title={step.chipTitle ?? step.chip}>{step.chip}</span>
+          <span class="rail-step-intent" data-quote-content>
+            <EntityText text={step.intent} stopPropagation compact />
+          </span>
+          {#if targetConv}
+            <a
+              class="step-chip step-chip-link conversation-link"
+              href={targetConv.href}
+              title={targetConv.tooltip}
+              data-conversation-id={targetConv.id}
+              onclick={(event) => {
+                event.stopPropagation();
+                followConversationLink(event, targetConv.href);
+              }}
+            >
+              <Link2 size={11} aria-hidden="true" />
+              <span class="step-chip-link-text">{targetConv.label}</span>
+            </a>
+          {:else if step.chip}
+            <span class="step-chip" title={step.chipTitle ? formatPlainEntityText(step.chipTitle) : step.chip}>
+              <EntityText text={step.chip} interactive={false} compact />
+            </span>
           {/if}
         </span>
         <span class="rail-step-right">
@@ -515,7 +606,7 @@
           {/if}
           <span class="rail-chevron" class:is-open={expanded}><ChevronDown size={13} /></span>
         </span>
-      </button>
+      </div>
 
       {#if expanded}
         <div class="rail-step-body">
@@ -533,7 +624,7 @@
       <span class="pulse-dot"></span>
     </span>
     <div class="live-row-content">
-      <span class="shimmer-text">{summary}</span>
+      <span class="shimmer-text"><EntityText text={summary} stopPropagation compact /></span>
     </div>
   </div>
 {/snippet}
@@ -595,7 +686,11 @@
             </div>
           {:else}
             <span class="summary-latest">
-              {isRunning && liveSummary ? liveSummary : latest.intent}
+              <EntityText
+                text={isRunning && liveSummary ? liveSummary : latest.intent}
+                stopPropagation
+                compact
+              />
             </span>
           {/if}
         </span>
@@ -677,25 +772,34 @@
                       {#if !expanded}
                         <div class="chapter-chips">
                           {#each chapter.steps as step (step.message.id)}
-                            {@const chipLabel = step.chip ?? step.intent}
+                            {@const targetConv = resolveTargetConversationChip(step)}
+                            {@const chipLabel = targetConv
+                              ? targetConv.label
+                              : formatPlainEntityText(step.chip ?? step.intent)}
+                            {@const intentTitle = formatPlainEntityText(step.intent)}
                             <button
                               type="button"
                               class="mini-chip"
                               class:is-active={peekId === step.message.id}
                               class:is-err={step.failed}
-                              title={step.tool?.timeout ? `${step.intent} · ${formatCommandTimeoutSummary(step.tool.timeout)}` : step.intent}
+                              class:is-conv={Boolean(targetConv)}
+                              title={step.tool?.timeout ? `${intentTitle} · ${formatCommandTimeoutSummary(step.tool.timeout)}` : intentTitle}
                               onclick={(event) => togglePeek(chapter.key, step.message.id, event)}
                             >
                               {#if step.failed}
                                 <span class="mini-chip-dot" aria-hidden="true"></span>
                               {/if}
-                              <span>{chipLabel}</span>
+                              <span class="mini-chip-label">{chipLabel}</span>
                             </button>
                           {/each}
                         </div>
                       {:else}
                         <span class="chapter-subtitle" class:shimmer-text={isLiveChapter}>
-                          {isLiveChapter && liveSummary ? liveSummary : lastStep?.intent ?? ""}
+                          <EntityText
+                            text={isLiveChapter && liveSummary ? liveSummary : lastStep?.intent ?? ""}
+                            stopPropagation
+                            compact
+                          />
                         </span>
                       {/if}
 
@@ -1139,6 +1243,19 @@
     color: var(--text-primary);
   }
 
+  .mini-chip.is-conv {
+    font-family: inherit;
+    color: var(--link-color);
+    background: var(--status-info-soft);
+    border-color: color-mix(in srgb, var(--link-color) 24%, transparent);
+  }
+
+  .mini-chip-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 180px;
+  }
+
   .mini-chip-dot {
     width: 5px;
     height: 5px;
@@ -1315,6 +1432,38 @@
     white-space: nowrap;
     max-width: 210px;
     flex-shrink: 1;
+  }
+
+  .step-chip-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: inherit;
+    font-weight: 520;
+    color: var(--link-color);
+    background: var(--status-info-soft);
+    border: 1px solid color-mix(in srgb, var(--link-color) 28%, transparent);
+    text-decoration: none;
+    max-width: 260px;
+    transition: background 0.12s ease, border-color 0.12s ease;
+  }
+
+  .step-chip-link:hover,
+  .step-chip-link:focus-visible {
+    background: color-mix(in srgb, var(--link-color) 18%, transparent);
+    border-color: color-mix(in srgb, var(--link-color) 48%, transparent);
+    text-decoration: none;
+  }
+
+  .step-chip-link :global(svg) {
+    flex-shrink: 0;
+  }
+
+  .step-chip-link-text {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    min-width: 0;
   }
 
   .rail-step-right {

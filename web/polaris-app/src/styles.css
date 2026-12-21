@@ -1585,3 +1585,71 @@ dialog.modal::backdrop {
   outline-offset: -1px;
   border-radius: var(--radius-sm);
 }
+
+/* Readable clickable conversation links and Git commit badges */
+.entity-chip {
+  display: inline;
+  padding: 0.06em 0.44em;
+  border-radius: 5px;
+  font-size: 0.92em;
+  font-weight: 500;
+  line-height: 1.45;
+  box-decoration-break: clone;
+  -webkit-box-decoration-break: clone;
+  transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+}
+
+.entity-chip.entity-chip-compact {
+  padding: 0.02em 0.38em;
+  font-size: 0.95em;
+  line-height: 1.35;
+}
+
+a.entity-chip-conv,
+.entity-chip-conv {
+  color: var(--link-color);
+  background: var(--status-info-soft);
+  border: 1px solid color-mix(in srgb, var(--link-color) 28%, transparent);
+  text-decoration: none;
+}
+
+a.entity-chip-conv:hover,
+a.entity-chip-conv:focus-visible {
+  background: color-mix(in srgb, var(--link-color) 18%, transparent);
+  border-color: color-mix(in srgb, var(--link-color) 48%, transparent);
+  text-decoration: none;
+}
+
+button.entity-chip-commit,
+.entity-chip-commit {
+  font-family: inherit;
+  height: auto;
+  min-height: 0;
+  vertical-align: baseline;
+  color: var(--status-success);
+  background: var(--status-success-soft);
+  border: 1px solid color-mix(in srgb, var(--status-success) 30%, transparent);
+  cursor: pointer;
+}
+
+button.entity-chip-commit:hover:not(:disabled),
+button.entity-chip-commit:focus-visible,
+.entity-chip-commit:hover,
+.entity-chip-commit:focus-visible {
+  background: color-mix(in srgb, var(--status-success) 20%, transparent);
+  border-color: color-mix(in srgb, var(--status-success) 52%, transparent);
+}
+
+.entity-chip-commit[data-copied="1"] {
+  border-color: var(--status-success);
+  box-shadow: 0 0 0 2px var(--status-success-soft);
+}
+
+.entity-chip.is-static {
+  cursor: inherit;
+}
+
+.entity-chip:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

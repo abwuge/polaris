@@ -419,3 +419,262 @@ test('titleizes backticked conversation links, task UUIDs/unique short prefixes,
   await convChips.nth(0).click();
   await expect.poll(() => opened).toEqual([hostId, targetAId]);
 });
+
+test('renders clickable conversation title links in peer message headers, tool step rows/chips/details, and summary cards', async ({ page }) => {
+  const hostId = '11111111-2222-4333-8444-555555555555';
+  const peerId = 'b550eb5d-c194-4708-8ff3-2c81d8b5d9be';
+  const auditId = '9d79d1a2-4950-43cf-93d7-111122223333';
+  const peerTitle = '解耦任务执行与交互式签名合入';
+  const auditTitle = '只读巡查：核心安全与可靠性审查';
+  const workspace = '/workspace/polaris';
+  const commitShort = 'c72c5b0';
+  const commitFull = 'c72c5b0123456789abcdef0123456789abcdef01';
+  const commitSubject = 'fix(webrtc): harden signaling relay';
+  const opened: string[] = [];
+
+  const assistantId = 'assistant';
+  const hostSnapshot = {
+    ...makeSnapshot(hostId, '清理并完成历史巡查与遗留任务', '清理并完成历史巡查与遗留任务'),
+    agents: [
+      {
+        id: assistantId,
+        task_id: hostId,
+        parent_id: null,
+        role: 'assistant' as const,
+        model_binding: null,
+        title: 'Assistant',
+        instruction: '',
+        verification: null,
+        status: 'succeeded' as const,
+        result: '',
+      },
+    ],
+  };
+  const messages: ChatMessage[] = [
+    {
+      id: 'tool-audit-read',
+      task_id: hostId,
+      seq: 1,
+      sender: { type: 'role', role: assistantId },
+      recipients: [],
+      kind: 'tool',
+      content: `读取对话 ${auditId}`,
+      tool: {
+        kind: 'conversation',
+        intent: '读取只读审计 9d79d1a2 结论',
+        target: `对话 ${auditId}`,
+        output: '审计已完成',
+        duration_ms: 2,
+      },
+      private: false,
+      reply_to: null,
+      quote: null,
+      deliveries: [],
+      timestamp: '2026-12-21T07:56:00Z',
+    },
+    {
+      id: 'tool-fallback-read',
+      task_id: hostId,
+      seq: 2,
+      sender: { type: 'role', role: assistantId },
+      recipients: [],
+      kind: 'tool',
+      content: `读取对话 ${peerId}`,
+      private: false,
+      reply_to: null,
+      quote: null,
+      deliveries: [],
+      timestamp: '2026-12-21T07:56:10Z',
+    },
+    {
+      id: 'peer-coord-msg',
+      task_id: hostId,
+      seq: 3,
+      sender: { type: 'conversation', role: { task_id: peerId, agent_id: assistantId } },
+      recipients: [assistantId],
+      kind: 'message',
+      content: '收到，已确认由我这边统一构建与平滑重启。',
+      private: false,
+      reply_to: null,
+      quote: null,
+      deliveries: [],
+      timestamp: '2026-12-21T07:57:00Z',
+    },
+    {
+      id: 'summary-card-msg',
+      task_id: hostId,
+      seq: 4,
+      sender: { type: 'role', role: assistantId },
+      recipients: [],
+      kind: 'delivery',
+      content: [
+        '```polaris-summary',
+        'title: 汇总 9d79d1a2 进度',
+        'status: ok',
+        `summary: 已同步 ${peerId} 与提交 ${commitShort}`,
+        'metrics:',
+        `  - 关联提交: ${commitShort}`,
+        '```',
+      ].join('\n'),
+      private: false,
+      reply_to: null,
+      quote: null,
+      deliveries: [],
+      timestamp: '2026-12-21T07:58:00Z',
+    },
+  ];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') {
+        return {
+          type: 'task_list',
+          tasks: [
+            { ...makeTask(hostId, '清理并完成历史巡查与遗留任务'), workspace },
+            { ...makeTask(peerId, peerTitle), workspace },
+            { ...makeTask(auditId, auditTitle), workspace },
+          ],
+        };
+      }
+      if (command.type === 'subscribe_task') {
+        opened.push(command.task_id);
+        if (command.task_id === hostId) {
+          return { ...hostSnapshot, workspace, messages };
+        }
+        const title = command.task_id === peerId ? peerTitle : auditTitle;
+        return { ...makeSnapshot(command.task_id, title, title, []), workspace };
+      }
+      if (command.type === 'get_task_chat') {
+        return { type: 'task_chat', task_id: command.task_id, messages: command.task_id === hostId ? messages : [] };
+      }
+      if (command.type === 'resolve_git_commits') {
+        const commits: Record<string, { hash: string; short_hash: string; subject: string }> = {};
+        if (command.hashes.includes(commitShort)) {
+          commits[commitShort] = { hash: commitFull, short_hash: commitShort, subject: commitSubject };
+        }
+        return { type: 'git_commits_resolved', workspace: command.workspace, commits };
+      }
+    },
+  });
+
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: '清理并完成历史巡查与遗留任务' }).click();
+
+  // 1. Peer coordination message header shows clickable conversation title link instead of raw 8-char hash.
+  const peerMsg = page.locator('#chat-message-peer-coord-msg');
+  const senderLink = peerMsg.locator('.msg-sender a.sender-conv-link');
+  await expect(senderLink).toHaveText(peerTitle);
+  await expect(senderLink).toHaveAttribute('title', `Task ID: ${peerId}`);
+  await expect(peerMsg.locator('.msg-sender')).not.toContainText('b550eb5d');
+
+  // 2. SummaryCard renders conversation links and Git commit badges instead of raw hashes.
+  const summaryCard = page.locator('#chat-message-summary-card-msg [data-rich-block="summary"]');
+  await expect(summaryCard.locator('.sc-title a.entity-chip-conv')).toHaveText(auditTitle);
+  await expect(summaryCard.locator('.sc-summary a.entity-chip-conv')).toHaveText(peerTitle);
+  await expect(summaryCard.locator('.sc-summary .entity-chip-commit')).toHaveText(commitSubject);
+  await expect(summaryCard.locator('.sc-metrics .entity-chip-commit')).toHaveText(commitSubject);
+
+  // 3. Expand tool group to verify tool rows, intent links, target chips, and expanded ToolStepDetail.
+  await page.locator('.rail-summary-bar').click();
+
+  const auditRow = page.locator('#chat-message-tool-audit-read');
+  const intentLink = auditRow.locator('.rail-step-intent a.entity-chip-conv');
+  const chipLink = auditRow.locator('a.step-chip-link');
+  await expect(intentLink).toHaveText(auditTitle);
+  await expect(auditRow.locator('.rail-step-intent')).not.toContainText('9d79d1a2');
+  await expect(chipLink).toContainText(`对话 · ${auditTitle}`);
+  await expect(chipLink).not.toContainText('9d79d1a2');
+
+  // Fallback tool step without structured ToolStep also resolves "读取对话 <uuid>".
+  const fallbackRow = page.locator('#chat-message-tool-fallback-read');
+  await expect(fallbackRow.locator('.rail-step-intent a.entity-chip-conv')).toHaveText(peerTitle);
+  await expect(fallbackRow.locator('.rail-step-intent')).not.toContainText(peerId);
+
+  // Clicking non-link area of the tool row expands ToolStepDetail, which also shows clickable conversation link.
+  await auditRow.locator('.rail-step-right').click();
+  const detailTargetLink = auditRow.locator('.rail-step-body .target-conv-link');
+  await expect(detailTargetLink).toHaveText(auditTitle);
+  await expect(auditRow.locator('.rail-step-body .code-bar')).not.toContainText(auditId);
+
+  // Clicking the target chip hyperlink navigates straight to the target conversation.
+  await chipLink.click();
+  await expect.poll(() => opened).toEqual([hostId, auditId]);
+  await expect(page.getByRole('heading', { name: auditTitle })).toBeVisible();
+
+  // Navigate back to host and click peer sender hyperlink.
+  await page.locator('[data-section="recent"] .task-item').filter({ hasText: '清理并完成历史巡查与遗留任务' }).click();
+  await page.locator('#chat-message-peer-coord-msg .msg-sender a.sender-conv-link').click();
+  await expect.poll(() => opened).toEqual([hostId, auditId, hostId, peerId]);
+  await expect(page.getByRole('heading', { name: peerTitle })).toBeVisible();
+});
+
+test('renders clickable conversation links in MemoryPanel recall usages and background jobs', async ({ page }) => {
+  const taskId = '6ca0dae1-81b3-4eb9-81ef-999988887777';
+  const taskTitle = '优化记忆检索排序算法';
+  const opened: string[] = [];
+
+  await openFixtureApp(page, {
+    command(command) {
+      if (command.type === 'list_tasks') {
+        return { type: 'task_list', tasks: [makeTask(taskId, taskTitle)] };
+      }
+      if (command.type === 'subscribe_task') {
+        opened.push(command.task_id);
+        return makeSnapshot(command.task_id, taskTitle, taskTitle, []);
+      }
+      if (command.type === 'get_memories') {
+        return {
+          type: 'memory_snapshot',
+          snapshot: {
+            records: [],
+            revisions: [],
+            changes: [],
+            evidence: [],
+            index_status: 'disabled',
+            usages: [
+              {
+                id: 'usage-1',
+                task_id: taskId,
+                created_at: '2026-12-21T08:00:00Z',
+                packet: {
+                  role: 'assistant',
+                  scope: '/workspace/polaris',
+                  estimated_chars: 120,
+                  items: [],
+                },
+                excluded: {},
+              },
+            ],
+            jobs: [
+              {
+                id: 'job-1',
+                task_id: taskId,
+                status: 'succeeded',
+                attempts: 1,
+                message: null,
+                input_tokens: 100,
+                output_tokens: 20,
+                cached_input_tokens: 0,
+                tokens_used: 120,
+                unconfirmed_tokens: 0,
+              },
+            ],
+          },
+        };
+      }
+    },
+  });
+
+  await page.getByRole('button', { name: /Memory/i }).click();
+  await page.getByRole('button', { name: /Recalls/i }).click();
+  const recallLink = page.locator('.recall-head a.conversation-link');
+  await expect(recallLink).toHaveText(taskTitle);
+  await expect(page.locator('.recall-head')).not.toContainText('6ca0dae1');
+
+  await page.getByRole('button', { name: /Background Jobs/i }).click();
+  const jobLink = page.locator('a.conversation-link', { hasText: taskTitle });
+  await expect(jobLink).toBeVisible();
+  await jobLink.click();
+
+  await expect.poll(() => opened).toEqual([taskId]);
+  await expect(page.getByRole('heading', { name: taskTitle })).toBeVisible();
+});

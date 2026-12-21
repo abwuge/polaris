@@ -50,6 +50,7 @@
     tDynamic,
   } from "../lib/i18n";
   import ArtifactAttachment from "./ArtifactAttachment.svelte";
+  import EntityText from "./EntityText.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
   import PendingFiles from "./PendingFiles.svelte";
   import Markdown from "./Markdown.svelte";
@@ -424,6 +425,7 @@
           fallbackResult: result,
           deliveredMessageId,
           createdAt: taskCreatedAt,
+          resolveConversationTitle: (id) => session.conversationTitle(id),
         })
       : [],
   );
@@ -561,7 +563,7 @@
     if (source.type === "result") return t("role.assistant");
     if (source.type === "autonomous_item") return t("msg.launchpadCard");
     const found = session.messages.find((m) => m.id === source.message_id);
-    return found ? senderLabel(found.sender, session.agents) : "";
+    return found ? senderLabel(found.sender, session.agents, (id) => session.conversationTitle(id)) : "";
   }
 
   function jumpToQuote(source: Exclude<ChatQuoteSource, { type: "autonomous_item" }>): void {
@@ -1327,7 +1329,9 @@
             )}
             aria-hidden="true"
           ></span>
-          <span class="thinking-placeholder-text">{thinkingPlaceholder}</span>
+          <span class="thinking-placeholder-text">
+            <EntityText text={thinkingPlaceholder} compact />
+          </span>
         </div>
       {/if}
 

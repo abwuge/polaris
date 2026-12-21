@@ -1026,6 +1026,7 @@
       assistantId: assistant?.id,
       deliveredMessageId: deliveredMessage?.id,
       resolveChannelLabel: displayChannelLabel,
+      resolveConversationTitle: (id: string) => session.conversationTitle(id),
     };
     const content =
       opts.format === "markdown"

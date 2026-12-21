@@ -25,7 +25,11 @@
   import { memberLabel, senderLabel } from "../lib/chat";
   import { agentStatusDetail, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
-  import { formatConversationLinksPlainText } from "../lib/conversation-link";
+  import {
+    followConversationLink,
+    formatDocumentEntitiesPlainText,
+    resolveConversationLink,
+  } from "../lib/conversation-link";
   import AutonomousCardQuote from "./AutonomousCardQuote.svelte";
   import Markdown from "./Markdown.svelte";
   import ImagePreviews from "./ImagePreviews.svelte";
@@ -89,7 +93,20 @@
     }
     return sender.type;
   });
-  const name = $derived(senderLabel(message.sender, session.agents));
+  const desktop = typeof window !== "undefined" && Boolean(window.__POLARIS_BOOTSTRAP__);
+  const name = $derived(
+    senderLabel(message.sender, session.agents, (id) => session.conversationTitle(id)),
+  );
+  const senderConversation = $derived(
+    message.sender.type === "conversation"
+      ? resolveConversationLink(
+          message.sender.role.task_id,
+          window.location,
+          desktop,
+          (id) => session.conversationTitle(id),
+        )
+      : null,
+  );
   const roleName = (id: AgentId) => memberLabel(session.agents, id);
 
   const isCompactDelegation = $derived(
@@ -161,7 +178,14 @@
         <span class="quote-sender">{quoteSender}</span>
       {/if}
       <blockquote class="message-quote">
-        {formatConversationLinksPlainText(quote.text, window.location, (id) => session.conversationTitle(id))}
+        {formatDocumentEntitiesPlainText(quote.text, window.location, {
+          desktop,
+          resolveTitle: (id) => session.conversationTitle(id),
+          resolveReference: (ref) => session.resolveConversationReference(ref),
+          resolveGitCommit: session.activeWorkspace
+            ? (hash) => session.getGitCommit(session.activeWorkspace, hash)
+            : undefined,
+        })}
       </blockquote>
     </button>
   {/if}
@@ -258,7 +282,18 @@
         <div class="msg-header">
           {#if !isUser}
             <strong class="msg-sender">
-              {#if message.sender.type === "conversation"}
+              {#if senderConversation}
+                <span class="sender-from-conv">
+                  <span class="sender-from-prefix">{t("chat.fromConversationPrefix")}</span>
+                  <a
+                    class="conversation-link entity-chip entity-chip-conv sender-conv-link"
+                    href={senderConversation.href}
+                    title={t("markdown.taskIdTooltip", { id: senderConversation.id })}
+                    data-conversation-id={senderConversation.id}
+                    onclick={(event) => followConversationLink(event, senderConversation.href)}
+                  >{senderConversation.title}</a>
+                </span>
+              {:else if message.sender.type === "conversation"}
                 <span title={message.sender.role.task_id}>{name}</span>
               {:else}
                 {name}
@@ -584,6 +619,27 @@
     font-size: 13.5px;
     font-weight: 620;
     color: var(--text-primary);
+  }
+
+  .sender-from-conv {
+    display: inline-flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 5px;
+    max-width: 100%;
+  }
+
+  .sender-from-prefix {
+    font-weight: 560;
+    color: var(--text-secondary);
+  }
+
+  .sender-conv-link {
+    max-width: min(440px, 100%);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 560;
   }
 
   .msg-time {

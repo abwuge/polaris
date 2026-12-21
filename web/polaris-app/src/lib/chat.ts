@@ -40,10 +40,15 @@ export function senderKey(sender: ChatSender): string {
   return `conversation:${sender.role.task_id}`;
 }
 
-export function senderLabel(sender: ChatSender, nodes: AgentNode[]): string {
+export function senderLabel(
+  sender: ChatSender,
+  nodes: AgentNode[],
+  resolveConversationTitle?: (id: string) => string | null,
+): string {
   if (sender.type === "user") return t("common.you");
   if (sender.type === "role") return memberLabel(nodes, sender.role);
-  return t("chat.fromConversation", { id: sender.role.task_id.slice(0, 8) });
+  const title = resolveConversationTitle?.(sender.role.task_id)?.trim();
+  return t("chat.fromConversation", { id: title || sender.role.task_id.slice(0, 8) });
 }
 
 export function isInteraction(message: ChatMessage, deliveredMessageId?: string): boolean {

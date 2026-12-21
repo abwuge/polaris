@@ -24,7 +24,7 @@
   import { memberLabel } from "../lib/chat";
   import {
     followConversationLink,
-    formatConversationLinksPlainText,
+    formatDocumentEntitiesPlainText,
     pastedConversationLink,
   } from "../lib/conversation-link";
   import { agentStatusLabel, t } from "../lib/i18n";
@@ -390,7 +390,14 @@
           <span class="draft-quote-sender">{t("composer.replyTo", { who: quoteSender })}</span>
         {/if}
         <blockquote class="message-quote">
-          {formatConversationLinksPlainText(draftQuote.text, window.location, (id) => session.conversationTitle(id))}
+          {formatDocumentEntitiesPlainText(draftQuote.text, window.location, {
+            desktop: Boolean(window.__POLARIS_BOOTSTRAP__),
+            resolveTitle: (id) => session.conversationTitle(id),
+            resolveReference: (ref) => session.resolveConversationReference(ref),
+            resolveGitCommit: session.activeWorkspace
+              ? (hash) => session.getGitCommit(session.activeWorkspace, hash)
+              : undefined,
+          })}
         </blockquote>
       </div>
       <button

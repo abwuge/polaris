@@ -3,6 +3,7 @@
   import type { Session } from "../lib/session.svelte";
   import { memberLabel } from "../lib/chat";
   import { i18n, t } from "../lib/i18n";
+  import EntityText from "./EntityText.svelte";
   import InfoHint from "./InfoHint.svelte";
 
   let { session, reviewer }: { session: Session; reviewer: AgentNode } = $props();
@@ -88,7 +89,7 @@
     <h4>{label}</h4>
     <ul>
       {#each values as value}
-        <li>{#if commands}<code>{value}</code>{:else}{value}{/if}</li>
+        <li>{#if commands}<code>{value}</code>{:else}<EntityText text={value} compact />{/if}</li>
       {/each}
     </ul>
   {/if}
@@ -127,7 +128,7 @@
   {/if}
   {#if !latest && reviewer.result.trim()}
     <h4>{t("qa.memberResultSummary")}</h4>
-    <p>{reviewer.result}</p>
+    <p><EntityText text={reviewer.result} compact /></p>
   {/if}
 
   {#each history.reviews as { seq, timestamp: date, kind: review }, index (seq)}
@@ -141,7 +142,7 @@
       </summary>
       <div class="body">
         <h4>{review.passed ? t("qa.passReason") : t("qa.rejectReason")}</h4>
-        <p class="reason">{review.reason.trim() || t("qa.noReason")}</p>
+        <p class="reason"><EntityText text={review.reason.trim() || t("qa.noReason")} compact /></p>
 
         {#if checkBadges.length || evidenceGroups.files.length}
           <div class="badge-row" aria-label={t("qa.checks")}>

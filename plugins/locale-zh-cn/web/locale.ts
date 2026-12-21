@@ -320,6 +320,7 @@ const messages: Record<string, string> = {
   // ---- Chat Thread & Message Row & Composer ----
   "chat.nextStep": "执行下一步",
   "chat.fromConversation": "来自对话 {id}",
+  "chat.fromConversationPrefix": "来自对话",
   "chat.toolOutput": "工具输出",
   "chat.briefAndResult": "职责与结果",
   "chat.stopping": "停止中…",

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { untrack } from "svelte";
+  import { getContext, untrack } from "svelte";
   import {
     RefreshCw,
     Plus,
@@ -43,6 +43,21 @@
     tDynamic,
   } from "./lib/i18n";
   import { formatDateTime, shortPath, formatTokens } from "./lib/format";
+  import {
+    conversationTitleContext,
+    followConversationLink,
+    resolveConversationLink,
+    type ConversationTitleResolver,
+  } from "./lib/conversation-link";
+
+  const resolveConversationTitle = getContext<ConversationTitleResolver | undefined>(
+    conversationTitleContext,
+  );
+  const desktop = typeof window !== "undefined" && Boolean(window.__POLARIS_BOOTSTRAP__);
+
+  function resolveTaskLink(taskId: string | null | undefined) {
+    return resolveConversationLink(taskId, window.location, desktop, resolveConversationTitle);
+  }
 
 
 
@@ -1283,9 +1298,22 @@
               <header class="row-between recall-head">
                 <div class="row-gap">
                   <strong>{u.packet.role}</strong>
-                  <span class="pill sm-pill mono">
-                    {t("memory.taskRef", { id: u.task_id.slice(0, 8) })}
-                  </span>
+                  {#if resolveTaskLink(u.task_id)}
+                    {@const taskLink = resolveTaskLink(u.task_id)!}
+                    <a
+                      class="conversation-link entity-chip entity-chip-conv entity-chip-compact"
+                      href={taskLink.href}
+                      title={t("markdown.taskIdTooltip", { id: taskLink.id })}
+                      data-conversation-id={taskLink.id}
+                      onclick={(event) => followConversationLink(event, taskLink.href)}
+                    >
+                      {taskLink.resolved ? taskLink.title : t("memory.taskRef", { id: taskLink.title })}
+                    </a>
+                  {:else}
+                    <span class="pill sm-pill mono">
+                      {t("memory.taskRef", { id: u.task_id.slice(0, 8) })}
+                    </span>
+                  {/if}
                   <span class="muted tabular">
                     {formatDateTime(u.created_at)}
                   </span>
@@ -1457,11 +1485,26 @@
                   >
                     {jobStatusLabel(job.status)}
                   </span>
-                  <strong class="mono">
-                    {job.task_id
-                      ? t("memory.taskRef", { id: job.task_id.slice(0, 8) })
-                      : t("memory.consolidation")}
-                  </strong>
+                  {#if job.task_id}
+                    {@const jobLink = resolveTaskLink(job.task_id)}
+                    {#if jobLink}
+                      <a
+                        class="conversation-link entity-chip entity-chip-conv entity-chip-compact"
+                        href={jobLink.href}
+                        title={t("markdown.taskIdTooltip", { id: jobLink.id })}
+                        data-conversation-id={jobLink.id}
+                        onclick={(event) => followConversationLink(event, jobLink.href)}
+                      >
+                        {jobLink.resolved ? jobLink.title : t("memory.taskRef", { id: jobLink.title })}
+                      </a>
+                    {:else}
+                      <strong class="mono">
+                        {t("memory.taskRef", { id: job.task_id.slice(0, 8) })}
+                      </strong>
+                    {/if}
+                  {:else}
+                    <strong>{t("memory.consolidation")}</strong>
+                  {/if}
                   <span class="muted tabular">{t("memory.attempts", { count: job.attempts })}</span>
                   {#if job.input_tokens !== null}
                     <span class="muted tabular">

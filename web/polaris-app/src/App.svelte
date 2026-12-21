@@ -309,6 +309,7 @@
         agents,
         assistantId: assistant?.id,
         deliveredMessageId: deliveredMessage?.id,
+        resolveConversationTitle: (id: string) => session.conversationTitle(id),
       };
       const content =
         format === "markdown"

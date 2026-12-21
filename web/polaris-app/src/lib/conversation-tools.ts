@@ -114,6 +114,7 @@ export interface BuildOutlineInput {
   fallbackResult: string;
   deliveredMessageId?: string;
   createdAt?: string;
+  resolveConversationTitle?: (id: string) => string | null;
 }
 
 export interface ConversationExportInput {
@@ -137,6 +138,7 @@ export interface ConversationExportInput {
   assistantId?: AgentId;
   deliveredMessageId?: string;
   resolveChannelLabel?: (channel: string) => string;
+  resolveConversationTitle?: (id: string) => string | null;
   exportedAt?: Date;
 }
 
@@ -703,7 +705,7 @@ export function buildConversationOutline(input: BuildOutlineInput): Conversation
         domId: `chat-message-${msg.id}`,
         kind: "delivery",
         title: excerpt,
-        sender: senderLabel(msg.sender, input.agents),
+        sender: senderLabel(msg.sender, input.agents, input.resolveConversationTitle),
         timestamp: msg.timestamp,
         artifactCount: msg.artifacts?.length || undefined,
       });
@@ -718,7 +720,7 @@ export function buildConversationOutline(input: BuildOutlineInput): Conversation
           domId: `chat-message-${msg.id}`,
           kind: "reply",
           title: excerpt,
-          sender: senderLabel(msg.sender, input.agents),
+          sender: senderLabel(msg.sender, input.agents, input.resolveConversationTitle),
           timestamp: msg.timestamp,
         });
       }
@@ -847,7 +849,11 @@ export function buildConversationMarkdown(input: ConversationExportInput): strin
   const flushTools = (): void => {
     if (pendingTools.length === 0) return;
     if (input.includeTools) {
-      const who = senderLabel(pendingTools[0].sender, input.agents);
+      const who = senderLabel(
+        pendingTools[0].sender,
+        input.agents,
+        input.resolveConversationTitle,
+      );
       lines.push(
         "",
         `<details><summary>${t("export.toolsDetailsSummary", { who, count: pendingTools.length })}</summary>`,
@@ -877,7 +883,7 @@ export function buildConversationMarkdown(input: ConversationExportInput): strin
     }
 
     flushTools();
-    const who = senderLabel(msg.sender, input.agents);
+    const who = senderLabel(msg.sender, input.agents, input.resolveConversationTitle);
     const time = formatShortTime(msg.timestamp);
     const channelTag =
       input.scope === "all" && input.resolveChannelLabel
@@ -947,7 +953,10 @@ export function buildConversationJson(input: ConversationExportInput): string {
       const row = {
         timestamp: msg.timestamp,
         channel: input.resolveChannelLabel ? input.resolveChannelLabel(ch) : input.channelLabel,
-        sender: { type: msg.sender.type, label: senderLabel(msg.sender, input.agents) },
+        sender: {
+          type: msg.sender.type,
+          label: senderLabel(msg.sender, input.agents, input.resolveConversationTitle),
+        },
         kind: msg.kind,
       };
       if (msg.kind === "tool") {

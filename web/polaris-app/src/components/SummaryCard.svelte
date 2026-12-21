@@ -1,7 +1,16 @@
 <script lang="ts">
   import type { SummaryCardData } from "../lib/rich-markdown";
+  import EntityText from "./EntityText.svelte";
 
-  let { data, pending = false }: { data: SummaryCardData; pending?: boolean } = $props();
+  let {
+    data,
+    pending = false,
+    workspace,
+  }: {
+    data: SummaryCardData;
+    pending?: boolean;
+    workspace?: string;
+  } = $props();
 
   const dotClass = $derived(
     data.status === "ok"
@@ -28,7 +37,7 @@
       <div class="sc-title-wrap">
         <span class={`status-dot ${dotClass}`} aria-hidden="true"></span>
         {#if data.title}
-          <strong class="sc-title">{data.title}</strong>
+          <strong class="sc-title"><EntityText text={data.title} {workspace} compact /></strong>
         {/if}
       </div>
       {#if showBadge}
@@ -38,7 +47,7 @@
   {/if}
 
   {#if data.summary}
-    <p class="sc-summary">{data.summary}</p>
+    <p class="sc-summary"><EntityText text={data.summary} {workspace} /></p>
   {/if}
 
   {#if data.metrics.length > 0}
@@ -49,7 +58,7 @@
       {#each data.metrics as metric (`${metric.label}:${metric.value}`)}
         <div class="sc-metric">
           <dt>{metric.label}</dt>
-          <dd class="tabular">{metric.value}</dd>
+          <dd class="tabular"><EntityText text={metric.value} {workspace} compact /></dd>
         </div>
       {/each}
     </dl>

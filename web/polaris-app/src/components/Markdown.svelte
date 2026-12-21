@@ -526,7 +526,7 @@
   <div class="markdown rich-markdown" use:interceptInteractions>
     {#each richBlocks as block, idx (`${block.type}:${idx}`)}
       {#if block.type === "summary"}
-        <SummaryCard data={block.data} pending={block.pending} />
+        <SummaryCard data={block.data} pending={block.pending} {workspace} />
       {:else if block.type === "mermaid"}
         <MermaidDiagram code={block.code} pending={block.pending} />
       {:else if block.type === "card"}

@@ -33,6 +33,7 @@
     resolveQueueIndex,
     stepQueueId,
   } from "../lib/autonomous-triage";
+  import { formatDocumentEntitiesPlainText } from "../lib/conversation-link";
   import { t, taskStatusLabel } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
   import {
@@ -849,6 +850,19 @@
     }
   }
 
+  const desktop = typeof window !== "undefined" && Boolean(window.__POLARIS_BOOTSTRAP__);
+
+  function itemTooltip(item: AutonomousItem): string {
+    const raw = item.summary ? `${item.title}\n${item.summary}` : item.title;
+    const ws = item.workspace?.trim() || session.activeWorkspace;
+    return formatDocumentEntitiesPlainText(raw, window.location, {
+      desktop,
+      resolveTitle: (id) => session.conversationTitle(id),
+      resolveReference: (ref) => session.resolveConversationReference(ref),
+      resolveGitCommit: ws ? (hash) => session.getGitCommit(ws, hash) : undefined,
+    });
+  }
+
   function handleBubbleClick(item: AutonomousItem): void {
     if (suppressClickId === item.id) {
       suppressClickId = "";
@@ -972,7 +986,7 @@
           class:is-dragging={isDragging}
           class:is-unread={p.item.unread}
           style="left:{left}px; top:{top}px; max-width:{p.w}px; --rot:{p.angle}deg; --sc:{p.scale}; --dur:{p.driftDur}s; --delay:{p.driftDelay}s; --dx:{p.driftX}px; --dy:{p.driftY}px;"
-          title={p.item.summary ? `${p.item.title}\n${p.item.summary}` : p.item.title}
+          title={itemTooltip(p.item)}
           onpointerdown={(event) => handleBubblePointerDown(p, event)}
           onpointermove={handleBubblePointerMove}
           onpointerup={handleBubblePointerUp}
@@ -1162,7 +1176,7 @@
               <button
                 type="button"
                 class="dock-bubble"
-                title={item.summary ? `${item.title}\n${item.summary}` : item.title}
+                title={itemTooltip(item)}
                 onclick={() => openItemModal(item, visibleDockItems.map((entry) => entry.id))}
               >
                 <span class="kind-dot kind-{item.kind}" aria-hidden="true"></span>
@@ -1215,7 +1229,7 @@
             <button
               type="button"
               class="done-chip-main"
-              title={item.summary ? `${item.title}\n${item.summary}` : item.title}
+              title={itemTooltip(item)}
               onclick={() => openItemModal(item)}
             >
               <span class="kind-dot kind-done" aria-hidden="true"></span>
@@ -1341,7 +1355,7 @@
                         type="button"
                         class="tray-item"
                         class:is-unread={item.unread}
-                        title={item.summary ? `${item.title}\n${item.summary}` : item.title}
+                        title={itemTooltip(item)}
                         onclick={() => {
                           trayOpen = false;
                           openItemModal(item, filteredTrayItems.map((entry) => entry.id));

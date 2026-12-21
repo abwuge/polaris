@@ -1,22 +1,32 @@
 <script lang="ts">
-  import { formatConversationLinksPlainText } from "../lib/conversation-link";
+  import { formatDocumentEntitiesPlainText } from "../lib/conversation-link";
   import { t } from "../lib/i18n";
   import type { Session } from "../lib/session.svelte";
+  import EntityText from "./EntityText.svelte";
 
   let { text, session }: { text: string; session: Session } = $props();
-  const [heading, excerpt] = $derived(
-    formatConversationLinksPlainText(text, window.location, (id) => session.conversationTitle(id))
-      .split("\n", 2),
+  const [rawHeading, rawExcerpt] = $derived(text.split("\n", 2));
+  const heading = $derived(
+    formatDocumentEntitiesPlainText(rawHeading ?? "", window.location, {
+      desktop: Boolean(window.__POLARIS_BOOTSTRAP__),
+      resolveTitle: (id) => session.conversationTitle(id),
+      resolveReference: (ref) => session.resolveConversationReference(ref),
+      resolveGitCommit: session.activeWorkspace
+        ? (hash) => session.getGitCommit(session.activeWorkspace, hash)
+        : undefined,
+    }),
   );
 </script>
 
-{#if excerpt}
+{#if rawExcerpt}
   <details class="card-quote">
     <summary title={t("msg.launchpadCard")}>{heading}</summary>
-    <blockquote>{excerpt}</blockquote>
+    <blockquote><EntityText text={rawExcerpt} compact /></blockquote>
   </details>
 {:else}
-  <blockquote class="card-quote" title={t("msg.launchpadCard")}>{heading}</blockquote>
+  <blockquote class="card-quote" title={t("msg.launchpadCard")}>
+    <EntityText text={rawHeading ?? ""} compact />
+  </blockquote>
 {/if}
 
 <style>

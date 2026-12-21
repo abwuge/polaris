@@ -510,3 +510,114 @@ export function documentEntityParts(
   }
   return parts;
 }
+
+export type ResolvedConversationLink = {
+  id: string;
+  href: string;
+  title: string;
+  resolved: boolean;
+};
+
+export function resolveConversationLink(
+  id: string | null | undefined,
+  location: Location,
+  desktop: boolean,
+  resolveTitle?: ConversationTitleResolver,
+): ResolvedConversationLink | null {
+  const uuid = conversationId(id);
+  if (!uuid) return null;
+  const href = conversationUrl(uuid, location, desktop);
+  if (!href) return null;
+  const resolved = normalizeConversationTitle(resolveTitle?.(uuid));
+  return {
+    id: uuid,
+    href,
+    title: resolved || uuid.slice(0, 8),
+    resolved: Boolean(resolved),
+  };
+}
+
+export type ParsedConversationTarget = {
+  prefix: string;
+  taskId: string;
+  suffix: string;
+};
+
+export function parseConversationTarget(
+  target: string | null | undefined,
+): ParsedConversationTarget | null {
+  const trimmed = target?.trim();
+  if (!trimmed) return null;
+  // Avoid mistaking filesystem paths (e.g. worktree paths containing a task UUID) for conversation targets.
+  if ((trimmed.includes("/") || trimmed.includes("\\")) && !trimmed.includes(desktopPrefix)) {
+    return null;
+  }
+  const match = new RegExp(`(?:${escapeRegExp(desktopPrefix)})?(${uuidSource})`, "i").exec(trimmed);
+  if (!match || match.index === undefined) return null;
+  const start = match.index;
+  const end = start + match[0].length;
+  if (!match[0].toLowerCase().startsWith(desktopPrefix)) {
+    if (!isBoundaryBeforeEntity(trimmed, start) || !isBoundaryAfterEntity(trimmed, end, true)) {
+      return null;
+    }
+  }
+  return {
+    prefix: trimmed.slice(0, start).trim(),
+    taskId: match[1].toLowerCase(),
+    suffix: trimmed.slice(end).trim(),
+  };
+}
+
+export function inlineEntityParts(
+  text: string,
+  location: Location,
+  options: DocumentEntityOptions,
+): DocumentEntityPart[] {
+  if (!text) return [];
+  const parts: DocumentEntityPart[] = [];
+  let offset = 0;
+  const markdownLink = /\[([^\]\r\n]+)\]\(((?:https?:\/\/|polaris:\/\/)[^\s<>"'()]+)\)/g;
+  for (const match of text.matchAll(markdownLink)) {
+    const href = match[2];
+    const id = conversationFromLink(href, location);
+    if (!id) continue;
+    const start = match.index;
+    const raw = match[0];
+    if (start > offset) {
+      parts.push(...documentEntityParts(text.slice(offset, start), location, options));
+    }
+    const rawLabel = match[1];
+    const resolvedTitle = normalizeConversationTitle(options.resolveTitle?.(id));
+    const labelTrimmed = rawLabel.trim();
+    const labelIsRawRef =
+      labelTrimmed === href ||
+      conversationId(labelTrimmed) === id ||
+      (labelTrimmed.length === 8 && id.startsWith(labelTrimmed.toLowerCase()));
+    const display = labelIsRawRef ? (resolvedTitle || rawLabel) : rawLabel;
+    parts.push({
+      kind: "conversation",
+      id,
+      href,
+      text: display,
+      title: t("markdown.taskIdTooltip", { id }),
+      matchedBy: "link",
+      raw,
+    });
+    offset = start + raw.length;
+  }
+  if (offset < text.length) {
+    parts.push(...documentEntityParts(text.slice(offset), location, options));
+  }
+  return parts;
+}
+
+export function formatDocumentEntitiesPlainText(
+  text: string,
+  location: Location,
+  options: DocumentEntityOptions,
+): string {
+  if (!text) return "";
+  return inlineEntityParts(text, location, options)
+    .map((part) => part.text)
+    .join("");
+}

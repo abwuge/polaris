@@ -15,6 +15,7 @@
   import { interventionLabel, deviationLabel, t } from "../lib/i18n";
   import { formatTime } from "../lib/format";
   import { formatCommandTimeoutSummary } from "../lib/tool-steps";
+  import EntityText from "./EntityText.svelte";
 
   let {
     nodes,
@@ -75,10 +76,10 @@
                 {/if}
               </div>
             </div>
-            <p class="decision-rationale">{d.rationale}</p>
+            <p class="decision-rationale"><EntityText text={d.rationale} compact /></p>
             {#if d.instruction}
               <div class="decision-instruction">
-                <span>{t("activity.instruction")}</span>{d.instruction}
+                <span>{t("activity.instruction")}</span><EntityText text={d.instruction} compact />
               </div>
             {/if}
             <div class="decision-foot muted tabular">
@@ -126,7 +127,7 @@
                   {#if ev.kind.command}
                     · {ev.kind.command}
                   {:else if ev.kind.file}
-                    · {ev.kind.file}
+                    · <EntityText text={ev.kind.file} compact />
                   {/if}
                 </div>
                 {#if ev.kind.timeout}
@@ -136,20 +137,28 @@
                     <div class="event-text mono">{ev.kind.error}</div>
                   {/if}
                 {:else if ev.kind.error}
-                  <div class="event-error">{ev.kind.error}</div>
+                  <div class="event-error"><EntityText text={ev.kind.error} compact /></div>
                 {:else if ev.kind.exit_code !== null && ev.kind.exit_code !== 0}
                   <div class="event-error">{t("activity.exitCode", { code: ev.kind.exit_code })}</div>
                 {/if}
               {:else if ev.kind.type === "self_report"}
                 <div class="event-text">
-                  {t("activity.stepAction", { step: ev.kind.step, action: ev.kind.current_action })}
+                  <EntityText
+                    text={t("activity.stepAction", { step: ev.kind.step, action: ev.kind.current_action })}
+                    compact
+                  />
                 </div>
                 {#if ev.kind.blocked}
-                  <div class="event-error">{t("activity.blocked", { reason: ev.kind.blocked })}</div>
+                  <div class="event-error">
+                    <EntityText text={t("activity.blocked", { reason: ev.kind.blocked })} compact />
+                  </div>
                 {/if}
               {:else if ev.kind.type === "executor_exited"}
                 <div class="event-text">
-                  {t("activity.finished", { code: ev.kind.exit_code, reason: ev.kind.reason })}
+                  <EntityText
+                    text={t("activity.finished", { code: ev.kind.exit_code, reason: ev.kind.reason })}
+                    compact
+                  />
                 </div>
               {/if}
             </div>
