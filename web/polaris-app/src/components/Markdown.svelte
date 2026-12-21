@@ -28,8 +28,16 @@
     extractCodeBlockText,
     sanitizeCodeClasses,
     setCodeCopyButtonState,
+    toggleCodeBlockCollapse,
     toggleCodeBlockWrap,
   } from "../lib/code-blocks";
+  import {
+    enhanceTableBlocks,
+    extractTableMarkdown,
+    extractTableTsv,
+    setTableCopyButtonState,
+    type TableCopyAction,
+  } from "../lib/table-blocks";
   import { parseRichMarkdown } from "../lib/rich-markdown";
   import { openExternal } from "../lib/session.svelte";
   import { userMarkdownParts } from "../lib/user-markdown";
@@ -286,6 +294,7 @@
     sanitizeCodeClasses(content);
     enhanceTaskLists(content);
     sanitizeTableAlignment(content);
+    enhanceTableBlocks(content);
     enhanceCodeBlocks(content);
     if (allowRich) {
       enhanceCallouts(content);
@@ -380,7 +389,7 @@
       const node = walker.currentNode as Text;
       if (
         !node.parentElement?.closest(
-          "a, code, pre, .entity-chip, .code-block-header, math, .math-inline, .math-block, .math-fallback",
+          "a, code, pre, .entity-chip, .code-block-header, .code-block-expand-bar, .md-table-toolbar, math, .math-inline, .math-block, .math-fallback",
         )
       ) {
         plainText.push(node);
@@ -447,6 +456,30 @@
       });
   }
 
+  function copyTableBlock(button: HTMLElement, action: TableCopyAction): void {
+    const block = button.closest<HTMLElement>(".md-table-block");
+    if (!block) return;
+    const text =
+      action === "copy-markdown"
+        ? extractTableMarkdown(block)
+        : extractTableTsv(block);
+    if (!text) return;
+    void copyPlainText(text)
+      .then(() => {
+        setTableCopyButtonState(button, action, true);
+        const prev = copiedTimers.get(button);
+        if (prev) window.clearTimeout(prev);
+        const timer = window.setTimeout(() => {
+          setTableCopyButtonState(button, action, false);
+          copiedTimers.delete(button);
+        }, 1400);
+        copiedTimers.set(button, timer);
+      })
+      .catch(() => {
+        // Ignore clipboard errors in restricted environments.
+      });
+  }
+
   function interceptInteractions(node: HTMLElement) {
     const onClick = (event: MouseEvent) => {
       const target = event.target as HTMLElement | null;
@@ -459,6 +492,20 @@
           copyCodeBlock(codeActionBtn);
         } else if (action === "wrap") {
           toggleCodeBlockWrap(codeActionBtn);
+        } else if (action === "collapse") {
+          toggleCodeBlockCollapse(codeActionBtn);
+        } else if (action === "expand") {
+          toggleCodeBlockCollapse(codeActionBtn, false);
+        }
+        return;
+      }
+      const tableActionBtn = target?.closest<HTMLElement>("[data-table-action]");
+      if (tableActionBtn) {
+        event.preventDefault();
+        event.stopPropagation();
+        const action = tableActionBtn.dataset.tableAction;
+        if (action === "copy-markdown" || action === "copy-tsv") {
+          copyTableBlock(tableActionBtn, action);
         }
         return;
       }
@@ -549,6 +596,48 @@
   .markdown {
     line-height: 1.65;
     overflow-wrap: anywhere;
+
+    /* Syntax highlighting palette (dark default) */
+    --hl-comment: #7f8694;
+    --hl-keyword: #c678dd;
+    --hl-string: #98c379;
+    --hl-number: #d19a66;
+    --hl-literal: #e5c07b;
+    --hl-type: #56b6c2;
+    --hl-function: #61afef;
+    --hl-attr: #e0a060;
+    --hl-tag: #e06c75;
+    --hl-var: #7dd3fc;
+    --hl-operator: #9ca3af;
+    --hl-diff-add: #4ade80;
+    --hl-diff-add-bg: rgba(74, 222, 128, 0.14);
+    --hl-diff-del: #f87171;
+    --hl-diff-del-bg: rgba(248, 113, 113, 0.14);
+    --hl-diff-hunk: #60a5fa;
+    --hl-diff-hunk-bg: rgba(96, 165, 250, 0.14);
+    --hl-diff-meta: #a1a1aa;
+  }
+
+  :global(:root[data-theme="light"]) .markdown,
+  :global(.theme-preview[data-preview="light"]) .markdown {
+    --hl-comment: #6a737d;
+    --hl-keyword: #8250df;
+    --hl-string: #116329;
+    --hl-number: #953800;
+    --hl-literal: #7c4d00;
+    --hl-type: #0550ae;
+    --hl-function: #0969da;
+    --hl-attr: #9a3412;
+    --hl-tag: #cf222e;
+    --hl-var: #0284c7;
+    --hl-operator: #57606a;
+    --hl-diff-add: #116329;
+    --hl-diff-add-bg: rgba(21, 128, 61, 0.12);
+    --hl-diff-del: #b91c1c;
+    --hl-diff-del-bg: rgba(220, 38, 38, 0.11);
+    --hl-diff-hunk: #1d4ed8;
+    --hl-diff-hunk-bg: rgba(37, 99, 235, 0.11);
+    --hl-diff-meta: #57606a;
   }
 
   .user-markdown {
@@ -690,6 +779,12 @@
     user-select: none;
     -webkit-user-select: none;
   }
+  .markdown :global(.code-block-meta) {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
   .markdown :global(.code-block-lang) {
     font-family: var(--font-mono);
     font-size: 11px;
@@ -699,6 +794,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .markdown :global(.code-block-lines) {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    opacity: 0.78;
+    white-space: nowrap;
+    flex-shrink: 0;
   }
   .markdown :global(.code-block-actions) {
     display: inline-flex;
@@ -750,6 +853,13 @@
     background: transparent;
     padding: 11px 13px;
     overflow-x: auto;
+    transition: max-height 0.2s ease;
+  }
+  .markdown :global(.code-block.is-collapsed > pre) {
+    max-height: 210px;
+    overflow-y: hidden;
+    mask-image: linear-gradient(to bottom, #000 58%, transparent 100%);
+    -webkit-mask-image: linear-gradient(to bottom, #000 58%, transparent 100%);
   }
   .markdown :global(.code-block.is-wrapped > pre) {
     white-space: pre-wrap;
@@ -760,16 +870,177 @@
   .markdown :global(.code-block.is-wrapped > pre code) {
     white-space: inherit;
   }
+  .markdown :global(.code-block-expand-bar) {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    width: 100%;
+    padding: 6px 12px;
+    border: 0;
+    border-top: 1px solid var(--border-subtle);
+    background: color-mix(in srgb, var(--bg-surface-2) 72%, var(--bg-code));
+    color: var(--text-secondary);
+    font-family: var(--font-sans);
+    font-size: 11.5px;
+    font-weight: 540;
+    cursor: pointer;
+    user-select: none;
+    -webkit-user-select: none;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .markdown :global(.code-block-expand-bar[hidden]) {
+    display: none;
+  }
+  .markdown :global(.code-block-expand-bar:hover),
+  .markdown :global(.code-block-expand-bar:focus-visible) {
+    background: var(--bg-surface-2);
+    color: var(--text-primary);
+  }
+  .markdown :global(.code-block-expand-bar:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  /* Syntax highlighting tokens */
+  .markdown :global(.tok-comment) { color: var(--hl-comment); font-style: italic; }
+  .markdown :global(.tok-keyword) { color: var(--hl-keyword); font-weight: 520; }
+  .markdown :global(.tok-string) { color: var(--hl-string); }
+  .markdown :global(.tok-number) { color: var(--hl-number); }
+  .markdown :global(.tok-literal) { color: var(--hl-literal); }
+  .markdown :global(.tok-type) { color: var(--hl-type); }
+  .markdown :global(.tok-function) { color: var(--hl-function); }
+  .markdown :global(.tok-attr) { color: var(--hl-attr); }
+  .markdown :global(.tok-tag) { color: var(--hl-tag); }
+  .markdown :global(.tok-var) { color: var(--hl-var); }
+  .markdown :global(.tok-operator) { color: var(--hl-operator); }
+  .markdown :global(.tok-diff-add) {
+    color: var(--hl-diff-add);
+    background: var(--hl-diff-add-bg);
+    border-radius: 2px;
+  }
+  .markdown :global(.tok-diff-del) {
+    color: var(--hl-diff-del);
+    background: var(--hl-diff-del-bg);
+    border-radius: 2px;
+  }
+  .markdown :global(.tok-diff-hunk) {
+    color: var(--hl-diff-hunk);
+    background: var(--hl-diff-hunk-bg);
+    border-radius: 2px;
+    font-weight: 550;
+  }
+  .markdown :global(.tok-diff-meta) {
+    color: var(--hl-diff-meta);
+    font-weight: 550;
+  }
+
   .markdown :global(blockquote) { border-left: 2.5px solid var(--border-strong); padding-left: 12px; color: var(--text-secondary); }
-  .markdown :global(table) { border-collapse: collapse; width: max-content; max-width: 100%; display: block; overflow-x: auto; }
-  .markdown :global(th), .markdown :global(td) { border: 1px solid var(--border); padding: 6px 10px; text-align: left; }
+
+  /* Enhanced Markdown table frame with horizontal scroll & copy toolbar */
+  .markdown :global(.md-table-block) {
+    margin: 0.75em 0;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--bg-surface);
+    overflow: hidden;
+  }
+  .markdown :global(.md-table-toolbar) {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 8px 4px 12px;
+    background: color-mix(in srgb, var(--bg-surface-2) 72%, var(--bg-surface));
+    border-bottom: 1px solid var(--border-subtle);
+    user-select: none;
+    -webkit-user-select: none;
+  }
+  .markdown :global(.md-table-meta) {
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    color: var(--text-muted);
+    opacity: 0.85;
+    white-space: nowrap;
+  }
+  .markdown :global(.md-table-actions) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+  }
+  .markdown :global(.md-table-btn) {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    padding: 0 7px;
+    border-radius: 5px;
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 520;
+    line-height: 1;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .markdown :global(.md-table-btn:hover),
+  .markdown :global(.md-table-btn:focus-visible) {
+    background: var(--bg-surface);
+    border-color: var(--border);
+    color: var(--text-primary);
+  }
+  .markdown :global(.md-table-btn:focus-visible) {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+  .markdown :global(.md-table-btn[data-copied="1"]) {
+    background: var(--status-success-soft);
+    border-color: color-mix(in srgb, var(--status-success) 35%, transparent);
+    color: var(--status-success);
+  }
+  .markdown :global(.md-table-scroll) {
+    width: 100%;
+    overflow-x: auto;
+  }
+  .markdown :global(table) {
+    border-collapse: collapse;
+    width: 100%;
+    min-width: max-content;
+  }
+  .markdown :global(.md-table-scroll > table) {
+    margin: 0;
+    display: table;
+  }
+  .markdown :global(th), .markdown :global(td) {
+    border-bottom: 1px solid var(--border-subtle);
+    border-right: 1px solid var(--border-subtle);
+    padding: 7px 11px;
+    text-align: left;
+    vertical-align: top;
+  }
+  .markdown :global(th:last-child), .markdown :global(td:last-child) {
+    border-right: 0;
+  }
+  .markdown :global(tbody tr:last-child td) {
+    border-bottom: 0;
+  }
+  .markdown :global(tbody tr:hover) {
+    background: var(--msg-hover-bg);
+  }
   .markdown :global(th[align="left"]), .markdown :global(td[align="left"]) { text-align: left; }
   .markdown :global(th[align="center"]), .markdown :global(td[align="center"]) { text-align: center; }
   .markdown :global(th[align="right"]), .markdown :global(td[align="right"]) {
     text-align: right;
     font-variant-numeric: tabular-nums;
   }
-  .markdown :global(th) { background: var(--bg-surface-2); font-weight: 600; }
+  .markdown :global(th) {
+    background: var(--bg-surface-2);
+    font-weight: 600;
+    border-bottom: 1px solid var(--border);
+  }
   .markdown :global(a) { color: var(--link-color); text-decoration: underline; text-underline-offset: 2px; }
 
   /* KaTeX MathML rendering (100% offline, zero font bundle) */

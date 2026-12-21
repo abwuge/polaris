@@ -6,6 +6,7 @@ import {
   senderLabel,
   type TimelineItem,
 } from "./chat";
+import { expandCodeBlockElement } from "./code-blocks";
 import { formatShortTime } from "./format";
 import { t } from "./i18n";
 import type {
@@ -429,6 +430,59 @@ export function revealToolStepForSearch(
 const FIND_HIGHLIGHT_ALL = "polaris-find";
 const FIND_HIGHLIGHT_CURRENT = "polaris-find-current";
 
+function collectCombinedElementRanges(
+  container: Element,
+  lowerQuery: string,
+  ranges: Range[],
+): void {
+  const segments: Array<{ node: Text; start: number; end: number }> = [];
+  let combined = "";
+  const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
+  let node = walker.nextNode();
+  while (node) {
+    const val = node.nodeValue ?? "";
+    if (val.length > 0) {
+      const start = combined.length;
+      combined += val;
+      segments.push({ node: node as Text, start, end: combined.length });
+    }
+    node = walker.nextNode();
+  }
+  if (combined.length < lowerQuery.length) return;
+
+  const lower = combined.toLowerCase();
+  let pos = 0;
+  let segCursor = 0;
+
+  const locate = (offset: number, isEnd: boolean): { node: Text; offset: number } | null => {
+    while (
+      segCursor < segments.length - 1 &&
+      (isEnd ? segments[segCursor].end < offset : segments[segCursor].end <= offset)
+    ) {
+      segCursor += 1;
+    }
+    const seg = segments[segCursor];
+    if (!seg) return null;
+    return { node: seg.node, offset: Math.max(0, Math.min(offset - seg.start, seg.end - seg.start)) };
+  };
+
+  while (pos <= lower.length - lowerQuery.length) {
+    const idx = lower.indexOf(lowerQuery, pos);
+    if (idx === -1) break;
+    const savedCursor = segCursor;
+    const startPos = locate(idx, false);
+    const endPos = locate(idx + lowerQuery.length, true);
+    if (startPos && endPos) {
+      const range = document.createRange();
+      range.setStart(startPos.node, startPos.offset);
+      range.setEnd(endPos.node, endPos.offset);
+      ranges.push(range);
+    }
+    segCursor = savedCursor;
+    pos = idx + lowerQuery.length;
+  }
+}
+
 function collectTextRanges(
   root: Element,
   lowerQuery: string,
@@ -436,6 +490,7 @@ function collectTextRanges(
 ): Range[] {
   const ranges: Range[] = [];
   if (!lowerQuery) return ranges;
+  const visitedHighlightedCode = new Set<Element>();
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
     acceptNode(node) {
       const parent = node.parentElement;
@@ -445,7 +500,13 @@ function collectTextRanges(
         return NodeFilter.FILTER_REJECT;
       }
       if (parent.closest("[hidden]")) return NodeFilter.FILTER_REJECT;
-      if (parent.closest(".step-chip")) return NodeFilter.FILTER_REJECT;
+      if (
+        parent.closest(
+          ".step-chip, .code-block-header, .code-block-expand-bar, .md-table-toolbar",
+        )
+      ) {
+        return NodeFilter.FILTER_REJECT;
+      }
       if (!includeClosedDetails) {
         const details = parent.closest("details:not([open])");
         if (details && !parent.closest("summary")) {
@@ -458,6 +519,16 @@ function collectTextRanges(
 
   let current = walker.nextNode();
   while (current) {
+    const highlightedCode = current.parentElement?.closest<Element>('pre > code[data-highlighted="true"]');
+    if (highlightedCode) {
+      if (!visitedHighlightedCode.has(highlightedCode)) {
+        visitedHighlightedCode.add(highlightedCode);
+        collectCombinedElementRanges(highlightedCode, lowerQuery, ranges);
+      }
+      current = walker.nextNode();
+      continue;
+    }
+
     const text = current.nodeValue ?? "";
     if (text.length >= lowerQuery.length) {
       const lower = text.toLowerCase();
@@ -484,6 +555,14 @@ function openAncestorDetails(node: Node, stopAt: Element): boolean {
     if (el.tagName === "DETAILS" && !(el as HTMLDetailsElement).open) {
       (el as HTMLDetailsElement).open = true;
       opened = true;
+    } else if (
+      el instanceof HTMLElement &&
+      el.classList.contains("code-block") &&
+      el.classList.contains("is-collapsed")
+    ) {
+      if (expandCodeBlockElement(el)) {
+        opened = true;
+      }
     }
     el = el.parentElement;
   }

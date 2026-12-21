@@ -1,9 +1,12 @@
+import { highlightCodeElement } from "./code-highlight";
 import { t } from "./i18n";
 
 const SAFE_LANGUAGE_CLASS = /^language-([a-zA-Z0-9_+#.-]{1,32})$/;
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-type CodeIconKind = "copy" | "check" | "wrap";
+export const CODE_COLLAPSE_LINE_THRESHOLD = 24;
+
+type CodeIconKind = "copy" | "check" | "wrap" | "chevron-up" | "chevron-down";
 
 function createSvgIcon(kind: CodeIconKind): SVGSVGElement {
   const svg = document.createElementNS(SVG_NS, "svg");
@@ -35,6 +38,20 @@ function createSvgIcon(kind: CodeIconKind): SVGSVGElement {
   if (kind === "check") {
     const path = document.createElementNS(SVG_NS, "path");
     path.setAttribute("d", "M20 6 9 17l-5-5");
+    svg.append(path);
+    return svg;
+  }
+
+  if (kind === "chevron-up") {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "m18 15-6-6-6 6");
+    svg.append(path);
+    return svg;
+  }
+
+  if (kind === "chevron-down") {
+    const path = document.createElementNS(SVG_NS, "path");
+    path.setAttribute("d", "m6 9 6 6 6-6");
     svg.append(path);
     return svg;
   }
@@ -86,7 +103,7 @@ export function sanitizeCodeClasses(fragment: DocumentFragment): void {
 }
 
 function buildActionButton(
-  action: "wrap" | "copy",
+  action: "wrap" | "copy" | "collapse",
   icon: CodeIconKind,
   label: string,
   title: string,
@@ -99,6 +116,8 @@ function buildActionButton(
   btn.setAttribute("aria-label", title);
   if (action === "wrap") {
     btn.setAttribute("aria-pressed", "false");
+  } else if (action === "collapse") {
+    btn.setAttribute("aria-expanded", "true");
   }
   const textSpan = document.createElement("span");
   textSpan.className = "code-block-btn-label";
@@ -107,9 +126,20 @@ function buildActionButton(
   return btn;
 }
 
+function countCodeLines(rawText: string): number {
+  const normalized = rawText.replace(/\r?\n$/, "");
+  if (!normalized) return 0;
+  return normalized.split(/\r?\n/).length;
+}
+
+function formatLineCount(count: number): string {
+  return count === 1 ? t("code.lineCountSingle") : t("code.lineCount", { count });
+}
+
 /**
  * Wrap each `<pre><code>` block in a lightweight header container with
- * language label, wrap toggle, and one-click copy button.
+ * language label, line count, offline syntax highlighting, optional collapse
+ * toggle for long blocks, wrap toggle, and one-click copy button.
  */
 export function enhanceCodeBlocks(fragment: DocumentFragment): void {
   for (const pre of Array.from(fragment.querySelectorAll("pre"))) {
@@ -118,22 +148,58 @@ export function enhanceCodeBlocks(fragment: DocumentFragment): void {
     if (!codeEl) continue;
 
     const lang = extractCodeLanguage(codeEl);
+    const lineCount = countCodeLines(codeEl.textContent ?? "");
+
+    // Apply offline pure-DOM syntax highlighting after DOMPurify
+    if (lang) {
+      highlightCodeElement(codeEl, lang);
+    }
+
     const wrapper = document.createElement("div");
     wrapper.className = "code-block";
     wrapper.setAttribute("data-code-block", "");
     if (lang) {
       wrapper.setAttribute("data-code-lang", lang);
     }
+    if (lineCount > 0) {
+      wrapper.setAttribute("data-code-lines", String(lineCount));
+    }
+
+    const collapsible = lineCount > CODE_COLLAPSE_LINE_THRESHOLD;
+    if (collapsible) {
+      wrapper.classList.add("is-collapsible");
+    }
 
     const header = document.createElement("div");
     header.className = "code-block-header";
 
+    const meta = document.createElement("div");
+    meta.className = "code-block-meta";
+
     const langEl = document.createElement("span");
     langEl.className = "code-block-lang";
     langEl.textContent = lang || t("code.plainText");
+    meta.append(langEl);
+
+    if (lineCount > 0) {
+      const linesEl = document.createElement("span");
+      linesEl.className = "code-block-lines";
+      linesEl.textContent = formatLineCount(lineCount);
+      meta.append(linesEl);
+    }
 
     const actions = document.createElement("div");
     actions.className = "code-block-actions";
+
+    if (collapsible) {
+      const collapseBtn = buildActionButton(
+        "collapse",
+        "chevron-up",
+        t("code.collapse"),
+        t("code.collapseCode"),
+      );
+      actions.append(collapseBtn);
+    }
 
     const wrapBtn = buildActionButton(
       "wrap",
@@ -149,10 +215,27 @@ export function enhanceCodeBlocks(fragment: DocumentFragment): void {
     );
 
     actions.append(wrapBtn, copyBtn);
-    header.append(langEl, actions);
+    header.append(meta, actions);
 
     pre.replaceWith(wrapper);
     wrapper.append(header, pre);
+
+    if (collapsible) {
+      const expandBar = document.createElement("button");
+      expandBar.setAttribute("type", "button");
+      expandBar.className = "code-block-expand-bar";
+      expandBar.dataset.codeAction = "expand";
+      const summaryLabel = t("code.expandSummary", { count: lineCount });
+      expandBar.setAttribute("title", summaryLabel);
+      expandBar.setAttribute("aria-label", summaryLabel);
+      expandBar.hidden = true;
+
+      const labelEl = document.createElement("span");
+      labelEl.className = "code-block-expand-label";
+      labelEl.textContent = summaryLabel;
+      expandBar.append(createSvgIcon("chevron-down"), labelEl);
+      wrapper.append(expandBar);
+    }
   }
 }
 
@@ -160,6 +243,54 @@ export function extractCodeBlockText(block: Element): string {
   const codeEl = block.querySelector("pre > code") ?? block.querySelector("pre");
   const raw = codeEl?.textContent ?? "";
   return raw.replace(/\r?\n$/, "");
+}
+
+function syncCodeBlockCollapseUi(block: HTMLElement, collapsed: boolean): void {
+  block.classList.toggle("is-collapsed", collapsed);
+
+  const toggleBtn = block.querySelector<HTMLElement>('[data-code-action="collapse"]');
+  if (toggleBtn) {
+    toggleBtn.setAttribute("aria-expanded", collapsed ? "false" : "true");
+    const title = collapsed ? t("code.expandCode") : t("code.collapseCode");
+    toggleBtn.setAttribute("title", title);
+    toggleBtn.setAttribute("aria-label", title);
+    const labelEl = toggleBtn.querySelector<HTMLElement>(".code-block-btn-label");
+    if (labelEl) {
+      labelEl.textContent = collapsed ? t("code.expand") : t("code.collapse");
+    }
+    const existingIcon = toggleBtn.querySelector("svg.code-block-btn-icon");
+    const nextIcon = createSvgIcon(collapsed ? "chevron-down" : "chevron-up");
+    if (existingIcon) {
+      existingIcon.replaceWith(nextIcon);
+    } else {
+      toggleBtn.prepend(nextIcon);
+    }
+  }
+
+  const expandBar = block.querySelector<HTMLButtonElement>('[data-code-action="expand"]');
+  if (expandBar) {
+    expandBar.hidden = !collapsed;
+  }
+}
+
+export function toggleCodeBlockCollapse(
+  trigger: HTMLElement,
+  forceCollapsed?: boolean,
+): boolean {
+  const block = trigger.closest<HTMLElement>(".code-block");
+  if (!block) return false;
+  const nextCollapsed =
+    typeof forceCollapsed === "boolean"
+      ? forceCollapsed
+      : !block.classList.contains("is-collapsed");
+  syncCodeBlockCollapseUi(block, nextCollapsed);
+  return nextCollapsed;
+}
+
+export function expandCodeBlockElement(block: HTMLElement): boolean {
+  if (!block.classList.contains("is-collapsed")) return false;
+  syncCodeBlockCollapseUi(block, false);
+  return true;
 }
 
 export function toggleCodeBlockWrap(button: HTMLElement): boolean {
