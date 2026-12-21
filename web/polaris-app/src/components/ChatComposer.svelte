@@ -573,30 +573,32 @@
           {/if}
         </div>
 
-        {#if showStop}
-          <button
-            class="danger stop-btn"
-            class:is-stopping={stopping}
-            disabled={!session.connected || stopping}
-            type="button"
-            aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
-            title={stopping ? t("composer.stopping") : t("composer.stopTitle")}
-            onclick={() => void onStop?.()}
-          >
-            <Square size={12} fill="currentColor" />
-          </button>
-        {/if}
-        {#if !showStop || hasDraftContent}
-          <button
-            class="primary send-btn"
-            disabled={!canSend}
-            type="submit"
-            aria-label={busy ? t("composer.sending") : t("composer.send")}
-            title={t("composer.sendTitle")}
-          >
-            <Send size={14} />
-          </button>
-        {/if}
+        <div class="composer-bar-actions">
+          {#if showStop}
+            <button
+              class="danger stop-btn"
+              class:is-stopping={stopping}
+              disabled={!session.connected || stopping}
+              type="button"
+              aria-label={stopping ? t("composer.stopping") : t("composer.stop")}
+              title={stopping ? t("composer.stopping") : t("composer.stopTitle")}
+              onclick={() => void onStop?.()}
+            >
+              <Square size={12} fill="currentColor" />
+            </button>
+          {/if}
+          {#if !showStop || hasDraftContent}
+            <button
+              class="primary send-btn"
+              disabled={!canSend}
+              type="submit"
+              aria-label={busy ? t("composer.sending") : t("composer.send")}
+              title={t("composer.sendTitle")}
+            >
+              <Send size={14} />
+            </button>
+          {/if}
+        </div>
       </div>
     </div>
   </div>
@@ -957,6 +959,13 @@
     align-items: center;
     gap: 6px;
     min-width: 0;
+  }
+
+  .composer-bar-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
   }
 
   .attach-btn,

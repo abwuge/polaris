@@ -137,20 +137,33 @@ test('composer toggles between stop and send during pending/running tasks and pr
   await expect(composerStop).toBeVisible();
   await expect(page.locator('.thinking-placeholder')).toContainText('Starting task…');
 
-  // Typing text switches composer action to Send so mid-run steer stays seamless; clearing returns to Stop.
+  // Typing text keeps Stop accessible alongside Send on the right side of the composer bar; clearing hides Send.
   await composerInput.fill('Focus on tests first');
-  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
-  await expect(composerStop).toHaveCount(0);
+  const composerSend = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(composerSend).toBeEnabled();
+  await expect(composerStop).toBeVisible();
+  const [stopBox, sendBox] = await Promise.all([
+    composerStop.boundingBox(),
+    composerSend.boundingBox(),
+  ]);
+  expect(stopBox).not.toBeNull();
+  expect(sendBox).not.toBeNull();
+  const gapPx = sendBox!.x - (stopBox!.x + stopBox!.width);
+  expect(gapPx).toBeGreaterThanOrEqual(4);
+  expect(gapPx).toBeLessThanOrEqual(12);
+  expect(Math.abs(stopBox!.y - sendBox!.y)).toBeLessThanOrEqual(2);
 
   await composerInput.fill('');
   await expect(composerStop).toBeVisible();
+  await expect(composerSend).toHaveCount(0);
 
-  // Pasting an image also switches Stop -> Send; removing it restores Stop.
+  // Pasting an image also reveals Send alongside Stop; removing it hides Send again.
   await pastePng(composerInput);
-  await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
-  await expect(composerStop).toHaveCount(0);
+  await expect(composerSend).toBeEnabled();
+  await expect(composerStop).toBeVisible();
   await page.getByRole('button', { name: 'Remove image 1' }).click();
   await expect(composerStop).toBeVisible();
+  await expect(composerSend).toHaveCount(0);
 
   // Transition to running.
   push({ type: 'task_status_changed', task_id: taskId, status: 'running' });
