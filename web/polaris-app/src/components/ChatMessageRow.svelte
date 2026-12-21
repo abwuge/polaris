@@ -50,6 +50,8 @@
     oncontextmenu,
     oncopy,
     onquote,
+    onedit,
+    onnewtask,
     onresend,
     onjumpQuote,
     onselectAgent,
@@ -76,6 +78,8 @@
     ) => void;
     oncopy?: (text: string) => Promise<boolean> | boolean | void;
     onquote?: (source: ChatQuoteSource, text: string) => void;
+    onedit?: (text: string) => void;
+    onnewtask?: (text: string) => void;
     onresend: (message: ChatMessage, recipient: AgentId) => void;
     onjumpQuote: (source: Exclude<ChatQuoteSource, { type: "autonomous_item" }>) => void;
     onselectAgent?: (id: AgentId) => void;
@@ -485,6 +489,10 @@
           {busy}
           {oncopy}
           onquote={() => onquote({ type: "message", message_id: message.id }, message.content)}
+          onedit={isUser && onedit ? () => onedit(message.content) : undefined}
+          onnewtask={!isUser && message.kind !== "handoff" && onnewtask
+            ? () => onnewtask(message.content)
+            : undefined}
         />
       {/if}
     </div>

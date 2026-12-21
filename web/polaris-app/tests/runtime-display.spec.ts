@@ -23,7 +23,11 @@ test('runtime workspace picker bounds distinct folders without exposing temporar
   });
   await page.getByRole('navigation', { name: 'Main navigation' }).getByRole('button', { name: 'Todos', exact: true }).click();
   await page.getByRole('button', { name: 'Change workspace directory', exact: true }).click();
-  await expect(page.locator('.workspace-popup .task-control-option span')).toHaveText(['/workspace/layout', '/shared/one']);
+  await expect(
+    page.locator('.workspace-popup .workspace-row').evaluateAll((rows) =>
+      rows.map((row) => row.getAttribute('data-workspace-path')),
+    ),
+  ).resolves.toEqual(['/workspace/layout', '/shared/one']);
 });
 
 test('runtime activity feed takes newest matching events in reverse order', async ({ page }) => {

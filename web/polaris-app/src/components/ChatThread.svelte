@@ -6,6 +6,7 @@
     CheckCircle2,
     Info,
     Copy,
+    FileText,
     Pencil,
     Quote,
     Reply,
@@ -27,6 +28,12 @@
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
   import { buildTimeline, memberLabel, senderLabel } from "../lib/chat";
+  import {
+    buildFollowUpTaskGoal,
+    extractUserMessageHistory,
+    stripMarkdownToPlainText,
+    type SlashCommandId,
+  } from "../lib/chat-interaction";
   import { copyPlainText } from "../lib/conversation-link";
   import { chatScrollMemory } from "../lib/navigation-history";
   import {
@@ -94,6 +101,9 @@
     deliveredMessageId,
     taskCreatedAt = "",
     onCloseOutline,
+    canToggleMemory = false,
+    onSlashCommand,
+    onNewTaskInWorkspace,
   }: {
     session: Session;
     taskId: string;
@@ -126,9 +136,13 @@
     deliveredMessageId?: string;
     taskCreatedAt?: string;
     onCloseOutline?: () => void;
+    canToggleMemory?: boolean;
+    onSlashCommand?: (command: Exclude<SlashCommandId, "clear" | "stop">) => void;
+    onNewTaskInWorkspace?: (workspace: string) => void;
   } = $props();
 
   const draft = $derived(session.chatDraft(taskId, channel));
+  const sentHistory = $derived(extractUserMessageHistory(messages, initialMessage));
 
   const agentNode = $derived<AgentNode | null>(
     role ? (session.agents.find((n) => n.id === role) ?? null) : null,
@@ -226,6 +240,9 @@
   const following = $derived(follow ?? !qualityDM);
   const followDistance = 90;
   let moreBelow = $state(false);
+  let unreadNewCount = $state(0);
+  let trackedUnreadChannel = "";
+  let seenMessageIds = new Set<string>();
   let sourceAnchor = $state<HTMLElement | null>(null);
   let lastScrollTop = 0;
   let lastScrollEnd = 0;
@@ -376,6 +393,9 @@
     lastScrollTop = viewport.scrollTop;
     lastScrollEnd = viewport.scrollHeight - viewport.clientHeight;
     moreBelow = lastScrollEnd - lastScrollTop >= followDistance;
+    if (!moreBelow) {
+      unreadNewCount = 0;
+    }
   }
 
   function revealSource(target: HTMLElement, behavior: ScrollBehavior = "auto"): void {
@@ -387,6 +407,7 @@
   function pinLatest(): void {
     clearAutoScrollToBottom();
     sourceAnchor = null;
+    unreadNewCount = 0;
     viewport.scrollTop = viewport.scrollHeight;
     updateScrollPosition();
   }
@@ -474,6 +495,31 @@
       follow = false;
     }
   }
+
+  $effect(() => {
+    const channelKey = `${taskId}:${channel}`;
+    const currentMessages = messages;
+    if (channelKey !== trackedUnreadChannel) {
+      trackedUnreadChannel = channelKey;
+      seenMessageIds = new Set(currentMessages.map((m) => m.id));
+      unreadNewCount = 0;
+      return;
+    }
+    let arrived = 0;
+    for (const msg of currentMessages) {
+      if (!seenMessageIds.has(msg.id)) {
+        seenMessageIds.add(msg.id);
+        arrived += 1;
+      }
+    }
+    if (arrived > 0) {
+      if (untrack(() => !following && moreBelow)) {
+        unreadNewCount += arrived;
+      } else {
+        unreadNewCount = 0;
+      }
+    }
+  });
 
   $effect(() => {
     initialMessage;
@@ -630,6 +676,7 @@
   function scrollToBottom(): void {
     clearPendingScrollRestore();
     sourceAnchor = null;
+    unreadNewCount = 0;
     follow = true;
     if (!viewport) return;
     const end = viewport.scrollHeight - viewport.clientHeight;
@@ -1090,8 +1137,8 @@
       Number.isFinite(event.clientY) && event.clientY > 0
         ? event.clientY
         : (anchorRect?.top ?? 16) + 16;
-    const x = Math.max(8, Math.min(rawX, window.innerWidth - 196));
-    const y = Math.max(8, Math.min(rawY, window.innerHeight - 148));
+    const x = Math.max(8, Math.min(rawX, window.innerWidth - 208));
+    const y = Math.max(8, Math.min(rawY, window.innerHeight - 196));
     contextMenu = {
       x,
       y,
@@ -1136,6 +1183,39 @@
     } catch {
       // Clipboard may be unavailable in restricted contexts.
       return false;
+    }
+  }
+
+  async function copyStrippedPlainText(text: string): Promise<boolean> {
+    return copyText(stripMarkdownToPlainText(text));
+  }
+
+  function editInComposer(text: string): void {
+    closeSelectionToolbar();
+    closeMessageMenu();
+    composerRef?.loadTextForEdit(text);
+  }
+
+  function createFollowUpTask(text: string): void {
+    if (session.taskDraft.busy) return;
+    closeSelectionToolbar();
+    closeMessageMenu();
+    const workspace =
+      session.selectedRoot?.workspace ||
+      session.activeWorkspace ||
+      session.projectWorkspace;
+    const link = `polaris://conversation/${taskId}`;
+    session.taskDraft.goal = buildFollowUpTaskGoal({
+      taskId,
+      messageText: text,
+      prefix: t("chat.followUpGoalPrefix", { link }),
+    });
+    session.focusTaskGoal = true;
+    if (onNewTaskInWorkspace && workspace) {
+      onNewTaskInWorkspace(workspace);
+    } else {
+      if (workspace) session.chooseProjectWorkspace(workspace);
+      session.newTask();
     }
   }
 
@@ -1350,6 +1430,7 @@
                 busy={draft.busy}
                 oncopy={copyText}
                 onquote={() => applyQuote({ type: "goal" }, initialMessage)}
+                onedit={() => editInComposer(initialMessage)}
               />
             {/if}
           </div>
@@ -1387,6 +1468,8 @@
             oncontextmenu={openMessageMenu}
             oncopy={copyText}
             onquote={applyQuote}
+            onedit={editInComposer}
+            onnewtask={createFollowUpTask}
             onresend={(msg, rec) => void resend(msg, rec)}
             onjumpQuote={jumpToQuote}
             {onselectAgent}
@@ -1465,6 +1548,7 @@
                 busy={draft.busy}
                 oncopy={copyText}
                 onquote={() => applyQuote({ type: "result" }, result)}
+                onnewtask={() => createFollowUpTask(result)}
               />
             {/if}
           </div>
@@ -1652,7 +1736,9 @@
           type="button"
           class="jump-bottom"
           class:is-streaming={isStreaming}
+          class:has-unread={unreadNewCount > 0}
           data-streaming={isStreaming ? "true" : undefined}
+          data-unread-count={unreadNewCount > 0 ? String(unreadNewCount) : undefined}
           bind:this={jumpBottomEl}
           onclick={scrollToBottom}
           aria-label={t("chat.scrollToLatest")}
@@ -1661,7 +1747,13 @@
             <span class="status-dot running jump-live-dot" aria-hidden="true"></span>
           {/if}
           <ArrowDown size={13} />
-          <span>{isStreaming ? t("chat.latestStreaming") : t("chat.latestMessages")}</span>
+          {#if unreadNewCount > 0}
+            <span class="jump-unread-badge">
+              {t("chat.unreadNewCount", { count: unreadNewCount })}
+            </span>
+          {:else}
+            <span>{isStreaming ? t("chat.latestStreaming") : t("chat.latestMessages")}</span>
+          {/if}
         </button>
       {/if}
     </div>
@@ -1688,6 +1780,9 @@
     canStop={mode !== "dm" && canStopTask}
     stopping={stoppingTask}
     onStop={onStopTask}
+    {canToggleMemory}
+    {sentHistory}
+    {onSlashCommand}
     bind:draft={draft.text}
     bind:draftQuote={draft.quote}
     quoteSender={draft.quote ? resolveQuoteSender(draft.quote.source) : ""}
@@ -1770,6 +1865,16 @@
         <span>{t("chat.copyMessage")}</span>
       </button>
     {/if}
+    <button
+      type="button"
+      role="menuitem"
+      onclick={() =>
+        contextMenu &&
+        void copyStrippedPlainText(contextMenu.selectedText || contextMenu.fullText)}
+    >
+      <FileText size={13} />
+      <span>{t("chat.copyPlainText")}</span>
+    </button>
     <button
       type="button"
       role="menuitem"
@@ -2359,6 +2464,16 @@
   .jump-bottom.is-streaming {
     border-color: var(--border-strong);
     color: var(--text-primary);
+  }
+
+  .jump-bottom.has-unread {
+    border-color: var(--accent-border);
+    color: var(--accent);
+    font-weight: 560;
+  }
+
+  .jump-unread-badge {
+    font-variant-numeric: tabular-nums;
   }
 
   .jump-live-dot {

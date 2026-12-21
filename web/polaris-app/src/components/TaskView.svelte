@@ -13,8 +13,13 @@
     Paperclip,
     PanelLeftOpen,
     Search,
+    Maximize2,
+    Minimize2,
+    Eraser,
+    RotateCcw,
   } from "@lucide/svelte";
   import type { ModelOption, TaskReasoning } from "../lib/protocol/generated";
+  import { computeDraftMetrics } from "../lib/chat-interaction";
   import {
     followConversationLink,
     pastedConversationLink,
@@ -34,6 +39,8 @@
   let {
     session,
     onOpen,
+    onNewTask,
+    onNewTaskInWorkspace,
     sidebarCollapsed = false,
     shortcutMod = "⌘",
     onExpandSidebar,
@@ -47,6 +54,8 @@
   }: {
     session: Session;
     onOpen: (id: string) => void;
+    onNewTask?: () => void;
+    onNewTaskInWorkspace?: (workspace: string) => void;
     sidebarCollapsed?: boolean;
     shortcutMod?: string;
     onExpandSidebar?: () => void;
@@ -66,6 +75,55 @@
   let fileInput = $state<HTMLInputElement>();
   let dragDepth = $state(0);
   let changingModel = $state(false);
+  let expanded = $state(false);
+  let clearedGoal = $state<string | null>(null);
+  let clearUndoTimer: number | null = null;
+
+  const goalMetrics = $derived(computeDraftMetrics(draft.goal));
+  const submitShortcutLabel = $derived(`${shortcutMod}↵`);
+
+  $effect(() => {
+    return () => {
+      if (clearUndoTimer !== null) {
+        window.clearTimeout(clearUndoTimer);
+        clearUndoTimer = null;
+      }
+    };
+  });
+
+  function dismissClearUndo(): void {
+    if (clearUndoTimer !== null) {
+      window.clearTimeout(clearUndoTimer);
+      clearUndoTimer = null;
+    }
+    clearedGoal = null;
+  }
+
+  function clearGoalDraft(): void {
+    if (!draft.goal || busy) return;
+    const prev = draft.goal;
+    draft.goal = "";
+    dismissClearUndo();
+    clearedGoal = prev;
+    clearUndoTimer = window.setTimeout(() => {
+      clearedGoal = null;
+      clearUndoTimer = null;
+    }, 8000);
+    void tick().then(() => goalInput?.focus());
+  }
+
+  function undoClearGoal(): void {
+    if (clearedGoal === null || busy) return;
+    const restored = clearedGoal;
+    dismissClearUndo();
+    draft.goal = restored;
+    void tick().then(() => {
+      if (!goalInput) return;
+      goalInput.focus();
+      const end = goalInput.value.length;
+      goalInput.setSelectionRange(end, end);
+    });
+  }
 
   $effect(() => {
     if (!session.focusTaskGoal || session.selected || !goalInput) return;
@@ -251,6 +309,8 @@
     <TaskWorkspace
       {session}
       {onOpen}
+      {onNewTask}
+      {onNewTaskInWorkspace}
       {sidebarCollapsed}
       {shortcutMod}
       {onExpandSidebar}
@@ -413,10 +473,16 @@
             use:protectComposition
             bind:this={goalInput}
             class="goal-textarea"
+            class:is-expanded={expanded}
             aria-label={t("launch.goalLabel")}
             rows="4"
             bind:value={draft.goal}
             readonly={busy}
+            oninput={() => {
+              if (clearedGoal !== null && draft.goal.length > 0) {
+                dismissClearUndo();
+              }
+            }}
             onpaste={handleGoalPaste}
             placeholder={t("launch.goalPlaceholder")}
             onkeydown={(e) => {
@@ -481,15 +547,71 @@
               {#if draft.temporary}<span>{t("app.temporaryTask")}</span>{/if}
             </button>
             <span hidden id={temporaryHintId}>{session.temporaryHint}</span>
+            {#if clearedGoal !== null}
+              <div class="goal-undo-pill" role="status">
+                <span>{t("composer.draftCleared")}</span>
+                <button
+                  type="button"
+                  class="goal-undo-btn"
+                  aria-label={t("composer.undoClear")}
+                  onclick={undoClearGoal}
+                >
+                  <RotateCcw size={11} />
+                  <span>{t("composer.undo")}</span>
+                </button>
+              </div>
+            {/if}
           </div>
 
           <div class="composer-submit">
-            {#if session.updating}<span role="status">{t("launch.updating")}</span>{/if}
+            {#if goalMetrics.showBadge}
+              <span class="goal-draft-stats" data-draft-stats>
+                {t("composer.draftStats", {
+                  chars: goalMetrics.chars,
+                  lines: goalMetrics.lines,
+                })}
+              </span>
+            {/if}
+            {#if draft.goal.length > 0 && !busy}
+              <button
+                type="button"
+                class="goal-clear-btn"
+                aria-label={t("composer.clearDraft")}
+                title={t("composer.clearDraft")}
+                onclick={clearGoalDraft}
+              >
+                <Eraser size={13} />
+                <span>{t("composer.clear")}</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="attach-btn expand-goal-btn"
+              class:active={expanded}
+              aria-pressed={expanded}
+              aria-label={expanded ? t("composer.collapseEditor") : t("composer.expandEditor")}
+              title={expanded ? t("composer.collapseEditor") : t("composer.expandEditor")}
+              onclick={() => {
+                expanded = !expanded;
+                void tick().then(() => goalInput?.focus());
+              }}
+            >
+              {#if expanded}
+                <Minimize2 size={14} />
+              {:else}
+                <Maximize2 size={14} />
+              {/if}
+            </button>
+            {#if session.updating}
+              <span role="status">{t("launch.updating")}</span>
+            {:else}
+              <kbd class="composer-shortcut-hint" aria-hidden="true">{submitShortcutLabel}</kbd>
+            {/if}
             <button
               type="submit"
               class="primary launch-btn"
               aria-label={busy ? t("launch.starting") : waitingForEffort ? t("launch.loadingEffort") : t("launch.startTask")}
-              title={busy ? t("launch.starting") : waitingForEffort ? t("launch.loadingEffort") : t("launch.startTaskTitle")}
+              title={busy ? t("launch.starting") : waitingForEffort ? t("launch.loadingEffort") : t("launch.startTaskShortcut", { shortcut: submitShortcutLabel })}
               disabled={!canStart}
             >
               {#if busy || waitingForEffort || loadingBoot}
@@ -623,6 +745,13 @@
     resize: none;
   }
 
+  .goal-textarea.is-expanded {
+    height: min(44vh, 440px);
+    min-height: min(44vh, 440px);
+    max-height: 58vh;
+    overflow-y: auto;
+  }
+
   .draft-links {
     display: flex;
     flex-wrap: wrap;
@@ -713,10 +842,94 @@
   .composer-submit {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: 8px;
     margin-left: auto;
+    flex-wrap: wrap;
   }
 
+  .expand-goal-btn.active {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .goal-draft-stats {
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+    color: var(--text-muted);
+    padding: 2px 7px;
+    border-radius: 5px;
+    background: var(--bg-surface);
+    border: 1px solid var(--border-subtle);
+    white-space: nowrap;
+    user-select: none;
+  }
+
+  .goal-clear-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 28px;
+    min-height: 0;
+    padding: 0 8px;
+    border-radius: var(--radius-pill);
+    border: 1px solid transparent;
+    background: transparent;
+    color: var(--text-muted);
+    font-size: 11.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+
+  .goal-clear-btn:hover {
+    background: var(--bg-hover);
+    color: var(--text-primary);
+  }
+
+  .goal-undo-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 2px 5px 2px 9px;
+    border-radius: var(--radius-pill);
+    background: var(--bg-surface);
+    border: 1px solid var(--border);
+    font-size: 11.5px;
+    color: var(--text-secondary);
+  }
+
+  .goal-undo-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 22px;
+    min-height: 0;
+    padding: 0 8px;
+    border: 0;
+    border-radius: var(--radius-pill);
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-size: 11px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .goal-undo-btn:hover {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+
+  .composer-shortcut-hint {
+    font-family: var(--font-sans);
+    font-size: 11px;
+    font-weight: 550;
+    line-height: 1;
+    color: var(--text-muted);
+    padding: 4px 6px;
+    border-radius: 6px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    user-select: none;
+    white-space: nowrap;
+  }
 
   .launch-btn {
     width: 34px;

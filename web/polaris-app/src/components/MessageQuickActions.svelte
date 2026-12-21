@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Check, Copy, Quote } from "@lucide/svelte";
+  import { Check, Copy, Pencil, Quote, SquarePlus } from "@lucide/svelte";
   import { t } from "../lib/i18n";
 
   let {
@@ -7,11 +7,15 @@
     busy = false,
     oncopy,
     onquote,
+    onedit,
+    onnewtask,
   }: {
     text: string;
     busy?: boolean;
     oncopy: (text: string) => Promise<boolean> | boolean | void;
     onquote: () => void;
+    onedit?: () => void;
+    onnewtask?: () => void;
   } = $props();
 
   let copied = $state(false);
@@ -71,6 +75,31 @@
     <Quote size={12} />
     <span>{t("chat.quote")}</span>
   </button>
+  {#if onedit}
+    <button
+      type="button"
+      class="msg-quick-btn"
+      disabled={busy}
+      aria-label={t("chat.editInComposer")}
+      title={t("chat.editInComposer")}
+      onclick={onedit}
+    >
+      <Pencil size={12} />
+      <span>{t("chat.edit")}</span>
+    </button>
+  {/if}
+  {#if onnewtask}
+    <button
+      type="button"
+      class="msg-quick-btn"
+      aria-label={t("chat.newTaskFromMessage")}
+      title={t("chat.newTaskFromMessage")}
+      onclick={onnewtask}
+    >
+      <SquarePlus size={12} />
+      <span>{t("chat.newTaskShort")}</span>
+    </button>
+  {/if}
 </div>
 
 <style>

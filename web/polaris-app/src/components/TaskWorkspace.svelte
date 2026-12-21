@@ -22,6 +22,7 @@
     ChevronRight,
   } from "@lucide/svelte";
   import type { Session } from "../lib/session.svelte";
+  import type { SlashCommandId } from "../lib/chat-interaction";
   import { DEFAULT_SETTINGS, type AgentId, type ArtifactRef } from "../lib/protocol/generated";
   import { observeRead } from "../lib/read-receipt";
   import { connectionDetailLabel, t, tDynamic, taskStatusLabel } from "../lib/i18n";
@@ -89,6 +90,8 @@
   let {
     session,
     onOpen,
+    onNewTask,
+    onNewTaskInWorkspace,
     sidebarCollapsed = false,
     shortcutMod = "⌘",
     onExpandSidebar,
@@ -101,6 +104,8 @@
   }: {
     session: Session;
     onOpen: (id: string) => void;
+    onNewTask?: () => void;
+    onNewTaskInWorkspace?: (workspace: string) => void;
     sidebarCollapsed?: boolean;
     shortcutMod?: string;
     onExpandSidebar?: () => void;
@@ -821,6 +826,42 @@
   let searchNavigationNonce = $state(0);
   let outlineOpen = $state(false);
   let exportOpen = $state(false);
+
+  const canToggleTaskMemory = $derived(
+    Boolean(session.settings?.memory.enabled && session.taskMemory !== null && session.selected),
+  );
+
+  function handleSlashCommand(command: Exclude<SlashCommandId, "clear" | "stop">): void {
+    if (command === "find") {
+      openFindBar();
+      return;
+    }
+    if (command === "outline") {
+      outlineOpen = !outlineOpen;
+      return;
+    }
+    if (command === "export") {
+      exportOpen = true;
+      return;
+    }
+    if (command === "memory") {
+      if (canToggleTaskMemory && session.selected && session.connected && session.taskMemory !== null) {
+        void session.setTaskMemory(session.selected, !session.taskMemory);
+      }
+      return;
+    }
+    if (command === "todos") {
+      session.view = "todos";
+      return;
+    }
+    if (command === "new") {
+      if (onNewTask) {
+        onNewTask();
+      } else {
+        session.newTask();
+      }
+    }
+  }
 
   const hasMultipleChannels = $derived(hasTeam || activeChannel !== "assistant");
 
@@ -1546,6 +1587,9 @@
             deliveredMessageId={deliveredMessage?.id}
             taskCreatedAt={session.messages[0]?.timestamp ?? ""}
             onCloseOutline={() => (outlineOpen = false)}
+            canToggleMemory={canToggleTaskMemory}
+            onSlashCommand={handleSlashCommand}
+            {onNewTaskInWorkspace}
           />
         {/key}
       </div>

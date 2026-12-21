@@ -1505,6 +1505,8 @@
       <TaskView
         {session}
         onOpen={selectTask}
+        onNewTask={openNewTask}
+        onNewTaskInWorkspace={openNewTaskInWorkspace}
         sidebarCollapsed={desktopSidebarCollapsed}
         {shortcutMod}
         onExpandSidebar={() => uiPreferences.setSidebarCollapsed(false)}

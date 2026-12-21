@@ -420,20 +420,38 @@ test("floating toolbar ignores cross-message selections, hides on context menu/s
   // 6. Avoid overlap with `.jump-bottom` ("Latest") button
   const jumpBtn = page.locator(".jump-bottom");
   await expect(jumpBtn).toBeVisible();
-  const jumpBox = (await jumpBtn.boundingBox())!;
+  let jumpBox = (await jumpBtn.boundingBox())!;
 
-  // Find a message whose text sits right near/behind the Latest button vertically
-  const targetMsgIndex = await page.evaluate((jumpCenterY) => {
-    for (let i = 1; i <= 18; i++) {
-      const el = document.querySelector(`#chat-message-msg-${i} [data-quote-content]`);
-      if (!el) continue;
-      const rect = el.getBoundingClientRect();
-      if (rect.top <= jumpCenterY && rect.bottom >= jumpCenterY - 30) {
-        return i;
+  // Find a message whose text sits right near/behind the Latest button vertically;
+  // if scrollTop = 0 happens to align the Latest button over inter-message spacing,
+  // nudge scrollTop slightly so msg-5 sits directly behind it.
+  const findTargetNearJump = () =>
+    page.evaluate((jumpCenterY) => {
+      for (let i = 1; i <= 18; i++) {
+        const el = document.querySelector(`#chat-message-msg-${i} [data-quote-content]`);
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= jumpCenterY && rect.bottom >= jumpCenterY - 30) {
+          return i;
+        }
       }
-    }
-    return -1;
-  }, jumpBox.y + jumpBox.height / 2);
+      return -1;
+    }, jumpBox.y + jumpBox.height / 2);
+
+  let targetMsgIndex = await findTargetNearJump();
+  if (targetMsgIndex < 0) {
+    await page.evaluate((jumpCenterY) => {
+      const scroller = document.querySelector(".chat-stream");
+      const msg5 = document.querySelector("#chat-message-msg-5 [data-quote-content]");
+      if (!scroller || !msg5) return;
+      const rect = msg5.getBoundingClientRect();
+      scroller.scrollTop += rect.top + rect.height / 2 - jumpCenterY;
+      scroller.dispatchEvent(new Event("scroll"));
+    }, jumpBox.y + jumpBox.height / 2);
+    await expect(jumpBtn).toBeVisible();
+    jumpBox = (await jumpBtn.boundingBox())!;
+    targetMsgIndex = await findTargetNearJump();
+  }
 
   expect(targetMsgIndex).toBeGreaterThan(0);
   await selectSubstring(
