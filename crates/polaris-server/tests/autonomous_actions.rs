@@ -55,8 +55,6 @@ impl Fixture {
                 instruction: String::new(),
                 verification: None,
                 status: AgentStatus::Succeeded,
-                wait_reason: None,
-                wait_target: None,
                 result: String::new(),
             })
             .await

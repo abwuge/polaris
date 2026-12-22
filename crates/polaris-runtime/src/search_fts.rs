@@ -676,7 +676,7 @@ impl Store {
 
         let mut hits = Vec::with_capacity(candidates.len());
         for candidate in candidates {
-            let title = self.redact(&candidate.meta.display_title()).await;
+            let title = candidate.meta.display_title();
             let (message_id, message_kind, excerpt, message_match_count) =
                 if let Some(msg) = candidate.msg {
                     if let Some((id, kind, snippet)) = rep_messages.get(&msg.representative_seq) {
@@ -692,8 +692,7 @@ impl Store {
                 } else if candidate.match_kind == ConversationSearchMatchKind::Goal {
                     let goal_snippet =
                         build_search_excerpt(&candidate.meta.goal_text, &parsed.terms, UI_EXCERPT_CHARS);
-                    let redacted = self.redact(&goal_snippet).await;
-                    (None, None, (!redacted.is_empty()).then_some(redacted), 0)
+                    (None, None, (!goal_snippet.is_empty()).then_some(goal_snippet), 0)
                 } else {
                     (None, None, None, 0)
                 };
@@ -756,7 +755,7 @@ impl Store {
         let mut hits = Vec::with_capacity(rows.len());
         for row in rows {
             let meta = TaskMetaRow::from_row(&row)?;
-            let title = self.redact(&meta.display_title()).await;
+            let title = meta.display_title();
             hits.push(UiConversationSearchHit {
                 task_id: meta.id,
                 title,
@@ -1243,8 +1242,7 @@ impl Store {
                 let kind: String = row.try_get("kind")?;
                 let content: String = row.try_get("content")?;
                 let snippet = build_search_excerpt(&content, terms, UI_EXCERPT_CHARS);
-                let redacted = self.redact(&snippet).await;
-                map.insert(seq, (id, kind, redacted));
+                map.insert(seq, (id, kind, snippet));
             }
         }
         Ok(map)

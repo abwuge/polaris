@@ -13,7 +13,7 @@ pub use tuning::{
     BehaviorProfileSnapshot, CalibrationMetricsSnapshot, CalibrationRecommendation,
     CalibrationRevision, CalibrationRevisionStatus, ExecutionKnobOverrides, ExecutionKnobs,
     ExecutionPolicySnapshot, ExecutionTransport, ModelBehaviorProfile, ProfileHealth,
-    ProfileScopeKey, PromptProfile, RuntimeTuning,
+    ProfileScopeKey, RuntimeTuning,
 };
 pub use memory::*;
 pub mod task;

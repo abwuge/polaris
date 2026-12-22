@@ -42,9 +42,12 @@ impl ModelProvider for Inventory {
         Ok(Arc::new(OrderPlanner))
     }
     async fn models(&self, profile: &ProviderProfile) -> Result<Vec<ModelOption>> {
+        let mut annotated = option("gpt-6-luna");
+        annotated.capabilities = Some("bounded worker execution".into());
+        annotated.cost_hint = Some("lower unit cost".into());
         Ok(match profile.id.as_str() {
-            "primary" => vec![option("future-model-x"), option("gpt-6-luna")],
-            _ => vec![option("gpt-6-luna")],
+            "primary" => vec![option("future-model-x"), annotated],
+            _ => vec![annotated],
         })
     }
 }
@@ -65,21 +68,21 @@ impl LlmClient for OrderPlanner {
         // The task's main model, then every explicitly configured connection default.
         assert_eq!((at(0)["connection_id"].as_str(), at(0)["model"].as_str()), (Some("primary"), Some("main")));
         assert_eq!((at(1)["connection_id"].as_str(), at(1)["model"].as_str()), (Some("second"), Some("second-default")));
-        // A catalog entry neither promotes the older documented model nor
-        // hides the unknown newer model; discovered order is kept.
+        // Dynamic provider metadata neither promotes annotated models nor
+        // hides models without metadata; discovered order is kept.
         let future = find("primary", "future-model-x");
         let documented = find("primary", "gpt-6-luna");
-        assert!(future < documented, "catalog entry must not reorder discovered models");
-        assert!(at(future)["notes"].is_null());
-        assert!(at(documented)["notes"]["capabilities"].is_string());
-        assert!(at(documented)["notes"]["cost_hint"].is_string());
+        assert!(future < documented, "provider metadata must not reorder discovered models");
+        assert!(at(future).get("capabilities").is_none());
+        assert!(at(documented)["capabilities"].is_string());
+        assert!(at(documented)["cost_hint"].is_string());
         // Same model name on another connection remains a separate candidate.
         let other = find("second", "gpt-6-luna");
         assert_ne!(other, documented);
         Ok(LlmResponse {
             tool_calls: vec![],
             replay: None,
-            text: serde_json::json!({ "executor": future, "quality_gate": other }).to_string(),
+            text: serde_json::json!({ "executor": future, "tech_director": other }).to_string(),
             usage: TokenUsage { input_tokens: 3, output_tokens: 1, ..TokenUsage::default() },
         })
     }
@@ -99,16 +102,16 @@ async fn explicit_defaults_lead_and_catalog_notes_do_not_reorder_or_gate_candida
     let assistant = models.role(&RoleSettings::default(), &primary).await.unwrap();
     let goal = Goal { id: polaris_core::GoalId::new(), text: "ordinary work".into() };
     let selection = models
-        .choose(&settings, &primary, &assistant, &goal, None, &["executor", "quality_gate"])
+        .choose(&settings, &primary, &assistant, &goal, None, &["executor", "tech_director"])
         .await
         .unwrap();
     assert_eq!(selection.usage.total(), 4);
     assert_eq!(selection.plan.executor.profile_id, "primary");
     assert_eq!(selection.plan.executor.model_override, "future-model-x");
-    assert_eq!(selection.plan.quality_gate.profile_id, "second");
-    assert_eq!(selection.plan.quality_gate.model_override, "gpt-6-luna");
+    assert_eq!(selection.plan.tech_director.profile_id, "second");
+    assert_eq!(selection.plan.tech_director.model_override, "gpt-6-luna");
     // Roles that were not requested keep the configured main model.
-    assert_eq!(selection.plan.tech_director.model_override, "main");
+    assert_eq!(selection.plan.reflection.model_override, "main");
 }
 
 fn role(profile: &str, model: &str) -> RoleSettings {
@@ -139,8 +142,6 @@ async fn node(store: &Store, task: TaskId, role: AgentRole, binding: Option<Role
             instruction: String::new(),
             verification: None,
             status: AgentStatus::Succeeded,
-            wait_reason: None,
-            wait_target: None,
             result: String::new(),
         })
         .await
@@ -311,7 +312,7 @@ async fn history_scan_is_bounded_to_recent_tasks() {
 #[tokio::test]
 async fn model_outcomes_report_behavior_failure_rates_when_telemetry_present() {
     use crate::calibration::{BehaviorEventInput, BehaviorEventKind};
-    use polaris_core::{ExecutionTransport, PromptProfile};
+    use polaris_core::ExecutionTransport;
 
     let tmp = tempfile::tempdir().unwrap();
     let store = Store::open(tmp.path().join("test.db")).await.unwrap();
@@ -330,8 +331,6 @@ async fn model_outcomes_report_behavior_failure_rates_when_telemetry_present() {
         (BehaviorEventKind::Repetition, Some("repetition")),
         (BehaviorEventKind::ReplaceOk, None),
         (BehaviorEventKind::ReplaceConflict, Some("no_match")),
-        (BehaviorEventKind::QaPass, None),
-        (BehaviorEventKind::QaRework, None),
     ] {
         store
             .record_behavior_event(BehaviorEventInput {
@@ -342,7 +341,6 @@ async fn model_outcomes_report_behavior_failure_rates_when_telemetry_present() {
                 connection_id: "conn-a".into(),
                 model: "model-x".into(),
                 transport: ExecutionTransport::Functions,
-                profile: PromptProfile::Generic,
                 kind,
                 detail: detail.map(str::to_owned),
             })
@@ -355,5 +353,4 @@ async fn model_outcomes_report_behavior_failure_rates_when_telemetry_present() {
     assert_eq!(o.format_failure_rate, Some(0.25));
     assert_eq!(o.repetition_rate, Some(0.25));
     assert_eq!(o.replace_conflict_rate, Some(0.5));
-    assert_eq!(o.qa_rework_rate, Some(0.5));
 }

@@ -664,7 +664,7 @@ test('renders clickable conversation links in MemoryPanel recall usages and back
     },
   });
 
-  await page.getByRole('button', { name: /Memory/i }).click();
+  await page.getByRole('button', { name: 'Memory', exact: true }).click();
   await page.getByRole('button', { name: /Recalls/i }).click();
   const recallLink = page.locator('.recall-head a.conversation-link');
   await expect(recallLink).toHaveText(taskTitle);

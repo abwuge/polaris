@@ -2332,9 +2332,7 @@ mod tests {
                     instruction: String::new(),
                     verification: None,
                     status: polaris_core::AgentStatus::Succeeded,
-                    wait_reason: None,
-                    wait_target: None,
-                    result: String::new(),
+result: String::new(),
                 })
                 .await
                 .unwrap();
@@ -2530,9 +2528,7 @@ mod tests {
                 instruction: String::new(),
                 verification: None,
                 status: polaris_core::AgentStatus::Succeeded,
-                wait_reason: None,
-                wait_target: None,
-                result: String::new(),
+result: String::new(),
             })
             .await
             .unwrap();

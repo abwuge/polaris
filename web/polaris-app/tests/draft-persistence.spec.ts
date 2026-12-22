@@ -41,7 +41,7 @@ async function chooseWorkspace(page: Page, path: string) {
 function team(task_id: string): AgentNode[] {
   const root: AgentNode = {
     id: 'assistant', task_id, parent_id: null, role: 'assistant', model_binding: null,
-    title: 'Test Assistant', instruction: '', verification: null, status: 'waiting', result: '',
+    title: 'Test Assistant', instruction: '', verification: null, status: 'idle', result: '',
   };
   return [
     root,
@@ -181,7 +181,7 @@ test('chat drafts survive navigation, archiving and reconnects, and clear on del
       timestamp: '2026-12-14T12:00:01Z',
       sender: { type: 'role', role: 'assistant' },
       recipients: ['worker'],
-      kind: 'handoff',
+      kind: 'message',
       content: 'Handoff to executor',
       private: false,
       reply_to: null,
@@ -606,7 +606,7 @@ test('task goal and multi-channel chat drafts survive full page reload as plain 
       timestamp: '2026-12-14T12:00:01Z',
       sender: { type: 'role', role: 'assistant' },
       recipients: ['worker'],
-      kind: 'handoff',
+      kind: 'message',
       content: 'Handoff to executor',
       private: false,
       reply_to: null,

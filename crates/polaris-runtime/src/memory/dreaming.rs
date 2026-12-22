@@ -217,7 +217,7 @@ impl MemoryService {
         let (status, message) = match result {
             Ok(true) => ("completed", "已根据历史证据更新记忆".into()),
             Ok(false) => ("completed", "本轮证据未支持变更".into()),
-            Err(ref error) => ("failed", self.store.redact(&error.to_string()).await),
+            Err(ref error) => ("failed", error.to_string()),
         };
         let mut tx = self.store.pool.begin_with("BEGIN IMMEDIATE").await?;
         let next_run = if result.is_ok() {
@@ -469,12 +469,12 @@ impl MemoryService {
         let mut sources = Vec::new();
         for row in rows {
             let mut evidence: MemoryEvidence = serde_json::from_str(row.get("body"))?;
-            if evidence.kind == "project_chat_correction" {
-                if super::scope(row.get("workspace")) != record.scope ||
-                   record.id.strip_prefix(super::store::CHAT_CORRECTION_PREFIX) != Some(evidence.id.as_str()) {
-                    return Ok(None);
-                }
-                evidence.content = self.store.redact(&evidence.content).await;
+            if evidence.kind == "project_chat_correction"
+                && (super::scope(row.get("workspace")) != record.scope
+                    || record.id.strip_prefix(super::store::CHAT_CORRECTION_PREFIX)
+                        != Some(evidence.id.as_str()))
+            {
+                return Ok(None);
             }
             // Prefer the exact observation which established this claim. Legacy
             // records use the most relevant source paragraph, retaining its ID
@@ -492,15 +492,15 @@ impl MemoryService {
                 }
                 let excerpt = pieces.join("\n");
                 evidence.truncated |= excerpt != text;
-                evidence.content = self.store.redact(&excerpt).await;
+                evidence.content = excerpt;
             }
             sources.push(Witness {
                 evidence,
                 workspace: super::scope(row.get("workspace")),
             });
         }
-        let title = self.store.redact(&record.title).await;
-        let content = self.store.redact(&record.content).await;
+        let title = record.title.clone();
+        let content = record.content.clone();
         Ok(Some(Entry {
             id: record.id.clone(),
             scope: record.scope.clone(),

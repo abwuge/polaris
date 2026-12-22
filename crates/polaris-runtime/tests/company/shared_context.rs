@@ -167,7 +167,7 @@ async fn exercise(common: Common) {
         subtask("second", "executor", "PRIVATE-B", &check_file("b.txt")),
     ]);
     delegated["shared_context"] = json!("Locate the current input files");
-    let root = Script::new(vec![delegated, done()]);
+    let root = Script::new(vec![delegated, await_children(), done()]);
     let worker = Arc::new(Native {
         shared: AtomicUsize::new(0),
         starts: Mutex::new(vec![]),
@@ -179,7 +179,7 @@ async fn exercise(common: Common) {
     let (runner, store) =
         setup_with_allowance(&work, &db, root.clone(), worker.clone(), root.clone(), quality, None).await;
     let task = runner.prepare("Use both workers".into()).await.unwrap();
-    let cancel = runner.cancel_handle();
+    let cancel = runner.control_handle();
     let run = tokio::spawn(async move { runner.run_prepared(task).await });
     let stopped = if let Common::Stalled(entered) = &worker.common {
         let leader = tokio::time::timeout(Duration::from_secs(5), async {
@@ -188,12 +188,8 @@ async fn exercise(common: Common) {
                 let children: Vec<_> =
                     store.agents(task).await.unwrap().into_iter().filter(|n| n.parent_id.is_some()).collect();
                 if let Some(leader) = children.iter().find(|n| n.status == AgentStatus::Running).cloned() {
-                    if let Some(peer) = children.iter().find(|n| n.status == AgentStatus::Waiting) {
-                        if peer.wait_reason == Some(AgentWaitReason::PeerDiscovery)
-                            && peer.wait_target.as_deref() == Some(leader.title.as_str())
-                        {
-                            break leader;
-                        }
+                    if children.iter().any(|n| n.status == AgentStatus::Idle) {
+                        break leader;
                     }
                 }
                 tokio::task::yield_now().await;
@@ -202,7 +198,7 @@ async fn exercise(common: Common) {
         .await
         .unwrap();
         assert!(worker.starts.lock().unwrap().is_empty());
-        assert!(cancel.stop_agent(leader.id));
+        assert!(cancel.cancel_agent(leader.id));
         Some(leader)
     } else {
         None
@@ -233,15 +229,9 @@ async fn exercise(common: Common) {
             assert!(forgotten.is_empty());
         }
     }
-    for agent in store.agents(task).await.unwrap() {
-        assert_eq!(agent.wait_reason, None, "wait_reason should be cleared after completion: {agent:?}");
-        assert_eq!(agent.wait_target, None, "wait_target should be cleared after completion: {agent:?}");
-    }
     if let Some(leader) = stopped {
         let saved_leader = store.agent(task, leader.id).await.unwrap();
         assert_eq!(saved_leader.status, AgentStatus::Cancelled);
-        assert_eq!(saved_leader.wait_reason, None);
-        assert_eq!(saved_leader.wait_target, None);
         assert_eq!(worker.starts.lock().unwrap().len(), 1);
         let (original, edited) =
             if leader.title == "first" { ("a.txt", "b.txt") } else { ("b.txt", "a.txt") };
@@ -380,7 +370,7 @@ async fn native_shared_discovery_bounds_rounds_and_recovers_cleanly() {
         subtask("second", "executor", "PRIVATE-B", &check_file("b.txt")),
     ]);
     delegated["shared_context"] = json!("Inspect input files");
-    let root = Script::new(vec![delegated, done()]);
+    let root = Script::new(vec![delegated, await_children(), done()]);
     let worker = Arc::new(EndlessScoutWorker {
         discovery_turns: AtomicUsize::new(0),
         worker_turns: Mutex::new(std::collections::HashMap::new()),
@@ -513,7 +503,7 @@ async fn delegate_drains_remaining_siblings_when_one_child_panics() {
         subtask("panicking", "executor", "PANIC-SIBLING", &check_file("a.txt")),
         subtask("healthy", "executor", "HEALTHY-SIBLING", &check_file("b.txt")),
     ]);
-    let root = Script::new(vec![delegated, done()]);
+    let root = Script::new(vec![delegated, await_children(), done()]);
     let healthy_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let worker = Arc::new(PanicOneSibling {
         healthy_finished: healthy_finished.clone(),

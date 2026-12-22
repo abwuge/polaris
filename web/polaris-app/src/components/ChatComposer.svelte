@@ -152,7 +152,7 @@
         id: node.id,
         label: roleName(node.id),
         role: node.role,
-        statusLabel: agentStatusLabel(node.status, node.wait_reason),
+        statusLabel: agentStatusLabel(node.status),
         summary: latestSummary(node.id),
       })),
       {

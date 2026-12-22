@@ -29,8 +29,6 @@ fn additional(fields: &Value, required: &[&str]) -> Value {
 const HOST_ENVELOPE_FIELDS: &[&str] = &[
     "intent",
     "phase",
-    "review_criteria",
-    "review_reasoning_effort",
     "task_title",
     "project_rules",
     "memory_reflection",
@@ -41,7 +39,6 @@ pub(super) fn tools(
     conversations: bool,
     images: bool,
     memory: bool,
-    waiting: bool,
     autonomous_patrol: bool,
     plugin_tools: &[crate::tools::RegisteredTool],
 ) -> Vec<Value> {
@@ -50,7 +47,6 @@ pub(super) fn tools(
         conversations,
         images,
         memory,
-        waiting,
         autonomous_patrol,
         plugin_tools,
     )
@@ -58,7 +54,7 @@ pub(super) fn tools(
 
 pub(super) fn discovery_tools() -> Vec<Value> {
     // Shared discovery admits and bills one observation at a time.
-    catalog(None, false, false, false, false, false, &[])
+    catalog(None, false, false, false, false, &[])
 }
 
 fn catalog(
@@ -66,7 +62,6 @@ fn catalog(
     conversations: bool,
     images: bool,
     memory: bool,
-    waiting: bool,
     autonomous_patrol: bool,
     plugin_tools: &[crate::tools::RegisteredTool],
 ) -> Vec<Value> {
@@ -75,17 +70,13 @@ fn catalog(
     let mut definitions = Vec::new();
     let mut add = |name: &str, description: &str, mut fields: Value, required: &[&str]| {
         let mut required = required.to_vec();
-        if !matches!(name, "report" | "send_update" | "done" | "deliver" | "blocked" | "handoff") {
+        if !matches!(name, "report" | "send_update" | "done" | "deliver" | "blocked" | "idle") {
             // Their meaning is shared across tools in the stable role prompt.
             fields["intent"] = string();
             required.push("intent");
         }
-        if !matches!(name, "blocked" | "handoff") {
+        if !matches!(name, "blocked" | "idle") {
             fields["phase"] = string();
-            fields["review_criteria"] = strings();
-            if controller {
-                fields["review_reasoning_effort"] = optional_string();
-            }
             if root {
                 fields["task_title"] = string();
                 fields["project_rules"] = json!({"type":"array","items":object(json!({
@@ -146,6 +137,17 @@ fn catalog(
     add("run", "Run a shell command in the workspace. Set required for an acceptance check that must pass.",
         json!({"command":string(),"required":boolean()}), &["command"]);
     add(
+        "critique",
+        "Optional clean-context first-principles critique advisor before non-trivial mechanism, architecture, or policy changes. Returns purely advisory JSON (no veto/block). Keep problem <= 1 KiB and proposed_change <= 4 KiB.",
+        json!({
+            "problem":string(),
+            "proposed_change":string(),
+            "alternatives":strings(),
+            "constraints":strings()
+        }),
+        &["problem", "proposed_change"],
+    );
+    add(
         "report",
         "Report current progress without closing the task.",
         json!({"current_action":string(),"completed":strings(),"self_assessment":string()}),
@@ -184,10 +186,16 @@ fn catalog(
         add("recall", "Search permitted memories by topic or read a page at the exact version returned by search.",
             json!({"need":{"anyOf":[search,read]}}), &["need"]);
     }
+    add(
+        "agent_send",
+        "Send an asynchronous message to a direct child by agent_id UUID, or to your parent by passing recipient=\"parent\". Returns an immediate delivery receipt.",
+        json!({"recipient":string(),"content":string()}),
+        &["recipient", "content"],
+    );
     if controller {
         add(
             "list_models",
-            "Discover available models for an explicit delegation request.",
+            "List available models with objective capabilities, context limits, reasoning efforts, and cost metadata.",
             json!({}),
             &[],
         );
@@ -198,16 +206,40 @@ fn catalog(
         let assignment = object(
             json!({
                 "title":string(),"instruction":string(),"role":{"type":"string","enum":["technical","executor"]},
-                "dod":verification,"model":optional_string(),"economy":boolean(),"reasoning_effort":optional_string(),"resume_agent":optional_string(),"activity_ids":strings()
+                "dod":verification,"model":optional_string(),"reasoning_effort":optional_string(),"resume_agent":optional_string(),"activity_ids":strings()
             }),
             &["title", "instruction", "role", "dod"],
         );
         add(
             "delegate",
-            "Assign isolated work to direct children. Reserve integration_checks for merged work.",
+            "Spawn 1..N isolated child agents asynchronously and return their handles immediately so you can keep working in parallel. Set auto_merge (default true) to control automatic 3-way merge on completion.",
             json!({"tasks":{"type":"array","items":assignment},"integration_checks":strings(),
-                "shared_context":optional_string()}),
+                "shared_context":optional_string(),"auto_merge":boolean()}),
             &["tasks"],
+        );
+        add(
+            "agent_cancel",
+            "Hard-cancel an active direct child agent (cascading to all its descendants) immediately.",
+            json!({"agent_id":string(),"reason":optional_string()}),
+            &["agent_id"],
+        );
+        add(
+            "agent_status",
+            "Query a non-blocking status snapshot of one or all direct child agents.",
+            json!({"agent_id":optional_string()}),
+            &[],
+        );
+        add(
+            "agent_merge",
+            "Merge or discard a completed direct child's isolated worktree (for auto_merge=false or conflicted merges).",
+            json!({"agent_id":string(),"action":{"type":"string","enum":["merge","discard"]}}),
+            &["agent_id", "action"],
+        );
+        add(
+            "idle",
+            "Declare no independent work for this turn and suspend in Idle state (zero tokens) until a user message or child event arrives.",
+            json!({"reason":optional_string()}),
+            &[],
         );
         if root {
             add(
@@ -222,15 +254,6 @@ fn catalog(
                 json!({"summary":string(),"files":strings(),"preserve_prior":boolean(),"commit_message":optional_string()}),
                 &["summary", "files"],
             );
-        }
-        if waiting {
-            let message = object(
-                json!({"recipients":strings(),"content":string()}),
-                &["recipients", "content"],
-            );
-            add("handoff", "Reply to the addressed message during delegation. Use exact member IDs for instructions or stops.",
-                json!({"reply":string(),"handoffs":{"type":"array","items":message},"complete":boolean(),
-                    "stop_children":strings(),"blocked_reason":optional_string()}), &["reply","handoffs"]);
         }
     }
     if conversations {
@@ -314,12 +337,6 @@ fn catalog(
                 "List your independent tasks.",
                 json!({}),
                 &[],
-            );
-            add(
-                "conversation_await_task",
-                "Wait for your independent task and inspect its result.",
-                json!({"task_id":string()}),
-                &["task_id"],
             );
             add(
                 "conversation_stop_task",
@@ -597,7 +614,7 @@ fn dispatch(name: &str, args: &mut Value) {
     } else if name.starts_with("autonomous_") {
         args["step"] = "conversation".into();
         args["action"] = name.into();
-    } else if name != "handoff" {
+    } else {
         args["step"] = name.into();
     }
 }

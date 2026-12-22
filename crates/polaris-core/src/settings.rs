@@ -186,13 +186,11 @@ pub struct PendingModelSwitch {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
-#[serde(deny_unknown_fields)]
 pub struct AppSettings {
     pub memory: crate::MemorySettings,
     pub executor: RoleSettings,
     pub primary_provider: String,
     pub model_preference: String,
-    pub quality_gate: RoleSettings,
     pub tech_director: RoleSettings,
     pub default_workspace: String,
     pub task_budget: crate::Budget,
@@ -202,29 +200,16 @@ pub struct AppSettings {
     #[serde(default)]
     pub tuning: crate::RuntimeTuning,
     #[serde(default)]
-    pub prompt_overrides: std::collections::BTreeMap<String, crate::PromptProfile>,
-    #[serde(default)]
     pub execution_overrides: std::collections::BTreeMap<String, crate::ExecutionKnobOverrides>,
     #[serde(default)]
     pub autonomous: crate::AutonomousSettings,
     #[serde(default)]
     pub ignore_cross_service_switch_warning: bool,
-    #[serde(deserialize_with = "required_option")]
-    pub default_max_revisions: Option<u64>,
 }
 
 impl AppSettings {
-    pub fn prompt_profile(&self, model_id: &str) -> crate::PromptProfile {
-        self.prompt_overrides.get(model_id).copied().unwrap_or(self.tuning.prompt_profile)
-    }
-
     pub fn validate_tuning(&self) -> Result<(), String> {
         self.tuning.validate()?;
-        if self.prompt_overrides.keys().any(|id| {
-            id.is_empty() || id.trim() != id || id.chars().any(char::is_control)
-        }) {
-            return Err("请填写不含首尾空格和控制字符的模型 ID".into());
-        }
         for (scope_key, overrides) in &self.execution_overrides {
             if scope_key.is_empty()
                 || scope_key.trim() != scope_key
@@ -243,14 +228,46 @@ mod settings_tests {
     use super::*;
 
     #[test]
-    fn model_overrides_are_exact_and_can_restore_automatic_selection() {
-        use crate::PromptProfile;
+    fn legacy_prompt_profile_and_overrides_are_silently_ignored_on_deserialize() {
+        let mut legacy = serde_json::to_value(AppSettings::default()).unwrap();
+        legacy["prompt_overrides"] = serde_json::json!({
+            "legacy-model": "gemini",
+            "other": "claude"
+        });
+        legacy["quality_gate"] = serde_json::json!({
+            "profile_id": "legacy",
+            "model_override": "old-qa"
+        });
+        legacy["default_max_revisions"] = serde_json::json!(3);
+        legacy["tuning"]["prompt_profile"] = serde_json::json!("gpt");
+        legacy["tuning"]["midrun_audit_max_per_task"] = serde_json::json!(2);
+        legacy["tuning"]["review_receipt_kib"] = serde_json::json!(16);
+        legacy["tuning"]["credential_cache_secs"] = serde_json::json!(5);
+        legacy["tuning"]["max_retries"] = serde_json::json!(4);
+        legacy["execution_overrides"] = serde_json::json!({
+            "m::executor::functions": {
+                "format_repairs": 3,
+                "review_receipt_kib": 8
+            }
+        });
+
+        let parsed: AppSettings = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.tuning.max_retries, 4);
+        assert!(parsed.validate_tuning().is_ok());
+        let reserialized = serde_json::to_value(&parsed).unwrap();
+        assert!(reserialized.get("prompt_overrides").is_none());
+        assert!(reserialized.get("quality_gate").is_none());
+        assert!(reserialized.get("default_max_revisions").is_none());
+        assert!(reserialized["tuning"].get("prompt_profile").is_none());
+        assert!(reserialized["tuning"].get("midrun_audit_max_per_task").is_none());
+        assert!(reserialized["tuning"].get("review_receipt_kib").is_none());
+        assert!(reserialized["tuning"].get("credential_cache_secs").is_none());
+    }
+
+    #[test]
+    fn execution_override_keys_are_validated() {
         let mut settings = AppSettings::default();
-        settings.tuning.prompt_profile = PromptProfile::Generic;
-        settings.prompt_overrides.insert("model".into(), PromptProfile::Auto);
-        assert_eq!(settings.prompt_profile("model"), PromptProfile::Auto);
-        assert_eq!(settings.prompt_profile("model-2"), PromptProfile::Generic);
-        settings.prompt_overrides.insert(" ".into(), PromptProfile::Gpt);
+        settings.execution_overrides.insert(" ".into(), Default::default());
         assert!(settings.validate_tuning().is_err());
     }
 
@@ -267,9 +284,7 @@ mod settings_tests {
             "files",
             "primary_provider",
             "model_preference",
-            "quality_gate",
             "tech_director",
-            "default_max_revisions",
         ] {
             let mut incomplete = value.clone();
             incomplete.as_object_mut().unwrap().remove(field);
@@ -278,9 +293,6 @@ mod settings_tests {
                 "missing {field}"
             );
         }
-        let mut with_extra_fields = value.clone();
-        with_extra_fields["unexpected"] = serde_json::json!(5);
-        assert!(serde_json::from_value::<AppSettings>(with_extra_fields).is_err());
 
         let mut incomplete_memory = value;
         incomplete_memory["memory"]

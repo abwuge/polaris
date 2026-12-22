@@ -156,7 +156,7 @@ async fn exercise(native: bool, invalid: bool) {
         subtask("second", "executor", "PRIVATE-B", &check_file("b.txt")),
     ]);
     delegated["shared_context"] = json!("Locate the current input files");
-    let root = Script::new(vec![delegated, done()]);
+    let root = Script::new(vec![delegated, await_children(), done()]);
     let worker = Arc::new(Worker {
         native,
         invalid,
@@ -401,7 +401,7 @@ async fn responses_scout_allows_parallel_read_batch_and_punctuated_ready() {
         subtask("second", "executor", "PRIVATE-B", &check_file("b.txt")),
     ]);
     delegated["shared_context"] = json!("并发读取共享输入文件");
-    let root = Script::new(vec![delegated, done()]);
+    let root = Script::new(vec![delegated, await_children(), done()]);
     let worker = Arc::new(ParallelBatchWorker {
         overlap: Barrier::new(2),
         scout_turns: AtomicUsize::new(0),

@@ -47,13 +47,7 @@ enum Witness {
 
 impl Executor {
     fn frontier(&mut self) -> &mut Frontier {
-        // An independently addressed message while waiting has its own scope;
-        // it cannot borrow or overwrite the parent assignment's active receipt.
-        if self.waiting_need.is_some() {
-            &mut self.addressed_frontier
-        } else {
-            &mut self.state.frontier
-        }
+        &mut self.state.frontier
     }
 
     pub(crate) async fn observe_request(&mut self, revision: u64) {
@@ -115,10 +109,6 @@ impl Executor {
         frontier.request = Some(revision);
     }
 
-    pub(crate) fn restrict_addressed_review(&mut self) {
-        self.addressed_frontier.restricted = true;
-    }
-
     pub(super) fn accept_phase(&mut self, phase: &str) {
         if self.state.current_phase.as_deref() != Some(phase) {
             self.frontier().active = None;
@@ -158,7 +148,6 @@ impl Executor {
         let ordinary_digest = match &entry.step {
             ExecutorStep::Read { offset: 0, .. }
                 if self.state.current_phase.is_none()
-                    && self.waiting_need.is_none()
                     && !self.state.assignment_private
                     && call.error.is_none()
                     && !entry.truncated
@@ -204,13 +193,44 @@ impl Executor {
         }
     }
 
-    pub(super) fn note_return(&mut self, step: usize, merged: usize, workspace_changed: bool) {
-        if let Some(index) = step.checked_sub(1) {
-            let last_check = match self.frontier().active.as_ref().map(|f| f.witness) {
-                Some(Witness::Check(code)) => Some(code),
-                _ => None,
+    /// Update the delegation witness when a delegated child merges into the parent workspace.
+    pub(crate) fn note_child_merged(&mut self, workspace_changed: bool) {
+        if !self.memory_enabled {
+            return;
+        }
+        if workspace_changed {
+            self.frontier().verified_write = true;
+        }
+        if let Some((index, _)) = self
+            .history
+            .iter()
+            .enumerate()
+            .rev()
+            .find(|(_, entry)| matches!(entry.step, ExecutorStep::Delegate { .. }))
+        {
+            let (prev_merged, prev_changed, last_check) = match self.frontier().active.as_ref() {
+                Some(focus) if focus.index == index => match focus.witness {
+                    Witness::Delegation {
+                        merged,
+                        workspace_changed,
+                        last_check,
+                    } => (merged, workspace_changed, last_check),
+                    _ => (0, false, None),
+                },
+                Some(focus) => match focus.witness {
+                    Witness::Check(code) => (0, false, Some(code)),
+                    _ => (0, false, None),
+                },
+                None => (0, false, None),
             };
-            self.focus_on(index, Witness::Delegation { merged, workspace_changed, last_check });
+            self.focus_on(
+                index,
+                Witness::Delegation {
+                    merged: prev_merged + 1,
+                    workspace_changed: prev_changed || workspace_changed,
+                    last_check,
+                },
+            );
         }
     }
 
@@ -225,7 +245,7 @@ impl Executor {
             return None;
         }
         let mut frame = self.acquisition_frame();
-        self.decision_frame(&mut frame, None).await?;
+        self.decision_frame(&mut frame).await?;
         let request = self.request(self.pending_messages());
         let room = Room::for_request(
             &request, self.model_limits, None, self.state.observed_context.as_ref(),
@@ -234,23 +254,20 @@ impl Executor {
             .await.then_some(BatchReadFocus(focus))
     }
 
+    /// Record the recalled frontier as non-blocking context for subsequent turns
+    /// without aborting the planned batch or injecting an intervention.
     pub(crate) fn reconsider_batch_suffix(&mut self, focus: BatchReadFocus) {
         self.state.frontier.active = Some(focus.0);
-        self.inject_intervention(
-            "A completed read surfaced potentially relevant historical evidence. The unexecuted operation and following batch suffix were discarded. Use current receipts and any available memory to choose the next action; do not assume the discarded operations ran.".into(),
-        );
     }
 
     pub(super) async fn decision_frame(
         &mut self,
         frame: &mut Frame,
-        waiting: Option<WaitingRequest>,
     ) -> Option<()> {
         if !self.memory_enabled || self.state.assignment_private || self.frontier().restricted {
             return None;
         }
         if self.durable.is_some()
-            && self.waiting_need.is_none()
             && self.state.frontier.request.is_some()
             && self.state.frontier.updates.is_none()
         {
@@ -262,12 +279,9 @@ impl Executor {
         let step = &entry.step;
         let phase = focus.phase.as_deref();
         let witness = focus.witness;
-        if matches!(witness, Witness::OrdinaryRead) && waiting.is_some() {
-            return None;
-        }
         // A passing check or a successful read-only delegation is not in
         // itself evidence of a change awaiting delivery.
-        let delivery = self.role == AgentRole::Assistant && waiting.is_none()
+        let delivery = self.role == AgentRole::Assistant
             && match (witness, step) {
                 (Witness::Check(0), _) => focus.verified_write,
                 (Witness::Delegation { merged, workspace_changed, .. }, ExecutorStep::Delegate { tasks, .. }) =>
@@ -321,23 +335,13 @@ impl Executor {
             ),
             _ => return None,
         };
-        let topic = match &self.durable {
-            Some((store, ..)) => store.redact(&topic).await,
-            None => topic,
-        };
         if focus.verified_write {
             facts.push_str("本轮有经宿主逐字节回读核验的工作区写入。");
-        }
-        if waiting == Some(WaitingRequest::Supervision) {
-            facts.push_str("当前是委派期间的监督，不是新的用户请求。");
         }
         if let Some(updates) = self.frontier().updates.as_ref().filter(|v| !v.is_empty()) {
             facts
                 .push_str("当前角色收到的本轮用户补充（时间顺序，按原文判断范围，不是执行结果）：");
             facts.push_str(&serde_json::to_string(updates).ok()?);
-            if let Some((store, ..)) = &self.durable {
-                facts = store.redact(&facts).await;
-            }
         }
         frame.delivery = delivery;
         frame.local_read_decision = matches!(witness, Witness::OrdinaryRead);

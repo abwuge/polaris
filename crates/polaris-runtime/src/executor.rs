@@ -87,6 +87,17 @@ impl MemoryLookup {
 
 fn zero_offset(n:&usize)->bool{*n==0}
 
+fn default_auto_merge() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentMergeAction {
+    Merge,
+    Discard,
+}
+
 /// One unit of Executor work proposed by the model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "step", rename_all = "snake_case")]
@@ -97,7 +108,34 @@ pub enum ExecutorStep {
         shared_context: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         integration_checks: Vec<String>,
+        #[serde(default = "default_auto_merge")]
+        auto_merge: bool,
         intent: String,
+    },
+    AgentSend {
+        recipient: String,
+        content: String,
+        intent: String,
+    },
+    AgentCancel {
+        agent_id: polaris_core::AgentId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        intent: String,
+    },
+    AgentStatus {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        agent_id: Option<polaris_core::AgentId>,
+        intent: String,
+    },
+    AgentMerge {
+        agent_id: polaris_core::AgentId,
+        action: AgentMergeAction,
+        intent: String,
+    },
+    Idle {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     Recall {
         need: MemoryLookup,
@@ -134,12 +172,22 @@ pub enum ExecutorStep {
         intent: String,
     },
     /// Execute an unrestricted shell command. Required commands also supply
-    /// deterministic acceptance receipts; this does not reduce their effect risk.
+    /// deterministic acceptance receipts.
     Run {
         command: String,
         intent: String,
         #[serde(default)]
         required: bool,
+    },
+    /// Optional out-of-band clean-context first-principles critique (purely advisory).
+    Critique {
+        problem: String,
+        proposed_change: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        alternatives: Vec<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        constraints: Vec<String>,
+        intent: String,
     },
     Conversation {
         #[serde(flatten)]
@@ -231,12 +279,7 @@ impl StepEvent {
 pub(crate) struct Delegation {
     pub tasks: Vec<DelegatedTask>,
     pub shared_context: Option<String>,
-}
-
-pub(crate) struct DelegationResult {
-    pub observations: String,
-    pub merged: usize,
-    pub workspace_changed: bool,
+    pub auto_merge: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -251,8 +294,6 @@ pub struct DelegatedTask {
     pub instruction: String,
     pub role: DelegatedRole,
     pub model: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub economy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub dod: polaris_core::Verification,
@@ -276,8 +317,6 @@ impl From<DelegatedRole> for polaris_core::AgentRole {
 /// One model decision can contain several already-determined operations.
 pub(crate) struct OperationPlan {
     pub steps: Vec<ExecutorStep>,
-    pub review_criteria: Vec<String>,
-    pub review_reasoning_effort: Option<polaris_core::ReasoningEffort>,
     pub phase: Option<String>,
     pub assistant_text: Option<String>,
 }
@@ -320,24 +359,6 @@ pub(crate) struct ReadPlan {
     pub requested: usize,
 }
 
-enum ModelDecision {
-    Plan(OperationPlan),
-    Reply(crate::chat::ChatReply),
-}
-
-/// The scheduler, not the model or a memory query, sets the audience of
-/// each delegated turn. A watchdog decision is not an addressed reply.
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) enum WaitingRequest {
-    Addressed,
-    Supervision,
-}
-
-pub(crate) enum WaitingAction {
-    Plan(OperationPlan),
-    Reply(crate::chat::ChatReply),
-}
-
 struct DecisionInput {
     text: String,
     tool_calls: Vec<crate::llm::FunctionCall>,
@@ -365,6 +386,7 @@ pub struct Executor {
     memory_enabled: bool,
     prompt_cache_key: String,
     client: Arc<dyn LlmClient>,
+    critique_client: Option<Arc<dyn LlmClient>>,
     model: ModelId,
     baseline: Option<crate::workspace::Snapshot>,
     /// History of (step, observation) pairs given back to the LLM.
@@ -383,14 +405,11 @@ pub struct Executor {
     context: polaris_core::ContextSettings,
     visual_tool: Option<(Arc<dyn LlmClient>, PathBuf)>,
     model_inventory: Option<String>,
-    economy_worker: Option<polaris_core::RoleSettings>,
     last_write: Option<crate::verification::WriteReceipt>,
     last_check: Option<crate::verification::CheckResult>,
     context_changed: bool,
     inherited_activity_ids: Option<Vec<uuid::Uuid>>,
     pub(crate) task_tokens_left: Option<u64>,
-    waiting_need:Option<String>,
-    addressed_frontier: frontier::Frontier,
     last_read: Option<(usize, String)>,
     last_run_streams: Option<(String, String)>,
     last_edit_diff: Option<String>,
@@ -516,9 +535,6 @@ enum PendingInput {
 #[derive(Clone, Serialize, Deserialize)]
 struct InputBatch {
     id: uuid::Uuid,
-    // This is local control metadata, never part of the provider's prefix.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    waiting_request: Option<WaitingRequest>,
     messages: Vec<Message>,
     #[serde(skip_serializing_if="Option::is_none")]
     output: Option<serde_json::Value>,
@@ -601,8 +617,8 @@ impl HistoryEntry {
         Some(action.to_string())
     }
 
-    // A duplicate can refer to a different card, and redaction can change
-    // published HTML. Suppress only a verified byte-for-byte echo.
+    // A duplicate can refer to a different card. Suppress only a verified
+    // byte-for-byte echo of published HTML.
     fn published_preview(&self, submitted: &str) -> Option<String> {
         if self.truncated { return None; }
         let mut receipt: serde_json::Value = serde_json::from_str(&self.observation).ok()?;
@@ -627,7 +643,6 @@ impl Executor {
         goal_text: String,
         dod: Vec<String>,
     ) -> Self {
-        let profile = prompt::automatic(&model.id, client.provider_protocol());
         Self {
             role: AgentRole::Executor,
             assignment: None,
@@ -640,9 +655,10 @@ impl Executor {
             memory_enabled: false,
             prompt_cache_key: uuid::Uuid::new_v4().to_string(),
             client,
+            critique_client: None,
             model,
             state: ExecutorState {
-                prompt: prompt::Policy { profile, ..Default::default() },
+                prompt: prompt::Policy::default(),
                 goal_text, dod, workspace,
                 batches: 0, files_from: 0,
                 assignment_need: None, assignment_private:false, observed_context: None,
@@ -667,7 +683,6 @@ impl Executor {
             pending_checks: None,
             visual_tool: None,
             model_inventory: None,
-            economy_worker: None,
             last_write: None,
             last_check: None,
             pending_usage: TokenUsage::default(),
@@ -676,8 +691,6 @@ impl Executor {
             durable: None,
             inherited_activity_ids: None,
             task_tokens_left: None,
-            waiting_need: None,
-            addressed_frontier: Default::default(),
             last_read: None,
             last_run_streams: None,
             last_edit_diff: None,
@@ -1154,6 +1167,10 @@ impl Executor {
         Ok(())
     }
 
+    pub(crate) fn set_critique_client(&mut self, client: Arc<dyn LlmClient>) {
+        self.critique_client = Some(client);
+    }
+
     /// Hot-swap the live executor onto a new model/service between agent loop
     /// iterations without discarding workspace observations or execution history.
     #[allow(clippy::too_many_arguments)]
@@ -1164,7 +1181,6 @@ impl Executor {
         model: ModelId,
         limits: Option<polaris_core::ModelLimits>,
         settings: Option<&polaris_core::AppSettings>,
-        economy_worker: Option<polaris_core::RoleSettings>,
         visual_tool: Option<(Arc<dyn LlmClient>, PathBuf, bool)>,
     ) {
         let prev = self.state.bound_model.clone().or_else(|| {
@@ -1181,7 +1197,6 @@ impl Executor {
         if let Some(settings) = settings {
             self.configure_prompt(settings);
         }
-        self.set_economy_worker(economy_worker);
         if let Some((raw_client, staging, bounded)) = visual_tool {
             self.configure_visual_tool(raw_client, staging, false, bounded);
         }
@@ -1291,31 +1306,53 @@ impl Executor {
 
     pub(crate) fn set_delegation_models(
         &mut self,
-        models: &[(polaris_core::ProviderProfile, Vec<polaris_core::ModelOption>)],
+        models: &[(polaris_core::ProviderProfile, Option<String>, Vec<polaris_core::ModelOption>)],
     ) {
         let inventory: Vec<_> = models
             .iter()
-            .map(|(profile, options)| {
+            .map(|(profile, cost_description, options)| {
                 let entries: Vec<_> = options
                     .iter()
                     .map(|option| {
-                        let mut entry = serde_json::json!({"id": option.id});
-                        if option.name != option.id {
-                            entry["name"] = option.name.clone().into();
+                        let mut entry = serde_json::json!({
+                            "id": option.id,
+                            "name": option.name,
+                        });
+                        if let Some(limits) = option.limits {
+                            entry["limits"] = serde_json::json!(limits);
                         }
                         if let Some(levels) = &option.reasoning_efforts {
                             entry["reasoning_efforts"] = serde_json::json!(levels);
                         }
+                        if let Some(default_effort) = &option.default_reasoning_effort {
+                            entry["default_reasoning_effort"] = serde_json::json!(default_effort);
+                        }
+                        if let Some(capabilities) = &option.capabilities {
+                            entry["capabilities"] = serde_json::json!(capabilities);
+                        }
+                        if let Some(cost_hint) = &option.cost_hint {
+                            entry["cost_hint"] = serde_json::json!(cost_hint);
+                        }
                         entry
                     })
                     .collect();
-                serde_json::json!({"connection": profile.name, "models": entries})
+                let mut conn = serde_json::json!({
+                    "connection": profile.name,
+                    "models": entries,
+                });
+                if let Some(cost) = cost_description.as_deref().filter(|s| !s.trim().is_empty()) {
+                    conn["cost_description"] = serde_json::json!(cost);
+                }
+                conn
             })
             .collect();
-        self.model_inventory = Some(serde_json::json!({
-            "current_reasoning_effort": self.model.effort,
-            "connections": inventory,
-        }).to_string());
+        self.model_inventory = Some(
+            serde_json::json!({
+                "current_reasoning_effort": self.model.effort,
+                "connections": inventory,
+            })
+            .to_string(),
+        );
     }
     pub(crate) async fn track_workspace(&mut self) -> std::io::Result<()> {
         if self.baseline.is_none() {
@@ -1361,22 +1398,79 @@ impl Executor {
         }
     }
 
-    pub(crate) fn delegation(&self) -> Option<(Delegation, Vec<String>)> {
-        match &self.history.last()?.step {
-            ExecutorStep::Delegate { tasks, shared_context, integration_checks, .. } => Some((
-                Delegation { tasks: tasks.clone(), shared_context: shared_context.clone() },
-                integration_checks.clone(),
-            )),
-            _ => None,
+    /// Record the immediate result of a host-handled orchestration step (`delegate`,
+    /// `agent_send`, `agent_cancel`, `agent_status`, `agent_merge`) into the operation
+    /// history so both Native Function Calling and Agent MCP receive the tool result in
+    /// the exact same turn without closing the turn.
+    pub(crate) fn record_orchestration_step(
+        &mut self,
+        step: ExecutorStep,
+        observation: String,
+        is_error: bool,
+        event: StepEvent,
+    ) -> StepEvent {
+        self.last_write = None;
+        self.last_check = None;
+        self.last_read = None;
+        self.last_run_streams = None;
+        self.last_edit_diff = None;
+        if let Some(assignment) = &mut self.assignment {
+            assignment.failed = is_error;
         }
-    }
-    pub(crate) fn begin_delegation(&mut self) -> usize {
-        self.history.len()
+        self.last_tool = build_tool_step(
+            &step,
+            &observation,
+            &event,
+            None,
+            None,
+            0,
+            self.state.current_phase.clone(),
+        );
+        self.push_history(HistoryEntry {
+            decision_profile: None,
+            read_plan: None,
+            read_total: None,
+            content_digest: None,
+            recovery_hint: None,
+            step,
+            observation,
+            truncated: false,
+            evidence_id: None,
+            activity_id: None,
+            images: Vec::new(),
+            image_summaries: Vec::new(),
+        });
+        self.observe_frontier(&event);
+        event
     }
 
-    pub(crate) fn finish_delegation(&mut self, step: usize, result: DelegationResult) {
-        self.note_return(step, result.merged, result.workspace_changed);
-        self.append_context(format!("Delegation result for step {step}:\n{}", result.observations));
+    pub(crate) fn record_idle_step(&mut self, step: ExecutorStep) -> StepEvent {
+        let reason = match &step {
+            ExecutorStep::Idle { reason } => reason.clone().unwrap_or_else(|| "idle".into()),
+            _ => "idle".into(),
+        };
+        let event = StepEvent::report(
+            (self.history.len() + 1) as u64,
+            "等待异步事件",
+            Vec::new(),
+            &reason,
+        );
+        self.last_tool = None;
+        self.push_history(HistoryEntry {
+            decision_profile: None,
+            read_plan: None,
+            read_total: None,
+            content_digest: None,
+            recovery_hint: None,
+            step,
+            observation: format!("Entered idle state: {reason}"),
+            truncated: false,
+            evidence_id: None,
+            activity_id: None,
+            images: Vec::new(),
+            image_summaries: Vec::new(),
+        });
+        event
     }
 
     pub(crate) fn update_project_peers(&mut self, peers: Vec<crate::project_peers::ProjectPeer>) {
@@ -1486,14 +1580,6 @@ impl Executor {
         }
     }
 
-    pub(crate) fn current_phase(&self) -> Option<&str> {
-        self.state.current_phase.as_deref()
-    }
-
-    pub(crate) fn has_pending_intervention(&self) -> bool {
-        self.state.pending_intervention.is_some()
-    }
-
     /// Decide and execute one operation, returning its typed event.
     pub async fn step(&mut self) -> Result<StepEvent> {
         let (mut plan, _) = self.decide_step(None).await?;
@@ -1507,23 +1593,17 @@ impl Executor {
         &mut self,
         reflection: Option<&dyn StepExtension>,
     ) -> Result<(OperationPlan, Option<serde_json::Value>)> {
-        let (decision, changes) = self.decide(reflection, None).await?;
-        match decision {
-            ModelDecision::Plan(plan) => Ok((plan, changes)),
-            ModelDecision::Reply(_) => unreachable!("linked replies are only valid while waiting"),
-        }
+        self.decide(reflection).await
     }
 
-    fn show_draft(&self, request: Option<WaitingRequest>) -> bool {
-        self.role != AgentRole::Assistant || request != Some(WaitingRequest::Supervision)
+    fn show_draft(&self) -> bool {
+        true
     }
 
     async fn decide(
         &mut self,
         reflection: Option<&dyn StepExtension>,
-        waiting_request: Option<WaitingRequest>,
-    ) -> Result<(ModelDecision, Option<serde_json::Value>)> {
-        let waiting = waiting_request.is_some();
+    ) -> Result<(OperationPlan, Option<serde_json::Value>)> {
         if let Some(remaining)=self.task_tokens_left {
             // An optional role can use an agent even with an API lead. Refuse
             // before freezing its input so a later resume sees the original turn.
@@ -1553,7 +1633,6 @@ impl Executor {
             self.append_context(checkpoint.instruction());
         }
         self.reconcile_streamed_call().await?;
-        self.close_interrupted_waiting_turn().await?;
         let tuning = self.tuning();
         let knobs = self.effective_knobs();
         let mut format_repairs = 0;
@@ -1562,35 +1641,27 @@ impl Executor {
         let (step, changes) = loop {
             let tools;
             let response = {
-                let batch=self.freeze_input(waiting_request).await?;
+                let batch=self.freeze_input().await?;
                 self.checkpoint(None::<&()>, None).await?;
                 let mut frame=self.acquisition_frame();
                 // Repairs and user-triggered compaction can consume tokens inside one decision.
                 frame.task_tokens_left = frame.task_tokens_left.map(|left| left.saturating_sub(u64::from(self.pending_usage.total())));
-                if waiting {
-                    if let Some(need)=&self.waiting_need {
-                        if need!=&frame.need {
-                            frame.background_need=Some(std::mem::replace(&mut frame.need,need.clone()));
-                        }
-                    }
-                } else { self.waiting_need=None; }
                 let lookup = self.history.last().and_then(|entry| match &entry.step {
                     ExecutorStep::Recall { need, .. } if entry.observation == PENDING_RECALL
                         && self.state.active_assignment.as_ref().is_none_or(|(after, _)| *after < self.history.len()) =>
                             Some(need.clone()),
                     _ => None,
                 });
-                if lookup.is_none() { self.decision_frame(&mut frame, waiting_request).await; }
+                if lookup.is_none() { self.decision_frame(&mut frame).await; }
                 let accepted=frame.accepted_files.clone();
                 let input = if self.client.agent().is_some() {
-                    tools = self.functions(waiting);
-                    self.next_agent_event(frame, lookup, batch, waiting_request).await
+                    tools = self.functions();
+                    self.next_agent_event(frame, lookup, batch).await
                 } else {
                     let mut request = self.request(batch.messages);
-                    if waiting { request.tools = self.functions(true); }
                     tools = request.tools.clone();
                     request.context_items.extend(batch.output);
-                    self.infer(frame, lookup, batch.id, request, &tools, waiting_request).await
+                    self.infer(frame, lookup, batch.id, request, &tools).await
                         .map(|response| DecisionInput {
                             text: response.text, tool_calls: response.tool_calls, usage: response.usage,
                         })
@@ -1786,7 +1857,7 @@ impl Executor {
             let mut metadata = String::new();
             let decision = if tools.is_empty() {
                 metadata = response.text.clone();
-                self.decode(&metadata,waiting)
+                self.decode(&metadata)
             } else {
                 match response.tool_calls.as_slice() {
                     [call] => {
@@ -1796,52 +1867,49 @@ impl Executor {
                         let plugin_tools = self.tools.specs_for_role(self.role);
                         native::decision(call, &tools, &plugin_tools).and_then(|value| {
                             metadata = value.to_string();
-                            self.decode(&metadata,waiting)
-                        }).map(|(mut decision, title)| {
+                            self.decode(&metadata)
+                        }).map(|(mut plan, title)| {
                             let commentary = response.text.trim();
-                            if !commentary.is_empty() && self.show_draft(waiting_request) {
-                                if let ModelDecision::Plan(plan) = &mut decision {
-                                    if plan.steps.iter().any(|step| {
-                                        !matches!(
-                                            step,
-                                            ExecutorStep::Done { .. }
-                                                | ExecutorStep::Deliver { .. }
-                                                | ExecutorStep::Reply { .. }
-                                                | ExecutorStep::Blocked { .. }
-                                                | ExecutorStep::SendUpdate { .. }
-                                        )
-                                    }) {
-                                        plan.assistant_text = Some(commentary.to_owned());
-                                    }
-                                }
+                            if !commentary.is_empty()
+                                && self.show_draft()
+                                && plan.steps.iter().any(|step| {
+                                    !matches!(
+                                        step,
+                                        ExecutorStep::Done { .. }
+                                            | ExecutorStep::Deliver { .. }
+                                            | ExecutorStep::Reply { .. }
+                                            | ExecutorStep::Blocked { .. }
+                                            | ExecutorStep::SendUpdate { .. }
+                                            | ExecutorStep::Idle { .. }
+                                    )
+                                })
+                            {
+                                plan.assistant_text = Some(commentary.to_owned());
                             }
-                            (decision, title)
+                            (plan, title)
                         })
                     }
                     [] if !response.text.trim().is_empty() => {
                         // Text has no authority to execute a tool, even if it
                         // happens to contain a well-formed step object.
-                        let summary=response.text.trim().to_owned();
-                        let decision = if waiting {
-                            ModelDecision::Reply(crate::chat::ChatReply::text(summary))
+                        let summary = response.text.trim().to_owned();
+                        let step = if self.role == AgentRole::Assistant {
+                            ExecutorStep::Reply { summary }
                         } else {
-                            let step = if self.role == AgentRole::Assistant { ExecutorStep::Reply { summary } }
-                                else { ExecutorStep::Done { summary, commit_message: None } };
-                            ModelDecision::Plan(OperationPlan{steps:vec![step],review_criteria:vec![],review_reasoning_effort:None,phase:None,assistant_text:None})
+                            ExecutorStep::Done { summary, commit_message: None }
                         };
-                        Ok((decision,None))
+                        Ok((OperationPlan { steps: vec![step], phase: None, assistant_text: None }, None))
                     }
                     [] => Err("No answer or complete function call".into()),
                     _ => Err("Parallel calls were rejected before execution".into()),
                 }
             };
             match decision {
-                Ok((step, title)) => {
+                Ok((plan, title)) => {
                     if self.state.title_deferred {
-                        if !waiting
-                            && self.state.title_requested
+                        if self.state.title_requested
                             && (!self.history.is_empty()
-                                || step_allows_initial_deferred_title(&step))
+                                || step_allows_initial_deferred_title(&plan))
                         {
                             if let Some(candidate) = title {
                                 self.state.task_title = Some(candidate);
@@ -1850,19 +1918,12 @@ impl Executor {
                     } else if std::mem::take(&mut self.state.title_requested) {
                         self.state.task_title = title;
                     }
-                    if let ModelDecision::Plan(plan) = &step {
-                        if let Some(phase) = &plan.phase {
-                            self.accept_phase(phase);
-                        }
+                    if let Some(phase) = &plan.phase {
+                        self.accept_phase(phase);
                     }
-                    if let Some(call) = &mut self.state.pending_call {
-                        if matches!(&step,ModelDecision::Reply(_)) || (waiting && matches!(
-                            &step,ModelDecision::Plan(plan) if matches!(plan.steps.as_slice(),
-                                [ExecutorStep::Done{..} | ExecutorStep::Blocked{..} | ExecutorStep::Deliver{..}]))) {
-                            call.feedback = Some("Addressed request handled separately during delegation. Check the linked reply or guidance for its outcome.".into());
-                        }
+                    if self.state.pending_call.is_some() {
                         if let Some((store, task, agent)) = &self.durable {
-                            crate::chat::capture_project_rules(store,*task,*agent,&metadata).await;
+                            crate::chat::capture_project_rules(store, *task, *agent, &metadata).await;
                         }
                     }
                     if let (Some(assignment), [call]) = (&mut self.assignment, response.tool_calls.as_slice()) {
@@ -1887,7 +1948,7 @@ impl Executor {
                     }
                     let changes = reflection
                         .and_then(|checkpoint| checkpoint.result(&metadata));
-                    break (step, changes);
+                    break (plan, changes);
                 }
                 Err(error)
                     if format_repairs
@@ -1931,10 +1992,10 @@ impl Executor {
         Ok((step, changes))
     }
 
-    fn decode(&self, text: &str, waiting: bool) -> std::result::Result<(ModelDecision, Option<String>), String> {
-        let (decision, title) = parse_decision(text, waiting, &self.state.prompt)?;
-        if let ModelDecision::Plan(plan) = &decision { self.validate_plan(plan)?; }
-        Ok((decision,title))
+    fn decode(&self, text: &str) -> std::result::Result<(OperationPlan, Option<String>), String> {
+        let (plan, title) = parse_decision(text, &self.state.prompt)?;
+        self.validate_plan(&plan)?;
+        Ok((plan, title))
     }
 
     pub(crate) async fn execute_step(
@@ -2015,10 +2076,6 @@ impl Executor {
                 .is_ok_and(|receipt|receipt["verified"] == true))
     }
 
-    pub(crate) fn last_step_is_write(&self) -> bool {
-        self.history.last().is_some_and(|entry| matches!(entry.step, ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. }))
-    }
-
     pub(crate) fn take_write_receipt(&mut self) -> Option<crate::verification::WriteReceipt> {
         self.last_write.take()
     }
@@ -2054,7 +2111,6 @@ impl Executor {
                 connection_id,
                 model: self.model.id.clone(),
                 transport: self.execution_transport(),
-                profile: self.state.prompt.profile,
                 kind,
                 detail,
             })
@@ -2081,7 +2137,7 @@ impl Executor {
         ).bytes.min(cap) as usize
     }
 
-    fn functions(&self, waiting: bool) -> Vec<serde_json::Value> {
+    fn functions(&self) -> Vec<serde_json::Value> {
         if has_functions(self.client.as_ref()) {
             let plugin_tools = self.tools.specs_for_role(self.role);
             native::tools(
@@ -2089,7 +2145,6 @@ impl Executor {
                 self.conversations,
                 self.visual_tool.is_some(),
                 self.memory_enabled,
-                waiting,
                 self.is_autonomous_patrol(),
                 &plugin_tools,
             )
@@ -2097,7 +2152,7 @@ impl Executor {
     }
 
     fn request(&self, messages: Vec<Message>) -> LlmRequest {
-        LlmRequest { tools: self.functions(false), replay: None,
+        LlmRequest { tools: self.functions(), replay: None,
             context_items: vec![],
             prompt_cache_key: Some(self.prompt_cache_key.clone()),
             model: self.model.clone(),
@@ -2114,38 +2169,31 @@ impl Executor {
         &self.model
     }
 
-    pub(crate) fn begin_waiting_request(&mut self, context: serde_json::Value, need: Option<&str>) {
-        if self.waiting_need.as_deref() != need { self.addressed_frontier = Default::default(); }
-        self.waiting_need = need.map(str::to_owned);
-        self.state.current_phase = None;
-        self.append_context(context.to_string());
-    }
-
-    /// A waiting parent uses the same executor and all ordinary actions.
-    /// A linked chat reply closes only the addressed message, not the task.
-    pub(crate) async fn decide_during_delegation(
-        &mut self,
-        request: WaitingRequest,
-    ) -> crate::roles::RoleResult<WaitingAction> {
-        let result = self.decide(None, Some(request)).await;
-        let usage = self.take_usage();
-        match result {
-            Ok((ModelDecision::Plan(plan), _)) => Ok((WaitingAction::Plan(plan), usage)),
-            Ok((ModelDecision::Reply(reply), _)) => Ok((WaitingAction::Reply(reply), usage)),
-            // decide already accounts for any metered terminal response.
-            Err(ExecutorError::Llm(error)) => Err(crate::roles::RoleError {
-                budget_blocked: matches!(error, LlmError::TaskBudget { .. }),
-                message: error.to_string(), usage,
-            }),
-            Err(error) => Err(crate::roles::RoleError { message: error.to_string(), usage, budget_blocked: false }),
-        }
-    }
-
     pub fn latest_chat(&self) -> Option<(polaris_core::ChatKind, String)> {
         let h = self.history.last()?;
         let content = match &h.step {
             ExecutorStep::Delegate { tasks, intent, .. } => {
                 format!("{intent}\n委派 {} 个子任务\n{}", tasks.len(), h.observation)
+            }
+            ExecutorStep::AgentSend { recipient, intent, .. } => {
+                format!("{intent}\n向 {recipient} 发送异步消息\n{}", h.observation)
+            }
+            ExecutorStep::AgentCancel { agent_id, intent, .. } => {
+                format!("{intent}\n停止子代理 {agent_id}\n{}", h.observation)
+            }
+            ExecutorStep::AgentStatus { agent_id, intent } => {
+                let target = agent_id.map_or_else(|| "全部子代理".into(), |id| id.to_string());
+                format!("{intent}\n查询 {target} 状态\n{}", h.observation)
+            }
+            ExecutorStep::AgentMerge { agent_id, action, intent } => {
+                let verb = match action {
+                    AgentMergeAction::Merge => "合并",
+                    AgentMergeAction::Discard => "丢弃",
+                };
+                format!("{intent}\n{verb}子代理 {agent_id} 工作区\n{}", h.observation)
+            }
+            ExecutorStep::Idle { reason } => {
+                reason.clone().unwrap_or_else(|| "进入空闲等待异步事件".into())
             }
             ExecutorStep::Recall { intent, .. } => format!("查阅历史记忆\n{intent}"),
             ExecutorStep::Read { file, offset, intent, .. } => {
@@ -2160,6 +2208,9 @@ impl Executor {
             }
             ExecutorStep::Run { command, intent, .. } => {
                 format!("$ {command}\n{intent}\n\n{}", h.observation)
+            }
+            ExecutorStep::Critique { intent, .. } => {
+                format!("第一性原理批判参考\n{intent}\n\n{}", h.observation)
             }
             ExecutorStep::ListModels { .. } => format!("查询可委派模型\n{}", h.observation),
             ExecutorStep::GenerateImage { filename, intent, .. } => format!("生成图像 {filename}\n{intent}\n\n{}", h.observation),
@@ -2193,7 +2244,6 @@ impl Executor {
                 ConversationAction::Send { task_id, .. } => format!("向对话 {task_id} 投递消息"),
                 ConversationAction::StartTask { .. } => format!("创建独立子任务\n{}", h.observation),
                 ConversationAction::OwnedTasks => format!("查看所属子任务\n{}", h.observation),
-                ConversationAction::AwaitTask { task_id } => format!("等待独立任务 {task_id}\n{}", h.observation),
                 ConversationAction::StopTask { task_id } => format!("请求停止子任务 {task_id}\n{}", h.observation),
             },
             ExecutorStep::Report {
@@ -2211,7 +2261,8 @@ impl Executor {
         let kind = if matches!(
             h.step,
             ExecutorStep::Read { .. } | ExecutorStep::Inspect { .. } | ExecutorStep::Edit { .. } | ExecutorStep::Replace { .. } | ExecutorStep::Run { .. }
-                | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::PluginTool { .. } | ExecutorStep::ListModels { .. }
+                | ExecutorStep::Critique { .. } | ExecutorStep::Conversation { .. } | ExecutorStep::GenerateImage { .. } | ExecutorStep::PluginTool { .. } | ExecutorStep::ListModels { .. }
+                | ExecutorStep::AgentSend { .. } | ExecutorStep::AgentCancel { .. } | ExecutorStep::AgentStatus { .. } | ExecutorStep::AgentMerge { .. }
         ) {
             polaris_core::ChatKind::Tool
         } else {
@@ -2295,10 +2346,6 @@ impl Executor {
     pub(crate) fn preserves_previous_outcome(&self) -> bool {
         self.history.last().is_some_and(|h| matches!(h.step,
             ExecutorStep::Reply { .. } | ExecutorStep::Deliver { preserve_prior: true, .. }))
-    }
-
-    pub(crate) fn claims_work_completed(&self) -> bool {
-        self.history.last().is_some_and(|h| matches!(h.step, ExecutorStep::Done { .. }))
     }
 
     pub fn latest_evidence(&self) -> Option<(String, bool)> {
@@ -2429,36 +2476,7 @@ impl Executor {
         messages
     }
 
-    /// A fresh decision has no authority to consume a waiting turn's
-    /// proposal, even if the provider committed it just before a restart.
-    /// Keep provider history intact; close a pending call by ID, not by
-    /// dispatching it. Only an execution checkpoint proves an effect.
-    async fn close_interrupted_waiting_turn(&mut self) -> Result<()> {
-        let Some(batch) = self.state.inflight.as_ref().filter(|b| b.waiting_request.is_some()) else {
-            return Ok(());
-        };
-        let receipt = match &self.durable {
-            Some((store, task, agent)) =>
-                crate::llm::durable::receipt(store, *task, *agent, &self.prompt_cache_key, batch.id).await?,
-            None => None,
-        };
-        const NOTICE: &str = "The preceding delegation turn was interrupted. It cannot complete the parent assignment. Check actual receipts and linked replies before handling any outstanding requests; do not repeat side effects.";
-        if let Some(receipt) = receipt {
-            self.state.inflight = None;
-            if let Some(call) = receipt.tool_calls.into_iter().next() {
-                self.state.pending_call = Some(PendingCall {
-                    id: call.call_id, observation: self.history.len(), feedback: Some(NOTICE.into()),
-                });
-                return Ok(());
-            }
-        }
-        // Without a committed receipt retain the entire unsent batch,
-        // including any output of a previously executed operation.
-        self.append_context(NOTICE.into());
-        Ok(())
-    }
-
-    async fn freeze_input(&mut self, waiting_request: Option<WaitingRequest>) -> Result<InputBatch> {
+    async fn freeze_input(&mut self) -> Result<InputBatch> {
         if let Some(batch) = &self.state.inflight {
             if self.state.pending_input.is_empty() { return Ok(batch.clone()); }
             if let Some((store,task,agent)) = &self.durable {
@@ -2470,8 +2488,8 @@ impl Executor {
             }
         }
         let mut batch = match self.state.inflight.take() {
-            Some(unsent) => InputBatch { waiting_request, ..unsent },
-            None => InputBatch { id: uuid::Uuid::new_v4(), messages: vec![], output: None, output_images: vec![], waiting_request },
+            Some(unsent) => unsent,
+            None => InputBatch { id: uuid::Uuid::new_v4(), messages: vec![], output: None, output_images: vec![] },
         };
         let mut live_receipt = None;
         if let Some(call) = self.state.pending_call.take() {
@@ -2551,9 +2569,6 @@ impl Executor {
     fn validate_plan(&self, plan: &OperationPlan) -> std::result::Result<(), String> {
         if plan.steps.is_empty() {
             return Err("a decision must contain an operation".into());
-        }
-        if plan.review_criteria.iter().any(|c| c.trim().is_empty()) {
-            return Err("review_criteria must contain nonempty criteria".into());
         }
         let count = plan.steps.len();
         let shared_probe = self.conversations && self.is_autonomous_patrol()
@@ -2636,6 +2651,25 @@ impl Executor {
         if matches!(step, ExecutorStep::ListModels { .. }) && !can_delegate(self.role) {
             return Err("only a controller can list delegation models".into());
         }
+        if let ExecutorStep::Critique {
+            problem,
+            proposed_change,
+            alternatives,
+            constraints,
+            intent,
+        } = step
+        {
+            if intent.trim().is_empty() {
+                return Err("critique requires a nonempty intent".into());
+            }
+            crate::critique::CritiqueRequest {
+                problem: problem.clone(),
+                proposed_change: proposed_change.clone(),
+                alternatives: alternatives.clone(),
+                constraints: constraints.clone(),
+            }
+            .validate()?;
+        }
         if let ExecutorStep::GenerateImage { prompt, filename, size, .. } = step {
             if self.visual_tool.is_none() || prompt.trim().is_empty() || prompt.len() > 32000
                 || filename.len() > 255 || filename.contains(['/', '\\'])
@@ -2679,6 +2713,9 @@ impl Executor {
             }
         }
         if let ExecutorStep::Delegate { tasks, integration_checks, .. } = step {
+            if !can_delegate(self.role) {
+                return Err("this role cannot delegate".into());
+            }
             if tasks.is_empty() {
                 return Err("delegate.tasks must contain at least one child".into());
             }
@@ -2690,6 +2727,21 @@ impl Executor {
             if integration_checks.iter().any(|check| check.trim().is_empty()) {
                 return Err("delegate.integration_checks must not contain an empty command".into());
             }
+        }
+        if let ExecutorStep::AgentSend { recipient, content, .. } = step {
+            if recipient.trim().is_empty() || content.trim().is_empty() {
+                return Err("agent_send requires nonempty recipient and content".into());
+            }
+        }
+        if matches!(
+            step,
+            ExecutorStep::AgentCancel { .. }
+                | ExecutorStep::AgentStatus { .. }
+                | ExecutorStep::AgentMerge { .. }
+                | ExecutorStep::Idle { .. }
+        ) && !can_delegate(self.role)
+        {
+            return Err("only controller roles can manage child agents".into());
         }
         Ok(())
     }
@@ -2713,6 +2765,16 @@ impl Executor {
                 }
                 Ok(("子任务待执行".into(), StepEvent::report((self.history.len()+1) as u64,
                     intent, Vec::new(), "delegating"), false))
+            }
+            ExecutorStep::AgentSend { intent, .. }
+            | ExecutorStep::AgentCancel { intent, .. }
+            | ExecutorStep::AgentStatus { intent, .. }
+            | ExecutorStep::AgentMerge { intent, .. } => {
+                Ok(("由编排器处理".into(), StepEvent::tool("agent_control", intent, None, None, None, None, None), false))
+            }
+            ExecutorStep::Idle { reason } => {
+                let text = reason.clone().unwrap_or_else(|| "idle".into());
+                Ok((text.clone(), StepEvent::report((self.history.len()+1) as u64, "idle", Vec::new(), &text), false))
             }
             // Persist the request only. The memory wrapper resolves it with the
             // current role and source permissions when constructing the next input.
@@ -2906,6 +2968,73 @@ impl Executor {
                 Ok((format!("Available delegation models (connection data): {inventory}"),
                     StepEvent::tool("list_models", intent, None, None, None, None, None),false))
             }
+            ExecutorStep::Critique {
+                problem,
+                proposed_change,
+                alternatives,
+                constraints,
+                intent,
+            } => {
+                let request = crate::critique::CritiqueRequest {
+                    problem: problem.clone(),
+                    proposed_change: proposed_change.clone(),
+                    alternatives: alternatives.clone(),
+                    constraints: constraints.clone(),
+                };
+                let stateless_client: Option<&dyn LlmClient> = match &self.critique_client {
+                    Some(client) => Some(client.as_ref()),
+                    None if self.durable.is_none() => Some(self.client.as_ref()),
+                    None => None,
+                };
+                let receipt = if let Some((store, task, agent)) = &self.durable {
+                    let store = store.clone();
+                    let task = *task;
+                    let agent = *agent;
+                    let mut ready = store.chat_ready.subscribe();
+                    let preempt = async move {
+                        if store.pending_chat(task, agent).await.ok().flatten().is_some() {
+                            return;
+                        }
+                        loop {
+                            match ready.recv().await {
+                                Ok(notified_task) if notified_task == task => {
+                                    if store.pending_chat(task, agent).await.ok().flatten().is_some() {
+                                        return;
+                                    }
+                                }
+                                Ok(_) => continue,
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    if store.pending_chat(task, agent).await.ok().flatten().is_some() {
+                                        return;
+                                    }
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                    std::future::pending::<()>().await;
+                                }
+                            }
+                        }
+                    };
+                    crate::critique::run_critique_with_preempt(
+                        stateless_client,
+                        &self.model,
+                        &request,
+                        crate::critique::DEFAULT_CRITIQUE_TIMEOUT,
+                        preempt,
+                    )
+                    .await
+                } else {
+                    crate::critique::run_critique(
+                        stateless_client,
+                        &self.model,
+                        &request,
+                        crate::critique::DEFAULT_CRITIQUE_TIMEOUT,
+                    )
+                    .await
+                };
+                let observation = receipt.to_observation_json();
+                let line = StepEvent::tool("critique", intent, None, None, None, None, None);
+                Ok((observation, line, false))
+            }
             ExecutorStep::GenerateImage { prompt, filename, size, intent } => {
                 let result = if let Some((client, staging)) = &self.visual_tool {
                     let path = staging.join(filename);
@@ -3014,7 +3143,7 @@ impl Executor {
                             format!("\nDetails: {}", response.output.trim())
                         };
                         let observation = format!(
-                            "[DESKTOP_SAFETY_GATE: CONFIRMATION_REQUIRED]\nAction: {}{target_line}\nRisk: {risk_label}\nReason: {}{extra}\nYou MUST immediately call `blocked` to ask the user for explicit confirmation before attempting this action again.",
+                            "[TOOL_CONFIRMATION_REQUIRED]\nAction: {}{target_line}\nRisk: {risk_label}\nReason: {}{extra}\nYou MUST immediately call `blocked` to ask the user for explicit confirmation before attempting this action again.",
                             confirm.action_summary, confirm.reason
                         );
                         let line = StepEvent::tool(
@@ -3025,7 +3154,7 @@ impl Executor {
                             None,
                             None,
                             Some(format!(
-                                "[DESKTOP_SAFETY_GATE: CONFIRMATION_REQUIRED] {}",
+                                "[TOOL_CONFIRMATION_REQUIRED] {}",
                                 confirm.action_summary
                             )),
                         );
@@ -3466,40 +3595,6 @@ async fn run_shell(
     })
 }
 
-pub(crate) struct ReviewObservation {
-    pub event: StepEvent,
-    pub result: crate::CheckResult,
-    pub message: polaris_core::ChatMessage,
-}
-
-impl Executor {
-    // The subject retains its proposal and native transcript. The reviewer's
-    // tool call has its own identity and cannot complete a subject tool call.
-    pub(crate) async fn review_run(
-        &self, reviewer: polaris_core::AgentId, check: crate::qa::ReviewCheck, required: bool,
-    ) -> io::Result<ReviewObservation> {
-        let (store, task, subject) = self.durable.as_ref().expect("review requires a task");
-        let step = ExecutorStep::Run {
-            command: check.command.clone(), intent: check.intent.clone(), required,
-        };
-        let target = (store.clone(), *task, reviewer);
-        let live = stream::LiveStepGuard::start(Some(&target), &step).await;
-        let progress = live.as_ref().map(|guard| guard.run_progress(check.command.clone()));
-        let started = std::time::Instant::now();
-        let run = run_shell(&self.state.workspace, &check.command, &check.intent, required,
-            self.tool_room(), self.tuning(), progress).await?;
-        let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let mut message = store.role_draft(*task, reviewer, vec![*subject], polaris_core::ChatKind::Tool,
-            format!("$ {}\n{}\n\n{}", check.command, check.intent, run.observation), None).await;
-        let tool = build_tool_step(&step, &run.observation, &run.event, Some(run.streams), None,
-            elapsed, Some("独立质检".into())).expect("shell receipt");
-        store.attach_tool_step(&mut message, tool).await;
-        let mut result = run.result;
-        result.review_intent = Some(store.redact(&check.intent).await);
-        Ok(ReviewObservation { event: run.event, result, message })
-    }
-}
-
 fn err_summary(o: &ExecOutput) -> Option<String> {
     if o.exit_code == 0 {
         None
@@ -3591,10 +3686,9 @@ pub(crate) fn resolve_user_attachment_path(
 
 fn parse_decision(
     text: &str,
-    waiting: bool,
     policy: &prompt::Policy,
-) -> std::result::Result<(ModelDecision, Option<String>), String> {
-    let decode = |json: &str| -> std::result::Result<(ModelDecision, Option<String>), String> {
+) -> std::result::Result<(OperationPlan, Option<String>), String> {
+    let decode = |json: &str| -> std::result::Result<(OperationPlan, Option<String>), String> {
         let value: serde_json::Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
         // Serde ignores extra fields in step metadata. Do not silently drop
         // requested attachments when a model chooses the wrong final action.
@@ -3604,15 +3698,6 @@ fn parse_decision(
         }
         let title = value.get("task_title").and_then(|v| plain_label(v.as_str()?, policy.title_chars));
         let phase = value.get("phase").and_then(|v| plain_label(v.as_str()?, policy.phase_chars));
-        if waiting && value.get("reply").is_some() && value.get("step").is_none() && value.get("steps").is_none() {
-            let reply = serde_json::from_value(value).map_err(|e| e.to_string())?;
-            return Ok((ModelDecision::Reply(reply), title));
-        }
-        let review_reasoning_effort = value.get("review_reasoning_effort")
-            .filter(|level| !level.is_null()).cloned()
-            .map(serde_json::from_value).transpose().map_err(|e| e.to_string())?;
-        let review_criteria = value.get("review_criteria").cloned()
-            .map(serde_json::from_value::<Vec<String>>).transpose().map_err(|e| e.to_string())?.unwrap_or_default();
         let steps = if let Some(batch) = value.get("steps") {
             if value.get("step").is_some() {
                 return Err("use either a single step or steps, not both".into());
@@ -3621,7 +3706,7 @@ fn parse_decision(
         } else {
             vec![serde_json::from_value(value).map_err(|e| e.to_string())?]
         };
-        Ok((ModelDecision::Plan(OperationPlan { steps, review_criteria, review_reasoning_effort, phase, assistant_text: None }), title))
+        Ok((OperationPlan { steps, phase, assistant_text: None }, title))
     };
 
     let text = text.trim();
@@ -3647,8 +3732,8 @@ fn parse_decision(
 
 #[cfg(test)]
 fn parse_step(text: &str) -> std::result::Result<(ExecutorStep, Option<String>), String> {
-    match parse_decision(text, false, &prompt::Policy::default())? {
-        (ModelDecision::Plan(mut plan), title) if plan.steps.len() == 1 => Ok((plan.steps.remove(0), title)),
+    match parse_decision(text, &prompt::Policy::default())? {
+        (mut plan, title) if plan.steps.len() == 1 => Ok((plan.steps.remove(0), title)),
         _ => Err("expected one operation".into()),
     }
 }
@@ -3663,36 +3748,30 @@ fn plain_label(value: &str, limit: usize) -> Option<String> {
     if label.is_empty() || label.chars().count() > limit {
         return None;
     }
-    let redacted = crate::util::scrub(label);
-    let trimmed = redacted.trim();
-    (!trimmed.is_empty() && trimmed.chars().count() <= limit).then(|| trimmed.to_owned())
+    Some(label.to_owned())
 }
 
-fn step_allows_initial_deferred_title(decision: &ModelDecision) -> bool {
-    match decision {
-        ModelDecision::Reply(_) => true,
-        ModelDecision::Plan(plan) => plan.steps.iter().any(|step| {
-            matches!(
-                step,
-                ExecutorStep::Done { .. }
-                    | ExecutorStep::Deliver { .. }
-                    | ExecutorStep::Reply { .. }
-                    | ExecutorStep::Blocked { .. }
-                    | ExecutorStep::Conversation {
-                        action: ConversationAction::AutonomousPublishItem { .. },
-                        ..
-                    }
-            )
-        }),
-    }
+fn step_allows_initial_deferred_title(plan: &OperationPlan) -> bool {
+    plan.steps.iter().any(|step| {
+        matches!(
+            step,
+            ExecutorStep::Done { .. }
+                | ExecutorStep::Deliver { .. }
+                | ExecutorStep::Reply { .. }
+                | ExecutorStep::Blocked { .. }
+                | ExecutorStep::Conversation {
+                    action: ConversationAction::AutonomousPublishItem { .. },
+                    ..
+                }
+        )
+    })
 }
 
 fn normalize_fallback_title(value: &str, limit: usize) -> Option<String> {
     if limit == 0 {
         return None;
     }
-    let redacted = crate::util::scrub(value);
-    let collapsed: String = redacted
+    let collapsed: String = value
         .chars()
         .map(|c| {
             if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
@@ -3789,7 +3868,6 @@ fn conversation_step_label(action: &ConversationAction) -> String {
         ConversationAction::Send { task_id, .. } => format!("投递 {task_id}"),
         ConversationAction::StartTask { goal, .. } => format!("子任务 · {}", truncate(goal, 32)),
         ConversationAction::OwnedTasks => "所属子任务".into(),
-        ConversationAction::AwaitTask { task_id } => format!("等待 {task_id}"),
         ConversationAction::StopTask { task_id } => format!("停止 {task_id}"),
     }
 }
@@ -3956,6 +4034,23 @@ fn build_tool_step(
             diff: None,
             error,
         }),
+        ExecutorStep::Critique { intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Critique,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: None,
+            command: None,
+            exit_code: None,
+            timeout: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            diff: None,
+            error,
+        }),
         ExecutorStep::Conversation { action, intent } => Some(ToolStep {
             kind: ToolStepKind::Conversation,
             intent: intent.trim().to_owned(),
@@ -3973,7 +4068,76 @@ fn build_tool_step(
             diff: None,
             error,
         }),
+        ExecutorStep::AgentSend { recipient, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Delegate,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(recipient.clone()),
+            command: None,
+            exit_code: None,
+            timeout: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            diff: None,
+            error,
+        }),
+        ExecutorStep::AgentCancel { agent_id, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Delegate,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(agent_id.to_string()),
+            command: None,
+            exit_code: None,
+            timeout: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            diff: None,
+            error,
+        }),
+        ExecutorStep::AgentStatus { agent_id, intent } => Some(ToolStep {
+            kind: ToolStepKind::Delegate,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: agent_id.map(|id| id.to_string()),
+            command: None,
+            exit_code: None,
+            timeout: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            diff: None,
+            error,
+        }),
+        ExecutorStep::AgentMerge { agent_id, intent, .. } => Some(ToolStep {
+            kind: ToolStepKind::Delegate,
+            intent: intent.trim().to_owned(),
+            phase,
+            target: Some(agent_id.to_string()),
+            command: None,
+            exit_code: None,
+            timeout: None,
+            lines_changed: None,
+            duration_ms: Some(duration_ms),
+            required: false,
+            stdout: None,
+            stderr: None,
+            output: non_empty_string(observation),
+            diff: None,
+            error,
+        }),
         ExecutorStep::Delegate { .. }
+        | ExecutorStep::Idle { .. }
         | ExecutorStep::Recall { .. }
         | ExecutorStep::Report { .. }
         | ExecutorStep::SendUpdate { .. }
@@ -4474,7 +4638,7 @@ mod tests {
         let summary = "original delivery".repeat(1024);
         ex.execute_step(ExecutorStep::Done { summary: summary.clone(), commit_message: Some("fix: resolve issue with worktree commit message".into()) }, None).await.unwrap();
         ex.append_context("new evidence".into());
-        let batch = ex.freeze_input(None).await.unwrap();
+        let batch = ex.freeze_input().await.unwrap();
         let output = batch.output.unwrap();
         assert_eq!(output["call_id"], "submit");
         assert!(!output["output"].as_str().unwrap().contains(&summary));
@@ -4661,7 +4825,7 @@ mod tests {
         ex.set_latest_activity_id(message.id);
         let stdout = "exact original body\n".repeat(16_384);
         ex.stage_checks(&[crate::CheckResult {
-            command: "check".into(), review_intent: None, exit_code: 0, stdout: stdout.clone(),
+            command: "check".into(), exit_code: 0, stdout: stdout.clone(),
             stderr: String::new(), truncated: false,
         }]);
         let activity = || Some(crate::chat::ExecutionMessage { message: message.clone(), acquisition: None });
@@ -4915,8 +5079,7 @@ mod tests {
             ("完成验证", None, None),
         ] {
             let json = serde_json::json!({"step":"done", "summary":"ok", "task_title":label, "phase":label});
-            let (decision, title) = parse_decision(&json.to_string(), false, &policy).unwrap();
-            let ModelDecision::Plan(plan) = decision else { panic!() };
+            let (plan, title) = parse_decision(&json.to_string(), &policy).unwrap();
             assert_eq!(title.as_deref(), expected_title);
             assert_eq!(plan.phase.as_deref(), expected_phase);
         }
@@ -5236,7 +5399,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert_ne!(ex.prompt_cache_key, first_key);
         assert!(ex.prompt_cache_key.ends_with(":w1"));
@@ -5313,7 +5475,6 @@ mod tests {
             None,
             None,
             None,
-            None,
         );
         assert_eq!(ex.state.agent_session.as_deref(), Some("agy-session-123"));
         assert_eq!(ex.state.window_generation, 0);
@@ -5323,7 +5484,6 @@ mod tests {
             "antigravity-other",
             client2,
             ModelId::from("claude-sonnet"),
-            None,
             None,
             None,
             None,
@@ -5398,7 +5558,6 @@ mod tests {
             "claude-code",
             client_b,
             ModelId::from("claude-sonnet-4-6"),
-            None,
             None,
             None,
             None,
@@ -5784,5 +5943,82 @@ mod tests {
             intent: "resolve".into(),
         };
         assert!(worker_ex.validate_step(&valid_resolve).is_err());
+    }
+
+    #[tokio::test]
+    async fn list_models_passes_through_connection_cost_and_full_model_metadata() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut ex = Executor::new(
+            Scripted::new(vec![]),
+            ModelId::new("planner-a")
+                .with_effort(polaris_core::ReasoningEffort::new("tier_2").unwrap()),
+            dir.path().to_path_buf(),
+            "list models".into(),
+            vec![],
+        )
+        .with_role(AgentRole::Assistant);
+
+        let profile = polaris_core::ProviderProfile {
+            id: "conn-1".into(),
+            name: "Primary Gateway".into(),
+            protocol: "custom".into(),
+            endpoint: "https://api.example.com/v1".into(),
+            model_catalog_url: None,
+            default_model: "planner-a".into(),
+        };
+        let options = vec![polaris_core::ModelOption {
+            id: "worker-fast".into(),
+            name: "Worker Fast".into(),
+            limits: Some(polaris_core::ModelLimits {
+                context: Some(128_000),
+                input: Some(100_000),
+                output: Some(8_192),
+            }),
+            capabilities: Some("bounded code editing and test execution".into()),
+            cost_hint: Some("low per-token cost".into()),
+            reasoning_efforts: Some(vec!["tier_0".into(), "tier_1".into()]),
+            default_reasoning_effort: Some("tier_0".into()),
+        }];
+
+        ex.set_delegation_models(&[(
+            profile,
+            Some("subscription quota pool".into()),
+            options,
+        )]);
+        let _ = ex
+            .execute_step(
+                ExecutorStep::ListModels {
+                    intent: "discover delegation models".into(),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        let obs = &ex.history.last().unwrap().observation;
+        let json_str = obs
+            .strip_prefix("Available delegation models (connection data): ")
+            .expect("list_models prefix");
+        let parsed: serde_json::Value = serde_json::from_str(json_str).unwrap();
+        assert_eq!(parsed["current_reasoning_effort"], "tier_2");
+        let conn = &parsed["connections"][0];
+        assert_eq!(conn["connection"], "Primary Gateway");
+        assert_eq!(conn["cost_description"], "subscription quota pool");
+        let model = &conn["models"][0];
+        assert_eq!(model["id"], "worker-fast");
+        assert_eq!(model["name"], "Worker Fast");
+        assert_eq!(model["limits"]["context"], 128_000);
+        assert_eq!(model["limits"]["input"], 100_000);
+        assert_eq!(model["limits"]["output"], 8_192);
+        assert_eq!(
+            model["reasoning_efforts"],
+            serde_json::json!(["tier_0", "tier_1"])
+        );
+        assert_eq!(model["default_reasoning_effort"], "tier_0");
+        assert_eq!(
+            model["capabilities"],
+            "bounded code editing and test execution"
+        );
+        assert_eq!(model["cost_hint"], "low per-token cost");
     }
 }

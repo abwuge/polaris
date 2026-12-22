@@ -76,11 +76,11 @@ impl Store {
                 {
                     continue;
                 }
-                let topic = self.redact(row.get("topic")).await;
+                let topic: &str = row.get("topic");
                 let mut item = json!({"investigated":topic,"task_id":row.get::<String,_>("task_id"),
                     "cursor":{"seq":row.get::<i64,_>("seq"), "offset":row.get::<Option<i64>,_>("start").unwrap_or(0)}});
                 if kind == "file" {
-                    item["historical_file"] = json!(self.redact(row.get("path")).await);
+                    item["historical_file"] = json!(row.get::<&str, _>("path"));
                 }
                 break Some((
                     item,
@@ -169,8 +169,6 @@ mod tests {
                     instruction: "work".into(),
                     verification: None,
                     status: AgentStatus::Running,
-                    wait_reason: None,
-                    wait_target: None,
                     result: String::new(),
                 })
                 .await

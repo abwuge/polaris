@@ -9,7 +9,6 @@ use polaris_core::{AgentId, ContextSettings, ModelLimits, TaskId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
 use std::{collections::{BTreeMap, HashMap}, sync::{Arc, Mutex}};
 use uuid::Uuid;
 
@@ -60,7 +59,6 @@ pub(crate) struct Turn {
     extra_usage: Mutex<TokenUsage>,
     compacted: Mutex<bool>,
     reused: Mutex<bool>,
-    review_delta: OnceLock<ReviewDelta>,
     settling: AtomicBool,
 }
 
@@ -68,13 +66,13 @@ impl Turn {
     pub(crate) fn new(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, allow_parallel_calls: false, updates: Default::default(), revocation: Default::default(),
             cache_route: Default::default(), extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
-            review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
+            settling: AtomicBool::new(false) })
     }
 
     pub(crate) fn with_parallel_calls(id: Uuid, settings: ContextSettings, limits: Option<ModelLimits>) -> Arc<Self> {
         Arc::new(Self { id, settings, limits, allow_parallel_calls: true, updates: Default::default(), revocation: Default::default(),
             cache_route: Default::default(), extra_usage: Default::default(), compacted: Default::default(), reused:Default::default(),
-            review_delta: OnceLock::new(), settling: AtomicBool::new(false) })
+            settling: AtomicBool::new(false) })
     }
 
     pub(crate) fn settling(&self) -> bool {
@@ -111,6 +109,7 @@ pub(crate) async fn in_turn<F: std::future::Future>(call: F) -> F::Output {
     else { TURN.scope(Turn::new(Uuid::new_v4(), ContextSettings::default(), None), call).await }
 }
 
+#[cfg(test)]
 pub(crate) fn stage<T: Serialize>(stream: String, state: &T) -> Result<(), LlmError> {
     let value = serde_json::to_value(state).map_err(|e| LlmError::Parse(e.to_string()))?;
     TURN.try_with(|turn| { turn.updates.lock().unwrap().insert(stream, value); })
@@ -125,23 +124,9 @@ pub(crate) fn stage_cache_route(prompt_cache_key: String) {
     });
 }
 
-// Only the owner of the actual dispatch window can tell whether a review's
-// preceding check decision is still present. Keep the complete message as
-// the default, including for clients that do not use this transport.
-struct ReviewDelta {
-    previous: Uuid,
-    full: String,
-    update: String,
-}
-
-pub(crate) fn stage_review_delta(previous: Uuid, full: &str, update: String) {
-    TURN.with(|turn| {
-        turn.review_delta.get_or_init(|| ReviewDelta { previous, full: full.to_owned(), update });
-    });
-}
-
 /// Revocation is not a routine compaction or a relevance/budget decision.
 /// The context owner alone may open a fresh window after authorization loss.
+#[cfg(test)]
 pub(crate) fn revoke(reason: &'static str) {
     TURN.with(|turn| *turn.revocation.lock().unwrap() = Some(reason));
 }
@@ -149,10 +134,12 @@ pub(crate) fn revoke(reason: &'static str) {
 pub(crate) fn is_revoked() -> bool {
     TURN.try_with(|turn|turn.revocation.lock().unwrap().is_some()).unwrap_or(false)
 }
+#[cfg(test)]
 pub(crate) fn reused_receipt() -> bool {
     TURN.try_with(|turn|*turn.reused.lock().unwrap()).unwrap_or(false)
 }
 
+#[cfg(test)]
 pub(crate) async fn complete_window<F>(
     settings: &ContextSettings, limits: Option<ModelLimits>, id: Uuid, call: F,
 ) -> (Result<LlmResponse,LlmError>,TokenUsage,bool)
@@ -642,22 +629,18 @@ impl DurableTransport {
         let instruction_hash = addition.system.as_deref().map(crate::util::hash);
         let prompt_cache_key = addition.prompt_cache_key.clone();
         let transport = crate::profile::client_transport(self.inner.as_ref());
-        let role = if stream.starts_with("qa:") {
-            polaris_core::AgentRole::QualityGate
-        } else {
-            self.store
-                .agent(self.task, self.agent)
-                .await
-                .map(|node| node.role)
-                .unwrap_or(polaris_core::AgentRole::Executor)
-        };
-        let resolved_profile = self.store.resolve_profile_for(
+        let role = self
+            .store
+            .agent(self.task, self.agent)
+            .await
+            .map(|node| node.role)
+            .unwrap_or(polaris_core::AgentRole::Executor);
+        let resolved_knobs = self.store.resolve_profile_for(
             &model.id,
-            self.inner.provider_protocol(),
             role,
             transport,
         );
-        if state.due(&turn.settings, turn.limits, resolved_profile.knobs.compact_at_pct) {
+        if state.due(&turn.settings, turn.limits, resolved_knobs.compact_at_pct) {
             self.compact(
                 &stream,
                 CompactTarget {
@@ -678,23 +661,12 @@ impl DurableTransport {
                     connection_id: String::new(),
                     model: model.id.clone(),
                     transport,
-                    profile: resolved_profile.profile,
                     kind: crate::calibration::BehaviorEventKind::Compaction,
                     detail: None,
                 })
                 .await;
         }
-        let mut normalized = state.normalize(addition, &instruction_hash);
-        let original = turn.review_delta.get().and_then(|delta| {
-            // Compaction retains the receipt for recovery but clears measured.
-            if state.measured.is_none() || state.receipt.as_ref()?.id != delta.previous {
-                return None;
-            }
-            let (index, message) = normalized.messages.iter_mut().enumerate().find(|(_, m)|
-                m.role == Role::User && m.content == delta.full
-            )?;
-            Some((index, std::mem::replace(&mut message.content, delta.update.clone())))
-        });
+        let normalized = state.normalize(addition, &instruction_hash);
         let mut folded_history = false;
         if let Some(replay) = &mut state.replay {
             let incoming_frames = count_context_screenshot_frames(&normalized.context_items);
@@ -712,7 +684,7 @@ impl DurableTransport {
         {
             folded_history = true;
         }
-        let mut added = normalized.response_input();
+        let added = normalized.response_input();
         let mut response = loop {
             let sent = state.request(normalized.clone());
             let native_prefix = state.replay.as_ref().map_or(0, |r| r.input.len());
@@ -733,10 +705,6 @@ impl DurableTransport {
                         task_tokens_left,
                     )
                     .await?;
-                    if let Some((index, full)) = &original {
-                        normalized.messages[*index].content.clone_from(full);
-                        added = normalized.response_input();
-                    }
                 }
                 result => break result?,
             }
@@ -1029,9 +997,7 @@ mod tests {
                 instruction: String::new(),
                 verification: Default::default(),
                 status: polaris_core::AgentStatus::Running,
-                wait_reason: None,
-                wait_target: None,
-                result: String::new(),
+result: String::new(),
             })
             .await
             .unwrap();
@@ -1047,9 +1013,7 @@ mod tests {
                 instruction: String::new(),
                 verification: Default::default(),
                 status: polaris_core::AgentStatus::Running,
-                wait_reason: None,
-                wait_target: None,
-                result: String::new(),
+result: String::new(),
             })
             .await
             .unwrap();

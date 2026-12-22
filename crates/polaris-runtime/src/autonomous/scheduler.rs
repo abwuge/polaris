@@ -338,29 +338,19 @@ fn score_candidate(
     // 1. Primary objective evidence signal for this candidate.
     let (evidence_weight, evidence_half_life, evidence_time) = match &candidate.kind {
         OpportunityKind::LongTermTask { .. } => {
-            // Long-term tasks span multiple sessions or have delayed effects;
-            // keep them elevated above routine candidates so patrol proactively checks back.
-            (1.95, Duration::from_secs(30 * 86_400), input.now)
+            (1.90, Duration::from_secs(30 * 86_400), input.now)
         }
         OpportunityKind::OpenTodo { .. } => {
-            // Explicit user todos (features, UX, experience requests) rank immediately
-            // behind long-term tasks and decisively above failures, memories, and scouts.
-            (1.65, Duration::from_secs(30 * 86_400), candidate.observed_at)
+            (1.60, Duration::from_secs(30 * 86_400), candidate.observed_at)
         }
         OpportunityKind::FailedTask { .. } => {
-            (1.25, Duration::from_secs(3 * 86_400), candidate.observed_at)
+            (1.20, Duration::from_secs(3 * 86_400), candidate.observed_at)
         }
-        OpportunityKind::UncertainMemory { status, .. } => {
-            // Only conflicting memories warrant moderate priority; routine tentative memories
-            // stay low so they never crowd out user todos or product/UX exploration.
-            let weight = if status == "conflict" { 1.10 } else { 0.70 };
-            (weight, Duration::from_secs(14 * 86_400), candidate.observed_at)
+        OpportunityKind::UncertainMemory { .. } => {
+            (1.00, Duration::from_secs(14 * 86_400), candidate.observed_at)
         }
-        OpportunityKind::DormantProjectScout { last_activity_days } => {
-            // Dormant / months-old projects stay eligible for periodic scout work;
-            // longer dormancy gently raises fresh-eyes exploration value up to a cap.
-            let dormancy_bonus = ((*last_activity_days as f64) / 90.0).clamp(0.0, 0.35);
-            (0.95 + dormancy_bonus, Duration::from_secs(7 * 86_400), input.now)
+        OpportunityKind::DormantProjectScout { .. } => {
+            (0.90, Duration::from_secs(7 * 86_400), input.now)
         }
     };
     gain_signals.push((
@@ -635,38 +625,22 @@ fn score_candidate(
                     },
                 ));
                 if category == Some(&candidate.category) {
-                    let (ws_cat_weight, ws_cat_half_life) = match candidate.kind {
-                        // A workspace can hold many distinct user todos; keep category-wide
-                        // rotation gentle so sibling open todos are not crowded out by
-                        // lower-priority signals in other repositories.
-                        OpportunityKind::OpenTodo { .. } => (0.35, Duration::from_secs(60 * 60)),
-                        _ => (0.65, Duration::from_secs(90 * 60)),
-                    };
                     cost_signals.push((
                         format!("recency:ws_cat:{}:{}", candidate.workspace, candidate.category),
                         Signal {
-                            weight: ws_cat_weight,
+                            weight: 0.45,
                             observed_at: at,
-                            half_life: ws_cat_half_life,
+                            half_life: Duration::from_secs(60 * 60),
                         },
                     ));
                 }
             }
             if run.opportunity_key.as_deref() == Some(candidate_key.as_str()) {
                 let is_global_patrol_trigger = run.category.as_deref() == Some(GLOBAL_PATROL);
-                let (opp_weight, opp_half_life) = match candidate.kind {
-                    OpportunityKind::LongTermTask { .. } => (0.90, Duration::from_secs(2 * 3600)),
-                    OpportunityKind::OpenTodo { .. } if is_global_patrol_trigger => {
-                        // A global patrol's trigger key is only a scheduling hint; the cycle may
-                        // have worked on a different topic and left this todo open. Apply a
-                        // moderate rotation nudge instead of suppressing it to score <= 0.
-                        (0.55, Duration::from_secs(90 * 60))
-                    }
-                    OpportunityKind::OpenTodo { .. } => (1.05, Duration::from_secs(3 * 3600)),
-                    OpportunityKind::DormantProjectScout { .. } => {
-                        (0.95, Duration::from_secs(2 * 3600))
-                    }
-                    _ => (1.40, Duration::from_secs(4 * 3600)),
+                let (opp_weight, opp_half_life) = if is_global_patrol_trigger {
+                    (0.55, Duration::from_secs(90 * 60))
+                } else {
+                    (1.00, Duration::from_secs(2 * 3600))
                 };
                 cost_signals.push((
                     format!("recency:opp:{candidate_key}"),
@@ -678,33 +652,16 @@ fn score_candidate(
                 ));
                 opp_repeat_count += 1;
                 if opp_repeat_count > 1 {
-                    let (extra_weight, extra_half_life) = match candidate.kind {
-                        OpportunityKind::LongTermTask { .. } => {
-                            (0.15, Duration::from_secs(6 * 3600))
-                        }
-                        OpportunityKind::OpenTodo { .. } if is_global_patrol_trigger => {
-                            (0.12, Duration::from_secs(4 * 3600))
-                        }
-                        OpportunityKind::OpenTodo { .. } => {
-                            (0.18, Duration::from_secs(8 * 3600))
-                        }
-                        _ => (0.25, Duration::from_secs(12 * 3600)),
-                    };
                     opp_repeat_extra += Signal {
-                        weight: extra_weight,
+                        weight: 0.20,
                         observed_at: at,
-                        half_life: extra_half_life,
+                        half_life: Duration::from_secs(6 * 3600),
                     }
                     .at(input.now);
                 }
             }
         }
-        let repeat_cap = match candidate.kind {
-            OpportunityKind::LongTermTask { .. } => 0.45,
-            OpportunityKind::OpenTodo { .. } => 0.40,
-            _ => 0.75,
-        };
-        cost += opp_repeat_extra.min(repeat_cap);
+        cost += opp_repeat_extra.min(0.50);
     }
 
     // Gentle anti-interruption backpressure when multiple unresolved decision cards
@@ -920,12 +877,12 @@ impl Store {
                 observed_at: now_ts,
                 summary: if is_dormant {
                     format!(
-                        "Product & UX value scout of dormant project (last active {} days ago; focus on features, interaction & experience over minor bug audits)",
+                        "Periodic check of dormant workspace (last active {} days ago)",
                         days_since
                     )
                 } else {
                     format!(
-                        "Product & UX value scout of workspace (last active {} days ago; focus on features, interaction & experience over minor bug audits)",
+                        "Periodic check of workspace (last active {} days ago)",
                         days_since
                     )
                 },
@@ -2073,8 +2030,8 @@ mod tests {
                 todo.opportunity_key(),
                 failed.opportunity_key(),
                 conflict_mem.opportunity_key(),
-                scout.opportunity_key(),
                 tentative_mem.opportunity_key(),
+                scout.opportunity_key(),
             ]
         );
 
@@ -2170,7 +2127,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn discover_autonomous_candidates_guides_project_scout_toward_product_and_ux_value() {
+    async fn discover_autonomous_candidates_emits_neutral_workspace_check_summary() {
         let dir = tempfile::tempdir().unwrap();
         let ws = dir.path().join("product-repo");
         std::fs::create_dir_all(&ws).unwrap();
@@ -2197,8 +2154,7 @@ mod tests {
             })
             .expect("workspace scout candidate should be discovered");
         assert!(
-            scout.summary.contains("Product & UX value scout")
-                && scout.summary.contains("features, interaction & experience"),
+            scout.summary.contains("Periodic check of workspace"),
             "unexpected scout summary: {}",
             scout.summary
         );

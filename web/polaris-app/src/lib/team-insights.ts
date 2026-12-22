@@ -233,7 +233,7 @@ export function buildAgentActivitySnapshots(
 
 export function agentStatusBucket(node: Pick<AgentNode, "status">): Exclude<TeamStatusFilter, "all"> {
   if (node.status === "running") return "running";
-  if (node.status === "waiting" || node.status === "pending") return "waiting";
+  if (node.status === "idle" || node.status === "pending") return "waiting";
   if (node.status === "failed" || node.status === "cancelled") return "failed";
   return "succeeded";
 }

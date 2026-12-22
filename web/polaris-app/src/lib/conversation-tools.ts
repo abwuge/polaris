@@ -791,7 +791,7 @@ export function buildConversationOutline(input: BuildOutlineInput): Conversation
       continue;
     }
 
-    if (!item.grouped && msg.kind !== "handoff") {
+    if (!item.grouped && !(msg.kind === "message" && msg.sender.type === "role" && msg.recipients.length > 0)) {
       const excerpt = truncateLabel(stripMarkdownPreview(msg.content));
       if (excerpt) {
         nodes.push({

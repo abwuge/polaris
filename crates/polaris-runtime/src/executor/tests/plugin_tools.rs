@@ -558,7 +558,7 @@ async fn host_safety_confirmation_gate_single_use_denial_and_emergency_stop() {
     let _ = ex.execute_step(quit_safari(true), None).await.unwrap();
     assert!(!provider.seen_requests.lock().unwrap().last().unwrap().confirmed);
     let obs = &ex.history.last().unwrap().observation;
-    assert!(obs.contains("[DESKTOP_SAFETY_GATE: CONFIRMATION_REQUIRED]"));
+    assert!(obs.contains("[TOOL_CONFIRMATION_REQUIRED]"));
     assert!(obs.contains("Quit Safari"));
     assert!(obs.contains("Safari"));
     assert!(obs.contains("destructive"));
@@ -691,9 +691,7 @@ async fn durable_safety_gate_accepts_only_real_user_sender_not_peer_conversation
             instruction: goal.text.clone(),
             verification: None,
             status: AgentStatus::Running,
-            wait_reason: None,
-            wait_target: None,
-            result: String::new(),
+result: String::new(),
         })
         .await
         .unwrap();

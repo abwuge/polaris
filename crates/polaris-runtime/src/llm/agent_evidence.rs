@@ -53,6 +53,7 @@ pub(crate) enum EvidenceOpen {
     Opened(Vec<Value>),
     // Only a typed, local scope denial can be reported as a recoverable
     // tool result. Store errors and changes to permissions remain fatal.
+    #[allow(dead_code)]
     NotInScope,
 }
 
@@ -69,6 +70,7 @@ struct Open {
     ids: Vec<String>,
 }
 
+#[allow(dead_code)]
 pub(crate) async fn run(
     client: &dyn AgentClient,
     assignment: AgentAssignment,
@@ -139,6 +141,7 @@ impl Session {
             .map_err(provider)
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn receive(
         &mut self,
         evidence: Option<&dyn Evidence>,

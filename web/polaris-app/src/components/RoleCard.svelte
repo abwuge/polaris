@@ -50,21 +50,18 @@
 
   const isRunning = $derived(
     node.status === "running" ||
-      (node.status === "waiting" && signal?.status === "running"),
+      (node.status === "idle" && signal?.status === "running"),
   );
-  const statusText = $derived(agentStatusLabel(node.status, node.wait_reason));
-  const statusDetail = $derived(
-    agentStatusDetail(node.status, node.wait_reason, node.wait_target),
-  );
+  const statusText = $derived(agentStatusLabel(node.status));
+  const statusDetail = $derived(agentStatusDetail(node.status));
   const summaryText = $derived(
     generationStatus ||
-      (node.status === "waiting" && node.wait_target?.trim() ? statusDetail : "") ||
       signal?.summary ||
       node.result,
   );
   const showStatusText = $derived(
     node.status === "failed" ||
-      node.status === "waiting" ||
+      node.status === "idle" ||
       node.status === "cancelled",
   );
   const showMeta = $derived(
@@ -96,7 +93,7 @@
       class:running={isRunning}
       class:succeeded={node.status === "succeeded"}
       class:failed={node.status === "failed"}
-      class:waiting={node.status === "waiting"}
+      class:waiting={node.status === "idle"}
     ></span>
   </span>
 
@@ -107,7 +104,7 @@
         <span
           class="member-status"
           class:failed={node.status === "failed"}
-          class:waiting={node.status === "waiting"}
+          class:waiting={node.status === "idle"}
           title={statusDetail}
         >
           {statusText}

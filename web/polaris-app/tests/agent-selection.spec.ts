@@ -127,11 +127,11 @@ test('a capped API task flags only incompatible manual roles and can pin the API
   const { saved, submitted } = await setup(page, {
     finite: true,
     overrides: {
-      primary_provider: 'api', executor: agentRole, quality_gate: agentRole,
-      tech_director: { profile_id: 'api', model_override: 'suite' },
+      primary_provider: 'api', executor: agentRole,
+      tech_director: agentRole,
     },
   });
-  const warning = page.getByText('Executor, Quality Gate do not support token limits');
+  const warning = page.getByText('Tech Lead, Executor do not support token limits');
   const pin = page.getByRole('button', { name: 'Use primary model for all' });
   const goal = page.getByRole('textbox', { name: 'Task goal' });
   await goal.fill('keep the limit');
@@ -296,7 +296,7 @@ for (const width of [1280, 390]) test(`explicit agent roles use catalog model an
   const advanced = page.getByText('Advanced Model & Role Overrides');
   await advanced.click();
   await expect(page.getByLabel('Selection Preference')).toHaveCount(0);
-  for (const role of ['Executor', 'Tech Lead', 'Quality Gate', 'Reflection']) {
+  for (const role of ['Executor', 'Tech Lead', 'Reflection']) {
     const connection = page.getByRole('combobox', { name: role + ' connection' });
     await expect(connection.locator('option:checked')).toHaveText('Follow primary');
   }

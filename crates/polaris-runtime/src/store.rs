@@ -101,10 +101,6 @@ pub struct TaskRoundState {
     pub prior_root: Option<AgentNode>,
     pub event_start: EventSeq,
     pub chat_start: u64,
-    /// Freeze the independent review policy for every role in this round.
-    /// A missing limit must never exempt an edit from verification.
-    #[serde(default)]
-    pub document_edit_bytes: u32,
     #[serde(default)]
     pub budget: Option<polaris_core::Budget>,
     #[serde(default)]
@@ -165,15 +161,18 @@ pub struct TaskNotificationMeta {
     pub autonomous: bool,
 }
 
+type MailboxNotifiers =
+    Arc<std::sync::Mutex<std::collections::HashMap<(TaskId, AgentId), Arc<Notify>>>>;
+
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: Pool<Sqlite>,
     pub(crate) credentials_dir: PathBuf,
-    pub(crate) secret_cache: Arc<tokio::sync::Mutex<Option<crate::secrets::SecretCache>>>,
     pub(crate) tuning: tokio::sync::watch::Sender<polaris_core::RuntimeTuning>,
     pub(crate) execution_policy: tokio::sync::watch::Sender<polaris_core::ExecutionPolicySnapshot>,
     pub(crate) settings_writer: Arc<tokio::sync::Mutex<()>>,
     pub(crate) chat_ready: broadcast::Sender<TaskId>,
+    mailbox_notify: MailboxNotifiers,
     updates: broadcast::Sender<TaskUpdate>,
     task_metadata: broadcast::Sender<()>,
     archive_work: Arc<Notify>,
@@ -254,11 +253,11 @@ impl Store {
         let store = Self {
             pool,
             credentials_dir,
-            secret_cache: Default::default(),
             tuning: tokio::sync::watch::channel(tuning).0,
             execution_policy: tokio::sync::watch::channel(policy).0,
             settings_writer: Default::default(),
             chat_ready: broadcast::channel(tuning.chat_ready_queue as usize).0,
+            mailbox_notify: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             updates: broadcast::channel(tuning.task_update_queue as usize).0,
             task_metadata: broadcast::channel(tuning.task_metadata_queue as usize).0,
             archive_work: Arc::new(Notify::new()),
@@ -290,6 +289,67 @@ impl Store {
 
     pub(crate) fn notify_worktree_event(&self, event: crate::worktree::WorktreeEvent) {
         let _ = self.worktree_events.send(event);
+    }
+
+    pub(crate) fn mailbox_notifier(&self, task_id: TaskId, agent_id: AgentId) -> Arc<Notify> {
+        self.mailbox_notify
+            .lock()
+            .unwrap()
+            .entry((task_id, agent_id))
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    pub fn notify_actor_mailbox(&self, task_id: TaskId, agent_id: AgentId) {
+        let notifier = self
+            .mailbox_notify
+            .lock()
+            .unwrap()
+            .get(&(task_id, agent_id))
+            .cloned();
+        if let Some(notify) = notifier {
+            notify.notify_one();
+        }
+    }
+
+    pub fn notify_task_mailboxes(&self, task_id: TaskId) {
+        let notifiers: Vec<Arc<Notify>> = self
+            .mailbox_notify
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|((tid, _), _)| *tid == task_id)
+            .map(|(_, notify)| notify.clone())
+            .collect();
+        for notify in notifiers {
+            notify.notify_one();
+        }
+    }
+
+    pub(crate) fn remove_mailbox_notifier(
+        &self,
+        task_id: TaskId,
+        agent_id: AgentId,
+        notify: &Arc<Notify>,
+    ) {
+        let mut guard = self.mailbox_notify.lock().unwrap();
+        if guard
+            .get(&(task_id, agent_id))
+            .is_some_and(|existing| Arc::ptr_eq(existing, notify))
+        {
+            guard.remove(&(task_id, agent_id));
+        }
+    }
+
+    pub(crate) fn child_worktrees_dir(&self) -> PathBuf {
+        if self.credentials_dir.is_absolute() {
+            self.credentials_dir
+                .parent()
+                .unwrap_or(self.credentials_dir.as_path())
+                .join("child-worktrees")
+        } else {
+            std::env::temp_dir().join("polaris-child-worktrees")
+        }
     }
 
     pub fn subscribe_updates(&self) -> broadcast::Receiver<TaskUpdate> {
@@ -381,7 +441,7 @@ impl Store {
                 && round.is_some_and(|round| round.started_at.is_none_or(|start| start <= pending.queued_at))
                 && self.latest_root_request(task, root.id).await? == pending.user_seq
             {
-                root.clear_waiting(AgentStatus::Failed);
+                root.status = AgentStatus::Failed;
                 root.result = pending.wait_reason();
                 self.put_agent(root).await?;
                 return Ok(true);
@@ -406,8 +466,8 @@ impl Store {
                 TaskStatus::Aborted
             };
             for mut node in nodes {
-                if matches!(node.status, AgentStatus::Running | AgentStatus::Waiting | AgentStatus::Pending) {
-                    node.clear_waiting(AgentStatus::Cancelled);
+                if matches!(node.status, AgentStatus::Running | AgentStatus::Idle | AgentStatus::Pending) {
+                    node.status = AgentStatus::Cancelled;
                     if node.result.is_empty() {
                         node.result = "服务重启，任务已中断；可以继续任务。".into();
                     }
@@ -540,6 +600,29 @@ impl Store {
                 pct_used INTEGER NOT NULL,
                 updated_at TEXT NOT NULL
             )",
+            "CREATE TABLE IF NOT EXISTS actor_mailbox (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                kind TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                consumed_at TEXT
+            )",
+            "CREATE INDEX IF NOT EXISTS idx_actor_mailbox_pending
+             ON actor_mailbox(task_id, agent_id, consumed_at, priority, id)",
+            "CREATE TABLE IF NOT EXISTS actor_runtime_state (
+                task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+                agent_id TEXT NOT NULL,
+                parent_id TEXT,
+                workspace_path TEXT NOT NULL,
+                worktree_meta TEXT,
+                status TEXT NOT NULL,
+                auto_merge INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (task_id, agent_id)
+            )",
             "CREATE INDEX IF NOT EXISTS idx_decisions_task ON decisions(task_id)",
         ];
         for s in stmts {
@@ -664,7 +747,7 @@ impl Store {
         let Some((status, agent_status, parent_memory, parent_auto, parent_auto_kind, parent_promoted)) = creator else {
             return Err(StoreError::Invalid("子任务创建者不属于指定任务".into()));
         };
-        if status != "running" || !matches!(agent_status.as_str(), "running" | "waiting") {
+        if status != "running" || !matches!(agent_status.as_str(), "running" | "idle" | "waiting") {
             return Err(StoreError::Invalid("只有正在执行的角色可以创建独立子任务".into()));
         }
         if goal.trim().is_empty() { return Err(StoreError::Invalid("子任务目标不能为空".into())); }
@@ -1204,8 +1287,6 @@ impl Store {
             instruction: text,
             verification: None,
             status: AgentStatus::Pending,
-            wait_reason: None,
-            wait_target: None,
             result: String::new(),
         };
         let now = Utc::now().to_rfc3339();
@@ -1325,7 +1406,6 @@ impl Store {
             .bind(task.to_string()).fetch_one(&mut *tx).await?;
         let round = TaskRoundState { id: Uuid::new_v4(), previous_status: previous,
             prior_root, event_start: EventSeq(event as u64), chat_start: chat as u64,
-            document_edit_bytes: self.tuning().document_edit_bytes,
             budget: None, started_at: Some(Utc::now()) };
         sqlx::query("UPDATE tasks SET round_json=?, status='running', updated_at=? WHERE id=?")
             .bind(serde_json::to_string(&round)?)
@@ -1957,17 +2037,6 @@ impl Store {
     }
 
     pub async fn put_agent(&self, node: &polaris_core::AgentNode) -> Result<()> {
-        let mut normalized;
-        let node = if node.status != polaris_core::AgentStatus::Waiting
-            && (node.wait_reason.is_some() || node.wait_target.is_some())
-        {
-            normalized = node.clone();
-            normalized.wait_reason = None;
-            normalized.wait_target = None;
-            &normalized
-        } else {
-            node
-        };
         sqlx::query(
             "INSERT INTO agent_nodes(id,task_id,parent_id,role,status,body) VALUES(?,?,?,?,?,?)
              ON CONFLICT(id) DO UPDATE SET parent_id=excluded.parent_id, role=excluded.role, status=excluded.status, body=excluded.body",
@@ -2052,6 +2121,7 @@ impl Store {
 
     /// Preserve original branch ordering and child status transitions, without
     /// loading other roles' activity or repeating their instructions and reports.
+    #[cfg(test)]
     pub(crate) async fn review_events(
         &self, task_id: TaskId, after: EventSeq, subject: AgentId,
         branch: &std::collections::HashSet<AgentId>,
@@ -2343,7 +2413,7 @@ pub(crate) fn agent_status_str(s: AgentStatus) -> &'static str {
     match s {
         AgentStatus::Pending => "pending",
         AgentStatus::Running => "running",
-        AgentStatus::Waiting => "waiting",
+        AgentStatus::Idle => "idle",
         AgentStatus::Succeeded => "succeeded",
         AgentStatus::Failed => "failed",
         AgentStatus::Cancelled => "cancelled",
@@ -2369,6 +2439,7 @@ fn event_kind_columns(kind: &EventKind) -> (&'static str, i64, i64, Option<i64>)
         EventKind::ToolCall(_) => ("tool_call", 0, 0, None),
         EventKind::SelfReport { .. } => ("self_report", 0, 0, None),
         EventKind::ExecutorExited { .. } => ("executor_exited", 0, 0, None),
+        EventKind::ChildMerged { .. } => ("child_merged", 0, 0, None),
     }
 }
 

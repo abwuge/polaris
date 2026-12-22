@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 
 use polaris_core::{
-    AgentRole, AgentWaitReason, AppSettings, AutonomousCollaborationMode,
+    AgentRole, AppSettings, AutonomousCollaborationMode,
     AutonomousDecisionSummary, AutonomousFeedbackKind, AutonomousItem, AutonomousItemKind,
     AutonomousItemResolution, AutonomousItemStatus, AutonomousLaunchpadStyle, AutonomousSettings,
     AutonomousSnapshot,
@@ -60,7 +60,6 @@ fn main() -> anyhow::Result<()> {
     export::<HostTelemetrySample>(&cfg)?;
     export::<FileSettings>(&cfg)?;
     export::<AgentRole>(&cfg)?;
-    export::<AgentWaitReason>(&cfg)?;
     export::<RoleStatus>(&cfg)?;
     export::<Budget>(&cfg)?;
     export::<BudgetUsage>(&cfg)?;

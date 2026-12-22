@@ -122,8 +122,6 @@ async fn multiple_worktrees_park_independently_for_signing_and_queue_fifo_on_ret
             role_id: AgentId::new(),
             summary: format!("verified {subject}"),
             artifacts: Vec::new(),
-            published_message: None,
-            supersede_ids: Vec::new(),
             queued_at: now + chrono::Duration::seconds(offset),
         };
         store.mark_worktree_pending_integration(task, &pending).await.unwrap();

@@ -31,10 +31,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
   },
   "primary_provider": "",
   "model_preference": "",
-  "quality_gate": {
-    "profile_id": "",
-    "model_override": ""
-  },
   "tech_director": {
     "profile_id": "",
     "model_override": ""
@@ -56,7 +52,6 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "max_total_mib": 64
   },
   "tuning": {
-    "prompt_profile": "auto",
     "replace_kib": 64,
     "max_retries": 10,
     "retry_delay_ms": 200,
@@ -111,17 +106,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "diff_preview_kib": 24,
     "diff_context_lines": 3,
     "diff_cells": 250000,
-    "document_edit_bytes": 4096,
     "child_idle_secs": 90,
-    "review_receipt_kib": 0,
-    "review_tail_bytes": 512,
-    "review_operation_bytes": 240,
     "workspace_summary_paths": 100,
-    "midrun_audit_max_per_task": 2,
-    "midrun_audit_cooldown_steps": 4,
-    "midrun_audit_repeat_failures": 3,
-    "midrun_audit_file_churn": 4,
-    "midrun_audit_unverified_writes": 6,
     "query_cache_entries": 128,
     "embedding_timeout_secs": 30,
     "recall_min_pct": 10,
@@ -210,14 +196,12 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "system_event_queue": 256,
     "memory_refresh_ms": 250,
     "update_drain_secs": 60,
-    "credential_cache_secs": 5,
     "maintenance_poll_secs": 60,
     "embedding_retry_secs": 60,
     "expiry_interval_secs": 60,
     "dream_start_secs": 60,
     "dream_interval_secs": 15
   },
-  "prompt_overrides": {},
   "execution_overrides": {},
   "autonomous": {
     "enabled": false,
@@ -229,8 +213,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     "notification_webhook_url": null,
     "task_completion_webhook": false
   },
-  "ignore_cross_service_switch_warning": false,
-  "default_max_revisions": null
+  "ignore_cross_service_switch_warning": false
 };
 export const FILE_LIMITS = {"max_file_mib":64,"max_files":24,"max_total_mib":256} as const;
 export const TUNING_GROUPS = [
@@ -631,70 +614,15 @@ export const TUNING_GROUPS = [
     "applies": "review",
     "fields": [
       {
-        "key": "document_edit_bytes",
-        "min": 0,
-        "max": 1048576,
-        "unit": "B",
-        "applies": "round"
-      },
-      {
         "key": "child_idle_secs",
         "min": 5,
         "max": 86400,
         "unit": "s"
       },
       {
-        "key": "review_receipt_kib",
-        "min": 0,
-        "max": 4096,
-        "unit": "KiB"
-      },
-      {
-        "key": "review_tail_bytes",
-        "min": 0,
-        "max": 65536,
-        "unit": "B"
-      },
-      {
-        "key": "review_operation_bytes",
-        "min": 16,
-        "max": 8192,
-        "unit": "B"
-      },
-      {
         "key": "workspace_summary_paths",
         "min": 1,
         "max": 4096,
-        "unit": ""
-      },
-      {
-        "key": "midrun_audit_max_per_task",
-        "min": 0,
-        "max": 10,
-        "unit": ""
-      },
-      {
-        "key": "midrun_audit_cooldown_steps",
-        "min": 0,
-        "max": 64,
-        "unit": ""
-      },
-      {
-        "key": "midrun_audit_repeat_failures",
-        "min": 1,
-        "max": 20,
-        "unit": ""
-      },
-      {
-        "key": "midrun_audit_file_churn",
-        "min": 2,
-        "max": 32,
-        "unit": ""
-      },
-      {
-        "key": "midrun_audit_unverified_writes",
-        "min": 2,
-        "max": 64,
         "unit": ""
       }
     ]
@@ -1331,12 +1259,6 @@ export const TUNING_GROUPS = [
         "key": "update_drain_secs",
         "min": 1,
         "max": 86400,
-        "unit": "s"
-      },
-      {
-        "key": "credential_cache_secs",
-        "min": 0,
-        "max": 5,
         "unit": "s"
       }
     ]

@@ -58,7 +58,7 @@
   const active = $derived(reviewer.status === "running" && session.status === "running");
   const reviewing = $derived(active && (newerCall ? activity.kind.status === "running" : !latest));
   const waiting = $derived(
-    session.status === "running" && (reviewer.status === "waiting" ||
+    session.status === "running" && (reviewer.status === "idle" ||
       (active && !newerCall && latest?.kind.passed === false)),
   );
   const activityLabels = $derived({

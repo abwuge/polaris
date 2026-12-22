@@ -292,7 +292,7 @@ pub(crate) struct ToolAcquisition {
     pub intent: String,
 }
 
-/// The chat writer supplies a redacted intent and inserts the reference in
+/// The chat writer supplies the tool intent and inserts the reference in
 /// the same transaction as the tool result. Only public text can be shared.
 pub(crate) async fn remember_tool(
     db: &mut sqlx::SqliteConnection,

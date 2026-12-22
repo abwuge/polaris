@@ -8,12 +8,12 @@ use polaris_core::{
     AgentRole, AppSettings, BehaviorProfileSnapshot, CalibrationMetricsSnapshot,
     CalibrationRecommendation, CalibrationRevision, CalibrationRevisionStatus,
     ExecutionKnobOverrides, ExecutionKnobs, ExecutionPolicySnapshot, ExecutionTransport,
-    ModelBehaviorProfile, ProfileHealth, ProfileScopeKey, PromptProfile, TaskId,
+    ModelBehaviorProfile, ProfileHealth, ProfileScopeKey, TaskId,
 };
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::profile::{resolve_execution_profile, resolve_prompt_profile};
+use crate::profile::resolve_execution_profile;
 use crate::store::{Result, Store, StoreError};
 
 /// Only the most recent tasks inform behavior profiles and calibration.
@@ -27,13 +27,7 @@ pub(crate) enum BehaviorEventKind {
     Repetition,
     ReplaceOk,
     ReplaceConflict,
-    QaPass,
-    QaRework,
     Compaction,
-    MidrunAuditOnTrack,
-    MidrunAuditCourseCorrect,
-    MidrunAuditSkipped,
-    MidrunAuditOutcome,
 }
 
 impl BehaviorEventKind {
@@ -44,30 +38,9 @@ impl BehaviorEventKind {
             Self::Repetition => "repetition",
             Self::ReplaceOk => "replace_ok",
             Self::ReplaceConflict => "replace_conflict",
-            Self::QaPass => "qa_pass",
-            Self::QaRework => "qa_rework",
             Self::Compaction => "compaction",
-            Self::MidrunAuditOnTrack => "midrun_audit_on_track",
-            Self::MidrunAuditCourseCorrect => "midrun_audit_course_correct",
-            Self::MidrunAuditSkipped => "midrun_audit_skipped",
-            Self::MidrunAuditOutcome => "midrun_audit_outcome",
         }
     }
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub(crate) struct MidrunAuditTelemetrySummary {
-    pub on_track: u64,
-    pub course_correct: u64,
-    pub skipped: u64,
-    pub total_latency_ms: u64,
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-    pub helped_first_pass: u64,
-    pub corrected_still_reworked: u64,
-    pub unnecessary_on_track_checks: u64,
-    pub skipped_only_outcomes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +52,6 @@ pub(crate) struct BehaviorEventInput {
     pub connection_id: String,
     pub model: String,
     pub transport: ExecutionTransport,
-    pub profile: PromptProfile,
     pub kind: BehaviorEventKind,
     pub detail: Option<String>,
 }
@@ -93,8 +65,6 @@ struct ScopeAccumulator {
     replace_calls: u64,
     replace_conflicts: u64,
     replace_size_conflicts: u64,
-    qa_reviews: u64,
-    qa_reworks: u64,
     compactions: u64,
 }
 
@@ -112,9 +82,6 @@ impl ScopeAccumulator {
             replace_conflicts: self.replace_conflicts,
             replace_size_conflicts: self.replace_size_conflicts,
             replace_conflict_rate: rate(self.replace_conflicts, self.replace_calls),
-            qa_reviews: self.qa_reviews,
-            qa_reworks: self.qa_reworks,
-            qa_rework_rate: rate(self.qa_reworks, self.qa_reviews),
             compactions: self.compactions,
         }
     }
@@ -128,21 +95,19 @@ fn rate(numerator: u64, denominator: u64) -> f64 {
 }
 
 fn classify_health(metrics: &CalibrationMetricsSnapshot) -> ProfileHealth {
-    let has_enough = metrics.turns >= 5 || metrics.replace_calls >= 3 || metrics.qa_reviews >= 3;
+    let has_enough = metrics.turns >= 5 || metrics.replace_calls >= 3;
     if !has_enough {
         return ProfileHealth::InsufficientData;
     }
     let degraded = (metrics.turns >= 5
         && (metrics.format_failure_rate >= 0.25 || metrics.repetition_rate >= 0.12))
-        || (metrics.replace_calls >= 3 && metrics.replace_conflict_rate >= 0.40)
-        || (metrics.qa_reviews >= 3 && metrics.qa_rework_rate >= 0.50);
+        || (metrics.replace_calls >= 3 && metrics.replace_conflict_rate >= 0.40);
     if degraded {
         return ProfileHealth::Degraded;
     }
     let watch = (metrics.turns >= 5
         && (metrics.format_failure_rate >= 0.15 || metrics.repetition_rate >= 0.08))
-        || (metrics.replace_calls >= 3 && metrics.replace_conflict_rate >= 0.25)
-        || (metrics.qa_reviews >= 3 && metrics.qa_rework_rate >= 0.35);
+        || (metrics.replace_calls >= 3 && metrics.replace_conflict_rate >= 0.25);
     if watch {
         ProfileHealth::Watch
     } else {
@@ -156,7 +121,7 @@ pub(crate) fn compute_recommendation(
     effective: ExecutionKnobs,
     active_override: Option<&ExecutionKnobOverrides>,
 ) -> Option<CalibrationRecommendation> {
-    let has_enough = metrics.turns >= 5 || metrics.replace_calls >= 3 || metrics.qa_reviews >= 3;
+    let has_enough = metrics.turns >= 5 || metrics.replace_calls >= 3;
     if !has_enough {
         return None;
     }
@@ -179,11 +144,6 @@ pub(crate) fn compute_recommendation(
                 metrics.turns,
                 next_repairs,
             ));
-        }
-        if scope.role == AgentRole::QualityGate && effective.review_receipt_kib == 0 {
-            proposed.review_receipt_kib = Some(32);
-            reason_codes.push("qa_inline_receipts");
-            notes.push("质检解析反复触发续跑，建议将 review_receipt_kib 调至 32 KiB 启用内联回执".into());
         }
     }
 
@@ -217,37 +177,12 @@ pub(crate) fn compute_recommendation(
         }
     }
 
-    if metrics.qa_reviews >= 3 && metrics.qa_rework_rate >= 0.35 {
-        if scope.role == AgentRole::QualityGate && effective.review_receipt_kib == 0 {
-            proposed.review_receipt_kib = Some(32);
-            if !reason_codes.contains(&"qa_inline_receipts") {
-                reason_codes.push("qa_inline_receipts");
-                notes.push(format!(
-                    "质检返工率 {:.0}%（{}/{}），建议将 review_receipt_kib 设为 32 KiB 减少漏看回执",
-                    metrics.qa_rework_rate * 100.0,
-                    metrics.qa_reworks,
-                    metrics.qa_reviews,
-                ));
-            }
-        } else if scope.role != AgentRole::QualityGate && effective.compact_at_pct > 80 {
-            proposed.compact_at_pct = Some(80);
-            reason_codes.push("high_qa_rework");
-            notes.push(format!(
-                "质检返工率 {:.0}%（{}/{}），建议将 compact_at_pct 降至 80% 提前压缩上下文以减少长程失焦",
-                metrics.qa_rework_rate * 100.0,
-                metrics.qa_reworks,
-                metrics.qa_reviews,
-            ));
-        }
-    }
-
     // Recovery tightening when a previously loosened override is now stable.
     if reason_codes.is_empty()
         && active_override.is_some()
         && metrics.turns >= 20
         && metrics.format_failure_rate < 0.02
         && metrics.repetition_rate < 0.02
-        && metrics.qa_rework_rate < 0.10
         && effective.format_repairs > 2
     {
         let tightened = effective.format_repairs.saturating_sub(1).max(2);
@@ -267,7 +202,7 @@ pub(crate) fn compute_recommendation(
         return None;
     }
 
-    let total_signals = metrics.turns + metrics.replace_calls + metrics.qa_reviews;
+    let total_signals = metrics.turns + metrics.replace_calls;
     let confidence = (0.55 + ((total_signals as f64).min(40.0) / 40.0) * 0.40 * 100.0 / 100.0)
         .clamp(0.55, 0.95);
     let confidence = (confidence * 100.0).round() / 100.0;
@@ -385,6 +320,7 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn latest_agent_transport(
         &self,
         task_id: TaskId,
@@ -450,7 +386,7 @@ impl Store {
         .bind(&input.connection_id)
         .bind(&input.model)
         .bind(input.transport.as_str())
-        .bind(input.profile.as_str())
+        .bind(input.transport.as_str())
         .bind(active_version)
         .bind(input.kind.as_str())
         .bind(input.detail.as_deref())
@@ -468,93 +404,6 @@ impl Store {
                 tracing::warn!(%error, scope = %scope_key, "calibration guardrail evaluation failed");
             }
         }
-    }
-
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) async fn midrun_audit_telemetry(
-        &self,
-        task_id: Option<TaskId>,
-    ) -> Result<MidrunAuditTelemetrySummary> {
-        let rows = if let Some(task_id) = task_id {
-            sqlx::query(
-                "SELECT kind, detail FROM model_behavior_events
-                 WHERE task_id = ? AND kind IN (
-                     'midrun_audit_on_track',
-                     'midrun_audit_course_correct',
-                     'midrun_audit_skipped',
-                     'midrun_audit_outcome'
-                 )",
-            )
-            .bind(task_id.to_string())
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "SELECT kind, detail FROM model_behavior_events
-                 WHERE kind IN (
-                     'midrun_audit_on_track',
-                     'midrun_audit_course_correct',
-                     'midrun_audit_skipped',
-                     'midrun_audit_outcome'
-                 )",
-            )
-            .fetch_all(&self.pool)
-            .await?
-        };
-        let mut summary = MidrunAuditTelemetrySummary::default();
-        for row in rows {
-            let kind: String = row.get("kind");
-            let detail: Option<String> = row.get("detail");
-            let parsed = detail
-                .as_deref()
-                .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok());
-            match kind.as_str() {
-                "midrun_audit_on_track" => {
-                    summary.on_track += 1;
-                    if let Some(val) = parsed.as_ref() {
-                        summary.total_latency_ms +=
-                            val.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                        summary.total_input_tokens +=
-                            val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        summary.total_output_tokens +=
-                            val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    }
-                }
-                "midrun_audit_course_correct" => {
-                    summary.course_correct += 1;
-                    if let Some(val) = parsed.as_ref() {
-                        summary.total_latency_ms +=
-                            val.get("latency_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                        summary.total_input_tokens +=
-                            val.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        summary.total_output_tokens +=
-                            val.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    }
-                }
-                "midrun_audit_skipped" => {
-                    summary.skipped += 1;
-                }
-                "midrun_audit_outcome" => {
-                    if let Some(attribution) = parsed
-                        .as_ref()
-                        .and_then(|val| val.get("attribution"))
-                        .and_then(|v| v.as_str())
-                    {
-                        match attribution {
-                            "helped_first_pass" => summary.helped_first_pass += 1,
-                            "corrected_still_reworked" => summary.corrected_still_reworked += 1,
-                            "unnecessary_on_track_check" => {
-                                summary.unnecessary_on_track_checks += 1
-                            }
-                            "skipped_only" => summary.skipped_only_outcomes += 1,
-                            _ => {}
-                        }
-                    }
-                }
-                _ => {}
-            }
-        }
-        Ok(summary)
     }
 
     /// Evaluate whether an active calibration revision for `scope` has regressed
@@ -616,16 +465,6 @@ impl Store {
                 post.replace_conflict_rate * 100.0,
                 base.replace_conflict_rate * 100.0,
                 post.replace_calls,
-            ))
-        } else if post.qa_reviews >= 3
-            && post.qa_rework_rate >= 0.40
-            && post.qa_rework_rate > base.qa_rework_rate + 0.15
-        {
-            Some(format!(
-                "自动回滚保护：校准后质检返工率升至 {:.1}%（基线 {:.1}%，样本 {} 次）",
-                post.qa_rework_rate * 100.0,
-                base.qa_rework_rate * 100.0,
-                post.qa_reviews,
             ))
         } else {
             None
@@ -779,10 +618,9 @@ impl Store {
         let mut recommendations = Vec::new();
         for (scope, acc) in buckets {
             let metrics = acc.into_metrics();
-            let resolved = resolve_execution_profile(
+            let resolved_knobs = resolve_execution_profile(
                 &policy,
                 &scope.model,
-                None,
                 scope.role,
                 scope.transport,
             );
@@ -797,16 +635,15 @@ impl Store {
             if let Some(rec) = compute_recommendation(
                 &scope,
                 &metrics,
-                resolved.knobs,
+                resolved_knobs,
                 active_override.as_ref(),
             ) {
                 recommendations.push(rec);
             }
             profiles.push(ModelBehaviorProfile {
                 scope,
-                profile: resolved.profile,
                 metrics,
-                effective_knobs: resolved.knobs,
+                effective_knobs: resolved_knobs,
                 active_override,
                 active_revision_id,
                 health,
@@ -928,91 +765,6 @@ impl Store {
                         acc.replace_size_conflicts += 1;
                     }
                 }
-            }
-        }
-
-        let qa_rows = if let Some(ws) = workspace {
-            sqlx::query(
-                "WITH recent AS (
-                    SELECT id, model_plan_json FROM tasks
-                    WHERE workspace = ?
-                    ORDER BY updated_at DESC, rowid DESC
-                    LIMIT ?
-                )
-                SELECT e.task_id,
-                       COALESCE(subj.role, 'assistant') AS role,
-                       COALESCE(
-                           NULLIF(json_extract(subj.body, '$.model_binding.model_override'), ''),
-                           NULLIF(json_extract(recent.model_plan_json, '$.' || COALESCE(subj.role, 'assistant') || '.model_override'), '')
-                       ) AS model,
-                       CASE WHEN COALESCE(json_extract(cs.body, '$.bound_model.is_agent'), 0) = 1
-                            THEN 'agent' ELSE 'functions' END AS transport,
-                       COALESCE(json_extract(e.kind_json, '$.passed'), 0) AS passed
-                FROM recent
-                JOIN events e ON e.task_id = recent.id
-                LEFT JOIN agent_nodes subj ON subj.id = json_extract(e.kind_json, '$.subject') AND subj.task_id = recent.id
-                LEFT JOIN context_state cs ON cs.task_id = recent.id AND cs.agent_id = subj.id AND cs.stream = 'executor'
-                WHERE e.kind_type = 'quality_review'",
-            )
-            .bind(ws)
-            .bind(BEHAVIOR_TASK_WINDOW)
-            .fetch_all(&self.pool)
-            .await?
-        } else {
-            sqlx::query(
-                "WITH recent AS (
-                    SELECT id, model_plan_json FROM tasks
-                    ORDER BY updated_at DESC, rowid DESC
-                    LIMIT ?
-                )
-                SELECT e.task_id,
-                       COALESCE(subj.role, 'assistant') AS role,
-                       COALESCE(
-                           NULLIF(json_extract(subj.body, '$.model_binding.model_override'), ''),
-                           NULLIF(json_extract(recent.model_plan_json, '$.' || COALESCE(subj.role, 'assistant') || '.model_override'), '')
-                       ) AS model,
-                       CASE WHEN COALESCE(json_extract(cs.body, '$.bound_model.is_agent'), 0) = 1
-                            THEN 'agent' ELSE 'functions' END AS transport,
-                       COALESCE(json_extract(e.kind_json, '$.passed'), 0) AS passed
-                FROM recent
-                JOIN events e ON e.task_id = recent.id
-                LEFT JOIN agent_nodes subj ON subj.id = json_extract(e.kind_json, '$.subject') AND subj.task_id = recent.id
-                LEFT JOIN context_state cs ON cs.task_id = recent.id AND cs.agent_id = subj.id AND cs.stream = 'executor'
-                WHERE e.kind_type = 'quality_review'",
-            )
-            .bind(BEHAVIOR_TASK_WINDOW)
-            .fetch_all(&self.pool)
-            .await?
-        };
-
-        for row in qa_rows {
-            let task_id: String = row.get("task_id");
-            if tracked_tasks.contains(&task_id) {
-                continue;
-            }
-            let Some(model) = row.get::<Option<String>, _>("model") else {
-                continue;
-            };
-            let role_str: String = row.get("role");
-            let transport_str: String = row.get("transport");
-            let (Some(role), Some(transport)) = (
-                ProfileScopeKey::parse_role(&role_str),
-                ExecutionTransport::parse(&transport_str),
-            ) else {
-                continue;
-            };
-            let passed: i64 = row.get("passed");
-            let acc = buckets
-                .entry(ProfileScopeKey {
-                    model,
-                    role,
-                    transport,
-                })
-                .or_default();
-            acc.tasks.insert(task_id);
-            acc.qa_reviews += 1;
-            if passed == 0 {
-                acc.qa_reworks += 1;
             }
         }
         Ok(())
@@ -1285,21 +1037,11 @@ impl Store {
     pub(crate) fn resolve_profile_for(
         &self,
         model_id: &str,
-        protocol: Option<&str>,
         role: AgentRole,
         transport: ExecutionTransport,
-    ) -> crate::profile::ResolvedExecutionProfile {
+    ) -> ExecutionKnobs {
         let policy = self.execution_policy();
-        resolve_execution_profile(&policy, model_id, protocol, role, transport)
-    }
-
-    pub(crate) fn resolve_prompt_profile_for(
-        &self,
-        model_id: &str,
-        protocol: Option<&str>,
-    ) -> PromptProfile {
-        let policy = self.execution_policy();
-        resolve_prompt_profile(&policy, model_id, protocol)
+        resolve_execution_profile(&policy, model_id, role, transport)
     }
 }
 
@@ -1327,11 +1069,6 @@ fn accumulate_event(acc: &mut ScopeAccumulator, kind: &str, detail: Option<&str>
             if detail == Some("size_limit") {
                 acc.replace_size_conflicts += 1;
             }
-        }
-        "qa_pass" => acc.qa_reviews += 1,
-        "qa_rework" => {
-            acc.qa_reviews += 1;
-            acc.qa_reworks += 1;
         }
         "compaction" => acc.compactions += 1,
         _ => {}
@@ -1386,7 +1123,6 @@ mod tests {
                     connection_id: "ollama".into(),
                     model: scope.model.clone(),
                     transport: scope.transport,
-                    profile: PromptProfile::Local,
                     kind: BehaviorEventKind::Turn,
                     detail: None,
                 })
@@ -1401,7 +1137,6 @@ mod tests {
                         connection_id: "ollama".into(),
                         model: scope.model.clone(),
                         transport: scope.transport,
-                        profile: PromptProfile::Local,
                         kind: BehaviorEventKind::FormatRepair,
                         detail: Some("parse_error".into()),
                     })
@@ -1418,7 +1153,6 @@ mod tests {
                     connection_id: "ollama".into(),
                     model: scope.model.clone(),
                     transport: scope.transport,
-                    profile: PromptProfile::Local,
                     kind: if i < 2 {
                         BehaviorEventKind::ReplaceConflict
                     } else {
@@ -1449,12 +1183,11 @@ mod tests {
         assert_eq!(rev.status, CalibrationRevisionStatus::Active);
         let resolved_after = store.resolve_profile_for(
             &scope.model,
-            Some("ollama"),
             scope.role,
             scope.transport,
         );
         assert_eq!(
-            resolved_after.knobs.format_repairs,
+            resolved_after.format_repairs,
             rec.proposed_knobs.format_repairs
         );
 
@@ -1469,7 +1202,6 @@ mod tests {
                     connection_id: "ollama".into(),
                     model: scope.model.clone(),
                     transport: scope.transport,
-                    profile: PromptProfile::Local,
                     kind: BehaviorEventKind::Turn,
                     detail: None,
                 })
@@ -1484,7 +1216,6 @@ mod tests {
                         connection_id: "ollama".into(),
                         model: scope.model.clone(),
                         transport: scope.transport,
-                        profile: PromptProfile::Local,
                         kind: BehaviorEventKind::FormatRepair,
                         detail: Some("parse_error".into()),
                     })
@@ -1510,14 +1241,14 @@ mod tests {
         let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
         let scope = ProfileScopeKey {
             model: "deepseek-chat".into(),
-            role: AgentRole::QualityGate,
+            role: AgentRole::Executor,
             transport: ExecutionTransport::Functions,
         };
         let v1 = store
             .apply_calibration(
                 scope.clone(),
                 ExecutionKnobOverrides {
-                    review_receipt_kib: Some(32),
+                    replace_kib: Some(32),
                     ..Default::default()
                 },
                 "v1".into(),
@@ -1528,7 +1259,7 @@ mod tests {
             .apply_calibration(
                 scope.clone(),
                 ExecutionKnobOverrides {
-                    review_receipt_kib: Some(64),
+                    replace_kib: Some(128),
                     format_repairs: Some(5),
                     ..Default::default()
                 },
@@ -1548,14 +1279,14 @@ mod tests {
         assert_eq!(
             settings.execution_overrides.get(&scope.canonical_key()),
             Some(&ExecutionKnobOverrides {
-                review_receipt_kib: Some(32),
+                replace_kib: Some(32),
                 ..Default::default()
             })
         );
     }
 
     #[tokio::test]
-    async fn latest_agent_transport_preserves_json_scope_for_qa_rework_and_guardrail() {
+    async fn latest_agent_transport_preserves_json_scope_for_replace_and_guardrail() {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::open(dir.path().join("polaris.db")).await.unwrap();
         let task_id = seed_task(&store, "/ws-json").await;
@@ -1576,20 +1307,18 @@ mod tests {
                 connection_id: "ollama".into(),
                 model: scope.model.clone(),
                 transport: ExecutionTransport::Json,
-                profile: PromptProfile::Local,
                 kind: BehaviorEventKind::Turn,
                 detail: None,
             })
             .await;
 
-        // QA publisher queries latest_agent_transport and gets Json instead of defaulting to Functions.
         let resolved_transport = store
             .latest_agent_transport(task_id, agent_id)
             .await
             .expect("must recover json transport from prior agent event");
         assert_eq!(resolved_transport, ExecutionTransport::Json);
 
-        // Apply a calibration on (local-json-7b, assistant, json) with 0% QA rework baseline.
+        // Apply a calibration on (local-json-7b, assistant, json) with 0% replace conflict baseline.
         let rev = store
             .apply_calibration(
                 scope.clone(),
@@ -1597,16 +1326,16 @@ mod tests {
                     compact_at_pct: Some(75),
                     ..Default::default()
                 },
-                "test json qa guardrail".into(),
+                "test json guardrail".into(),
             )
             .await
             .unwrap();
 
-        // Record 3 QA reviews (2 reworks = 66.7%) using the resolved Json transport.
+        // Record 3 replace calls (2 conflicts = 66.7%) using the resolved Json transport.
         for kind in [
-            BehaviorEventKind::QaRework,
-            BehaviorEventKind::QaRework,
-            BehaviorEventKind::QaPass,
+            BehaviorEventKind::ReplaceConflict,
+            BehaviorEventKind::ReplaceConflict,
+            BehaviorEventKind::ReplaceOk,
         ] {
             store
                 .record_behavior_event(BehaviorEventInput {
@@ -1617,7 +1346,6 @@ mod tests {
                     connection_id: "ollama".into(),
                     model: scope.model.clone(),
                     transport: resolved_transport,
-                    profile: PromptProfile::Local,
                     kind,
                     detail: None,
                 })
@@ -1628,8 +1356,8 @@ mod tests {
         let snap = store.behavior_profile_snapshot(Some("/ws-json")).await.unwrap();
         assert_eq!(snap.profiles.len(), 1);
         assert_eq!(snap.profiles[0].scope.transport, ExecutionTransport::Json);
-        assert_eq!(snap.profiles[0].metrics.qa_reviews, 3);
-        assert_eq!(snap.profiles[0].metrics.qa_reworks, 2);
+        assert_eq!(snap.profiles[0].metrics.replace_calls, 3);
+        assert_eq!(snap.profiles[0].metrics.replace_conflicts, 2);
         let latest = snap.revisions.iter().find(|r| r.id == rev.id).unwrap();
         assert_eq!(latest.status, CalibrationRevisionStatus::AutoRolledBack);
     }
@@ -1644,11 +1372,11 @@ mod tests {
             transport: ExecutionTransport::Functions,
         };
         let ov1 = ExecutionKnobOverrides {
-            review_receipt_kib: Some(16),
+            replace_kib: Some(16),
             ..Default::default()
         };
         let ov2 = ExecutionKnobOverrides {
-            review_receipt_kib: Some(32),
+            replace_kib: Some(32),
             ..Default::default()
         };
 

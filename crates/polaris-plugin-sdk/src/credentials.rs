@@ -42,6 +42,7 @@ pub fn save_api_key(provider_id: &str, key: &str) -> std::result::Result<(), Str
 #[serde(deny_unknown_fields)]
 struct Credential {
     value: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     secrets: Vec<String>,
 }
 
@@ -96,52 +97,33 @@ pub fn wipe_api_key(provider_id: &str) -> std::result::Result<(), String> {
     save_api_key(provider_id, "")
 }
 
-
-/// All active and retained credentials use the same explicit redaction contract.
-pub fn redaction_values(root: &std::path::Path) -> Result<Vec<String>, String> {
-    let mut values = Vec::new();
-    let entries = match std::fs::read_dir(root) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(values),
-        Err(error) => return Err(error.to_string()),
-    };
-    for entry in entries {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let name = entry.file_name();
-        let Some(id) = name.to_str() else { continue; };
-        // NamedTempFile uses names outside the credential ID grammar.
-        if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
-            continue;
-        }
-        let path = credential_path(root, id)?;
-        if !entry.file_type().map_err(|e| e.to_string())?.is_file() { continue; }
-        let value = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
-        let record: Credential = serde_json::from_str(&value)
-            .map_err(|_| "invalid credential format; configure this account again".to_owned())?;
-        values.extend(record.secrets.into_iter().filter(|s| !s.trim().is_empty()));
-    }
-    values.sort_by_key(|s| std::cmp::Reverse(s.len()));
-    values.dedup();
-    Ok(values)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn credentials_declare_redaction_values_without_provider_specific_parsing() {
+    fn credentials_read_both_current_and_legacy_secrets_files_and_reject_invalid() {
         let dir = tempfile::tempdir().unwrap();
         write_credential(dir.path(), "api", "secret-a").unwrap();
-        write_credential_with_secrets(dir.path(), "optional-plugin", "opaque", vec!["secret-b".into(), "secret-c".into()]).unwrap();
-        assert_eq!(read_credential(dir.path(), "optional-plugin").unwrap().as_deref(), Some("opaque"));
-        let values = redaction_values(dir.path()).unwrap();
-        assert_eq!(values.len(), 3);
-        for value in ["secret-a", "secret-b", "secret-c"] {
-            assert!(values.iter().any(|v| v == value));
-        }
+        assert_eq!(read_credential(dir.path(), "api").unwrap().as_deref(), Some("secret-a"));
+        write_credential_with_secrets(
+            dir.path(),
+            "optional-plugin",
+            "opaque",
+            vec!["secret-b".into(), "secret-c".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            read_credential(dir.path(), "optional-plugin").unwrap().as_deref(),
+            Some("opaque")
+        );
+        // Credential JSON without `secrets` field also deserializes cleanly.
+        std::fs::write(dir.path().join("minimal"), r#"{"value":"minimal-val"}"#).unwrap();
+        assert_eq!(
+            read_credential(dir.path(), "minimal").unwrap().as_deref(),
+            Some("minimal-val")
+        );
         std::fs::write(dir.path().join("old"), "legacy secret").unwrap();
         assert!(read_credential(dir.path(), "old").is_err());
-        assert!(redaction_values(dir.path()).is_err());
     }
 }

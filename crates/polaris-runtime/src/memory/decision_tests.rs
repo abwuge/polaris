@@ -152,7 +152,7 @@ async fn decision_page_uses_one_role_input_and_retires_even_without_optional_roo
         .system
         .as_ref()
         .unwrap()
-        .contains("titles and update dates"));
+        .contains("tentative or conflicting"));
     let stream = "memory:direct-test";
     assert!(role.authorized_cursor(&cursor[stream]).await.unwrap());
 
@@ -300,6 +300,15 @@ async fn delivery_feedback_follows_the_stage_even_without_a_shared_keyword_or_en
     store.role_message(origin, root, vec![], ChatKind::Delivery,
         "PRIVATE_FIXTURE_NOT_FOR_REPLAY".into(), None).await.unwrap();
     store.send_user_message(origin, source, correction.into(), vec![root], false, None).await.unwrap();
+    assert!(store
+        .capture_semantic_chat_correction(
+            origin,
+            root,
+            source,
+            &[(correction, "交付前务必重启服务并验证")],
+        )
+        .await
+        .unwrap());
     store.send_user_message(origin, Uuid::new_v4(), "Project correction: unrelated convention".into(),
         vec![root], false, None).await.unwrap();
     store.set_task_status(origin, TaskStatus::Succeeded).await.unwrap();

@@ -6,6 +6,7 @@ use ts_rs::TS;
 #[serde(rename_all = "snake_case")]
 pub enum AgentRole {
     Executor,
+    /// Retained for read-only deserialization of historical tasks.
     QualityGate,
     Assistant,
     TechDirector,
@@ -126,7 +127,7 @@ pub enum EventKind {
         output_tokens: u32,
         cached_input_tokens: Option<u32>,
     },
-    /// One independent verdict. The event agent is the reviewer, not the subject.
+    /// Historical review event. Retained for read-only deserialization of historical tasks.
     QualityReview {
         subject: super::AgentId,
         passed: bool,
@@ -136,8 +137,7 @@ pub enum EventKind {
         evidence: Vec<String>,
     },
     ToolCall(ToolCall),
-    /// Executor reported its own progress / self-assessment. Advisory only;
-    /// completion authority lives in QA.
+    /// Executor reported its own progress / self-assessment checkpoint.
     SelfReport {
         step: u64,
         current_action: String,
@@ -149,6 +149,12 @@ pub enum EventKind {
     ExecutorExited {
         exit_code: i32,
         reason: String,
+    },
+    /// Outcome of merging a completed child's isolated worktree back into its parent.
+    ChildMerged {
+        child_id: super::AgentId,
+        merged: bool,
+        conflict_files: Vec<String>,
     },
 }
 

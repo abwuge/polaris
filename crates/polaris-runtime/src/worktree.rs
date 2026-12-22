@@ -168,10 +168,6 @@ pub struct PendingWorktreeIntegration {
     pub summary: String,
     #[serde(default)]
     pub artifacts: Vec<ArtifactRef>,
-    #[serde(default)]
-    pub published_message: Option<Uuid>,
-    #[serde(default)]
-    pub supersede_ids: Vec<Uuid>,
     pub queued_at: DateTime<Utc>,
 }
 
@@ -935,7 +931,6 @@ async fn record_rebase_tip(
 }
 
 fn needs_attention(wt: &TaskWorktree, operation: &str, detail: &str) -> IntegrationOutcome {
-    let detail = crate::util::scrub(detail);
     IntegrationOutcome::CheckoutBlocked {
         target_branch: wt.base_branch.clone(),
         files: Vec::new(),
@@ -948,7 +943,6 @@ fn needs_attention(wt: &TaskWorktree, operation: &str, detail: &str) -> Integrat
 }
 
 fn signing_needed(wt: &TaskWorktree, operation: &str, detail: &str) -> IntegrationOutcome {
-    let detail = crate::util::scrub(detail);
     IntegrationOutcome::CheckoutBlocked {
         target_branch: wt.base_branch.clone(),
         files: Vec::new(),
@@ -1710,7 +1704,7 @@ async fn integrate_pending_worktree(
                 files,
                 detail: format!(
                     "合入会覆盖主工作区中被 Git 忽略的文件。请先移开冲突的本地文件，再点「继续」。\n{}",
-                    crate::util::scrub(&detail)
+                    detail
                 ),
             });
         }
@@ -1972,8 +1966,6 @@ mod tests {
             role_id: AgentId::new(),
             summary: "summary 2".into(),
             artifacts: Vec::new(),
-            published_message: None,
-            supersede_ids: Vec::new(),
             queued_at: now + chrono::Duration::seconds(5),
         };
         let p1 = PendingWorktreeIntegration {
@@ -1987,8 +1979,6 @@ mod tests {
             role_id: AgentId::new(),
             summary: "summary 1".into(),
             artifacts: Vec::new(),
-            published_message: None,
-            supersede_ids: Vec::new(),
             queued_at: now,
         };
         store.mark_worktree_pending_integration(task_2, &p2).await.unwrap();

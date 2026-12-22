@@ -570,7 +570,7 @@
       (node) =>
         node.id === selectedDmAgent &&
         node.parent_id !== null &&
-        (node.status === "running" || node.status === "waiting"),
+        (node.status === "running" || node.status === "idle"),
     ),
   );
 
@@ -612,7 +612,7 @@
       !session.agents.some(
         (node) =>
           node.id === stopRequestedFor &&
-          (node.status === "running" || node.status === "waiting"),
+          (node.status === "running" || node.status === "idle"),
       )
     ) {
       stopRequestedFor = null;

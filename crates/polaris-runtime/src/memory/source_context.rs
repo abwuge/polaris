@@ -354,10 +354,9 @@ impl SourceViews {
                 [row] if row["id"]==link.id => Some(row), _=>None,
             }) else { continue; };
             let Some(exact)=row["content"].as_str() else { continue; };
-            let exact=store.redact(exact).await;
-            if hash(&exact)!=link.digest || tail(&exact).is_empty() { continue; }
+            if hash(exact)!=link.digest || tail(exact).is_empty() { continue; }
             out.insert(record.id.clone(),Situation{
-                source_id:link.id.clone(),role:"historical_assistant",excerpt:tail(&exact).to_owned(),
+                source_id:link.id.clone(),role:"historical_assistant",excerpt:tail(exact).to_owned(),
             });
         }
         Ok(out)

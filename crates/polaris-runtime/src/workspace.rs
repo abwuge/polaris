@@ -1,5 +1,7 @@
 //! Read-only workspace comparisons and isolated copies for delegated work.
 
+pub(crate) mod child_worktree;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -97,7 +99,9 @@ pub(crate) struct Snapshot {
 pub(crate) struct Changes {
     /// Exact changed paths and final bytes, not a bounded display excerpt.
     /// None denotes deletion, symlink or executable-bit change.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) files: BTreeMap<PathBuf, Option<[u8; 32]>>,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) paths: String,
     pub(crate) fingerprint: [u8; 32],
 }
@@ -440,6 +444,16 @@ pub(crate) struct ChildWorkspaceState {
     baseline: Snapshot,
 }
 
+impl ChildWorkspaceState {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn baseline(&self) -> &Snapshot {
+        &self.baseline
+    }
+}
+
 impl Drop for ChildWorkspace {
     fn drop(&mut self) {
         if !self.retained {
@@ -449,6 +463,7 @@ impl Drop for ChildWorkspace {
 }
 
 impl ChildWorkspace {
+    #[allow(dead_code)]
     pub(crate) async fn create_async(parent: PathBuf, source: Snapshot) -> io::Result<Self> {
         tokio::task::spawn_blocking(move || Self::create(&parent, &source))
             .await
@@ -475,6 +490,7 @@ impl ChildWorkspace {
     }
 
     /// Copies may have diverged if the source changed during fan-out.
+    #[cfg(test)]
     pub(crate) fn matches_source(&self, source: &Snapshot) -> bool {
         self.baseline.entries == source.entries
     }
@@ -488,6 +504,7 @@ impl ChildWorkspace {
 
     /// A retained, unmerged checkout is part of the role's work, not a new
     /// delegation. Its original baseline is necessary for conflict detection.
+    #[allow(dead_code)]
     pub(crate) fn reopen(state: ChildWorkspaceState) -> Option<Self> {
         if !state.path.is_dir()
             || !state
@@ -505,6 +522,7 @@ impl ChildWorkspace {
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
@@ -518,6 +536,7 @@ impl ChildWorkspace {
 
     /// A successful integration can be read-only or already present in the parent.
     /// Report whether this checkout actually changed a parent path.
+    #[allow(dead_code)]
     pub(crate) async fn integrate_async(&mut self, parent: PathBuf) -> io::Result<bool> {
         let path = self.path.clone();
         let baseline = self.baseline.clone();
@@ -535,6 +554,7 @@ impl ChildWorkspace {
         Ok(())
     }
 
+    #[allow(dead_code)]
     pub(crate) async fn recover_async(&mut self) -> String {
         let path = self.path.clone();
         let baseline = self.baseline.clone();

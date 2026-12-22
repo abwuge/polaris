@@ -3,4 +3,4 @@
 /**
  * Structured metadata for a single tool execution step displayed in chat.
  */
-export type ToolStepKind = "inspect" | "read" | "edit" | "replace" | "run" | "delegate" | "recall" | "conversation" | "list_models" | "generate_image" | "plugin_tool";
+export type ToolStepKind = "inspect" | "read" | "edit" | "replace" | "run" | "critique" | "delegate" | "recall" | "conversation" | "list_models" | "generate_image" | "plugin_tool";

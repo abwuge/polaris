@@ -206,12 +206,8 @@
     if (!agentNode || agentNode.status === "running" || agentNode.status === "pending") {
       return liveAgentSummary || t("chat.thinkingPlaceholder");
     }
-    if (agentNode.status === "waiting") {
-      return agentStatusDetail(
-        agentNode.status,
-        agentNode.wait_reason,
-        agentNode.wait_target,
-      );
+    if (agentNode.status === "idle") {
+      return agentStatusDetail(agentNode.status);
     }
     return null;
   });
@@ -1286,7 +1282,7 @@
   {#if mode === "dm" && agentNode}
     {@const isNotableAgentStatus =
       agentNode.status === "failed" ||
-      agentNode.status === "waiting" ||
+      agentNode.status === "idle" ||
       agentNode.status === "cancelled"}
     <div class="dm-strip">
       <div class="dm-strip-left">
@@ -1298,17 +1294,17 @@
           <span
             class="pill sm-pill"
             class:failed={agentNode.status === "failed"}
-            class:waiting={agentNode.status === "waiting"}
-            title={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
-            aria-label={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
+            class:waiting={agentNode.status === "idle"}
+            title={agentStatusDetail(agentNode.status)}
+            aria-label={agentStatusDetail(agentNode.status)}
             data-status={agentNode.status}
           >
             <span
               class="status-dot"
               class:failed={agentNode.status === "failed"}
-              class:waiting={agentNode.status === "waiting"}
+              class:waiting={agentNode.status === "idle"}
             ></span>
-            {agentStatusLabel(agentNode.status, agentNode.wait_reason)}
+            {agentStatusLabel(agentNode.status)}
           </span>
         {:else}
           <span
@@ -1316,8 +1312,8 @@
             class:running={agentNode.status === "running"}
             class:succeeded={agentNode.status === "succeeded"}
             role="img"
-            title={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
-            aria-label={agentStatusDetail(agentNode.status, agentNode.wait_reason, agentNode.wait_target)}
+            title={agentStatusDetail(agentNode.status)}
+            aria-label={agentStatusDetail(agentNode.status)}
             data-status={agentNode.status}
           ></span>
         {/if}

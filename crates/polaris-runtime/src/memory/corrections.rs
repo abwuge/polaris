@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::Serialize;
 
 use super::{hash, scope, Row, Sqlite, Transaction, Uuid};
-use crate::{secrets::redact_with_secrets, store::Result, Store};
+use crate::{store::Result, Store};
 use polaris_core::*;
 
 pub(in crate::memory) const CHAT_CORRECTION_PREFIX: &str = "chat-correction:";
@@ -52,45 +52,17 @@ fn parse_quoted_rules(content: &str) -> Vec<(String, String)> {
 fn standing_chat_body(content: &str, private: bool) -> Option<&str> {
     let content = content.trim();
     let marked = if private {
-        content.strip_prefix(PRIVATE_HEADER).or_else(|| content.strip_prefix("请私下记住本项目规则："))
+        content
+            .strip_prefix(PRIVATE_HEADER)
+            .or_else(|| content.strip_prefix("请私下记住本项目规则："))
     } else {
         content.strip_prefix("项目纠正：").or_else(|| {
             let (header, body) = content.split_at_checked(PROJECT_HEADER.len())?;
             header.eq_ignore_ascii_case(PROJECT_HEADER).then_some(body)
         })
     };
-    if let Some(body) = marked {
-        let body = body.trim();
-        return (!body.is_empty()).then_some(body);
-    }
-    // Do not infer consent to reuse private messages from a future-tense request.
-    if private || content.contains("```") {
-        return None;
-    }
-    // Match a standing directive, not a mere mention of future work or a
-    // quotation. Keep the complete user statement as the record's source.
-    // Keep the full user statement, including preceding corrections and
-    // qualification clauses, when a declarative standing directive is present.
-    content.split(['。','！','？','!','?','\n']).any(|clause| {
-        let clause = clause.trim().trim_start_matches("请").trim_start_matches("记住：").trim();
-        let lower = clause.to_ascii_lowercase();
-        let zh_future = ["以后", "今后", "往后", "从现在起", "每次", "每回"];
-        let en_future = ["from now on", "going forward", "in future", "in the future", "every time"];
-        let repeated_directive = ["我已经反复说过", "我已经多次说过", "我反复说过"]
-            .iter().any(|marker| clause.starts_with(marker))
-            && ["要", "必须", "不要"].iter().any(|word| clause.contains(word));
-        // A first-person report of repeatedly correcting the assistant also
-        // describes a standing direction, even without an opening future marker.
-        let repeated_correction = clause.starts_with('我')
-            && ["每条对话都纠正你", "每次都纠正你", "每次都提醒你"]
-                .iter().any(|marker| clause.split_once(marker)
-                    .is_some_and(|(_, direction)| !direction.trim().is_empty()));
-        repeated_directive || repeated_correction
-            || (zh_future.iter().any(|marker| clause.starts_with(marker))
-            && ["要", "必须", "不要", "别", "都得", "都先", "默认", "一律"].iter().any(|word| clause.contains(word)))
-            || (en_future.iter().any(|marker| lower.starts_with(marker))
-                && ["always ", "never ", "must ", "do not ", "don't ", "make sure "].iter().any(|word| lower.contains(word)))
-    }).then_some(content)
+    let body = marked?.trim();
+    (!body.is_empty()).then_some(body)
 }
 
 // Keep the authorization scope with the source, independently of record edits
@@ -188,7 +160,6 @@ impl Store {
             if existing.status == "deleted" {
                 return Ok(false);
             }
-            let secrets = self.cached_secrets().await;
             let mut merged: Vec<(usize, String, String)> = parse_quoted_rules(&existing.content)
                 .into_iter()
                 .map(|(q, r)| {
@@ -197,13 +168,11 @@ impl Store {
                 })
                 .collect();
             for (pos, quote, rule) in parts {
-                let redacted_quote = redact_with_secrets(&quote, secrets.as_deref());
-                let redacted_rule = redact_with_secrets(&rule, secrets.as_deref());
                 if !merged
                     .iter()
-                    .any(|(_, eq, er)| *eq == redacted_quote && *er == redacted_rule)
+                    .any(|(_, eq, er)| *eq == quote && *er == rule)
                 {
-                    merged.push((pos, redacted_quote, redacted_rule));
+                    merged.push((pos, quote, rule));
                 }
             }
             merged.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
@@ -305,8 +274,7 @@ impl Store {
         let project = scope(&workspace);
         let source_id = message.id.to_string();
         let record_id = format!("{CHAT_CORRECTION_PREFIX}{source_id}");
-        let secrets = self.cached_secrets().await;
-        let original = redact_with_secrets(&message.content, secrets.as_deref());
+        let original = message.content.clone();
         let kind = if message.private {
             PRIVATE_KIND
         } else {
@@ -339,8 +307,8 @@ impl Store {
             id: record_id,
             version: 0,
             scope: project,
-            title: redact_with_secrets(title, secrets.as_deref()),
-            content: redact_with_secrets(body, secrets.as_deref()),
+            title: title.to_owned(),
+            content: body.to_owned(),
             status: "active".into(),
             confidence: 1.0,
             source_ids: vec![source_id],
@@ -423,13 +391,21 @@ fn standing_chat_marker() {
         Some("Keep  exact spacing.")
     );
     assert_eq!(
+        standing_chat_body("项目纠正：保持现有目录结构。", false),
+        Some("保持现有目录结构。")
+    );
+    assert_eq!(
         standing_chat_body("Remember privately for this project: Use this.", true),
         Some("Use this.")
     );
-    let repeated = "我已经反复说过，交付前要重启";
-    assert_eq!(standing_chat_body(repeated, false), Some(repeated));
+    assert_eq!(
+        standing_chat_body("请私下记住本项目规则：仅用于当前角色。", true),
+        Some("仅用于当前角色。")
+    );
     for (text, private) in [
-        (repeated, true),
+        ("我已经反复说过，交付前要重启", false),
+        ("以后每次都必须先跑测试", false),
+        ("From now on, never edit generated files.", false),
         ("Ordinary project chat.", false),
         ("Please note: Project correction: Use this.", false),
         ("Project correction:\n ", false),

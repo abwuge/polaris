@@ -5,6 +5,7 @@ mod artifacts;
 pub mod autonomous;
 pub mod calibration;
 mod command;
+pub mod critique;
 pub mod executor;
 pub mod llm;
 pub(crate) mod acquisition;
@@ -12,7 +13,6 @@ pub mod memory;
 pub mod orchestrator;
 pub(crate) mod profile;
 pub mod util;
-pub mod qa;
 pub mod roles;
 pub mod settings;
 pub mod store;
@@ -24,17 +24,14 @@ mod text_page;
 pub use executor::{Executor, ExecutorStep};
 pub use tools::ToolRegistry;
 pub use orchestrator::{
-    CancelHandle, Orchestrator, OrchestratorConfig, ProgressSnapshot, RoleClient, RoleClients,
-    RunReport,
+    ActorEvent, EventPriority, Orchestrator, OrchestratorConfig, ProgressSnapshot, RoleClient,
+    RoleClients, RunReport, TaskControlHandle,
 };
-pub use qa::QualityGate;
-pub use verification::{CheckResult, FailedCheck, VerificationOutcome};
+pub use verification::{CheckResult, FailedCheck, VerificationOutcome, WriteReceipt};
 pub use settings::{AppSettings, ProviderProfile, RoleSettings};
 pub use store::Store;
 pub use telemetry::Telemetry;
 mod context;
-mod secrets;
-pub use secrets::{redact_json_fields, redact_with_secrets};
 
 pub mod chat;
 mod conversations;

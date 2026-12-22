@@ -77,7 +77,7 @@ test('settings-workbench pure logic tracks dirty counts, discards single tabs, a
   draft.memory.reflection_timeout_secs = 0; // invalid
   draft.autonomous.collaboration_mode = 'balanced';
   draft.tuning.command_timeout_secs = 300;
-  draft.prompt_overrides = { 'custom-model': 'gemini' };
+  draft.execution_overrides = { 'custom-model': { format_repairs: 5 } };
 
   const counts = countDirtySettingsByTab(draft, saved);
   expect(counts).toEqual({

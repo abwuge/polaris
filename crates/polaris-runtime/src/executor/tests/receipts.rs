@@ -135,7 +135,7 @@ async fn live_agent_receipt_keeps_the_result_and_recovery_retains_the_command() 
     live.checkpoint(None::<&()>, None).await.unwrap();
     let mut restored = make();
     assert!(restored.restore_context().await.unwrap());
-    let recovery = restored.freeze_input(None).await.unwrap();
+    let recovery = restored.freeze_input().await.unwrap();
     assert!(recovery.output.unwrap()["output"]
         .as_str()
         .unwrap()
@@ -203,7 +203,7 @@ async fn preview_publication_returns_status_before_the_page_boundary_and_keeps_t
     assert_eq!(original.len(), 1);
     assert_eq!(original[0].preview_html.as_deref(), Some(html.as_str()));
 
-    let batch = live.freeze_input(None).await.unwrap();
+    let batch = live.freeze_input().await.unwrap();
     let output = &batch.output.as_ref().unwrap()["output"];
     let text = output.as_str().unwrap();
     assert!(text.len() < 1024, "live preview receipt: {} bytes", text.len());
@@ -379,19 +379,19 @@ fn raw_plans_cannot_mix_probes_with_effects_or_different_workspaces() {
     let probe = json!({"step":"conversation","action":"autonomous_probe_workspace","intent":"compare",
         "workspace":"/project","mode":"list","max_bytes":4096});
     let grouped = |last: serde_json::Value| json!({"steps":[probe,last]}).to_string();
-    assert!(root.decode(&grouped(probe.clone()), false).is_ok());
-    assert!(ordinary_root.decode(&grouped(probe.clone()), false).is_err());
-    assert!(executor(AgentRole::Executor).decode(&grouped(probe.clone()), false).is_err());
+    assert!(root.decode(&grouped(probe.clone())).is_ok());
+    assert!(ordinary_root.decode(&grouped(probe.clone())).is_err());
+    assert!(executor(AgentRole::Executor).decode(&grouped(probe.clone())).is_err());
     for (field, value) in [
         ("workspace", json!("/other")), ("mode", json!("overview")), ("max_bytes", json!(4097)),
     ] {
         let mut invalid = probe.clone();
         invalid[field] = value;
-        assert!(root.decode(&grouped(invalid), false).is_err(), "{field}");
+        assert!(root.decode(&grouped(invalid)).is_err(), "{field}");
     }
     let effect = json!({"step":"run","command":"echo hello","intent":"check"});
-    assert!(root.decode(&grouped(effect), false).is_err());
-    assert!(root.decode(&json!({"steps": vec![probe; 5]}).to_string(), false).is_err());
+    assert!(root.decode(&grouped(effect)).is_err());
+    assert!(root.decode(&json!({"steps": vec![probe; 5]}).to_string()).is_err());
 }
 
 #[tokio::test]
@@ -446,7 +446,7 @@ async fn live_probe_group_fits_one_page_and_keeps_complete_recovery_observations
         live.set_latest_activity_id(id);
         ids.push(id);
     }
-    let batch = live.freeze_input(None).await.unwrap();
+    let batch = live.freeze_input().await.unwrap();
     let content = batch.output.as_ref().unwrap()["output"].as_str().unwrap();
     let full = live.state.inflight.as_ref().unwrap().output.as_ref().unwrap()["output"].as_str().unwrap();
     eprintln!("four probes in one callback: {} -> {} bytes", full.len(), content.len());

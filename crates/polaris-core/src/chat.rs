@@ -17,11 +17,11 @@ pub enum ChatSender {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatKind {
+    #[serde(alias = "handoff")]
     Message,
     Reply,
     Delivery,
     Tool,
-    Handoff,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -169,6 +169,7 @@ pub enum ToolStepKind {
     Edit,
     Replace,
     Run,
+    Critique,
     Delegate,
     Recall,
     Conversation,

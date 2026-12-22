@@ -86,7 +86,7 @@ test('built Chinese locale plugin translates UI, persists language switching, an
   // Switch back to English in Connection & Appearance and verify persistence across reload
   await page.locator('.sidebar').getByRole('button', { name: '设置', exact: true }).click();
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '运行参数' }).click();
-  await expect(page.getByLabel('默认提示词策略', { exact: true })).toHaveValue('auto');
+  await expect(page.getByRole('switch', { name: '仅看已调整项' })).toBeVisible();
   await page.getByRole('searchbox', { name: '按名称或参数名搜索' }).fill('查询向量');
   await expect(page.getByRole('spinbutton', { name: '查询向量缓存条数' })).toBeVisible();
   await page.getByRole('navigation', { name: '设置分类' }).getByRole('button', { name: '连接与外观' }).click();
@@ -178,7 +178,7 @@ test('same-ID locale updates replace stale translations without refetching uncha
   expect(downloads).toBe(2);
 });
 
-test('structured agent wait_reason and wait_target render cleanly in English and Simplified Chinese', async ({ page }) => {
+test('agent idle and running statuses render cleanly in English and Simplified Chinese', async ({ page }) => {
   const { manifest, source } = loadBuiltChinesePlugin();
   const taskId = 'layout-task-0';
   const makeAgent = (
@@ -194,85 +194,28 @@ test('structured agent wait_reason and wait_target render cleanly in English and
     title,
     instruction: `Work for ${title}`,
     verification: null,
-    status: 'waiting',
-    result: '工作副本：/tmp/stale-branch-copy',
+    status: 'idle',
+    result: 'Summary text',
     ...overrides,
   });
 
   const agents: AgentNode[] = [
-    makeAgent('agent-root', 'Lead Assistant', {
-      wait_reason: 'subtasks',
-      wait_target: 'API, UI (+1)',
-    }),
-    makeAgent('agent-peer', 'Peer Worker', {
-      wait_reason: 'peer_discovery',
-      wait_target: 'Scout Worker',
-    }),
-    makeAgent('agent-merge', 'Merge Worker', {
-      wait_reason: 'merge',
-      wait_target: 'Lead Assistant',
-    }),
-    makeAgent('agent-owned', 'Owned Coordinator', {
-      wait_reason: 'owned_task',
-      wait_target: 'Nightly Sync',
-    }),
-    makeAgent('agent-qa', 'QA Candidate', {
-      wait_reason: 'quality_review',
-      wait_target: 'qa-verifier-v1',
-    }),
-    makeAgent('agent-generic', 'Legacy Waiter', {
-      result: 'Stale legacy summary',
-    }),
+    makeAgent('agent-root', 'Lead Assistant', { status: 'idle' }),
+    makeAgent('agent-worker', 'Parallel Worker', { status: 'idle', result: 'Standing by' }),
   ];
 
   const cases = [
     {
       name: 'Lead Assistant',
-      enLabel: 'Waiting on subtasks',
-      enDetail: 'Waiting on subtasks: API, UI (+1)',
-      zhLabel: '等待子任务',
-      zhDetail: '等待子任务：API, UI (+1)',
-      hasTarget: true,
+      enLabel: 'Idle',
+      zhLabel: '空闲待命',
+      summary: 'Summary text',
     },
     {
-      name: 'Peer Worker',
-      enLabel: 'Waiting on peer',
-      enDetail: 'Waiting on peer: Scout Worker',
-      zhLabel: '等待同级探索',
-      zhDetail: '等待同级探索：Scout Worker',
-      hasTarget: true,
-    },
-    {
-      name: 'Merge Worker',
-      enLabel: 'Waiting to merge',
-      enDetail: 'Waiting to merge: Lead Assistant',
-      zhLabel: '等待合并',
-      zhDetail: '等待合并：Lead Assistant',
-      hasTarget: true,
-    },
-    {
-      name: 'Owned Coordinator',
-      enLabel: 'Waiting on task',
-      enDetail: 'Waiting on task: Nightly Sync',
-      zhLabel: '等待独立任务',
-      zhDetail: '等待独立任务：Nightly Sync',
-      hasTarget: true,
-    },
-    {
-      name: 'QA Candidate',
-      enLabel: 'Waiting on QA',
-      enDetail: 'Waiting on QA: qa-verifier-v1',
-      zhLabel: '等待质检',
-      zhDetail: '等待质检：qa-verifier-v1',
-      hasTarget: true,
-    },
-    {
-      name: 'Legacy Waiter',
-      enLabel: 'Waiting',
-      enDetail: 'Waiting',
-      zhLabel: '等待中',
-      zhDetail: '等待中',
-      hasTarget: false,
+      name: 'Parallel Worker',
+      enLabel: 'Idle',
+      zhLabel: '空闲待命',
+      summary: 'Standing by',
     },
   ];
 
@@ -310,25 +253,20 @@ test('structured agent wait_reason and wait_target render cleanly in English and
 
     for (const item of cases) {
       const label = locale === 'en' ? item.enLabel : item.zhLabel;
-      const detail = locale === 'en' ? item.enDetail : item.zhDetail;
       const card = page.locator('.member-row').filter({
         has: page.locator('.member-name', { hasText: item.name }),
       });
-      await expect(card).toHaveAttribute('title', `${item.name} · ${detail}`);
+      await expect(card).toHaveAttribute('title', `${item.name} · ${label}`);
       await expect(card.locator('.member-status')).toHaveText(label);
-      await expect(card.locator('.member-status')).toHaveAttribute('title', detail);
-      if (item.hasTarget) {
-        await expect(card.locator('.member-summary')).toHaveText(detail);
-      } else {
-        await expect(card.locator('.member-summary')).toHaveText('Stale legacy summary');
-      }
+      await expect(card.locator('.member-status')).toHaveAttribute('title', label);
+      await expect(card.locator('.member-summary')).toHaveText(item.summary);
 
       if (item.name !== 'Lead Assistant') {
         await card.click();
         const pill = page.locator('.dm-strip .pill.sm-pill');
         await expect(pill).toHaveText(label);
-        await expect(pill).toHaveAttribute('title', detail);
-        await expect(pill).toHaveAttribute('aria-label', detail);
+        await expect(pill).toHaveAttribute('title', label);
+        await expect(pill).toHaveAttribute('aria-label', label);
       }
     }
   }

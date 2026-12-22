@@ -359,7 +359,7 @@ test("renders math cleanly inside callouts, details, tables, and plain non-rich 
       seq: 2,
       sender: { type: "role", role: assistantId },
       recipients: [workerId],
-      kind: "handoff",
+      kind: "message",
       content: plainContent,
       reply_to: null,
       private: false,

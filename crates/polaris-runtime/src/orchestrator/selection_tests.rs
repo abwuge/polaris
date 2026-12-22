@@ -43,7 +43,7 @@ impl LlmClient for Planner {
             ..Default::default()
         };
         let text = match self.reply {
-            Reply::Choices => r#"{"executor":1,"quality_gate":1}"#,
+            Reply::Choices => r#"{"executor":1,"tech_director":1}"#,
             Reply::Malformed => "invalid",
             Reply::Incomplete => return Err(LlmError::Incomplete { usage: Some(usage) }),
             Reply::Unmetered => return Err(LlmError::Incomplete { usage: None }),
@@ -109,7 +109,6 @@ async fn check_selection(reply: Reply) {
             context: ContextSettings::default(),
             files: FileSettings::default(),
             preview_formats: Vec::new(),
-            max_revisions: None,
             roles: RoleClients::dynamic(assistant, models, settings, primary, |_| {}),
         },
     );
@@ -121,13 +120,17 @@ async fn check_selection(reply: Reply) {
     let mut root = store.agents(task).await.unwrap().pop().unwrap();
     root.model_binding = Some(plan.assistant.clone());
     store.put_agent(&root).await.unwrap();
-    let delegated_in_flight = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
     let allowance = if let Some(limit) = budget.max_tokens {
         Some(
-            TaskAllowance::persisted(limit, store.clone(), task, delegated_in_flight.clone())
-                .await
-                .unwrap()
-                .0,
+            crate::llm::allowance::TaskAllowance::persisted(
+                limit,
+                store.clone(),
+                task,
+                Default::default(),
+            )
+            .await
+            .unwrap()
+            .0,
         )
     } else {
         None
@@ -148,28 +151,22 @@ async fn check_selection(reply: Reply) {
         root_need: None,
         round: store.begin_task_round(task, None).await.unwrap(),
         previous_status: None,
-        review_saved_work: false,
+        is_recovery: false,
         started: Instant::now(),
         allowance,
         usage: Mutex::default(),
         events: Mutex::new(Telemetry::new(task, EventSeq::ZERO)),
-        event_start: EventSeq::ZERO,
-        chat_start: 0,
-        chat_lock: Mutex::default(),
-        delegated_in_flight,
-        qa_node: Mutex::default(),
-        reviewer: OnceCell::new(),
         role_clients: Mutex::default(),
         automatic_plan: OnceCell::new(),
         delegation_models: OnceCell::new(),
         last_verification: Mutex::default(),
     };
-    let (worker, review) = tokio::join!(
+    let (worker, director) = tokio::join!(
         run.binding(AgentRole::Executor),
-        run.binding(AgentRole::QualityGate)
+        run.binding(AgentRole::TechDirector)
     );
     worker.unwrap();
-    review.unwrap();
+    director.unwrap();
     let saved = store.task_model_plan(task).await.unwrap().unwrap();
     let expected = if reply == Reply::Choices {
         "switched"
@@ -177,7 +174,7 @@ async fn check_selection(reply: Reply) {
         "planner"
     };
     assert_eq!(saved.executor.profile_id, expected);
-    assert_eq!(saved.quality_gate.profile_id, expected);
+    assert_eq!(saved.tech_director.profile_id, expected);
     assert_eq!(saved.assistant, plan.assistant);
     assert_eq!(
         store.agents(task).await.unwrap()[0].model_binding,

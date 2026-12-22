@@ -44,9 +44,7 @@ test('role tree supports status filters, member search, subtree collapse/auto-ex
       title: 'Lead Assistant',
       instruction: '',
       verification: null,
-      status: 'waiting',
-      wait_reason: 'subtasks',
-      wait_target: 'Frontend Director',
+      status: 'idle',
       result: '',
     },
     {

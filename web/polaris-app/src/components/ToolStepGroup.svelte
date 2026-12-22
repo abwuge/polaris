@@ -767,6 +767,8 @@
     <Plug {size} />
   {:else if kind === "list_models"}
     <Layers {size} />
+  {:else if kind === "critique"}
+    <Search {size} />
   {:else if kind === "recall"}
     <Search {size} />
   {:else if kind === "conversation"}

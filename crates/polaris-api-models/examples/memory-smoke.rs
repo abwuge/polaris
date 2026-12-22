@@ -25,7 +25,7 @@ async fn smoke() -> anyhow::Result<()> {
     let configured = Store::open(home.join("polaris.db")).await?;
     let mut settings = configured.load_app_settings().await?;
     let providers = configured.list_providers().await?;
-    let role = settings.quality_gate.clone();
+    let role = settings.executor.clone();
     let provider = providers
         .iter()
         .find(|p| p.id == role.profile_id)

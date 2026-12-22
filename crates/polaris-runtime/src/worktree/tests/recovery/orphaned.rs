@@ -1,5 +1,5 @@
 use super::*;
-use polaris_core::{AgentRole, AgentStatus, AgentWaitReason};
+use polaris_core::{AgentRole, AgentStatus};
 
 async fn before_halt(
     root: &Path,
@@ -14,7 +14,7 @@ async fn before_halt(
         .unwrap();
     store.begin_task_round(task, None).await.unwrap();
     let mut assistant = store.agents(task).await.unwrap().remove(0);
-    assistant.set_waiting(AgentWaitReason::Merge, Some("main".into()));
+    assistant.status = AgentStatus::Idle;
     store.put_agent(&assistant).await.unwrap();
     let request = store
         .send_user_message(
@@ -48,8 +48,6 @@ async fn before_halt(
         }
         .into(),
         artifacts: vec![],
-        published_message: None,
-        supersede_ids: vec![],
         queued_at: Utc::now(),
     };
     store
@@ -97,7 +95,6 @@ async fn crash_before_halt_preserves_the_delivery_and_retry_permission() {
         let assistant = store.agent(task, pending.role_id).await.unwrap();
         assert_eq!(assistant.status, AgentStatus::Failed);
         assert_eq!(assistant.result, pending.wait_reason());
-        assert!(assistant.wait_reason.is_none() && assistant.wait_target.is_none());
         assert_eq!(
             store.pending_worktree_integration(task).await.unwrap(),
             Some((wt.clone(), pending))

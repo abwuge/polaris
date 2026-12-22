@@ -2,6 +2,6 @@
 
 /**
  * Effective per-profile execution loop knobs resolved through layered defaults
- * (global default -> family -> transport -> model -> user global -> calibrated override).
+ * (global default -> transport -> user global -> calibrated override).
  */
-export type ExecutionKnobs = { format_repairs: number, replace_kib: number, compact_at_pct: number, review_receipt_kib: number, };
+export type ExecutionKnobs = { format_repairs: number, replace_kib: number, compact_at_pct: number, };

@@ -12,7 +12,7 @@ const qaTwo = 'qa-2';
 const agents: AgentNode[] = [
   {
     id: assistant, task_id: taskId, parent_id: null, role: 'assistant', model_binding: null,
-    title: 'Test Assistant', instruction: '', verification: null, status: 'waiting', result: '',
+    title: 'Test Assistant', instruction: '', verification: null, status: 'idle', result: '',
   },
   {
     id: worker, task_id: taskId, parent_id: assistant, role: 'executor', model_binding: null,

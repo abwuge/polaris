@@ -619,8 +619,21 @@ async fn natural_project_correction_wins_tight_prompt_budget_with_original_sourc
             files: Vec::new(),
         }).await.unwrap();
     }
+    // Unprefixed chat messages are never auto-captured by fragile keyword heuristics.
+    assert!(service.store.memory_records(Some(workspace)).await.unwrap().is_empty());
+    // Structured project_rules capture records the exact verbatim user statement.
+    assert!(service
+        .store
+        .capture_semantic_chat_correction(
+            origin,
+            root.id,
+            source,
+            &[(correction, "安装完成后必须平滑重启并确认新版本已运行")],
+        )
+        .await
+        .unwrap());
     let direct = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
-    assert_eq!(direct.content, correction);
+    assert!(direct.content.contains(correction));
     assert_eq!(direct.source_ids, [source.to_string()]);
     assert_eq!(service.store.memory_records(Some(workspace)).await.unwrap().len(), 1);
     let evidence = service.store.memory_evidence(origin, "agent_statement", "rust memory recall").await.unwrap();
@@ -629,7 +642,7 @@ async fn natural_project_correction_wins_tight_prompt_budget_with_original_sourc
     let competitor_id = competitor.id.clone();
     service.store.memory_commit(competitor, 0, "user", "fixture").await.unwrap();
     let mut settings = service.store.load_app_settings().await.unwrap();
-    settings.memory.recall_max_chars = Some(560);
+    settings.memory.recall_max_chars = Some(620);
     service.store.save_app_settings(&settings).await.unwrap();
     let foreign = tempfile::tempdir().unwrap();
     for (path, relevant, expected) in [(workspace, true, true), (workspace, false, false),
@@ -662,8 +675,18 @@ async fn repeated_user_correction_reaches_next_project_request() {
         broadcast: false, confirmation: None, private: false, quote: None, images: vec![],
         files: Vec::new(),
     }).await.unwrap();
+    assert!(service
+        .store
+        .capture_semantic_chat_correction(
+            origin,
+            root.id,
+            source,
+            &[(correction, "先平滑重启再检查服务是否正常运行")],
+        )
+        .await
+        .unwrap());
     let record = service.store.memory_record(&format!("chat-correction:{source}")).await.unwrap();
-    assert_eq!(record.content, correction);
+    assert!(record.content.contains(correction));
     assert_eq!(record.scope, scope(workspace));
     let other = tempfile::tempdir().unwrap();
     for (path, expected) in [(workspace, true), (other.path().to_str().unwrap(), false)] {
@@ -2390,13 +2413,12 @@ async fn capture_semantic_chat_correction_upgrades_coarse_match_merges_rules_and
         .await
         .unwrap();
 
-    // Coarse heuristic auto-capture already created chat-correction:{msg_id}.
+    // Unprefixed natural text is not auto-captured by fragile keyword heuristics.
     let rec_id = format!("chat-correction:{msg_id}");
-    let coarse = service.store.memory_record(&rec_id).await.unwrap();
-    assert_eq!(coarse.version, 1);
+    assert!(service.store.memory_record(&rec_id).await.is_err());
 
-    // 1. Semantic capture upgrades coarse record with first structured rule.
-    let upgraded = service
+    // 1. First structured capture creates chat-correction:{msg_id} at version 1.
+    let created = service
         .store
         .capture_semantic_chat_correction(
             tid,
@@ -2406,9 +2428,9 @@ async fn capture_semantic_chat_correction_upgrades_coarse_match_merges_rules_and
         )
         .await
         .unwrap();
-    assert!(upgraded);
+    assert!(created);
     let after_first = service.store.memory_record(&rec_id).await.unwrap();
-    assert_eq!(after_first.version, 2);
+    assert_eq!(after_first.version, 1);
     assert!(after_first.title.contains("Run cargo test before every commit"));
     assert!(after_first.content.contains("Retrieval description: Run cargo test before every commit"));
 
@@ -2428,7 +2450,7 @@ async fn capture_semantic_chat_correction_upgrades_coarse_match_merges_rules_and
         .unwrap();
     assert!(merged);
     let after_second = service.store.memory_record(&rec_id).await.unwrap();
-    assert_eq!(after_second.version, 3);
+    assert_eq!(after_second.version, 2);
     assert!(after_second.content.contains("Run cargo test before every commit"));
     assert!(after_second.content.contains("Do not edit files under crates/polaris-server"));
 

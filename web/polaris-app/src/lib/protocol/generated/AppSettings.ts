@@ -5,12 +5,11 @@ import type { ContextSettings } from "./ContextSettings";
 import type { ExecutionKnobOverrides } from "./ExecutionKnobOverrides";
 import type { FileSettings } from "./FileSettings";
 import type { MemorySettings } from "./MemorySettings";
-import type { PromptProfile } from "./PromptProfile";
 import type { RoleSettings } from "./RoleSettings";
 import type { RuntimeTuning } from "./RuntimeTuning";
 
-export type AppSettings = { memory: MemorySettings, executor: RoleSettings, primary_provider: string, model_preference: string, quality_gate: RoleSettings, tech_director: RoleSettings, default_workspace: string, task_budget: Budget, context: ContextSettings, files: FileSettings,
+export type AppSettings = { memory: MemorySettings, executor: RoleSettings, primary_provider: string, model_preference: string, tech_director: RoleSettings, default_workspace: string, task_budget: Budget, context: ContextSettings, files: FileSettings,
 /**
  * Optional runtime overrides. The server returns every effective value.
  */
-tuning: RuntimeTuning, prompt_overrides: { [key in string]: PromptProfile }, execution_overrides: { [key in string]: ExecutionKnobOverrides }, autonomous: AutonomousSettings, ignore_cross_service_switch_warning: boolean, default_max_revisions: number | null, };
+tuning: RuntimeTuning, execution_overrides: { [key in string]: ExecutionKnobOverrides }, autonomous: AutonomousSettings, ignore_cross_service_switch_warning: boolean, };

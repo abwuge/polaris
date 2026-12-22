@@ -28,10 +28,6 @@ pub fn scope(path: &str) -> String {
     clean.to_string_lossy().into_owned()
 }
 
-pub fn scrub(text: &str) -> String {
-    text.to_owned()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum LanguageDetection {
     Known(&'static str),

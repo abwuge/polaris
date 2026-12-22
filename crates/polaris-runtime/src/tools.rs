@@ -42,6 +42,12 @@ pub fn is_reserved_tool_name(name: &str) -> bool {
             | "replace"
             | "run"
             | "delegate"
+            | "agent_send"
+            | "agent_cancel"
+            | "agent_status"
+            | "agent_merge"
+            | "idle"
+            | "critique"
             | "recall"
             | "list_models"
             | "generate_image"
@@ -51,7 +57,6 @@ pub fn is_reserved_tool_name(name: &str) -> bool {
             | "reply"
             | "blocked"
             | "deliver"
-            | "handoff"
     ) || name.starts_with("conversation_")
         || name.starts_with("autonomous_")
 }

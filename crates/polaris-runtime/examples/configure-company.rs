@@ -46,8 +46,7 @@ async fn main() -> anyhow::Result<()> {
     settings.executor = binding(&low);
     settings.primary_provider = profile.id.clone();
     settings.tech_director = binding(&high);
-    settings.quality_gate = binding(&high);
     store.save_app_settings(&settings).await?;
-    println!("Company models configured: assistant/technical/quality = {high}; executor = {low}. Key saved to the private Polaris credential file.");
+    println!("Company models configured: assistant/technical = {high}; executor = {low}. Key saved to the private Polaris credential file.");
     Ok(())
 }

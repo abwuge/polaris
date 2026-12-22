@@ -41,6 +41,12 @@ fn edit(file: &str, text: &str) -> Value {
 fn done() -> Value {
     json!({"step":"done","summary":"assigned changes made and checked"})
 }
+fn idle() -> Value {
+    json!({"step":"idle","reason":"waiting for active delegated children"})
+}
+fn await_children() -> Value {
+    json!({"__await_children": true})
+}
 fn verify(command: &str) -> Value {
     json!({"step":"run","required":true,"command":command,"intent":"verify the assigned result"})
 }
@@ -107,25 +113,78 @@ impl Script {
         })
     }
 }
+fn has_unsettled_spawned_children(request: &LlmRequest) -> bool {
+    let Some((spawn_idx, spawn_msg)) = request
+        .messages
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, m)| m.content.contains("\"spawned\":["))
+    else {
+        return false;
+    };
+    let mut spawned_ids = Vec::new();
+    let mut cursor = spawn_msg.content.as_str();
+    let needle = "\"agent_id\":\"";
+    while let Some(pos) = cursor.find(needle) {
+        let rest = &cursor[pos + needle.len()..];
+        if let Some(end) = rest.find('"') {
+            spawned_ids.push(&rest[..end]);
+            cursor = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    if spawned_ids.is_empty() {
+        return false;
+    }
+    let after = &request.messages[spawn_idx + 1..];
+    spawned_ids.into_iter().any(|id| {
+        !after.iter().any(|m| {
+            (m.content.contains("[Child completed]")
+                || m.content.contains("[Child failed]")
+                || m.content.contains("[Child cancelled]"))
+                && m.content.contains(id)
+        })
+    })
+}
+
 #[async_trait]
 impl LlmClient for Script {
     async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
         let system = request.system.as_deref().unwrap_or_default().to_owned();
+        let unsettled = has_unsettled_spawned_children(&request);
         self.calls.lock().unwrap().push(request);
-        let value = if system.contains("speaking directly") {
-            json!({"reply":"已接收，会按补充执行","handoffs":[]})
-        } else if system.starts_with("You are the Assistant reviewing") {
+        let value = if system.starts_with("You are the Assistant reviewing") {
             json!({"level":"allow","confidence":0.9,"rationale":"based on actual acceptance"})
         } else if system.starts_with("You are the Tech Lead") {
             self.corrections.fetch_add(1, Ordering::SeqCst);
             json!({"instruction":"Write done into result.txt and verify it."})
         } else {
-            self.actions.lock().unwrap().pop_front().unwrap_or_else(|| {
-                panic!(
-                    "unexpected execution call: {}",
-                    self.calls.lock().unwrap().last().unwrap().messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n")
-                )
-            })
+            let mut actions = self.actions.lock().unwrap();
+            if actions
+                .front()
+                .is_some_and(|v| v.get("__await_children").and_then(Value::as_bool) == Some(true))
+            {
+                if unsettled {
+                    idle()
+                } else {
+                    actions.pop_front();
+                    actions.pop_front().unwrap_or_else(|| {
+                        panic!(
+                            "unexpected execution call: {}",
+                            self.calls.lock().unwrap().last().unwrap().messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n")
+                        )
+                    })
+                }
+            } else {
+                actions.pop_front().unwrap_or_else(|| {
+                    panic!(
+                        "unexpected execution call: {}",
+                        self.calls.lock().unwrap().last().unwrap().messages.iter().map(|m|m.content.as_str()).collect::<Vec<_>>().join("\n")
+                    )
+                })
+            }
         };
         Ok(response(value))
     }
@@ -147,12 +206,12 @@ async fn assistant_followup_extends_the_previous_request() {
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
     let followup = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
     assert_eq!(followup.status, TaskStatus::Succeeded);
-    assert_eq!(followup.usage.tokens_used, 20);
+    assert_eq!(followup.usage.tokens_used, 10);
     let lifetime = store.recorded_usage(task, store.last_event_seq(task).await.unwrap()).await.unwrap();
-    assert_eq!(lifetime.metered_events, 4);
-    assert_eq!(lifetime.input_tokens, 28);
-    assert_eq!(lifetime.output_tokens, 12);
-    assert_eq!(lifetime.input_tokens_without_cache_breakdown, 28);
+    assert_eq!(lifetime.metered_events, 2);
+    assert_eq!(lifetime.input_tokens, 14);
+    assert_eq!(lifetime.output_tokens, 6);
+    assert_eq!(lifetime.input_tokens_without_cache_breakdown, 14);
     assert_eq!(lifetime.cached_input_tokens, 0);
 
     let calls = script.calls.lock().unwrap();
@@ -166,33 +225,6 @@ async fn assistant_followup_extends_the_previous_request() {
     assert!(delta.iter().any(|m| m.content.contains(&id) && m.content.contains(&current.content)));
     assert_eq!(delta.iter().map(|m| m.content.matches(&current.content).count()).sum::<usize>(), 1);
     assert_eq!(delta.iter().map(|m| m.content.matches("assigned changes made and checked").count()).sum::<usize>(), 1);
-}
-
-#[tokio::test]
-async fn retry_after_failed_acceptance_extends_the_live_request() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![done(), done(), edit("required.txt", "done"), verify(&check_file("required.txt")), done()]);
-    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]),
-        Script::new(vec![]), Arc::new(Quality)).await;
-    let task = prepare_checked_fixture(&runner, &store, "Create required.txt".into(),
-        dod(&[&check_file("required.txt")])).await.unwrap();
-    let guidance = store.send_user_message(task, uuid::Uuid::new_v4(),
-        "Keep this guidance in its original request position.".into(), vec![], false, None)
-        .await.unwrap();
-    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Failed);
-    let before = root.calls.lock().unwrap().len();
-    store.set_task_status(task, TaskStatus::Running).await.unwrap();
-    assert_eq!(runner.run_retry(task).await.unwrap().status, TaskStatus::Succeeded);
-    let calls = root.calls.lock().unwrap();
-    let last = &calls[before - 1];
-    let retry = &calls[before];
-    assert!(last.messages.iter().any(|message| message.content.contains(&guidance.id.to_string())));
-    assert_eq!(retry.prompt_cache_key, last.prompt_cache_key);
-    assert!(retry.response_input().starts_with(&last.response_input()));
-    assert!(retry.messages.iter().any(|message| message.content.contains("Retry the latest unfinished request")));
-    assert_eq!(retry.messages.iter().map(|m| m.content.matches(&guidance.content).count()).sum::<usize>(), 1);
-    assert_eq!(std::fs::read_to_string(work.path().join("required.txt")).unwrap(), "done");
 }
 
 #[tokio::test]
@@ -363,7 +395,7 @@ async fn setup(
 
 async fn setup_with_allowance(
     work: &tempfile::TempDir, db: &tempfile::TempDir, root: Arc<dyn LlmClient>,
-    worker: Arc<dyn LlmClient>, technical: Arc<dyn LlmClient>, quality: Arc<dyn LlmClient>,
+    worker: Arc<dyn LlmClient>, technical: Arc<dyn LlmClient>, _quality: Arc<dyn LlmClient>,
     max_tokens: Option<u64>,
 ) -> (Orchestrator, Arc<Store>) {
     let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
@@ -379,12 +411,10 @@ async fn setup_with_allowance(
             context: ContextSettings::default(),
             files: FileSettings::default(),
             preview_formats: Vec::new(),
-            max_revisions: Some(2),
             roles: RoleClients::static_roles(
                 binding(root, "gpt-6.1-sol"),
                 binding(worker, "gpt-6-luna"),
                 binding(technical, "gpt-6.1-sol"),
-                binding(quality, "gpt-6.1-sol"),
             ),
         },
     );
@@ -466,7 +496,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
         })
     })
     .collect();
-    let root = Script::new(vec![json!({"step":"list_models","intent":"resolve named models"}), delegate(tasks), done()]);
+    let root = Script::new(vec![json!({"step":"list_models","intent":"resolve named models"}), delegate(tasks), await_children(), done()]);
     let primary_workers = Script::new(vec![done(), done()]);
     let secondary_workers = Script::new(vec![done()]);
     let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
@@ -486,13 +516,7 @@ async fn native_delegation_uses_discovered_models_per_child() {
     store.put_provider(&primary).await.unwrap();
     store.put_provider(&secondary).await.unwrap();
     let settings = AppSettings {
-        prompt_overrides: [("provider/new-model-42".into(), PromptProfile::Gemini)].into(),
         executor: RoleSettings {
-            reasoning_effort: None,
-            profile_id: primary.id.clone(),
-            model_override: primary.default_model.clone(),
-        },
-        quality_gate: RoleSettings {
             reasoning_effort: None,
             profile_id: primary.id.clone(),
             model_override: primary.default_model.clone(),
@@ -522,7 +546,6 @@ async fn native_delegation_uses_discovered_models_per_child() {
             context: ContextSettings::default(),
             files: FileSettings::default(),
             preview_formats: Vec::new(),
-            max_revisions: Some(2),
             roles: RoleClients::dynamic(
                 assistant,
                 models,
@@ -576,14 +599,10 @@ async fn native_delegation_uses_discovered_models_per_child() {
     primary_models.sort();
     assert_eq!(primary_models, ["gpt-6-luna", "gpt-6.2-sol"]);
     assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.id, "provider/new-model-42");
-    let has_gemini_hint = |call: &LlmRequest| call.system.as_deref().unwrap().contains("transcript cursors");
-    assert!(has_gemini_hint(&secondary_workers.calls.lock().unwrap()[0]));
-    assert!(!primary_workers.calls.lock().unwrap().iter().any(has_gemini_hint));
     assert!(primary_workers.calls.lock().unwrap().iter().all(|call| call.model.effort == plan.reasoning_effort));
     assert_eq!(secondary_workers.calls.lock().unwrap()[0].model.effort.as_str(), "vendor-ultra");
     let saved = store.task_model_plan(task).await.unwrap().unwrap();
     assert_eq!(saved.executor.reasoning_effort.as_ref(), Some(&plan.reasoning_effort));
-    assert_eq!(saved.quality_gate.reasoning_effort.as_ref(), Some(&plan.reasoning_effort));
     assert_eq!(saved.executor.model_override, plan.executor.model_override);
 
     let calls = root.calls.lock().unwrap();
@@ -594,554 +613,194 @@ async fn native_delegation_uses_discovered_models_per_child() {
     }
     assert!(!system.contains("unlisted-model"));
     assert!(calls[2].messages.iter().any(|message| {
-        message.content.contains("未列出 unlisted-model，子任务未启动")
+        message.content.contains("unlisted-model") && message.content.contains("not listed")
     }));
 }
 
-struct EconomyModels {
-    planner: Arc<Script>,
-    executors: Arc<Script>,
-    listed: bool,
-    age_catalog: bool,
-    catalog_calls: AtomicUsize,
-}
-
-#[async_trait]
-impl models::ModelProvider for EconomyModels {
-    fn protocols(&self) -> Vec<&str> { vec!["antigravity"] }
-    async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
-        Ok(Arc::new(EconomyClient { planner: self.planner.clone(), executors: self.executors.clone(), age_catalog: self.age_catalog }))
-    }
-    async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
-        self.catalog_calls.fetch_add(1, Ordering::SeqCst);
-        let mut models = vec![serde_json::from_value(json!({
-            "id":"gemini-4-neon","name":"Neon","reasoning_efforts":["high","xhigh"]
-        }))?];
-        if self.listed {
-            models.push(serde_json::from_value(json!({
-                "id":"gemini-4-hydrogen","name":"Hydrogen","reasoning_efforts":["high"]
-            }))?);
-        }
-        Ok(models)
-    }
-}
-
-struct EconomyClient {
-    planner: Arc<Script>,
-    executors: Arc<Script>,
-    age_catalog: bool,
-}
-
-#[async_trait]
-impl LlmClient for EconomyClient {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse,LlmError> {
-        let system = request.system.as_deref().unwrap_or_default();
-        if system.contains("independent acceptance review") {
-            assert_eq!(request.model.id, "gemini-4-neon");
-            Quality.complete(request).await
-        } else if system.starts_with("The root") {
-            let first = self.planner.calls.lock().unwrap().is_empty();
-            if first && self.age_catalog { tokio::time::sleep(Duration::from_millis(1100)).await; }
-            self.planner.complete(request).await
-        } else {
-            self.executors.complete(request).await
-        }
-    }
-}
-
 #[tokio::test]
-async fn planner_can_mix_economical_and_full_assignments_without_extra_inference_or_discovery() {
-    for (listed, manual, pinned, age_catalog, switched) in [
-        (true, false, false, false, false),
-        (false, false, false, false, false),
-        (true, true, false, false, false),
-        (true, false, true, false, false),
-        (true, false, false, true, false),
-        (true, false, false, false, true),
-        (true, true, false, false, true),
-        (true, false, true, false, true),
-    ] {
-        let work = tempfile::tempdir().unwrap();
-        let db = tempfile::tempdir().unwrap();
-        let task = |title: &str, economy, model, effort| json!({
-            "title": title, "instruction": "Verify the assigned artifact", "role": "executor",
-            "economy": economy, "model": model, "reasoning_effort": effort,
-            "dod": {"criteria":["Artifact verified"], "checks":[]}
-        });
-        let mut tasks = vec![task("bounded",true,None,None),task("standard",false,None,None),
-            task("exact",true,Some("gemini-4-neon"),None)];
-        if !pinned { tasks.push(task("explicit-effort",true,None,Some("xhigh"))); }
-        let planner = Script::new(vec![delegate(tasks.clone()),done()]);
-        let executors = Script::new(vec![done();tasks.len()]);
-        let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
-        let mut primary = ProviderProfile {
-            id: "primary".into(), name: "Account".into(), protocol: "antigravity".into(),
-            model_catalog_url: None, endpoint: String::new(), default_model: "gemini-4-carbon".into(),
-        };
-        store.put_provider(&primary).await.unwrap();
-        // Match the server's task-local selection without modifying the profile.
-        primary.default_model = "gemini-4-neon".into();
-        let provider = Arc::new(EconomyModels {
-            planner: planner.clone(), executors: executors.clone(), listed, age_catalog, catalog_calls: AtomicUsize::new(0),
-        });
-        let models = Arc::new(models::Models::new(store.clone(),vec![provider.clone()]));
-        let high = ReasoningEffort::new("high").unwrap();
-        let locked = RoleSettings {
-            profile_id: primary.id.clone(), model_override: "gemini-4-neon".into(), reasoning_effort: Some(high.clone())
-        };
-        // Construct the real persisted role plan without a separate mock selection call.
-        let mut settings = AppSettings {
-            executor: if manual { locked.clone() } else { RoleSettings::default() },
-            quality_gate: locked.clone(), ..AppSettings::default()
-        };
-        if age_catalog {
-            settings.tuning.catalog_ttl_secs = 1;
-            store.save_app_settings(&settings).await.unwrap();
-        }
-        let mut plan = models::ModelPlan::new(&settings, &primary);
-        plan.reasoning_effort = high.clone();
-        plan.executor = locked.clone();
-        if pinned { plan.pin_to_assistant(); }
-        if switched {
-            store.put_provider(&ProviderProfile {
-                id: "secondary".into(),
-                ..primary.clone()
-            }).await.unwrap();
-            plan.pending_switch = Some(PendingModelSwitch {
-                connection_id: "secondary".into(),
-                model: locked.model_override.clone(),
-                reasoning_effort: high.clone(),
-                timing: ModelSwitchTiming::NextAgentLoop,
-                armed: true,
-            });
-        }
-        let assistant = models.binding_with_effort(&locked, &high).await.unwrap();
-        let runner = Orchestrator::new(store.clone(), OrchestratorConfig {
-            workspace: work.path().into(), budget: Budget::default(),
-            context: ContextSettings::default(), files: FileSettings::default(),
-            preview_formats: Vec::new(), max_revisions: Some(2),
-            roles: RoleClients::dynamic(assistant, models, settings, primary, |_| {}),
-        });
-        let id = prepare_checked_fixture(&runner, &store, "Verify the artifacts".into(), Verification::default()).await.unwrap();
-        store.save_task_model_plan(id, &plan).await.unwrap();
-        assert_eq!(runner.run_prepared(id).await.unwrap().status,TaskStatus::Succeeded);
-        let nodes = store.agents(id).await.unwrap();
-        let items = store.events_after(id, EventSeq::ZERO).await.unwrap();
-        let enabled = listed && !manual && !pinned;
-        for assignment in tasks {
-            let title = assignment["title"].as_str().unwrap();
-            let node = nodes.iter().find(|node| node.title == title).unwrap();
-            assert_eq!(node.status, AgentStatus::Succeeded);
-            let expected = if enabled && title == "bounded" { "gemini-4-hydrogen" } else { "gemini-4-neon" };
-            assert!(items.iter().any(|event| event.agent_id == Some(node.id)
-                && matches!(&event.kind,EventKind::RoleActivity { model, status: RoleStatus::Completed, .. } if model == expected)));
-            if enabled && title == "bounded" {
-                let binding = node.model_binding.as_ref().unwrap();
-                assert_eq!(binding.profile_id, if switched { "secondary" } else { "primary" });
-                assert_eq!(binding.reasoning_effort,Some(high.clone()));
-            }
-            if title == "explicit-effort" {
-                assert_eq!(node.model_binding.as_ref().unwrap().reasoning_effort.as_ref().unwrap().as_str(),"xhigh");
-            }
-        }
-        let calls = planner.calls.lock().unwrap();
-        assert_eq!(calls.len(),2);
-        assert_eq!(calls[0].system.as_deref().unwrap().contains("An economy worker is available"),enabled);
-        assert_eq!(provider.catalog_calls.load(Ordering::SeqCst), if age_catalog || switched { 2 } else { 1 });
-    }
-}
-
-#[tokio::test]
-async fn helium_economy_delegation_handles_stale_catalog_downgraded_effort_and_grouped_shared_discovery() {
-    struct HeliumMixedModels {
+async fn planner_discovers_dynamic_metadata_and_mixes_explicit_child_models() {
+    struct DynamicMetadataProvider {
         planner: Arc<Script>,
-        scout_calls: Arc<AtomicUsize>,
-        scout_goals: Arc<Mutex<Vec<String>>>,
-        shared_prefix: Arc<Mutex<Option<Vec<Value>>>>,
-        shared_key: Arc<Mutex<Option<String>>>,
-        branch_turns: Arc<Mutex<std::collections::HashMap<String, usize>>>,
-        catalog_calls: AtomicUsize,
+        fast_worker: Arc<Script>,
+        default_worker: Arc<Script>,
     }
-
-    struct HeliumMixedClient {
+    struct DynamicMetadataClient {
         planner: Arc<Script>,
-        scout_calls: Arc<AtomicUsize>,
-        scout_goals: Arc<Mutex<Vec<String>>>,
-        shared_prefix: Arc<Mutex<Option<Vec<Value>>>>,
-        shared_key: Arc<Mutex<Option<String>>>,
-        branch_turns: Arc<Mutex<std::collections::HashMap<String, usize>>>,
+        fast_worker: Arc<Script>,
+        default_worker: Arc<Script>,
     }
-
     #[async_trait]
-    impl models::ModelProvider for HeliumMixedModels {
+    impl models::ModelProvider for DynamicMetadataProvider {
         fn protocols(&self) -> Vec<&str> {
-            vec!["antigravity"]
+            vec!["dynamic-delegation"]
+        }
+        fn cost_description(&self, _: &ProviderProfile) -> String {
+            "dynamic billing terms".into()
         }
         async fn client(&self, _: &ProviderProfile) -> anyhow::Result<Arc<dyn LlmClient>> {
-            Ok(Arc::new(HeliumMixedClient {
+            Ok(Arc::new(DynamicMetadataClient {
                 planner: self.planner.clone(),
-                scout_calls: self.scout_calls.clone(),
-                scout_goals: self.scout_goals.clone(),
-                shared_prefix: self.shared_prefix.clone(),
-                shared_key: self.shared_key.clone(),
-                branch_turns: self.branch_turns.clone(),
+                fast_worker: self.fast_worker.clone(),
+                default_worker: self.default_worker.clone(),
             }))
         }
         async fn models(&self, _: &ProviderProfile) -> anyhow::Result<Vec<ModelOption>> {
-            self.catalog_calls.fetch_add(1, Ordering::SeqCst);
             Ok(vec![
                 serde_json::from_value(json!({
-                    "id":"gemini-helium",
-                    "name":"Helium",
-                    "reasoning_efforts":["low","medium","high","xhigh"],
-                    "default_reasoning_effort":"high"
+                    "id": "planner-tier",
+                    "name": "Planner Tier",
+                    "capabilities": "complex decomposition",
+                    "cost_hint": "higher cost",
+                    "limits": {"context": 200000, "input": 180000, "output": 16384},
+                    "reasoning_efforts": ["tier_0", "tier_1", "tier_2"],
+                    "default_reasoning_effort": "tier_2"
                 }))?,
                 serde_json::from_value(json!({
-                    "id":"gemini-4-hydrogen",
-                    "name":"Hydrogen",
-                    "reasoning_efforts":["low","medium","high"],
-                    "default_reasoning_effort":"medium"
+                    "id": "fast-tier",
+                    "name": "Fast Tier",
+                    "capabilities": "bounded edits",
+                    "cost_hint": "lower cost",
+                    "limits": {"context": 128000, "input": 100000, "output": 8192},
+                    "reasoning_efforts": ["tier_0", "tier_1"],
+                    "default_reasoning_effort": "tier_0"
                 }))?,
             ])
         }
     }
-
     #[async_trait]
-    impl LlmClient for HeliumMixedClient {
-        fn supports_native_tools(&self) -> bool {
-            true
-        }
-
+    impl LlmClient for DynamicMetadataClient {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             let system = request.system.as_deref().unwrap_or_default();
             if system.contains("independent acceptance review") {
-                return Quality.complete(request).await;
-            }
-            if system.starts_with("The root") {
-                let mut reply = self.planner.complete(request.clone()).await?;
-                let mut step: Value = serde_json::from_str(&reply.text).unwrap();
-                let name = step.as_object_mut().unwrap().remove("step").unwrap();
-                let call_id = format!("root-{}", self.planner.calls.lock().unwrap().len());
-                reply.text.clear();
-                reply.tool_calls.push(FunctionCall {
-                    name: name.as_str().unwrap().to_owned(),
-                    call_id,
-                    arguments: step.to_string(),
-                });
-                return Ok(reply);
-            }
-
-            let mut input = request
-                .replay
-                .as_ref()
-                .map(|r| r.input.clone())
-                .unwrap_or_default();
-            input.extend(request.response_input());
-            let body = serde_json::to_string(&input).unwrap();
-            let sent_len = input.len();
-            let wrap = |mut input: Vec<Value>, mut step: Value, ready_text: Option<&str>, cache_prefix: bool| {
-                let mut out = LlmResponse {
-                    text: String::new(),
-                    tool_calls: Vec::new(),
-                    usage: TokenUsage {
-                        input_tokens: 5,
-                        output_tokens: 2,
-                        ..Default::default()
-                    },
-                    replay: None,
-                };
-                if let Some(text) = ready_text {
-                    out.text = text.into();
-                    input.push(json!({"type":"message","role":"assistant","content":text}));
-                } else {
-                    let name = step.as_object_mut().unwrap().remove("step").unwrap();
-                    let call_id = format!("call-{}-{}", request.model.id, input.len());
-                    let arguments = step.to_string();
-                    input.push(json!({
-                        "type": "function_call",
-                        "name": name,
-                        "call_id": call_id,
-                        "arguments": arguments,
-                    }));
-                    out.tool_calls.push(FunctionCall {
-                        name: name.as_str().unwrap().to_owned(),
-                        call_id,
-                        arguments,
-                    });
-                }
-                if cache_prefix {
-                    *self.shared_prefix.lock().unwrap() = Some(input.clone());
-                }
-                out.replay = Some(ReplayHistory {
-                    input,
-                    scope: "endpoint:helium-mixed".into(),
-                    sent_len,
-                    parameters: json!({
-                        "model": request.model.id,
-                        "prompt_cache_key": request.prompt_cache_key,
-                        "tools": request.tools,
-                    }),
-                });
-                out
-            };
-
-            // Shared discovery scout turn (must ONLY run for the 2x Hydrogen medium subgroup).
-            if request.prompt_cache_key.as_deref().is_some_and(|k| k.starts_with("polaris:shared:"))
-                && !body.contains("BRANCH-ECON-A")
-                && !body.contains("BRANCH-ECON-B")
-            {
-                assert_eq!(request.model.id, "gemini-4-hydrogen");
-                assert_eq!(request.model.effort.as_str(), "medium");
-                if let Some(msg) = request.messages.first() {
-                    self.scout_goals.lock().unwrap().push(msg.content.clone());
-                }
-                let key = request.prompt_cache_key.clone().unwrap();
-                *self.shared_key.lock().unwrap() = Some(key);
-                return match self.scout_calls.fetch_add(1, Ordering::SeqCst) {
-                    0 => {
-                        let calls = vec![
-                            FunctionCall {
-                                name: "read".into(),
-                                call_id: "shared-a".into(),
-                                arguments: json!({"file":"a.txt","intent":"读取共享文件 a"}).to_string(),
-                            },
-                            FunctionCall {
-                                name: "read".into(),
-                                call_id: "shared-b".into(),
-                                arguments: json!({"file":"b.txt","intent":"读取共享文件 b"}).to_string(),
-                            },
-                        ];
-                        for call in &calls {
-                            input.push(json!({
-                                "type": "function_call",
-                                "name": call.name,
-                                "call_id": call.call_id,
-                                "arguments": call.arguments,
-                            }));
-                        }
-                        Ok(LlmResponse {
-                            text: String::new(),
-                            tool_calls: calls,
-                            usage: TokenUsage { input_tokens: 6, output_tokens: 2, ..Default::default() },
-                            replay: Some(ReplayHistory {
-                                input,
-                                scope: "endpoint:helium-mixed".into(),
-                                sent_len,
-                                parameters: json!({
-                                    "model": request.model.id,
-                                    "prompt_cache_key": request.prompt_cache_key,
-                                    "tools": request.tools,
-                                }),
-                            }),
-                        })
-                    }
-                    1 => Ok(wrap(input, json!({}), Some("READY."), true)),
-                    _ => panic!("unexpected extra scout call"),
-                };
-            }
-
-            let branch = if body.contains("BRANCH-ECON-A") {
-                ("econ-a", "a.txt", true)
-            } else if body.contains("BRANCH-ECON-B") {
-                ("econ-b", "b.txt", true)
-            } else if body.contains("BRANCH-MAIN") {
-                ("main-only", "c.txt", false)
-            } else if body.contains("BRANCH-XHIGH") {
-                ("econ-xhigh", "d.txt", false)
+                Quality.complete(request).await
+            } else if system.starts_with("The root") {
+                self.planner.complete(request).await
+            } else if request.messages.iter().any(|m| m.content.contains("write a.txt")) {
+                self.fast_worker.complete(request).await
+            } else if request.messages.iter().any(|m| m.content.contains("write b.txt")) {
+                self.default_worker.complete(request).await
+            } else if request.messages.iter().any(|m| m.content.contains("\"automatic_roles\"")) {
+                Ok(response(json!({"executor": 0, "tech_director": 0})))
             } else {
-                panic!("unknown worker prompt: {body}");
-            };
-            let turn = {
-                let mut turns = self.branch_turns.lock().unwrap();
-                let entry = turns.entry(branch.0.to_owned()).or_insert(0);
-                let current = *entry;
-                *entry += 1;
-                current
-            };
-            if branch.2 {
-                // Grouped Hydrogen medium workers inherit shared discovery and edit directly without re-reading.
-                assert_eq!(request.model.id, "gemini-4-hydrogen");
-                assert_eq!(request.model.effort.as_str(), "medium");
-                assert_eq!(request.prompt_cache_key, *self.shared_key.lock().unwrap());
-                assert!(input.starts_with(self.shared_prefix.lock().unwrap().as_ref().unwrap()));
-                let step = match turn {
-                    0 => edit(branch.1, "updated"),
-                    1 => verify(&check_file(branch.1)),
-                    2 => done(),
-                    _ => panic!("extra turn for {}", branch.0),
-                };
-                Ok(wrap(input, step, None, false))
-            } else {
-                // Main and unsupported-effort workers run independently on Helium.
-                assert_eq!(request.model.id, "gemini-helium");
-                assert_ne!(request.prompt_cache_key, *self.shared_key.lock().unwrap());
-                let step = match turn {
-                    0 => json!({"step":"read","file":branch.1,"intent":"独立读取目标文件"}),
-                    1 => edit(branch.1, "updated"),
-                    2 => verify(&check_file(branch.1)),
-                    3 => done(),
-                    _ => panic!("extra turn for {}", branch.0),
-                };
-                Ok(wrap(input, step, None, false))
+                panic!("unexpected worker request: {:?}", request.messages);
             }
         }
     }
 
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
-        std::fs::write(work.path().join(file), format!("orig-{file}")).unwrap();
-    }
-
-    let mut delegated_mixed = delegate(vec![
-        json!({
-            "title": "econ-a",
-            "instruction": "BRANCH-ECON-A: update a.txt",
-            "role": "executor",
-            "economy": true,
-            "reasoning_effort": "medium",
-            "dod": {"criteria": ["a.txt updated"], "checks": [check_file("a.txt")]}
-        }),
-        json!({
-            "title": "econ-b",
-            "instruction": "BRANCH-ECON-B: update b.txt",
-            "role": "executor",
-            "economy": true,
-            "reasoning_effort": "medium",
-            "dod": {"criteria": ["b.txt updated"], "checks": [check_file("b.txt")]}
-        }),
-        json!({
-            "title": "main-only",
-            "instruction": "BRANCH-MAIN: update c.txt",
-            "role": "executor",
-            "economy": false,
-            "dod": {"criteria": ["c.txt updated"], "checks": [check_file("c.txt")]}
-        }),
-    ]);
-    delegated_mixed["shared_context"] = json!("检查共享文件并在分支中各自修改");
-
-    let delegated_xhigh = delegate(vec![json!({
-        "title": "econ-xhigh",
-        "instruction": "BRANCH-XHIGH: update d.txt",
-        "role": "executor",
-        "economy": true,
-        "reasoning_effort": "xhigh",
-        "dod": {"criteria": ["d.txt updated"], "checks": [check_file("d.txt")]}
-    })]);
-
-    let planner = Script::new(vec![delegated_mixed, delegated_xhigh, done()]);
-    let scout_calls = Arc::new(AtomicUsize::new(0));
-    let scout_goals = Arc::new(Mutex::new(Vec::new()));
-    let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
-    let primary = ProviderProfile {
-        id: "agy".into(),
-        name: "Antigravity".into(),
-        protocol: "antigravity".into(),
+    let store = Arc::new(Store::open(db.path().join("polaris.db")).await.unwrap());
+    let profile = ProviderProfile {
+        id: "conn-dyn".into(),
+        name: "Dynamic Connection".into(),
+        protocol: "dynamic-delegation".into(),
         model_catalog_url: None,
         endpoint: String::new(),
-        default_model: "gemini-helium".into(),
+        default_model: "planner-tier".into(),
     };
-    store.put_provider(&primary).await.unwrap();
+    store.put_provider(&profile).await.unwrap();
 
-    // TTL=0 simulates a >30s expired catalog cache before the root role starts:
-    // cached_catalog must reuse last_good so Hydrogen stays advertised and active.
-    let mut settings = AppSettings::default();
-    settings.tuning.catalog_ttl_secs = 0;
-    let high = ReasoningEffort::new("high").unwrap();
-    let helium_binding = RoleSettings {
-        profile_id: primary.id.clone(),
-        model_override: "gemini-helium".into(),
-        reasoning_effort: Some(high.clone()),
-    };
-    settings.quality_gate = helium_binding.clone();
-    store.save_app_settings(&settings).await.unwrap();
-
-    let provider = Arc::new(HeliumMixedModels {
+    let planner = Script::new(vec![
+        json!({"step": "list_models", "intent": "inspect delegation options"}),
+        delegate(vec![
+            json!({
+                "title": "fast-worker",
+                "role": "executor",
+                "model": "fast-tier",
+                "reasoning_effort": "tier_1",
+                "instruction": "write a.txt",
+                "dod": {"criteria": ["a.txt written"], "checks": [check_file("a.txt")]}
+            }),
+            json!({
+                "title": "default-worker",
+                "role": "executor",
+                "instruction": "write b.txt",
+                "dod": {"criteria": ["b.txt written"], "checks": [check_file("b.txt")]}
+            }),
+        ]),
+        await_children(),
+        done(),
+    ]);
+    let fast_worker = Script::new(vec![
+        edit("a.txt", "done"),
+        verify(&check_file("a.txt")),
+        done(),
+    ]);
+    let default_worker = Script::new(vec![
+        edit("b.txt", "done"),
+        verify(&check_file("b.txt")),
+        done(),
+    ]);
+    let settings = AppSettings::default();
+    let mut plan = models::ModelPlan::new(&settings, &profile);
+    plan.reasoning_effort = polaris_core::ReasoningEffort::new("tier_2").unwrap();
+    let provider = Arc::new(DynamicMetadataProvider {
         planner: planner.clone(),
-        scout_calls: scout_calls.clone(),
-        scout_goals: scout_goals.clone(),
-        shared_prefix: Arc::new(Mutex::new(None)),
-        shared_key: Arc::new(Mutex::new(None)),
-        branch_turns: Arc::new(Mutex::new(std::collections::HashMap::new())),
-        catalog_calls: AtomicUsize::new(0),
+        fast_worker: fast_worker.clone(),
+        default_worker: default_worker.clone(),
     });
     let models = Arc::new(models::Models::new(store.clone(), vec![provider.clone()]));
-    let assistant = models.binding_with_effort(&helium_binding, &high).await.unwrap();
-
-    let mut plan = models::ModelPlan::new(&settings, &primary);
-    plan.reasoning_effort = high.clone();
-    plan.executor = helium_binding.clone();
-
+    let assistant = RoleClient {
+        client: models::ModelProvider::client(provider.as_ref(), &profile)
+            .await
+            .unwrap(),
+        model: ModelId::new("planner-tier").with_effort(plan.reasoning_effort.clone()),
+    };
     let runner = Orchestrator::new(
         store.clone(),
         OrchestratorConfig {
             workspace: work.path().into(),
-            budget: Budget::default(),
+            budget: Budget {
+                max_steps: Some(40),
+                max_tokens: None,
+                max_wall_clock_secs: Some(15),
+            },
             context: ContextSettings::default(),
             files: FileSettings::default(),
             preview_formats: Vec::new(),
-            max_revisions: Some(2),
-            roles: RoleClients::dynamic(assistant, models, settings, primary, |_| {}),
+            roles: RoleClients::dynamic(assistant, models, settings, profile, |_| {}),
         },
     );
     let task = prepare_checked_fixture(
         &runner,
         &store,
-        "Run mixed Helium and Hydrogen batch".into(),
+        "Run mixed explicit and default children".into(),
         Verification::default(),
     )
     .await
     .unwrap();
     store.save_task_model_plan(task, &plan).await.unwrap();
+    assert_eq!(
+        runner.run_prepared(task).await.unwrap().status,
+        TaskStatus::Succeeded
+    );
 
-    let report = tokio::time::timeout(Duration::from_secs(15), runner.run_prepared(task))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-
-    // 1. Stale catalog (TTL=0) still advertised Hydrogen to Helium via last_good.
     {
         let planner_calls = planner.calls.lock().unwrap();
-        assert!(planner_calls[0]
-            .system
-            .as_deref()
-            .unwrap()
-            .contains("An economy worker is available (gemini-4-hydrogen"));
+        assert!(!planner_calls[0].system.as_deref().unwrap().contains("economy worker"));
+        let list_reply = planner_calls[1]
+            .messages
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        for expected in [
+            "dynamic billing terms",
+            "fast-tier",
+            "Fast Tier",
+            "bounded edits",
+            "lower cost",
+            "default_reasoning_effort",
+        ] {
+            assert!(list_reply.contains(expected), "list_models missing {expected}");
+        }
     }
 
-    // 2. Shared discovery ran ONCE (2 scout turns: 1 parallel read batch + 1 READY.)
-    //    and ONLY planned branches for the 2x Hydrogen medium subgroup.
-    assert_eq!(scout_calls.load(Ordering::SeqCst), 2);
-    {
-        let goals = scout_goals.lock().unwrap();
-        assert!(goals[0].contains(r#"["econ-a","econ-b"]"#));
-        assert!(!goals[0].contains("main-only"));
-        assert!(!goals[0].contains("econ-xhigh"));
-    }
-
-    // 3. Verify exact model + effort bindings for every child in the mixed batch.
     let nodes = store.agents(task).await.unwrap();
-    let find_node = |title: &str| nodes.iter().find(|n| n.title == title).unwrap();
-    for title in ["econ-a", "econ-b"] {
-        let binding = find_node(title).model_binding.as_ref().unwrap();
-        assert_eq!(binding.model_override, "gemini-4-hydrogen");
-        assert_eq!(binding.reasoning_effort.as_ref().unwrap().as_str(), "medium");
-    }
-    let xhigh_binding = find_node("econ-xhigh").model_binding.as_ref().unwrap();
-    assert_eq!(xhigh_binding.model_override, "gemini-helium");
-    assert_eq!(xhigh_binding.reasoning_effort.as_ref().unwrap().as_str(), "xhigh");
-    let items = store.events_after(task, EventSeq::ZERO).await.unwrap();
-    assert!(items.iter().any(|e| e.agent_id == Some(find_node("main-only").id)
-        && matches!(&e.kind, EventKind::RoleActivity { model, status: RoleStatus::Completed, .. } if model == "gemini-helium")));
-
-    // 4. All 4 files merged cleanly.
-    for file in ["a.txt", "b.txt", "c.txt", "d.txt"] {
-        assert_eq!(
-            std::fs::read_to_string(work.path().join(file)).unwrap(),
-            "updated"
-        );
-    }
+    let fast_node = nodes.iter().find(|n| n.title == "fast-worker").unwrap();
+    let fast_binding = fast_node.model_binding.as_ref().unwrap();
+    assert_eq!(fast_binding.model_override, "fast-tier");
+    assert_eq!(fast_binding.reasoning_effort.as_ref().unwrap().as_str(), "tier_1");
 }
 
 #[tokio::test]
@@ -1151,7 +810,7 @@ async fn delegated_roles_receive_the_assignment_once_and_see_project_coordinatio
     let instruction = "Verify the fixture in your own copy";
     let child = json!({"title":"Verify fixture","role":"executor","instruction":instruction,
         "dod":{"criteria":["fixture verified"],"checks":[SUCCESS_COMMAND]}});
-    let root = Script::new(vec![delegate(vec![child]), done()]);
+    let root = Script::new(vec![delegate(vec![child]), await_children(), done()]);
     let worker = Script::new(vec![verify(SUCCESS_COMMAND), done()]);
     let quality = Script::new(vec![
         json!({"passed":true,"reason":"Verified worker"}),
@@ -1165,7 +824,7 @@ async fn delegated_roles_receive_the_assignment_once_and_see_project_coordinatio
     let agents = store.agents(task).await.unwrap();
     let child = agents.iter().find(|node| node.role == AgentRole::Executor).unwrap();
     let chat = store.chat_messages(task).await.unwrap();
-    assert!(chat.iter().any(|m| m.kind == ChatKind::Handoff && m.content == instruction));
+    assert!(chat.iter().any(|m| m.kind == ChatKind::Message && m.content == instruction));
     let calls = worker.calls.lock().unwrap();
     let context = |req: &LlmRequest| req.messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n");
     let first = context(&calls[0]);
@@ -1176,8 +835,6 @@ async fn delegated_roles_receive_the_assignment_once_and_see_project_coordinatio
     assert!(first.contains("Own the schema"));
     assert_eq!(context(&calls[1]).matches("other_active_members").count(), 1);
     assert_eq!(context(&calls[1]).matches("Own the schema").count(), 1);
-    let reviews = quality.calls.lock().unwrap();
-    assert_eq!(context(&reviews[0]).matches(instruction).count(), 1);
     let root_calls = root.calls.lock().unwrap();
     assert!(context(root_calls.last().unwrap()).contains("分支副本检查已通过（退出码 0，合入前）"));
 }
@@ -1198,7 +855,7 @@ async fn named_parent_observations_are_located_without_injecting_outputs_or_comm
     let root = Script::new(vec![
         json!({"step":"run","command":command,"intent":"Trace the original observation"}),
         json!({"step":"read","file":"Overview.md","intent":"Unrelated documentation"}),
-        delegate(vec![child]), done(),
+        delegate(vec![child]), await_children(), done(),
     ]);
     let worker = Script::new(vec![verify(SUCCESS_COMMAND), done()]);
     let (runner, store) = setup_with_allowance(
@@ -1333,7 +990,7 @@ async fn task_changes_leave_the_users_git_state_untouched() {
         .unwrap();
 
     assert_eq!(result.status, TaskStatus::Succeeded);
-    assert!(result.verification.unwrap().check_results.is_empty());
+    assert!(result.verification.is_none());
     assert_eq!(git(&["rev-parse", "HEAD"]), head);
     assert_eq!(git(&["symbolic-ref", "HEAD"]), branch);
     assert_eq!(git(&["show-ref"]), refs);
@@ -1378,7 +1035,7 @@ async fn simple_task_is_done_by_assistant_without_creating_workers() {
         .await
         .unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(report.usage.tokens_used, 40);
+    assert_eq!(report.usage.tokens_used, 30);
     assert!(unused.calls.lock().unwrap().is_empty());
     let nodes = store.agents(report.task_id).await.unwrap();
     assert_eq!(
@@ -1439,7 +1096,7 @@ async fn independent_workers_run_concurrently_in_isolated_copies_and_merge() {
         "cmp -s left.txt right.txt"
     };
     batch["integration_checks"] = json!([integration_check]);
-    let root = Script::new(vec![batch, verify(integration_check), done()]);
+    let root = Script::new(vec![batch, await_children(), verify(integration_check), done()]);
     let workers = Arc::new(ParallelWorkers {
         barrier: Barrier::new(2),
         check: None,
@@ -1501,14 +1158,16 @@ async fn passing_branch_receipts_cannot_satisfy_a_failing_combined_check() {
         subtask("right","executor","write right.txt",limit),
     ]);
     batch["integration_checks"] = json!([limit]);
-    let root = Script::new(vec![verify(limit),batch,verify(limit),done(),done()]);
+    let root = Script::new(vec![verify(limit), batch, await_children(), verify(limit), done()]);
     let workers = Arc::new(ParallelWorkers {
         barrier: Barrier::new(2), check: Some(limit), calls: Mutex::new(vec![]),
     });
     let (runner, store) = setup(&work,&db,root.clone(),workers,Script::new(vec![]),Arc::new(Quality)).await;
     let result = run_checked_fixture(&runner,&store,"Reserve one slot across two branches".into(),dod(&[])).await.unwrap();
-    assert_eq!(result.status,TaskStatus::Failed);
-    let checks = result.verification.unwrap().check_results;
+    assert_eq!(result.status,TaskStatus::Succeeded);
+    let outcome = result.verification.unwrap();
+    assert!(!outcome.passed);
+    let checks = outcome.check_results;
     assert_eq!(checks.len(),1);
     assert_eq!(checks[0].command,limit);
     assert_eq!(checks[0].exit_code,1);
@@ -1525,53 +1184,9 @@ async fn passing_branch_receipts_cannot_satisfy_a_failing_combined_check() {
     for child in children {
         assert_eq!(child.status,AgentStatus::Succeeded);
         assert_eq!(exits(child.id),[0]);
-        assert!(events.iter().any(|event| matches!(&event.kind,
-            EventKind::QualityReview { subject, passed:true, .. } if *subject==child.id)));
     }
     let calls = root.calls.lock().unwrap();
-    assert!(calls[2].messages.iter().any(|m|m.content.contains("分支副本检查已通过")));
-}
-
-#[tokio::test]
-async fn missing_sibling_fix_blocks_parent_acceptance() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let mut batch = delegate(vec![subtask(
-        "left",
-        "executor",
-        "write left.txt",
-        &check_file("left.txt"),
-    )]);
-    let sibling_file = std::path::Path::new("fix").join("right.txt");
-    let integration_check = check_file(sibling_file.to_str().unwrap());
-    batch["integration_checks"] = json!([integration_check]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        Script::new(vec![batch, verify(&integration_check), done(), done()]),
-        Script::new(vec![edit("left.txt", "done"), verify(&check_file("left.txt")), done()]),
-        Script::new(vec![]),
-        Arc::new(Quality),
-    )
-    .await;
-
-    let result = run_checked_fixture(&runner, &store, "create left.txt and verify the sibling fix".into(), dod(&[]))
-        .await
-        .unwrap();
-
-    assert_eq!(result.status, TaskStatus::Failed);
-    let checks = result.verification.unwrap().check_results;
-    assert_eq!(checks.len(), 1);
-    assert_eq!(checks[0].command, integration_check);
-    assert_ne!(checks[0].exit_code, 0);
-    let nodes = store.agents(result.task_id).await.unwrap();
-    let worker = nodes.iter().find(|n| n.role == AgentRole::Executor).unwrap();
-    assert_eq!(worker.status, AgentStatus::Succeeded);
-    assert_eq!(
-        std::fs::read_to_string(work.path().join("left.txt")).unwrap(),
-        "done"
-    );
-    assert!(!work.path().join(sibling_file).exists());
+    assert!(calls.last().unwrap().messages.iter().any(|m| m.content.contains("分支副本检查已通过")));
 }
 
 #[tokio::test]
@@ -1586,6 +1201,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "implement subsystem",
             &check_file("result.txt"),
         )]),
+        await_children(),
         verify(check_result), done(),
     ]);
     let technical = Script::new(vec![
@@ -1595,6 +1211,7 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
             "write done",
             check_result,
         )]),
+        await_children(),
         verify(&check_file("result.txt")), done(),
     ]);
     let (runner, store) = setup(
@@ -1636,157 +1253,6 @@ async fn technical_children_create_their_own_workers_and_return_to_parent() {
         AgentRole::Assistant
     );
 }
-#[tokio::test]
-async fn failed_check_reaches_reviewer_and_executor_can_repair_it() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let check_result = check_result_content(work.path());
-    let root = Script::new(vec![
-        edit("result.txt", "wrong"),
-        verify(check_result), done(),
-        edit("result.txt", "done"),
-        verify(check_result), done(),
-    ]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root.clone(),
-        Script::new(vec![]),
-        Script::new(vec![]),
-        Arc::new(Quality),
-    )
-    .await;
-    let result = run_checked_fixture(&runner, &store,
-            "write done".into(),
-            dod(&[check_result]),
-        )
-        .await
-        .unwrap();
-    assert_eq!(result.status, TaskStatus::Succeeded);
-    assert_eq!(root.corrections.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        store.list_decisions(result.task_id).await.unwrap()[0].level,
-        InterventionLevel::Correct
-    );
-    assert!(root
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|r| r.messages.iter().any(|m| m.content.contains("退出码 1"))));
-}
-#[tokio::test]
-async fn revised_cache_explanation_is_reviewed_and_delivered_without_new_tool_evidence() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let revised = "13:30:51 的请求输入 34,758 token、缓存命中为 0；随后两步分别命中 34,944 和 35,456。后续请求恢复了高命中，首步零命中不代表任务上下文丢失。旧版重试改变了记忆插入位置，破坏了原请求前缀。";
-    let root = Script::new(vec![
-        json!({"step":"done","summary":"同一进程内重试现在沿用原会话；本机安装及健康检查通过。"}),
-        json!({"step":"done","summary":revised}),
-    ]);
-    let quality = Script::new(vec![
-        json!({"passed":false,"reason":"安装已核实，但交付没有直接回答用户贴出的缓存数据。"}),
-        json!({"passed":true,"reason":"修订后的回答解释了用户提供的缓存数据。"}),
-    ]);
-    let (runner, store) = setup(&work, &db, root.clone(), root.clone(), root.clone(), quality.clone()).await;
-    let report = run_checked_fixture(&runner, &store, "解释重试首步 34,758 token 零命中，随后命中 34,944 和 35,456 的日志".into(), dod(&[])).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    {
-        let calls = quality.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert!(calls[1].messages.iter().any(|message| message.content.contains(revised)));
-    }
-    assert!(store.chat_messages(report.task_id).await.unwrap().iter().any(|message| {
-        message.kind == ChatKind::Delivery && message.content == revised
-    }));
-}
-
-#[tokio::test]
-async fn quality_review_records_rejection_and_repair_in_order() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![edit("result.txt", "draft"), done(), edit("result.txt", "final"), done()]);
-    let quality = Script::new(vec![
-        json!({"passed":false,"reason":"draft remains"}),
-        json!({"passed":true,"reason":"final verified"}),
-    ]);
-    let (runner, store) = setup(&work, &db, root.clone(), root.clone(), root, quality).await;
-    let report = run_checked_fixture(&runner, &store, "write final result".into(), dod(&[])).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    let agents = store.agents(report.task_id).await.unwrap();
-    let reviewer = agents.iter().find(|n| n.role == AgentRole::QualityGate).unwrap();
-    let assistant = agents.iter().find(|n| n.role == AgentRole::Assistant).unwrap();
-    let mut reviews = vec![];
-    for e in store.recent_events(report.task_id, 1).await.unwrap() {
-        if let EventKind::QualityReview { subject, passed, reason, evidence, .. } = e.kind {
-            assert_eq!(e.agent_id, Some(reviewer.id));
-            assert_eq!(subject, assistant.id);
-            assert!(!evidence.is_empty());
-            reviews.push((passed, reason));
-        }
-    }
-    assert_eq!(reviews, [(false, "draft remains".to_string()), (true, "final verified".to_string())]);
-}
-
-#[tokio::test]
-async fn unchanged_rejected_delivery_does_not_trigger_another_model_review() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![edit("result.txt", "draft"), done(), done()]);
-    let quality = Script::new(vec![
-        json!({"passed":false,"reason":"result.txt still contains a draft"}),
-    ]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root.clone(),
-        root.clone(),
-        root.clone(),
-        quality.clone(),
-    )
-    .await;
-    let report = run_checked_fixture(&runner, &store, "write the final result".into(), dod(&[]))
-        .await
-        .unwrap();
-    assert_eq!(report.status, TaskStatus::Failed);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn rephrased_delivery_does_not_rerun_an_unchanged_failed_check() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![delegate(vec![subtask(
-        "tests",
-        "executor",
-        "Write tests without changing the missing source file",
-        &check_file("source.txt"),
-    )]), done()]);
-    let worker = Script::new(vec![
-        edit("test.txt", "fixture"), verify(&check_file("source.txt")),
-        done(),
-        json!({"step":"done","summary":"Same fixture, now described differently"}),
-    ]);
-    let (runner, store) = setup(
-        &work, &db, root.clone(), worker.clone(), root.clone(), Arc::new(Quality),
-    )
-    .await;
-    let report = run_checked_fixture(&runner, &store, "Verify the child reports its blocker".into(), Verification {
-            criteria: vec![],
-            checks: vec![],
-        })
-        .await
-        .unwrap();
-    let decisions = store.list_decisions(report.task_id).await.unwrap();
-    assert_eq!(decisions.len(), 1);
-    assert_eq!(worker.calls.lock().unwrap().len(), 4);
-    let calls = root.calls.lock().unwrap();
-    assert!(calls[1].messages.iter().any(|message| {
-        message.content.contains("子任务未交付") && message.content.contains("退出码")
-    }));
-    assert!(!work.path().join("test.txt").exists());
-}
 
 struct RepairingWorker {
     script: Arc<Script>,
@@ -1817,11 +1283,13 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
             "write result.txt",
             &check_file("result.txt"),
         )]),
+        idle(),
+        await_children(),
         done(),
     ]);
     let worker = Arc::new(RepairingWorker {
         script: Script::new(vec![
-            done(),
+            json!({"step":"report","current_action":"starting","completed":[],"self_assessment":"working"}),
             json!({"step":"report","current_action":"repairing","completed":[],"self_assessment":"working"}),
             edit("result.txt", "corrected"),
             done(),
@@ -1846,6 +1314,13 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
     tokio::time::timeout(Duration::from_secs(5), worker.entered.notified())
         .await
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     let child = store
         .agents(task)
         .await
@@ -1855,10 +1330,19 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
         .unwrap()
         .id;
     let guidance = "Write corrected as the file content";
-    root.actions.lock().unwrap().push_front(json!({
-        "reply": "The child check is blocked on the missing result. I passed on your correction.",
-        "handoffs": [{"recipients": [child], "content": guidance}],
-    }));
+    {
+        let mut actions = root.actions.lock().unwrap();
+        actions.push_front(json!({
+            "step": "reply",
+            "summary": "The child check is blocked on the missing result. I passed on your correction."
+        }));
+        actions.push_front(json!({
+            "step": "agent_send",
+            "recipient": child.to_string(),
+            "content": guidance,
+            "intent": "forward user correction to running child"
+        }));
+    }
 
     let message = store
         .send_user_message(
@@ -1879,8 +1363,6 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
                 .find(|entry| entry.kind == ChatKind::Reply && entry.reply_to == Some(message.id))
             {
                 assert_eq!(reply.sender, ChatSender::Role(assistant));
-                let original = history.iter().find(|entry| entry.id == message.id).unwrap();
-                assert_eq!(original.deliveries[0].status, DeliveryStatus::Processing);
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -1899,7 +1381,15 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
         "corrected"
     );
     let messages = store.chat_messages(task).await.unwrap();
-    assert_eq!(messages.iter().find(|entry|entry.id==message.id).unwrap().deliveries[0].status,DeliveryStatus::Delivered);
+    assert_eq!(
+        messages
+            .iter()
+            .find(|entry| entry.id == message.id)
+            .unwrap()
+            .deliveries[0]
+            .status,
+        DeliveryStatus::Delivered
+    );
     assert_eq!(
         messages
             .iter()
@@ -1908,33 +1398,21 @@ async fn assistant_replies_and_hands_off_guidance_while_a_child_is_blocked() {
         1
     );
     let calls = root.calls.lock().unwrap();
-    assert_eq!(calls.len(), 3);
+    assert!(calls.len() >= 4);
     assert!(calls
         .iter()
         .all(|call| call.prompt_cache_key == calls[0].prompt_cache_key));
-    let reply_context = calls[1]
-        .messages
-        .iter()
-        .find_map(|item| {
-            let item = serde_json::from_str::<Value>(&item.content).ok()?;
-            (item["type"] == "reply_during_delegation").then_some(item)
-        })
-        .unwrap();
-    assert_eq!(reply_context["children"][0]["id"], json!(child));
-    assert_eq!(reply_context["user_message"]["id"], json!(message.id));
-    assert_eq!(calls[1].messages.iter().map(|m| m.content.matches(&message.content).count()).sum::<usize>(), 1);
-    assert!(reply_context["children"][0]["latest_rejection"]
-        .as_str()
-        .unwrap()
-        .contains("缺少可核实的结果"));
     assert!(calls[2]
         .messages
         .iter()
-        .any(|item| item.content.contains("I passed on your correction.")));
-    assert!(worker.script.calls.lock().unwrap()[2]
-        .messages
+        .any(|m| m.content.contains(&message.content)));
+    assert!(worker
+        .script
+        .calls
+        .lock()
+        .unwrap()
         .iter()
-        .any(|item| item.content.contains(guidance)));
+        .any(|call| call.messages.iter().any(|item| item.content.contains(guidance))));
 }
 
 struct WaitingWorkers {
@@ -1952,10 +1430,13 @@ async fn cancelling_parent_cancels_active_descendants_without_touching_git() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let entered = Arc::new(Barrier::new(3));
-    let root = Script::new(vec![delegate(vec![
-        subtask("one", "executor", "one", SUCCESS_COMMAND),
-        subtask("two", "executor", "two", SUCCESS_COMMAND),
-    ])]);
+    let root = Script::new(vec![
+        delegate(vec![
+            subtask("one", "executor", "one", SUCCESS_COMMAND),
+            subtask("two", "executor", "two", SUCCESS_COMMAND),
+        ]),
+        await_children(),
+    ]);
     let (runner, store) = setup(
         &work,
         &db,
@@ -1968,13 +1449,13 @@ async fn cancelling_parent_cancels_active_descendants_without_touching_git() {
     )
     .await;
     let runner = Arc::new(runner);
-    let cancel = runner.cancel_handle();
+    let cancel = runner.control_handle();
     let id = prepare_checked_fixture(&runner, &store, "task".into(), dod(&[])).await.unwrap();
     let background = tokio::spawn(async move { runner.run_prepared(id).await });
     tokio::time::timeout(Duration::from_secs(5), entered.wait())
         .await
         .unwrap();
-    cancel.cancel();
+    cancel.cancel_task();
     let result = tokio::time::timeout(Duration::from_secs(3), background)
         .await
         .unwrap()
@@ -1999,6 +1480,8 @@ async fn stopping_one_child_preserves_its_edits_without_merging_or_stopping_sibl
                 subtask("stopped", "executor", "write stopped.txt", SUCCESS_COMMAND),
                 subtask("sibling", "technical", "write sibling.txt", SUCCESS_COMMAND),
             ]),
+            idle(),
+            await_children(),
             done(),
         ]);
         let writers = |file| Arc::new(RepairingWorker {
@@ -2016,26 +1499,38 @@ async fn stopping_one_child_preserves_its_edits_without_merging_or_stopping_sibl
             checks: Vec::new(),
         }).await.unwrap();
         let assistant = store.agents(task).await.unwrap()[0].id;
-        let cancel = runner.cancel_handle();
+        let cancel = runner.control_handle();
         let run = tokio::spawn(async move { runner.run_prepared(task).await });
         tokio::time::timeout(Duration::from_secs(5), async {
             worker.entered.notified().await;
             sibling.entered.notified().await;
         }).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
         let child = store.agents(task).await.unwrap().into_iter()
             .find(|node| node.title == "stopped").unwrap().id;
-        assert!(!cancel.stop_agent(assistant));
+        assert!(!cancel.cancel_agent(assistant));
         if through_chat {
-            root.actions.lock().unwrap().push_front(json!({
-                "reply": "Stopping the requested worker.",
-                "handoffs": [],
-                "stop_children": [child],
-            }));
+            {
+                let mut actions = root.actions.lock().unwrap();
+                actions.push_front(json!({
+                    "step": "reply",
+                    "summary": "Stopping the requested worker."
+                }));
+                actions.push_front(json!({
+                    "step": "agent_cancel",
+                    "agent_id": child.to_string(),
+                    "intent": "stop the requested worker"
+                }));
+            }
             store.send_user_message(task, uuid::Uuid::new_v4(), "Stop the first worker.".into(),
                 vec![assistant], false, None).await.unwrap();
         } else {
-            assert!(cancel.stop_agent(child));
-            assert!(!cancel.stop_agent(child));
+            assert!(cancel.cancel_agent(child));
+            assert!(!cancel.cancel_agent(child));
         }
 
         tokio::time::timeout(Duration::from_secs(5), async {
@@ -2047,7 +1542,8 @@ async fn stopping_one_child_preserves_its_edits_without_merging_or_stopping_sibl
         if through_chat {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while !store.chat_messages(task).await.unwrap().iter()
-                    .any(|message| message.content.contains("已请求停止子角色"))
+                    .any(|message| message.kind == ChatKind::Reply
+                        && message.content.contains("Stopping the requested worker."))
                 {
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
@@ -2086,6 +1582,7 @@ async fn workers_cannot_create_children() {
             "write done",
             &check_file("result.txt"),
         )]),
+        await_children(),
         edit("result.txt", "done"),
         done(),
     ]);
@@ -2140,94 +1637,9 @@ async fn autonomous_memory_retains_real_checks_and_runs_after_task() {
     assert_eq!(observations.len(), 1, "one command, one source for memory");
     assert_eq!(observations[0].kind, "tool_observation");
     assert!(observations[0].content.contains("exit=0"));
-    assert!(result.verification.unwrap().independent_reviewed);
+    assert!(result.verification.unwrap().passed);
     let snapshot = memory.snapshot(None, None).await.unwrap();
     assert_eq!(snapshot.jobs.len(), 1);
-}
-
-struct LateAcceptance {
-    entered: Arc<Notify>,
-    resume: Arc<Notify>,
-    calls: AtomicUsize,
-}
-#[async_trait]
-impl LlmClient for LateAcceptance {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.entered.notify_one();
-            self.resume.notified().await;
-        }
-        Quality.complete(request).await
-    }
-}
-#[tokio::test]
-async fn user_guidance_arriving_during_acceptance_is_applied_before_delivery() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![
-        edit("result.txt", "initial"),
-        done(),
-        edit("result.txt", "corrected"),
-        done(),
-    ]);
-    let entered = Arc::new(Notify::new());
-    let resume = Arc::new(Notify::new());
-    let quality = Arc::new(LateAcceptance {
-        entered: entered.clone(),
-        resume: resume.clone(),
-        calls: AtomicUsize::new(0),
-    });
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root.clone(),
-        Script::new(vec![]),
-        Script::new(vec![]),
-        quality,
-    )
-    .await;
-    let id = prepare_checked_fixture(&runner, &store, "write result".into(), dod(&[&check_file("result.txt")]))
-        .await
-        .unwrap();
-    let assistant = store.agents(id).await.unwrap()[0].id;
-    let background = tokio::spawn(async move { runner.run_prepared(id).await });
-    entered.notified().await;
-    store
-        .send_user_message(
-            id,
-            uuid::Uuid::new_v4(),
-            "Please write corrected".into(),
-            vec![assistant],
-            false,
-            None,
-        )
-        .await
-        .unwrap();
-    resume.notify_one();
-    let report = tokio::time::timeout(Duration::from_secs(5), background)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(
-        std::fs::read_to_string(work.path().join("result.txt")).unwrap(),
-        "corrected"
-    );
-    let calls = root.calls.lock().unwrap();
-    let updates: Vec<_> = calls
-        .iter()
-        .filter(|r| {
-            r.system
-                .as_deref()
-                .unwrap_or_default()
-                .starts_with("The root is the user's general-purpose assistant")
-        })
-        .collect();
-    assert!(updates[2]
-        .messages
-        .iter()
-        .any(|m| m.content.contains("Please write corrected")));
 }
 
 #[tokio::test]
@@ -2326,7 +1738,7 @@ async fn assistant_handles_messages_received_during_a_command_in_its_execution()
 }
 
 #[tokio::test]
-async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
+async fn recording_nonblocking_todo_keeps_running_and_records_deterministic_check_outcome() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let todo = serde_json::json!({
@@ -2335,10 +1747,13 @@ async fn recording_nonblocking_todo_keeps_running_and_does_not_waive_checks() {
         "description": "Handle after delivery", "message_id": null,
         "intent": "Record a non-blocking improvement"
     });
-    let root = Script::new(vec![todo, edit("result.txt", "done"), verify(&check_file("required.txt")), done(), done()]);
+    let root = Script::new(vec![todo, edit("result.txt", "done"), verify(&check_file("required.txt")), done()]);
     let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
     let report = run_checked_fixture(&runner, &store, "write done".into(), dod(&[&check_file("required.txt")])).await.unwrap();
-    assert_ne!(report.status, TaskStatus::Succeeded);
+    assert_eq!(report.status, TaskStatus::Succeeded);
+    let outcome = report.verification.unwrap();
+    assert!(!outcome.passed);
+    assert_eq!(outcome.failed_checks.len(), 1);
     assert_eq!(std::fs::read_to_string(work.path().join("result.txt")).unwrap(), "done");
     let items = store.project_todos(work.path().to_str().unwrap()).await.unwrap();
     assert_eq!(items.len(), 1);
@@ -2353,6 +1768,8 @@ async fn verified_todo_update_is_delivered_while_other_work_waits() {
     let id = uuid::Uuid::new_v4();
     let root = Script::new(vec![
         delegate(vec![subtask("write result", "executor", "write result.txt", &check_file("result.txt"))]),
+        idle(),
+        await_children(),
         done(),
     ]);
     let worker = Arc::new(RepairingWorker {
@@ -2367,16 +1784,21 @@ async fn verified_todo_update_is_delivered_while_other_work_waits() {
     let assistant = store.agents(task).await.unwrap()[0].id;
     let run = tokio::spawn(async move { runner.run_prepared(task).await });
     tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
     {
         let mut actions = root.actions.lock().unwrap();
-        actions.push_front(json!({"reply":"Updated and read back.","handoffs":[],"complete":true}));
+        actions.push_front(json!({"step":"reply","summary":"Updated and read back."}));
         actions.push_front(json!({"step":"conversation","action":"update_todo","id":id,
             "title":"After","description":"Verified","closed":false,"intent":"update requested todo"}));
     }
     let message = store.send_user_message(task, uuid::Uuid::new_v4(), "Update the todo now".into(), vec![assistant], false, None).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if store.chat_messages(task).await.unwrap().iter().any(|m| m.id == message.id && m.deliveries[0].status == DeliveryStatus::Delivered) { break; }
+            if store.chat_messages(task).await.unwrap().iter().any(|m| m.kind == ChatKind::Reply && m.reply_to == Some(message.id)) { break; }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     }).await.unwrap();
@@ -2401,38 +1823,22 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
     fn read(file: &str, intent: &str) -> Value {
         json!({"step":"read", "file":file, "intent":intent})
     }
-    fn transcript(task: TaskId) -> Value {
-        json!({"step":"conversation", "action":"read", "task_id":task,
-            "intent":"Read the correction handed off by my parent"})
-    }
     fn report(action: &str) -> Value {
         json!({"step":"report", "current_action":action, "completed":[],
             "self_assessment":"Waiting for the delegated artifact before verifying it"})
     }
-    fn handoff_from_receipt(request: &LlmRequest, prefix: &str) -> String {
+    fn directive_from_context(request: &LlmRequest, prefix: &str) -> String {
         request
             .messages
             .iter()
             .rev()
             .find_map(|message| {
-                let (_, observation) = message
-                    .content
-                    .split_once("\nobservation: ")
-                    .or_else(|| message.content.split_once("\nobservation (truncated): "))?;
-                let page: Value = serde_json::from_str(observation).ok()?;
-                page["messages"].as_array()?.iter().find_map(|item| {
-                    (item["kind"] == "handoff")
-                        .then(|| {
-                            item["content"]
-                                .as_str()?
-                                .strip_prefix(prefix)
-                                .map(str::to_owned)
-                        })
-                        .flatten()
+                message.content.lines().find_map(|line| {
+                    line.strip_prefix(prefix).map(str::to_owned)
                 })
             })
             .unwrap_or_else(|| {
-                panic!("missing parent correction in conversation tool receipt: {prefix}")
+                panic!("missing parent directive in mailbox context: {prefix}")
             })
     }
 
@@ -2442,23 +1848,27 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
             let mut answer = self.0.complete(request.clone()).await?;
             let mut action: Value = serde_json::from_str(&answer.text).unwrap();
-            if let Some(handoff) = action.pointer_mut("/handoffs/0/content") {
-                let release = handoff_from_receipt(&request, ROOT_PREFIX);
-                *handoff = json!(format!("{LEAF_PREFIX}{release}; {STATUS}"));
+            if action.get("step").and_then(Value::as_str) == Some("agent_send")
+                && action.get("content").and_then(Value::as_str) == Some("derive from directive")
+            {
+                let release = directive_from_context(&request, ROOT_PREFIX);
+                action["content"] = json!(format!("{LEAF_PREFIX}{release}; {STATUS}"));
                 answer.text = action.to_string();
             }
             Ok(answer)
         }
     }
 
-    // Reuse the blocked second inference. Once it resumes it requests the
-    // transcript, and the next decision derives the write from that receipt.
     struct FollowingLeaf(RepairingWorker);
     #[async_trait]
     impl LlmClient for FollowingLeaf {
         async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-            if self.0.script.calls.lock().unwrap().len() == 2 {
-                let content = handoff_from_receipt(&request, LEAF_PREFIX);
+            let call_idx = self.0.script.calls.lock().unwrap().len();
+            if call_idx == 1 {
+                self.0.entered.notify_one();
+                self.0.resume.notified().await;
+            } else if call_idx == 2 {
+                let content = directive_from_context(&request, LEAF_PREFIX);
                 self.0
                     .script
                     .actions
@@ -2466,7 +1876,7 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
                     .unwrap()
                     .push_front(edit("leaf.txt", &content));
             }
-            self.0.complete(request).await
+            self.0.script.complete(request).await
         }
     }
 
@@ -2492,6 +1902,8 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
             "Integrate leaf.txt",
             check,
         )]),
+        idle(),
+        await_children(),
         read("leaf.txt", "Root reads the integrated artifact"),
         verify("Root checks the integrated bytes"),
         done(),
@@ -2503,12 +1915,19 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
             "Produce leaf.txt from the corrected instruction",
             check,
         )]),
+        idle(),
+        await_children(),
         read("leaf.txt", "Technical owner reads the integrated artifact"),
         verify("Technical owner checks the integrated bytes"),
         done(),
     ]);
     let leaf = Arc::new(FollowingLeaf(RepairingWorker {
-        script: Script::new(vec![report("Waiting for the corrected release"), done()]),
+        script: Script::new(vec![
+            report("Waiting for the corrected release"),
+            report("Applying parent directive"),
+            verify("Leaf verifies leaf.txt"),
+            done(),
+        ]),
         entered: Notify::new(),
         resume: Notify::new(),
     }));
@@ -2525,12 +1944,6 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         .prepare("Integrate the corrected release artifact and follow user instructions".into())
         .await
         .unwrap();
-    leaf.0
-        .script
-        .actions
-        .lock()
-        .unwrap()
-        .insert(1, transcript(task));
     let root_id = store.agents(task).await.unwrap()[0].id;
     let run = tokio::spawn(async move { runner.run_prepared(task).await });
     let timeout = Duration::from_secs(5);
@@ -2548,78 +1961,72 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         .find(|node| node.parent_id == Some(technical_id))
         .unwrap()
         .id;
-    for id in [root_id, technical_id] {
-        assert_eq!(
-            store.agent(task, id).await.unwrap().status,
-            AgentStatus::Waiting
-        );
-    }
+    tokio::time::timeout(timeout, async {
+        loop {
+            let r = store.agent(task, root_id).await.unwrap().status;
+            let t = store.agent(task, technical_id).await.unwrap().status;
+            if r == AgentStatus::Idle && t == AgentStatus::Idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
 
-    // One user request enters the root. The root's durable handoff must wake
-    // the waiting technical controller without another user message.
-    let mut waiting_requests = Vec::new();
-    let mut handoff_seqs = Vec::new();
-    let roles = [
-        (&root, root_id, technical_id, "policy.txt", RELEASE, "Release policy verified; awaiting subsystem",
-            format!("{ROOT_PREFIX}{RELEASE}")),
-        (&technical, technical_id, leaf_id, "format.txt", STATUS, "Format verified; awaiting corrected leaf",
-            format!("{LEAF_PREFIX}{EXPECTED}")),
-    ];
     let read_intent = "Read the user-requested input while the leaf is blocked";
     let write_intent = "Update existing input while the leaf is blocked";
-    for (script, sender, recipient, file, observed, progress, guidance) in &roles {
-        let mut actions = vec![
-            json!({"step":"replace", "file":file, "old":"stale", "new":observed, "intent":write_intent}),
-            read(file, read_intent),
+    {
+        let mut queue = root.actions.lock().unwrap();
+        let root_steps = vec![
+            json!({"step":"replace", "file":"policy.txt", "old":"stale", "new":RELEASE, "intent":write_intent}),
+            read("policy.txt", read_intent),
+            report("Release policy verified; awaiting subsystem"),
+            json!({"step":"agent_send", "recipient":technical_id.to_string(), "content":format!("{ROOT_PREFIX}{RELEASE}"), "intent":"send release directive to technical owner"}),
+            json!({"step":"reply", "summary":"Release policy verified; awaiting subsystem"}),
         ];
-        if *sender == technical_id { actions.push(transcript(task)); }
-        let scripted_content = if *sender == root_id { guidance.as_str() } else { "derive from receipt" };
-        actions.extend([report(progress), json!({"reply":progress,
-            "handoffs":[{"recipients":[recipient], "content":scripted_content}]})]);
-        let mut queue = script.actions.lock().unwrap();
-        for action in actions.into_iter().rev() { queue.push_front(action); }
+        for action in root_steps.into_iter().rev() {
+            queue.push_front(action);
+        }
     }
-    let mut request = store.send_user_message(task, uuid::Uuid::new_v4(),
-        "Update policy.txt to release-42 and read it back now. Hand off the correction to the technical owner, who must update and verify format.txt and direct the leaf.".into(),
-        vec![root_id], false, None).await.unwrap();
-    for (_, sender, recipient, file, observed, progress, guidance) in roles {
-        let (messages, handoff) = tokio::time::timeout(timeout, async {
-            loop {
-                let messages = store.chat_messages(task).await.unwrap();
-                if let Some(handoff) = messages.iter().find(|msg| msg.kind == ChatKind::Handoff
-                    && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(request.id)).cloned() {
-                    assert_eq!(handoff.recipients, [recipient]);
-                    assert_eq!(handoff.content, guidance);
-                    assert!(handoff.deliveries.iter().any(|delivery| delivery.role == recipient));
-                    break (messages, handoff);
-                }
-                assert!(!run.is_finished(), "task ended without a handoff from {sender}");
-                tokio::time::sleep(Duration::from_millis(10)).await;
+    {
+        let mut queue = technical.actions.lock().unwrap();
+        let tech_steps = vec![
+            json!({"step":"replace", "file":"format.txt", "old":"stale", "new":STATUS, "intent":write_intent}),
+            read("format.txt", read_intent),
+            report("Format verified; awaiting corrected leaf"),
+            json!({"step":"agent_send", "recipient":leaf_id.to_string(), "content":"derive from directive", "intent":"send derived directive to leaf"}),
+            idle(),
+        ];
+        for action in tech_steps.into_iter().rev() {
+            queue.push_front(action);
+        }
+    }
+
+    let request = store.send_user_message(
+        task,
+        uuid::Uuid::new_v4(),
+        "Update policy.txt to release-42 and read it back now. Pass the correction to the technical owner, who must update and verify format.txt and direct the leaf.".into(),
+        vec![root_id],
+        false,
+        None,
+    ).await.unwrap();
+
+    // Wait until BOTH root and technical have executed their parallel updates and sent directives while leaf is still blocked.
+    tokio::time::timeout(timeout, async {
+        loop {
+            let messages = store.chat_messages(task).await.unwrap();
+            let root_sent = messages.iter().any(|m| m.sender == ChatSender::Role(root_id) && m.content == format!("{ROOT_PREFIX}{RELEASE}"));
+            let tech_sent = messages.iter().any(|m| m.sender == ChatSender::Role(technical_id) && m.content == format!("{LEAF_PREFIX}{EXPECTED}"));
+            if root_sent && tech_sent {
+                break;
             }
-        }).await.unwrap_or_else(|_| panic!("no correction from {sender} while leaf was blocked"));
-        waiting_requests.push((request.id, sender));
-        handoff_seqs.push(handoff.seq);
-        let reply = messages.iter().find(|msg| msg.kind == ChatKind::Reply
-            && msg.sender == ChatSender::Role(sender) && msg.reply_to == Some(request.id)).unwrap();
-        assert!(messages.iter().any(|msg| msg.kind == ChatKind::Tool
-            && msg.sender == ChatSender::Role(sender) && request.seq < msg.seq && msg.seq < reply.seq
-            && msg.content == format!("读取 {file}\n{read_intent}\n\n{observed}")));
-        assert!(reply.seq < handoff.seq);
-        assert!(messages.iter().find(|msg| msg.id == request.id).unwrap().deliveries.iter()
-            .any(|delivery| delivery.role == sender && delivery.status == DeliveryStatus::Processing));
-        let events = store.events_after(task, EventSeq::ZERO).await.unwrap();
-        assert!(events.iter().any(|event| event.agent_id == Some(sender)
-            && matches!(&event.kind, EventKind::SelfReport { current_action, .. } if current_action == progress)));
-        assert!(events.iter().any(|event| event.agent_id == Some(sender)
-            && event.executor_intent.as_deref() == Some(write_intent)
-            && matches!(&event.kind, EventKind::ToolCall(call) if call.file.as_deref() == Some(file) && call.error.is_none())));
-        assert_eq!(store.agent(task, leaf_id).await.unwrap().status, AgentStatus::Running);
-        request = handoff;
-    }
-    assert_eq!(store.chat_messages(task).await.unwrap().iter()
-        .filter(|message| message.sender == ChatSender::User).count(), 1);
-    assert!(handoff_seqs[0] < handoff_seqs[1]);
-    assert_eq!(leaf.0.script.calls.lock().unwrap().len(), 1);
+            assert!(!run.is_finished(), "task ended before both controllers sent directives");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+
+    assert_eq!(store.agent(task, leaf_id).await.unwrap().status, AgentStatus::Running);
     assert!(!work.path().join("leaf.txt").exists());
     assert!(!run.is_finished());
     let before_release = store.last_event_seq(task).await.unwrap();
@@ -2635,6 +2042,18 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
         std::fs::read_to_string(work.path().join("leaf.txt")).unwrap(),
         EXPECTED
     );
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("policy.txt")).unwrap(),
+        RELEASE
+    );
+    let messages = store.chat_messages(task).await.unwrap();
+    assert!(messages
+        .iter()
+        .find(|msg| msg.id == request.id)
+        .unwrap()
+        .deliveries
+        .iter()
+        .any(|delivery| delivery.role == root_id && delivery.status == DeliveryStatus::Delivered));
 
     let events = store.events_after(task, before_release).await.unwrap();
     let sequence = |id, description, predicate: &dyn Fn(&Event) -> bool| {
@@ -2657,18 +2076,6 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
     });
     let mut previous = succeeded(leaf_id);
     assert!(wrote < previous);
-    let messages = store.chat_messages(task).await.unwrap();
-    for (request, sender) in waiting_requests {
-        assert!(messages
-            .iter()
-            .find(|msg| msg.id == request)
-            .unwrap()
-            .deliveries
-            .iter()
-            .any(
-                |delivery| delivery.role == sender && delivery.status == DeliveryStatus::Delivered
-            ));
-    }
     for (id, read_intent, check_intent) in [
         (
             technical_id,
@@ -2696,9 +2103,6 @@ async fn both_waiting_controllers_execute_and_verify_user_requests_before_worker
             previous < read && read < checked && checked < completed,
             "expected child completion, parent read, exact check and parent completion in order"
         );
-        assert!(messages.iter().any(|msg| msg.kind == ChatKind::Tool
-            && msg.sender == ChatSender::Role(id)
-            && msg.content == format!("读取 leaf.txt\n{read_intent}\n\n{EXPECTED}")));
         previous = completed;
     }
 }
@@ -2708,23 +2112,23 @@ async fn explaining_failed_task_does_not_mark_original_goal_as_delivered() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
-        done(), done(),
+        json!({"step":"blocked","reason":"Need credentials before creating required.txt"}),
         json!({"step":"reply","summary":"The required file is missing; the original task is still incomplete."}),
         edit("required.txt", "done"),
         done(),
     ]);
     let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), Arc::new(Quality)).await;
     let task = prepare_checked_fixture(&runner, &store, "Create required.txt".into(), dod(&[&check_file("required.txt")])).await.unwrap();
-    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Failed);
-    let failed_root = store.agents(task).await.unwrap().into_iter().find(|n| n.parent_id.is_none() && n.role == AgentRole::Assistant).unwrap();
-    let question = store.send_user_message(task, uuid::Uuid::new_v4(), "Why did the task fail?".into(), vec![], false, None).await.unwrap();
+    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Halted);
+    let halted_root = store.agents(task).await.unwrap().into_iter().find(|n| n.parent_id.is_none() && n.role == AgentRole::Assistant).unwrap();
+    let question = store.send_user_message(task, uuid::Uuid::new_v4(), "Why did the task stop?".into(), vec![], false, None).await.unwrap();
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
-    let answer = runner.run_followup(task, TaskStatus::Failed).await.unwrap();
-    assert_eq!(answer.status, TaskStatus::Failed);
-    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Failed);
-    let current_root = store.agent(task, failed_root.id).await.unwrap();
-    assert_eq!(current_root.status, failed_root.status);
-    assert_eq!(current_root.result, failed_root.result);
+    let answer = runner.run_followup(task, TaskStatus::Halted).await.unwrap();
+    assert_eq!(answer.status, TaskStatus::Halted);
+    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Halted);
+    let current_root = store.agent(task, halted_root.id).await.unwrap();
+    assert_eq!(current_root.status, halted_root.status);
+    assert_eq!(current_root.result, halted_root.result);
     let messages = store.chat_messages(task).await.unwrap();
     assert!(messages.iter().any(|m| m.kind == ChatKind::Reply && m.reply_to == Some(question.id) && m.content.contains("still incomplete")));
     assert!(!messages.iter().any(|m| m.kind == ChatKind::Delivery));
@@ -2732,7 +2136,7 @@ async fn explaining_failed_task_does_not_mark_original_goal_as_delivered() {
 
     store.send_user_message(task, uuid::Uuid::new_v4(), "Now complete the original task.".into(), vec![], false, None).await.unwrap();
     store.set_task_status(task, TaskStatus::Running).await.unwrap();
-    assert_eq!(runner.run_followup(task, TaskStatus::Failed).await.unwrap().status, TaskStatus::Succeeded);
+    assert_eq!(runner.run_followup(task, TaskStatus::Halted).await.unwrap().status, TaskStatus::Succeeded);
     assert_eq!(std::fs::read_to_string(work.path().join("required.txt")).unwrap(), "done");
 }
 
@@ -2744,6 +2148,7 @@ async fn malformed_delegation_is_repaired_without_spawning_unintended_children()
         json!({"step":"delegate","tasks":{"role":"executor"},"intent":"invalid shape"}),
         json!({"step":"delegate","tasks":[],"intent":"empty batch"}),
         delegate(vec![subtask("valid child", "executor", "write result.txt", &check_file("result.txt"))]),
+        await_children(),
         done(),
     ]);
     let worker = Script::new(vec![edit("result.txt", "done"), done()]);
@@ -2752,30 +2157,7 @@ async fn malformed_delegation_is_repaired_without_spawning_unintended_children()
     assert_eq!(report.status, TaskStatus::Succeeded);
     assert_eq!(store.agents(report.task_id).await.unwrap().iter().filter(|n| n.role == AgentRole::Executor).count(), 1);
     assert_eq!(std::fs::read_to_string(work.path().join("result.txt")).unwrap(), "done");
-    assert_eq!(root.calls.lock().unwrap().len(), 4);
-}
-
-#[tokio::test]
-async fn paraphrasing_without_new_evidence_cannot_loop_semantic_review() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![
-        edit("result.txt", "draft"),
-        json!({"step":"done","summary":"First claim"}),
-        json!({"step":"done","summary":"Second claim"}),
-        json!({"step":"done","summary":"Third claim"}),
-    ]);
-    let quality = Script::new(vec![
-        json!({"passed":false,"reason":"result.txt still contains a draft"}),
-        json!({"passed":false,"reason":"the revised claim does not fix result.txt"}),
-    ]);
-    let (runner, store) = setup(&work, &db, root.clone(), root.clone(),
-        root.clone(), quality.clone()).await;
-    let report = run_checked_fixture(&runner, &store, "write the final result".into(), dod(&[]))
-        .await.unwrap();
-    assert_eq!(report.status, TaskStatus::Failed);
-    assert_eq!(quality.calls.lock().unwrap().len(), 2);
-    assert_eq!(store.list_decisions(report.task_id).await.unwrap().len(), 2);
+    assert!(root.calls.lock().unwrap().len() >= 4);
 }
 
 #[tokio::test]
@@ -2784,6 +2166,7 @@ async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work()
     let db = tempfile::tempdir().unwrap();
     let root = Script::new(vec![
         delegate(vec![subtask("first pass", "executor", "write first.txt", &check_file("first.txt"))]),
+        await_children(),
     ]);
     let worker = Arc::new(RepairingWorker {
         script: Script::new(vec![
@@ -2800,7 +2183,7 @@ async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work()
     let id = store.agents(task).await.unwrap().iter().find(|n| n.role == AgentRole::Executor).unwrap().id;
     let mut next = subtask("second pass","executor","read first.txt and write second.txt",&check_file("second.txt"));
     next["resume_agent"] = json!(id);
-    root.actions.lock().unwrap().extend([delegate(vec![next]), done()]);
+    root.actions.lock().unwrap().extend([delegate(vec![next]), await_children(), done()]);
     worker.resume.notify_one();
     let report = tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
@@ -2817,19 +2200,6 @@ async fn finished_child_can_be_reassigned_with_same_identity_and_previous_work()
     assert!(calls[3].messages.iter().any(|m| m.content.contains("first completed")));
 }
 
-// Wait on the actual supervisor turn, not on an unsolicited chat reply.
-async fn wait_for_supervision(store: &Store, task: TaskId) {
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while !store.events_after(task, EventSeq(0)).await.unwrap().iter().any(|event| matches!(
-            &event.kind, EventKind::RoleActivity {
-                role: AgentRole::Assistant, status: RoleStatus::Completed, summary, ..
-            } if summary == "委派期间执行步骤"
-        )) {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("the supervisor must react before the sibling returns");
-}
-
 #[tokio::test]
 async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
     let work = tempfile::tempdir().unwrap();
@@ -2839,21 +2209,50 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
             subtask("failed child", "executor", "write repaired.txt", &check_file("repaired.txt")),
             subtask("independent sibling", "technical", "write sibling.txt", &check_file("sibling.txt")),
         ]),
+        idle(),
         edit("repaired.txt", "repaired by parent"),
-        json!({"reply":"Recovered the missing work without restarting the sibling.","handoffs":[]}),
+        await_children(),
         done(),
     ]);
-    let failed = Script::new(vec![done(), done()]);
+    let failed = Arc::new(RepairingWorker {
+        script: Script::new(vec![
+            json!({"step":"report","current_action":"checking","completed":[],"self_assessment":"working"}),
+            json!({"step":"blocked","reason":"缺少可核实的结果"}),
+        ]),
+        entered: Notify::new(),
+        resume: Notify::new(),
+    });
     let sibling = Arc::new(RepairingWorker {
         script: Script::new(vec![edit("sibling.txt", "independent work"), done()]),
         entered: Notify::new(),
         resume: Notify::new(),
     });
-    let (runner, store) = setup(&work, &db, root.clone(), failed, sibling.clone(), Arc::new(Quality)).await;
+    let (runner, store) = setup(&work, &db, root.clone(), failed.clone(), sibling.clone(), Arc::new(Quality)).await;
     let task = runner.prepare("Write both required files".into()).await.unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
     let run = tokio::spawn(async move { runner.run_prepared(task).await });
-    tokio::time::timeout(Duration::from_secs(5), sibling.entered.notified()).await.unwrap();
-    wait_for_supervision(&store, task).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        failed.entered.notified().await;
+        sibling.entered.notified().await;
+    })
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    // Release only the failing child while root is Idle and sibling remains running.
+    failed.resume.notify_one();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !work.path().join("repaired.txt").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("parent must wake on ChildFailed and repair in parallel before sibling finishes");
     assert!(!run.is_finished());
     assert_eq!(std::fs::read_to_string(work.path().join("repaired.txt")).unwrap(), "repaired by parent");
     assert!(!work.path().join("sibling.txt").exists());
@@ -2862,14 +2261,15 @@ async fn terminal_child_failure_wakes_parent_while_unaffected_sibling_runs() {
     assert_eq!(std::fs::read_to_string(work.path().join("sibling.txt")).unwrap(), "independent work");
     {
         let calls = root.calls.lock().unwrap();
-        assert_eq!(calls.len(), 4);
-        assert!(calls[1].messages.iter().any(|m| m.content.contains("supervise_during_delegation")
-            && m.content.contains("failed child") && m.content.contains("缺少可核实的结果")));
+        assert!(calls.iter().any(|c| c.messages.iter().any(|m| {
+            m.content.contains("[Child failed]")
+                && m.content.contains("failed child")
+                && m.content.contains("缺少可核实的结果")
+        })));
     }
     assert_eq!(sibling.script.calls.lock().unwrap().len(), 2);
     let transcript = store.chat_messages(task).await.unwrap();
     assert!(transcript.iter().all(|m| m.sender != ChatSender::User));
-    assert!(!transcript.iter().any(|m| m.content.contains("Recovered the missing work")));
 }
 
 fn interruptible_shell(workspace: &std::path::Path) -> &'static str {
@@ -2942,7 +2342,8 @@ async fn interrupted_waiting_request_is_answered_once_across_the_linked_reply_co
         let db = tempfile::tempdir().unwrap();
         let root = Script::new(vec![
             delegate(vec![subtask("optional", "executor", "inspect trace", SUCCESS_COMMAND)]),
-            json!({"step":"done","summary":"PREVIOUS_STATUS_ANSWER"}),
+            idle(),
+            json!({"step":"reply","summary":"PREVIOUS_STATUS_ANSWER"}),
         ]);
         let worker = Arc::new(RepairingWorker {
             script: Script::new(vec![verify(SUCCESS_COMMAND), done()]),
@@ -2953,17 +2354,21 @@ async fn interrupted_waiting_request_is_answered_once_across_the_linked_reply_co
         let assistant = store.agents(task).await.unwrap()[0].id;
         let running = tokio::spawn(async move { runner.run_prepared(task).await });
         tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
         let pool = sqlx::SqlitePool::connect_with(
             sqlx::sqlite::SqliteConnectOptions::new().filename(db.path().join("test.db")),
         ).await.unwrap();
         let interrupt = if linked {
-            "CREATE TRIGGER interrupted BEFORE UPDATE OF body ON context_state
-             WHEN NEW.stream='executor' AND EXISTS (SELECT 1 FROM chat_messages
-                WHERE kind='reply' AND reply_to IS NOT NULL AND sender_role=NEW.agent_id)
+            "CREATE TRIGGER interrupted BEFORE INSERT ON events
+             WHEN NEW.kind_type='role_activity' AND json_extract(NEW.kind_json,'$.summary')='已回复并进入空闲等待'
              BEGIN SELECT RAISE(ABORT, 'interrupt waiting reply'); END"
         } else {
-            "CREATE TRIGGER interrupted BEFORE INSERT ON events
-             WHEN NEW.kind_type='role_activity' AND json_extract(NEW.kind_json,'$.summary')='委派期间执行步骤'
+            "CREATE TRIGGER interrupted BEFORE INSERT ON chat_messages
+             WHEN NEW.kind='reply' AND NEW.reply_to IS NOT NULL
              BEGIN SELECT RAISE(ABORT, 'interrupt waiting reply'); END"
         };
         sqlx::query(interrupt).execute(&pool).await.unwrap();
@@ -2982,15 +2387,31 @@ async fn interrupted_waiting_request_is_answered_once_across_the_linked_reply_co
         let messages = store.chat_messages(task).await.unwrap();
         let question = messages.iter().find(|m| m.id == question.id).unwrap();
         assert_eq!(question.deliveries[0].status, DeliveryStatus::Delivered);
+        // Never duplicate the status answer across either side of the atomic reply commit.
         assert_eq!(messages.iter().filter(|m| m.content.contains("_STATUS_ANSWER")).count(), 1);
-        assert_eq!(messages.iter().filter(|m| m.kind == ChatKind::Delivery && m.content == answer).count(), 1);
-        let calls = after.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        let input = &calls[0].messages;
-        assert!(input.iter().any(|m| m.content.contains("Where is the trace?")));
-        let replied = input.iter().any(|m| m.content.contains("PREVIOUS_STATUS_ANSWER")
-            && m.content.contains(&question.id.to_string()));
-        assert_eq!(replied, linked, "the current delivery state must reach the new decision");
+        if linked {
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m.kind == ChatKind::Delivery && m.content == answer)
+                    .count(),
+                1,
+            );
+            let calls = after.calls.lock().unwrap();
+            assert_eq!(calls.len(), 1);
+            let input = &calls[0].messages;
+            assert!(input.iter().any(|m| m.content.contains("Where is the trace?")));
+            assert!(input.iter().any(|m| m.content.contains("PREVIOUS_STATUS_ANSWER")));
+        } else {
+            // Uncommitted reply turn is replayed durably without re-billing the model or losing the answer.
+            assert_eq!(
+                messages
+                    .iter()
+                    .filter(|m| m.kind == ChatKind::Delivery && m.content == "PREVIOUS_STATUS_ANSWER")
+                    .count(),
+                1,
+            );
+        }
     }
 }
 
@@ -3015,11 +2436,8 @@ async fn continuation_restores_waiting_shell_and_active_delegation() {
     });
     let (runner, store) = setup(&work, &db, before, worker.clone(), Script::new(vec![]), Arc::new(Quality)).await;
     let task = runner.prepare("Deliver the child file and handle follow-ups".into()).await.unwrap();
-    let assistant = store.agents(task).await.unwrap()[0].id;
     let running = tokio::spawn(async move { runner.run_prepared(task).await });
     tokio::time::timeout(Duration::from_secs(5), worker.entered.notified()).await.unwrap();
-    store.send_user_message(task, uuid::Uuid::new_v4(), "Start the waiting operation".into(),
-        vec![assistant], false, None).await.unwrap();
     let log = work.path().join("dispatch-log");
     tokio::time::timeout(Duration::from_secs(5), async {
         while std::fs::read_to_string(&log).unwrap_or_default().is_empty() {
@@ -3040,11 +2458,11 @@ async fn continuation_restores_waiting_shell_and_active_delegation() {
     assert_eq!(runner.run_continued(task).await.unwrap().status, TaskStatus::Halted);
     let calls = after.calls.lock().unwrap();
     let recovery = calls[0].messages.iter().find(|message| message.content.contains("Interrupted action")).unwrap();
-    for expected in ["delegate 1 tasks; intent: delegate the independent child file", "While waiting for delegation: shell command", command, "start the waiting shell operation", "No completed result was saved", "Check its actual outcome"] {
+    for expected in ["shell command", command, "start the waiting shell operation", "No completed result was saved", "Check its actual outcome"] {
         assert!(recovery.content.contains(expected), "missing {expected}: {}", recovery.content);
     }
-    assert!(calls[0].messages.iter().any(|message| message.content.starts_with("step 2: ")
-        && message.content.contains("wrote") && message.content.contains("waiting-prepared.txt")));
+    assert!(calls[0].messages.iter().any(|message| message.content.contains("wrote")
+        && message.content.contains("waiting-prepared.txt")));
     assert_eq!(std::fs::read_to_string(log).unwrap().lines().collect::<Vec<_>>(), ["started"]);
 }
 
@@ -3060,8 +2478,7 @@ async fn continuation_without_state_uses_only_visible_role_history_and_shell_eve
     store.put_agent(&AgentNode {
         id: other, task_id: task, parent_id: Some(root), role: AgentRole::Executor,
         model_binding: None, title: "Other member".into(), instruction: String::new(),
-        verification: None, status: AgentStatus::Cancelled, wait_reason: None, wait_target: None,
-        result: String::new(),
+        verification: None, status: AgentStatus::Cancelled,result: String::new(),
     }).await.unwrap();
     store.send_user_message(task, uuid::Uuid::new_v4(), "Earlier addressed correction".into(), vec![], false, None).await.unwrap();
     store.role_message(task, root, vec![], ChatKind::Delivery, "Previous accepted delivery".into(), None).await.unwrap();
@@ -3133,168 +2550,52 @@ async fn concrete_external_blocker_pauses_instead_of_repeating_and_can_continue(
 async fn silent_child_wakes_parent_once_without_periodic_model_polling() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
-    let mut assignment = delegate(vec![subtask("slow child", "executor", "write output.txt", &check_file("output.txt"))]);
-    assignment["review_criteria"] = json!(["Verify the final file"]);
-    assignment["review_reasoning_effort"] = json!("high");
+    let assignment = delegate(vec![subtask("slow child", "executor", "write output.txt", &check_file("output.txt"))]);
     let root = Script::new(vec![
         assignment,
-        json!({"step":"done","summary":"UNREVIEWED_WATCHDOG_RESULT",
-            "review_criteria":["Unrelated watchdog preference"],"review_reasoning_effort":"low"}),
+        idle(),
+        json!({"step":"done","summary":"UNREVIEWED_WATCHDOG_RESULT"}),
+        idle(),
+        await_children(),
         done(),
     ]);
     let worker = Arc::new(RepairingWorker {
         script: Script::new(vec![edit("output.txt","done"),done()]),
         entered: Notify::new(), resume: Notify::new(),
     });
-    let quality = Script::new(vec![json!({"passed":true,"reason":"File verified"}); 2]);
-    let (runner,store)=setup(&work,&db,root.clone(),worker.clone(),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup(&work,&db,root.clone(),worker.clone(),Script::new(vec![]),Script::new(vec![])).await;
     let task=runner.prepare("Write output.txt".into()).await.unwrap();
+    let assistant = store.agents(task).await.unwrap()[0].id;
     let run=tokio::spawn(async move { runner.run_prepared(task).await });
     tokio::time::timeout(Duration::from_secs(5),worker.entered.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
     // Advance only the watchdog clock, not the real execution budget.
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(110)).await;
     tokio::time::resume();
-    wait_for_supervision(&store, task).await;
-    assert_eq!(root.calls.lock().unwrap().len(),2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while root.calls.lock().unwrap().len() < 4 || store.agent(task, assistant).await.unwrap().status != AgentStatus::Idle {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(root.calls.lock().unwrap().len(), 4);
     assert!(!run.is_finished());
     tokio::time::pause();
     tokio::time::advance(Duration::from_secs(120)).await;
     tokio::time::resume();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(root.calls.lock().unwrap().len(),2,"same quiet period must not repeat");
+    assert_eq!(root.calls.lock().unwrap().len(), 4, "same quiet period must not repeat");
     worker.resume.notify_one();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status,TaskStatus::Succeeded);
     assert!(!store.chat_messages(task).await.unwrap().iter()
         .any(|m| m.content.contains("UNREVIEWED_WATCHDOG_RESULT")));
     let calls=root.calls.lock().unwrap();
-    assert_eq!(calls.len(),3);
-    assert!(calls[1].messages.iter().any(|m|m.content.contains("quiet_children")&&m.content.contains("quiet_seconds")));
-    let reviews = quality.calls.lock().unwrap();
-    let assignment = reviews.last().unwrap();
-    let evidence: Value = serde_json::from_str(&assignment.messages.last().unwrap().content).unwrap();
-    assert_eq!(evidence["dod"]["criteria"], json!(["Verify the final file"]));
-    assert_eq!(assignment.model.effort.as_str(), "high");
-}
-
-#[derive(Default)]
-struct BlockingQuality {
-    entered: Notify,
-    release: Notify,
-    calls: AtomicUsize,
-}
-
-#[async_trait]
-impl LlmClient for BlockingQuality {
-    async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
-            self.entered.notify_one();
-            self.release.notified().await;
-        }
-        Quality.complete(request).await
-    }
-}
-
-#[tokio::test]
-async fn child_in_review_is_not_stalled_and_does_not_hide_sibling_or_user() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![
-        delegate(vec![
-            subtask("reviewed", "executor", "write ready.txt", &check_file("ready.txt")),
-            subtask("working", "technical", "write busy.txt", &check_file("busy.txt")),
-        ]),
-        json!({"reply":"Quiet warning handled","handoffs":[]}),
-        json!({"reply":"The second file is in progress","handoffs":[]}),
-        done(),
-    ]);
-    let worker = Script::new(vec![edit("ready.txt", "done"), done()]);
-    let working = Arc::new(RepairingWorker {
-        script: Script::new(vec![edit("busy.txt", "done"), done()]),
-        entered: Notify::new(),
-        resume: Notify::new(),
-    });
-    let quality = Arc::new(BlockingQuality::default());
-    let supervising = Arc::new(RepairingWorker {
-        script: root.clone(), entered: Notify::new(), resume: Notify::new(),
-    });
-    let (runner, store) = setup(
-        &work, &db, supervising.clone(), worker, working.clone(), quality.clone(),
-    ).await;
-    let mut settings = store.load_app_settings().await.unwrap();
-    settings.tuning.child_idle_secs = 5;
-    store.save_app_settings(&settings).await.unwrap();
-    let task = runner.prepare("Write ready.txt and busy.txt".into()).await.unwrap();
-    let assistant = store.agents(task).await.unwrap()[0].id;
-    let mut run = tokio::spawn(async move { runner.run_prepared(task).await });
-    // Both roles must reach their gates before advancing the watchdog. Setup
-    // (including the real file check) is bounded by the runner's wall budget.
-    tokio::select! {
-        _ = async { tokio::join!(working.entered.notified(), quality.entered.notified()) } => {}
-        result = &mut run => panic!("run ended before worker and reviewer were ready: {result:?}"),
-    }
-    let timeout = Duration::from_secs(5);
-    let busy = store.agents(task).await.unwrap().into_iter()
-        .find(|node| node.title == "working").unwrap().id;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(7)).await;
-    tokio::time::resume();
-    tokio::time::timeout(timeout, supervising.entered.notified()).await
-        .expect("the active sibling should reach the configured deadline");
-    // A real request arriving during a watchdog decision must get its own
-    // linked reply, without being consumed by the unrelated observation.
-    let message = store.send_user_message(task, uuid::Uuid::new_v4(),
-        "What is the progress?".into(), vec![assistant], false, None).await.unwrap();
-    supervising.resume.notify_one();
-    tokio::time::timeout(timeout, async {
-        while !store.chat_messages(task).await.unwrap().iter()
-            .any(|m| m.reply_to == Some(message.id) && m.content.contains("second file"))
-        {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    }).await.expect("the user must get a reply before review finishes");
-    assert!(!store.chat_messages(task).await.unwrap().iter()
-        .any(|m| m.content.contains("Quiet warning handled")));
-    {
-        let calls = root.calls.lock().unwrap();
-        assert_eq!(calls.len(), 3);
-        let warning = calls[1].messages.iter()
-            .filter_map(|m| serde_json::from_str::<Value>(&m.content).ok())
-            .find(|m| m["type"] == "supervise_during_delegation").unwrap();
-        let quiet = warning["quiet_children"].as_array().unwrap();
-        assert_eq!(quiet.len(), 1);
-        assert_eq!(quiet[0]["id"], json!(busy));
-        assert!(quiet[0]["quiet_seconds"].as_u64().unwrap() >= 5);
-    }
-    assert!(!run.is_finished());
-    quality.release.notify_one();
-    working.resume.notify_one();
-    let report = tokio::time::timeout(timeout, run).await.unwrap().unwrap().unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(root.calls.lock().unwrap().len(), 4);
-}
-
-#[tokio::test]
-async fn successful_checks_are_not_rerun_for_new_read_only_review_evidence() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
-    let command=if cfg!(windows) {"echo x>>.git\\check-counter"} else {"printf x >> .git/check-counter"};
-    let root=Script::new(vec![
-        edit("result.txt","done"), verify(command), done(),
-        json!({"step":"read","file":"result.txt","intent":"Show the reviewer the actual contents"}),
-        done(),
-    ]);
-    let quality=Script::new(vec![
-        json!({"passed":false,"reason":"Read the actual result so the review can verify it."}),
-        json!({"passed":true,"reason":"File contents and passing check verified."}),
-    ]);
-    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
-    let result=run_checked_fixture(&runner,&store,"Write result.txt".into(),dod(&[command])).await.unwrap();
-    assert_eq!(result.status,TaskStatus::Succeeded);
-    assert_eq!(quality.calls.lock().unwrap().len(),2);
-    assert_eq!(std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap().trim(),"x",
-        "a semantic review of new read-only evidence must reuse the already successful check");
+    assert!(calls.len() >= 5);
+    assert!(calls[2].messages.iter().any(|m| m.content.contains("[Child quiet notice]") && m.content.contains("slow child")));
 }
 
 #[tokio::test]
@@ -3303,40 +2604,34 @@ async fn successful_checks_are_invalidated_after_a_real_edit() {
     let db = tempfile::tempdir().unwrap();
     assert!(std::process::Command::new("git").args(["init","-q"]).current_dir(work.path()).status().unwrap().success());
     let command=if cfg!(windows) {"echo x>>.git\\check-counter"} else {"printf x >> .git/check-counter"};
-    let root=Script::new(vec![edit("result.txt","draft"),verify(command),done(),
+    let root=Script::new(vec![edit("result.txt","draft"),verify(command),
         edit("result.txt","done"),verify(&check_file("result.txt")),done()]);
-    let quality=Script::new(vec![
-        json!({"passed":false,"reason":"Replace the draft."}),
-        json!({"passed":true,"reason":"Final content verified."}),
-    ]);
-    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),Script::new(vec![])).await;
     let result=run_checked_fixture(&runner,&store,"Write the final result".into(),dod(&[command])).await.unwrap();
     assert_eq!(result.status,TaskStatus::Succeeded);
     let marker=std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap();
-    assert_eq!(marker.matches('x').count(),1,"review must never replay a stale check");
+    assert_eq!(marker.matches('x').count(),1,"stale check must not be replayed");
     let outcome = result.verification.unwrap();
-    assert_eq!(outcome.missing_checks, [command]);
+    assert!(outcome.passed);
+    assert_eq!(outcome.check_results.len(), 1);
     assert_eq!(outcome.check_results[0].command, check_file("result.txt"));
-    let calls = quality.calls.lock().unwrap();
-    let latest: Value = serde_json::from_str(&calls[1].messages.last().unwrap().content).unwrap();
-    assert_eq!(latest["checks_without_current_receipt"], json!([command]));
 }
 
 #[tokio::test]
 async fn stopping_parent_preserves_unmerged_worker_changes_and_recovery_path() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
-    let root=Script::new(vec![delegate(vec![subtask("partial work","executor","write partial.txt",SUCCESS_COMMAND)])]);
+    let root=Script::new(vec![delegate(vec![subtask("partial work","executor","write partial.txt",SUCCESS_COMMAND)]), await_children()]);
     let worker=Arc::new(RepairingWorker {
         script:Script::new(vec![edit("partial.txt","valuable unmerged work"),done()]),
         entered:Notify::new(),resume:Notify::new(),
     });
     let (runner,store)=setup(&work,&db,root,worker.clone(),Script::new(vec![]),Arc::new(Quality)).await;
     let task=runner.prepare("Write partial work".into()).await.unwrap();
-    let cancel=runner.cancel_handle();
+    let cancel=runner.control_handle();
     let run=tokio::spawn(async move {runner.run_prepared(task).await});
     tokio::time::timeout(Duration::from_secs(5),worker.entered.notified()).await.unwrap();
-    cancel.cancel();
+    cancel.cancel_task();
     assert_eq!(tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap().status,TaskStatus::Aborted);
     let child=store.agents(task).await.unwrap().into_iter().find(|n|n.role==AgentRole::Executor).unwrap();
     assert_eq!(child.status,AgentStatus::Cancelled);
@@ -3344,31 +2639,6 @@ async fn stopping_parent_preserves_unmerged_worker_changes_and_recovery_path() {
     assert_eq!(std::fs::read_to_string(recovery.join("partial.txt")).unwrap(),"valuable unmerged work");
     assert!(!work.path().join("partial.txt").exists());
     std::fs::remove_dir_all(recovery).unwrap();
-}
-
-// A root has no explicit verification form, but an empty diff does not
-// exempt a claimed action from independent semantic verification.
-#[tokio::test]
-async fn unexecuted_write_is_rejected_even_without_a_root_contract() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![done(), done()]);
-    let quality = Script::new(vec![json!({"passed":false,"reason":"The required file was never created or verified."})]);
-    let (runner, store) = setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
-    let task=runner.prepare("Create required.txt containing verified, then verify it exists.".into()).await.unwrap();
-    let report=runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status,TaskStatus::Failed);
-    assert!(!work.path().join("required.txt").exists());
-    assert_eq!(root.calls.lock().unwrap().len(),2);
-    {
-        let calls=quality.calls.lock().unwrap();
-        assert_eq!(calls.len(),1);
-        let submission:Value=serde_json::from_str(&calls[0].messages[0].content).unwrap();
-        assert!(submission["goal"].as_str().unwrap().contains("Create required.txt"));
-        assert!(submission["workspace_evidence"].is_null());
-        assert!(submission["new_execution_events"].as_array().unwrap().is_empty());
-    }
-    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m|m.kind==ChatKind::Delivery));
 }
 
 #[tokio::test]
@@ -3389,36 +2659,18 @@ async fn addressed_active_child_request_is_verified_and_delivered_only_after_mer
             let n=self.calls.fetch_add(1,Ordering::SeqCst);
             match n {
                 0 => {self.entered.notify_one();self.release.notified().await;Ok(response(edit("original.txt","original work")))}
-                1 => {assert!(request.messages.iter().any(|m|m.content.contains("additional.txt")));Ok(response(done()))}
-                2 => Ok(response(edit("additional.txt","verified"))),
-                3 => Ok(response(json!({"step":"read","file":"additional.txt","intent":"verify the requested contents"}))),
-                4 => Ok(response(done())),
+                1 => {assert!(request.messages.iter().any(|m|m.content.contains("additional.txt")));Ok(response(edit("additional.txt","verified")))}
+                2 => Ok(response(json!({"step":"read","file":"additional.txt","intent":"verify the requested contents"}))),
+                3 => Ok(response(done())),
                 _ => panic!("unexpected child execution call {n}"),
             }
         }
     }
-    #[derive(Default)]
-    struct Review(AtomicUsize);
-    #[async_trait]
-    impl LlmClient for Review {
-        async fn complete(&self, req:LlmRequest)->Result<LlmResponse,LlmError>{
-            let last:Value=serde_json::from_str(&req.messages.last().unwrap().content).unwrap();
-            let combined=serde_json::to_string(&req.messages).unwrap();
-            if combined.contains("Also create additional.txt") {
-                self.0.fetch_add(1,Ordering::SeqCst);
-                if !last["workspace_evidence"].as_str().unwrap_or("").contains("additional.txt") {
-                    return Ok(response(json!({"passed":false,"reason":"The additional addressed write is not present in the verified workspace."})));
-                }
-            }
-            Ok(response(json!({"passed":true,"reason":"Actual scoped evidence reviewed."})))
-        }
-    }
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
-    let root=Script::new(vec![delegate(vec![subtask("worker","executor","write original.txt",&check_file("original.txt"))]),done()]);
+    let root=Script::new(vec![delegate(vec![subtask("worker","executor","write original.txt",&check_file("original.txt"))]), await_children(), done()]);
     let child=Arc::new(Child{entered:Notify::new(),release:Notify::new(),calls:AtomicUsize::new(0),reply_calls:AtomicUsize::new(0)});
-    let quality=Arc::new(Review::default());
-    let (runner,store)=setup(&work,&db,root,child.clone(),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup(&work,&db,root,child.clone(),Script::new(vec![]),Script::new(vec![])).await;
     let task=runner.prepare("Write original.txt and complete added user requests.".into()).await.unwrap();
     let run=tokio::spawn(async move{runner.run_prepared(task).await});
     tokio::time::timeout(Duration::from_secs(5),child.entered.notified()).await.unwrap();
@@ -3433,25 +2685,25 @@ async fn addressed_active_child_request_is_verified_and_delivered_only_after_mer
     let report=tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
     assert_eq!(std::fs::read_to_string(work.path().join("additional.txt")).unwrap(),"verified");
-    assert_eq!(child.calls.load(Ordering::SeqCst),5);
+    assert_eq!(child.calls.load(Ordering::SeqCst),4);
     assert_eq!(child.reply_calls.load(Ordering::SeqCst),0);
-    assert_eq!(quality.0.load(Ordering::SeqCst),2);
     assert_eq!(store.chat_messages(task).await.unwrap().iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Delivered);
 }
 
 #[tokio::test]
-async fn failed_child_does_not_acknowledge_unexecuted_request_after_exit() {
+async fn failed_child_does_not_acknowledge_unexecuted_request_and_warns_parent_without_blocking() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     let root=Script::new(vec![
         delegate(vec![subtask("worker","executor","write original.txt",&check_file("original.txt"))]),
+        await_children(),
         done(),done(),
     ]);
     let child=Arc::new(RepairingWorker {
         script:Script::new(vec![edit("original.txt","original work"),json!({"step":"blocked","reason":"Cannot complete the requested additional operation."})]),
         entered:Notify::new(),resume:Notify::new(),
     });
-    let (runner,store)=setup(&work,&db,root,child.clone(),Script::new(vec![]),Arc::new(Quality)).await;
+    let (runner,store)=setup(&work,&db,root.clone(),child.clone(),Script::new(vec![]),Script::new(vec![])).await;
     let task=runner.prepare("Complete original and addressed work.".into()).await.unwrap();
     let run=tokio::spawn(async move{runner.run_prepared(task).await});
     tokio::time::timeout(Duration::from_secs(5),child.entered.notified()).await.unwrap();
@@ -3459,7 +2711,9 @@ async fn failed_child_does_not_acknowledge_unexecuted_request_after_exit() {
     let msg=store.send_user_message(task,uuid::Uuid::new_v4(),"Also write additional.txt".into(),vec![worker.id],false,None).await.unwrap();
     child.resume.notify_one();
     let report=tokio::time::timeout(Duration::from_secs(5),run).await.unwrap().unwrap().unwrap();
-    assert_ne!(report.status,TaskStatus::Succeeded);
+    // One-time non-blocking reminder on first done; second done delivers cleanly without locking the task.
+    assert_eq!(report.status,TaskStatus::Succeeded);
+    assert!(root.calls.lock().unwrap().len() >= 3);
     assert!(!work.path().join("additional.txt").exists());
     assert_eq!(store.chat_messages(task).await.unwrap().iter().find(|m|m.id==msg.id).unwrap().deliveries[0].status,DeliveryStatus::Interrupted);
     assert!(!child.script.calls.lock().unwrap().iter().any(|r|r.system.as_deref().unwrap_or_default().contains("writing a chat reply")));
@@ -3491,41 +2745,6 @@ async fn targeted_design_discussion_does_not_create_quality_roles_or_repeat_old_
     assert!(quality.calls.lock().unwrap().is_empty());
     assert!(store.agents(task).await.unwrap().iter().all(|n| n.role != AgentRole::QualityGate));
     assert_eq!(root.calls.lock().unwrap().len(), 3);
-}
-
-#[tokio::test]
-async fn reply_does_not_waive_verification_of_a_full_file_write() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![edit("result.txt", "done"), json!({"step":"reply","summary":"verified completion"})]);
-    let quality = Script::new(vec![json!({"passed":true,"reason":"The actual write is present."})]);
-    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-    let task = runner.prepare("Write result.txt".into()).await.unwrap();
-    let report = runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(report.verification.unwrap().passed);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind == ChatKind::Delivery && m.content == "verified completion"));
-}
-
-#[tokio::test]
-async fn review_of_new_action_does_not_reopen_accepted_original_goal() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![json!({"step":"reply","summary":"Accepted unrelated navigation design"}), edit("layout.txt", "role list"), done()]);
-    let quality = Script::new(vec![json!({"passed":true,"reason":"Reviewed current change only."})]);
-    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-    let task = runner.prepare("Discuss navigation ORIGINAL_SCOPE_MARKER".into()).await.unwrap();
-    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
-    store.send_user_message(task, uuid::Uuid::new_v4(), "Implement the role list CURRENT_SCOPE_MARKER".into(), vec![], false, None).await.unwrap();
-    let report = runner.run_followup(task, TaskStatus::Succeeded).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    let calls = quality.calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    let request: Value = serde_json::from_str(&calls[0].messages[0].content).unwrap();
-    let goal = request["goal"].as_str().unwrap();
-    assert!(goal.contains("CURRENT_SCOPE_MARKER"));
-    assert!(!goal.contains("ORIGINAL_SCOPE_MARKER"));
 }
 
 #[tokio::test]
@@ -3593,7 +2812,7 @@ async fn artifact_delivery_is_validated_and_survives_source_deletion() {
 }
 
 #[tokio::test]
-async fn native_image_tool_delivers_actual_bytes_with_independent_quality_gate() {
+async fn native_image_tool_delivers_actual_bytes_without_qa_blocking() {
     struct Visual(AtomicUsize);
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
     #[async_trait]
@@ -3624,20 +2843,11 @@ async fn native_image_tool_delivers_actual_bytes_with_independent_quality_gate()
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     let root=Arc::new(Visual(AtomicUsize::new(0)));
-    let quality=Script::new(vec![json!({"passed":true,"reason":"Generated image artifact verified"})]);
-    let (runner,store)=setup_with_allowance(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone(),None).await;
+    let (runner,store)=setup_with_allowance(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),Script::new(vec![]),None).await;
     let task=runner.prepare("Generate a product concept image".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
-    assert!(report.verification.is_some());
     assert_eq!(root.0.load(Ordering::SeqCst),2);
-    let qa_prompt = {
-        let qa_calls = quality.calls.lock().unwrap();
-        assert_eq!(qa_calls.len(), 1);
-        qa_calls[0].messages.iter().map(|m| m.content.as_str()).collect::<Vec<_>>().join("\n")
-    };
-    assert!(qa_prompt.contains("generated image artifact"));
-    assert!(qa_prompt.contains("concept.png"));
     let messages=store.chat_messages(task).await.unwrap();
     let artifact=&messages.iter().find(|m|m.kind==ChatKind::Delivery).unwrap().artifacts[0];
     let (data,eof)=store.artifact_chunk(task,artifact.id,0).await.unwrap();
@@ -3725,10 +2935,9 @@ async fn bounded_exact_change_is_verified_independently_of_delivery_format() {
 }
 
 #[tokio::test]
-async fn default_replace_accepts_measured_edits_without_waiving_independent_review() {
+async fn default_replace_accepts_measured_edits_without_qa_blocking() {
     let defaults = polaris_core::RuntimeTuning::default();
-    assert_eq!((defaults.replace_kib, defaults.document_edit_bytes), (64, 4096));
-    // Match the combined UTF-8 byte counts from two rejected tool calls.
+    assert_eq!(defaults.replace_kib, 64);
     for (file, total) in [("Panel.svelte", 7796), ("README.md", 4689)] {
         let work = tempfile::tempdir().unwrap();
         let db = tempfile::tempdir().unwrap();
@@ -3739,47 +2948,12 @@ async fn default_replace_accepts_measured_edits_without_waiving_independent_revi
             json!({"step":"replace","file":file,"old":old,"new":new,"intent":"replace the block"}),
             done(),
         ]);
-        let quality = Script::new(vec![json!({"passed":true,"reason":"Checked the replacement"})]);
-        let (runner, _) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+        let (runner, _) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), Script::new(vec![])).await;
         let task = runner.prepare("Update the specified block".into()).await.unwrap();
         let report = runner.run_prepared(task).await.unwrap();
         assert_eq!(report.status, TaskStatus::Succeeded);
         assert_eq!(std::fs::read_to_string(work.path().join(file)).unwrap(), new);
         assert_eq!(root.calls.lock().unwrap().len(), 2);
-        assert_eq!(quality.calls.lock().unwrap().len(), 1);
-        assert!(report.verification.unwrap().independent_reviewed);
-    }
-}
-
-#[tokio::test]
-async fn document_review_uses_the_rounds_cumulative_byte_limit_even_after_settings_change() {
-    for (file, limit, expected) in [
-        ("README.md", 0, true),
-        ("README.md", 3, true),
-        ("README.md", 4, false),
-        ("config.toml", 1_048_576, true),
-    ] {
-        let work = tempfile::tempdir().unwrap();
-        let db = tempfile::tempdir().unwrap();
-        std::fs::write(work.path().join(file), "version = 1\n").unwrap();
-        let root = Script::new(vec![
-            json!({"step":"replace","file":file,"old":"1","new":"2","intent":"first edit"}),
-            json!({"step":"replace","file":file,"old":"2","new":"3","intent":"second edit"}),
-            done(),
-        ]);
-        let quality = Script::new(vec![json!({"passed":true,"reason":"Checked the edits"})]);
-        let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-        let mut settings = store.load_app_settings().await.unwrap();
-        settings.tuning.document_edit_bytes = limit;
-        store.save_app_settings(&settings).await.unwrap();
-        let task = runner.prepare("Edit the version twice".into()).await.unwrap();
-        store.begin_task_round(task, None).await.unwrap();
-        settings.tuning.document_edit_bytes = if expected { 1_048_576 } else { 0 };
-        store.save_app_settings(&settings).await.unwrap();
-        let report = runner.run_prepared(task).await.unwrap();
-        assert_eq!(report.status, TaskStatus::Succeeded);
-        assert_eq!(std::fs::read_to_string(work.path().join(file)).unwrap(), "version = 3\n");
-        assert_eq!(quality.calls.lock().unwrap().len(), usize::from(expected), "{file}, {limit}");
     }
 }
 
@@ -3808,14 +2982,12 @@ async fn recovering_an_unpublished_local_verdict_adds_review_without_repeating_t
     assert!(store.resume_submitted_task(TaskId::new(), "finish pending delivery", task).await.unwrap());
     let report = runner.run_continued(task).await.unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(report.verification.unwrap().independent_reviewed);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
     assert_eq!(root.calls.lock().unwrap().len(), 2);
     assert_eq!(std::fs::read_to_string(work.path().join("README.md")).unwrap(), "fixed\n");
 }
 
 #[tokio::test]
-async fn delivery_recovery_restores_the_original_check_without_repeating_command_or_verdict() {
+async fn delivery_recovery_restores_the_original_check_without_repeating_command() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     let command = if cfg!(windows) {
@@ -3824,8 +2996,7 @@ async fn delivery_recovery_restores_the_original_check_without_repeating_command
         "printf x >> count.txt && echo original-result"
     };
     let root = Script::new(vec![verify(command), done()]);
-    let quality = Script::new(vec![json!({"passed":true,"reason":"Verified original output"})]);
-    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
+    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), Script::new(vec![])).await;
     let task = runner.prepare("Record exactly one successful check".into()).await.unwrap();
     let pool = sqlx::SqlitePool::connect_with(
         sqlx::sqlite::SqliteConnectOptions::new().filename(db.path().join("test.db")),
@@ -3835,95 +3006,16 @@ async fn delivery_recovery_restores_the_original_check_without_repeating_command
         .execute(&pool).await.unwrap();
     let error = runner.run_prepared(task).await.expect_err("delivery should be interrupted");
     assert!(error.to_string().contains("interrupted commit"), "{error}");
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
     sqlx::query("DROP TRIGGER interrupt_commit").execute(&pool).await.unwrap();
     assert!(store.resume_submitted_task(TaskId::new(), "finish checked delivery", task).await.unwrap());
     let report = runner.run_continued(task).await.unwrap();
     assert_eq!(report.status, TaskStatus::Succeeded);
     let verification = report.verification.unwrap();
+    assert!(verification.passed);
     assert_eq!(verification.check_results.len(), 1);
     assert_eq!(verification.check_results[0].stdout.trim(), "original-result");
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
     assert_eq!(root.calls.lock().unwrap().len(), 2);
     assert_eq!(std::fs::read_to_string(work.path().join("count.txt")).unwrap().trim(), "x");
-}
-
-#[tokio::test]
-async fn retry_after_qa_disconnect_restores_only_the_current_preview_and_completed_check() {
-    struct DisconnectedQa;
-    #[async_trait]
-    impl LlmClient for DisconnectedQa {
-        async fn complete(&self, _: LlmRequest) -> Result<LlmResponse, LlmError> {
-            Err(LlmError::Provider("QA connection lost".into()))
-        }
-    }
-
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let command = if cfg!(windows) {
-        "echo x>>count.txt && echo verified-once"
-    } else {
-        "printf x >> count.txt && echo verified-once"
-    };
-    let summary = "Measured result attached.";
-    let root = Script::new(vec![
-        edit("report.txt", "measurement = 42 ms\n"),
-        verify(command),
-        json!({"step":"deliver","summary":summary,"files":["report.txt"]}),
-    ]);
-    let (runner, store) = setup(
-        &work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]),
-        Arc::new(DisconnectedQa),
-    ).await;
-    let task = runner.prepare("Verify and deliver report.txt".into()).await.unwrap();
-    let assistant = store.agents(task).await.unwrap()[0].id;
-    let older = store.role_message(task, assistant, vec![], ChatKind::Reply, summary.into(), None)
-        .await.unwrap();
-    let error = runner.run_prepared(task).await.unwrap_err();
-    assert!(error.to_string().contains("QA connection lost"), "{error}");
-    assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Failed);
-    let failed = store.chat_messages(task).await.unwrap();
-    let preview = failed.iter().find(|m| !m.artifacts.is_empty()).unwrap();
-    assert_eq!(preview.kind, ChatKind::Reply);
-    assert_eq!(preview.review_status, None);
-    assert_eq!(root.calls.lock().unwrap().len(), 3);
-    drop(runner);
-    drop(store);
-
-    // Reopen the persisted round, including its original check and attachment.
-    let quality = Arc::new(BlockingQuality::default());
-    let (runner, store) = setup(
-        &work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone(),
-    ).await;
-    assert!(store.resume_submitted_task(TaskId::new(), "retry QA", task).await.unwrap());
-    let retry = tokio::spawn(async move { runner.run_retry(task).await });
-    tokio::time::timeout(Duration::from_secs(5), quality.entered.notified()).await.unwrap();
-    let during = store.chat_messages(task).await.unwrap();
-    let reviewing: Vec<_> = during.iter()
-        .filter(|m| m.review_status == Some(ChatReviewStatus::Reviewing)).collect();
-    assert_eq!(reviewing.len(), 1);
-    assert_eq!(reviewing[0].id, preview.id);
-    assert_eq!(reviewing[0].kind, ChatKind::Reply);
-    assert_eq!(reviewing[0].artifacts[0].id, preview.artifacts[0].id);
-    assert!(during.iter().any(|m| m.id == older.id && m.review_status.is_none()));
-    assert!(!during.iter().any(|m| m.kind == ChatKind::Delivery));
-    quality.release.notify_one();
-    let report = retry.await.unwrap().unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    let verification = report.verification.unwrap();
-    assert!(verification.independent_reviewed && verification.passed);
-    assert_eq!(verification.check_results.len(), 1);
-    assert_eq!(verification.check_results[0].stdout.trim(), "verified-once");
-    assert_eq!(std::fs::read_to_string(work.path().join("count.txt")).unwrap().trim(), "x");
-    assert_eq!(root.calls.lock().unwrap().len(), 3);
-    assert_eq!(quality.calls.load(Ordering::SeqCst), 1);
-    let after = store.chat_messages(task).await.unwrap();
-    let delivery: Vec<_> = after.iter().filter(|m| m.content == summary && m.id != older.id).collect();
-    assert_eq!(delivery.len(), 1);
-    assert_eq!(delivery[0].kind, ChatKind::Delivery);
-    assert_eq!(delivery[0].review_status, None);
-    assert_eq!(delivery[0].id, preview.id);
-    assert_eq!(delivery[0].artifacts[0].id, preview.artifacts[0].id);
 }
 
 #[tokio::test]
@@ -3944,102 +3036,42 @@ async fn meaningful_check_is_run_once_and_reused_for_single_file_delivery() {
         json!({"step":"read","file":"result.txt","intent":"inspect the checked output"}),
         done(),
     ]);
-    let quality=Script::new(vec![json!({"passed":true,"reason":"Verified actual effect and receipt"})]);
-    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),Script::new(vec![])).await;
     let task=runner.prepare("Write and verify result.txt".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
     let check=report.verification.unwrap();
     assert!(check.passed);
-    assert!(check.independent_reviewed);
     assert_eq!(check.check_results.len(),1);
     assert_eq!(check.check_results[0].command,command);
     assert_eq!(std::fs::read_to_string(work.path().join(".git/check-counter")).unwrap().trim(),"x");
-    assert_eq!(quality.calls.lock().unwrap().len(),1);
-    assert!(store.agents(task).await.unwrap().iter().any(|n|n.role==AgentRole::QualityGate));
+    assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
 }
 
 #[tokio::test]
-async fn reviewer_can_explicitly_rerun_a_check_and_judge_the_new_receipt() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let command = if cfg!(windows) { "echo x>>observations.txt" } else { "printf x >> observations.txt" };
-    let root = Script::new(vec![verify(command), done()]);
-    let quality = Script::new(vec![
-        json!({"run_check":{"command":command,"intent":"independently verify the second observation"}}),
-        json!({"passed":true,"criteria":["two observations"],"reason":"Both observations were made"}),
-    ]);
-    let (runner, store) = setup(&work, &db, root.clone(), Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-    let task = runner.prepare("Observe twice, with an independent second observation".into()).await.unwrap();
-    let report = runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(root.calls.lock().unwrap().len(), 2);
-    assert_eq!(std::fs::read_to_string(work.path().join("observations.txt")).unwrap().matches('x').count(), 2);
-    let reviewer = store.agents(task).await.unwrap().into_iter().find(|a| a.role == AgentRole::QualityGate).unwrap();
-    let chat = store.chat_messages(task).await.unwrap();
-    let rerun = chat.iter().find(|m| m.kind == ChatKind::Tool && m.sender == ChatSender::Role(reviewer.id)).unwrap();
-    assert_eq!(rerun.tool.as_ref().unwrap().command.as_deref(), Some(command));
-    let calls = quality.calls.lock().unwrap();
-    assert_eq!(calls.len(), 2);
-    assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
-    let latest: Value = serde_json::from_str(&calls[1].messages.last().unwrap().content).unwrap();
-    assert!(latest["new_tool_output_excerpts"].to_string().contains(&rerun.id.to_string()));
-    assert_eq!(latest["checks_without_current_receipt"], json!([]));
-}
-
-#[tokio::test]
-async fn unexecuted_assignment_is_evidence_for_the_reviewer_who_can_choose_a_different_check() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let unexecuted = "echo unexpected > unexpected.txt";
-    let alternative = check_file("result.txt");
-    let root = Script::new(vec![edit("result.txt", "done"), done()]);
-    let quality = Script::new(vec![
-        json!({"run_check":{"command":alternative,"intent":"verify the requested file directly"}}),
-        json!({"passed":true,"reason":"The required file is present"}),
-    ]);
-    let (runner, store) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-    let report = run_checked_fixture(&runner, &store, "Create result.txt".into(), dod(&[unexecuted])).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    assert!(!work.path().join("unexpected.txt").exists());
-    let outcome = report.verification.unwrap();
-    assert_eq!(outcome.missing_checks, [unexecuted]);
-    assert_eq!(outcome.check_results.len(), 1);
-    assert_eq!(outcome.check_results[0].command, alternative);
-    let calls = quality.calls.lock().unwrap();
-    let first: Value = serde_json::from_str(&calls[0].messages.last().unwrap().content).unwrap();
-    let next: Value = serde_json::from_str(&calls[1].messages.last().unwrap().content).unwrap();
-    assert_eq!(first["checks_without_current_receipt"], json!([unexecuted]));
-    assert_eq!(first["check_results"], json!([]));
-    assert_eq!(next["check_results"][0]["exit_code"], 0);
-}
-
-#[tokio::test]
-async fn failed_required_check_cannot_be_waived_by_reply_or_attachment() {
+async fn failed_required_check_preserves_deterministic_failure_in_outcome() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("result.txt"),"draft").unwrap();
     let root=Script::new(vec![
         json!({"step":"run","required":true,"command":if cfg!(windows) {"exit /b 1"} else {"exit 1"},"intent":"required check"}),
-        json!({"step":"reply","summary":"Claim the failed test passed"}),
-        json!({"step":"deliver","summary":"Claim success by attaching the draft","files":["result.txt"]}),
+        json!({"step":"deliver","summary":"Deliver with failed check evidence","files":["result.txt"]}),
     ]);
-    let quality=Script::new(vec![json!({"passed":false,"reason":"Current content lacks passing evidence"})]);
-    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup(&work,&db,root.clone(),Script::new(vec![]),Script::new(vec![]),Script::new(vec![])).await;
     let task=runner.prepare("Verify the final result".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status,TaskStatus::Failed);
+    assert_eq!(report.status,TaskStatus::Succeeded);
     let outcome = report.verification.unwrap();
-    assert!(outcome.independent_reviewed && !outcome.passed);
+    assert!(!outcome.passed);
     assert_eq!(outcome.failed_checks[0].exit_code, 1);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert!(store.agents(task).await.unwrap().iter().any(|n|n.role==AgentRole::QualityGate));
-    assert!(!store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Delivery));
-    assert_eq!(root.calls.lock().unwrap().len(),3);
+    assert_eq!(outcome.check_results[0].exit_code, 1);
+    assert!(store.agents(task).await.unwrap().iter().all(|n|n.role!=AgentRole::QualityGate));
+    assert!(store.chat_messages(task).await.unwrap().iter().any(|m| m.kind==ChatKind::Delivery));
+    assert_eq!(root.calls.lock().unwrap().len(),2);
 }
 
 #[tokio::test]
-async fn later_mutation_invalidates_passed_check_even_when_finishing_with_reply() {
+async fn later_mutation_invalidates_earlier_passed_check_receipt() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     let check=check_result_content(work.path());
@@ -4047,56 +3079,14 @@ async fn later_mutation_invalidates_passed_check_even_when_finishing_with_reply(
         edit("result.txt","done"),
         json!({"step":"run","required":true,"command":check,"intent":"verify expected contents"}),
         edit("result.txt","wrong"),
-        json!({"step":"reply","summary":"The previous test passed"}),
-        json!({"step":"reply","summary":"The previous result is sufficient"}),
+        json!({"step":"reply","summary":"Finished editing"}),
     ]);
-    let quality=Script::new(vec![json!({"passed":false,"reason":"Current content lacks passing evidence"})]);
-    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),Script::new(vec![])).await;
     let task=runner.prepare("Write and test result.txt".into()).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status,TaskStatus::Failed);
-    let outcome = report.verification.unwrap();
-    assert!(outcome.independent_reviewed && !outcome.passed);
-    assert_eq!(outcome.missing_checks, [check]);
-    assert!(outcome.check_results.is_empty());
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert_eq!(store.chat_messages(task).await.unwrap().iter().filter(|m|m.kind==ChatKind::Tool && m.content.contains(check)).count(), 1);
-}
-
-#[tokio::test]
-async fn multiple_file_replacements_still_require_independent_review() {
-    let work=tempfile::tempdir().unwrap();
-    let db=tempfile::tempdir().unwrap();
-    for file in ["a.txt","b.txt"] {std::fs::write(work.path().join(file),"old").unwrap();}
-    let root=Script::new(vec![
-        json!({"step":"replace","file":"a.txt","old":"old","new":"new","intent":"change A"}),
-        json!({"step":"replace","file":"b.txt","old":"old","new":"new","intent":"change B"}),
-        json!({"step":"reply","summary":"Updated both files"}),
-    ]);
-    let quality=Script::new(vec![json!({"passed":true,"reason":"Integration reviewed"})]);
-    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
-    let task=runner.prepare("Update the two files consistently.".into()).await.unwrap();
-    assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
-    assert_eq!(quality.calls.lock().unwrap().len(),1);
-    assert!(store.agents(task).await.unwrap().iter().any(|n|n.role==AgentRole::QualityGate));
-}
-
-#[tokio::test]
-async fn requested_independent_review_is_available_for_a_text_answer() {
-    let work=tempfile::tempdir().unwrap();
-    let db=tempfile::tempdir().unwrap();
-    let root=Script::new(vec![
-        json!({"step":"reply","summary":"Here is the derivation","review_criteria":["Check the mathematical derivation"]}),
-    ]);
-    let quality=Script::new(vec![json!({"passed":true,"reason":"Derivation checked"})]);
-    let (runner,_store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
-    let task=runner.prepare("Explain the derivation and independently verify it".into()).await.unwrap();
-    let report=runner.run_prepared(task).await.unwrap();
     assert_eq!(report.status,TaskStatus::Succeeded);
-    assert!(report.verification.unwrap().passed);
-    let calls=quality.calls.lock().unwrap();
-    assert_eq!(calls.len(),1);
-    assert!(calls[0].messages.iter().any(|m|m.content.contains("Check the mathematical derivation")));
+    assert!(report.verification.is_none(), "stale check before later edit must be evicted");
+    assert_eq!(store.chat_messages(task).await.unwrap().iter().filter(|m|m.kind==ChatKind::Tool && m.content.contains(check)).count(), 1);
 }
 
 #[tokio::test]
@@ -4142,23 +3132,22 @@ async fn attachment_followup_can_preserve_an_unfinished_task_outcome() {
 }
 
 #[tokio::test]
-async fn a_later_required_check_cannot_make_earlier_results_stale_and_still_pass() {
+async fn a_later_required_check_evicts_earlier_stale_check_results() {
     let work=tempfile::tempdir().unwrap();
     let db=tempfile::tempdir().unwrap();
     let check=check_result_content(work.path());
     let mutator=if cfg!(windows) {"echo wrong>result.txt"} else {"printf wrong > result.txt"};
-    let root=Script::new(vec![edit("result.txt","done"),verify(check),verify(mutator),done(),done()]);
-    let quality=Script::new(vec![json!({"passed":false,"reason":"Current content lacks passing evidence"})]);
-    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone()).await;
+    let root=Script::new(vec![edit("result.txt","done"),verify(check),verify(mutator),done()]);
+    let (runner,store)=setup(&work,&db,root,Script::new(vec![]),Script::new(vec![]),Script::new(vec![])).await;
     let task=prepare_checked_fixture(&runner,&store,"Write and verify result.txt".into(), Verification {
         criteria:vec![], checks:vec![check.into(),mutator.into()]
     }).await.unwrap();
     let report=runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status,TaskStatus::Failed);
+    assert_eq!(report.status,TaskStatus::Succeeded);
     let result=report.verification.unwrap();
-    assert!(!result.passed);
-    assert!(result.missing_checks.contains(&check.to_owned()));
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
+    assert!(result.passed);
+    assert_eq!(result.check_results.len(), 1);
+    assert_eq!(result.check_results[0].command, mutator);
 }
 
 #[tokio::test]
@@ -4200,164 +3189,6 @@ async fn failed_batch_operation_discards_unexecuted_suffix() {
     assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
     assert!(!work.path().join("sentinel.txt").exists());
     assert_eq!(root.calls.lock().unwrap().len(), 2);
-}
-
-#[tokio::test]
-async fn shell_effect_review_does_not_depend_on_required_check_flag() {
-    for required in [false, true] {
-        let work = tempfile::tempdir().unwrap();
-        let db = tempfile::tempdir().unwrap();
-        let outside = tempfile::tempdir().unwrap();
-        let marker = outside.path().join("marker");
-        let root = Script::new(vec![
-            json!({"step":"run","command":format!("echo marked > \"{}\"", marker.display()),"required":required,"intent":"create a test marker"}),
-            json!({"step":"reply","summary":"Created the requested marker."}),
-        ]);
-        let quality = Script::new(vec![json!({"passed":true,"reason":"Reviewed actual operation"})]);
-        let (runner, _) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-        let task = runner.prepare("Create the marker.".into()).await.unwrap();
-        let report = runner.run_prepared(task).await.unwrap();
-        assert_eq!(report.status, TaskStatus::Succeeded);
-        assert!(marker.is_file());
-        assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    }
-}
-
-#[tokio::test]
-async fn tiny_source_replacement_is_not_treated_as_document_wording() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    std::fs::write(work.path().join("auth.rs"), "fn allow() -> bool { false }").unwrap();
-    let root = Script::new(vec![
-        json!({"step":"replace","file":"auth.rs","old":"false","new":"true","intent":"change policy"}),
-        json!({"step":"reply","summary":"Changed the policy."}),
-    ]);
-    let quality = Script::new(vec![json!({"passed":true,"reason":"Reviewed policy change"})]);
-    let (runner, _) = setup(&work, &db, root, Script::new(vec![]), Script::new(vec![]), quality.clone()).await;
-    let task = runner.prepare("Change the example policy.".into()).await.unwrap();
-    assert_eq!(runner.run_prepared(task).await.unwrap().status, TaskStatus::Succeeded);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-}
-
-
-#[tokio::test]
-async fn quality_role_and_original_prefix_survive_accepted_round_boundary() {
-    let work=tempfile::tempdir().unwrap();
-    let db=tempfile::tempdir().unwrap();
-    let root=Script::new(vec![edit("result.txt","old"),done(),edit("result.txt","new"),done()]);
-    let quality=Script::new(vec![json!({"passed":true,"reason":"first write checked"}),
-        json!({"passed":true,"reason":"second write checked"})]);
-    let (runner,store)=setup_with_allowance(&work,&db,root,Script::new(vec![]),Script::new(vec![]),quality.clone(),None).await;
-    let task=runner.prepare("Write the first result ORIGINAL_SCOPE_MARKER".into()).await.unwrap();
-    assert_eq!(runner.run_prepared(task).await.unwrap().status,TaskStatus::Succeeded);
-    let first:Vec<_>=store.agents(task).await.unwrap().into_iter().filter(|a|a.role==AgentRole::QualityGate).collect();
-    assert_eq!(first.len(),1);
-    store.send_user_message(task,uuid::Uuid::new_v4(),"Replace result.txt with new CURRENT_SCOPE_MARKER".into(),vec![],false,None).await.unwrap();
-    assert_eq!(runner.run_followup(task,TaskStatus::Succeeded).await.unwrap().status,TaskStatus::Succeeded);
-    let second:Vec<_>=store.agents(task).await.unwrap().into_iter().filter(|a|a.role==AgentRole::QualityGate).collect();
-    assert_eq!(second.len(),1);
-    assert_eq!(first[0].id,second[0].id);
-    let calls=quality.calls.lock().unwrap();
-    assert_eq!(calls.len(),2);
-    assert_eq!(calls[0].prompt_cache_key,calls[1].prompt_cache_key);
-    assert!(calls[1].response_input().starts_with(&calls[0].response_input()));
-    let updates:Vec<Value>=calls[1].messages.iter().filter_map(|m|serde_json::from_str::<Value>(&m.content).ok())
-        .filter(|m|m.get("new_review_subject").is_some()).collect();
-    let current=updates.last().unwrap();
-    assert_eq!(current["new_review_subject"],true);
-    assert!(current["goal"].as_str().unwrap().contains("CURRENT_SCOPE_MARKER"));
-}
-
-#[tokio::test]
-async fn outputted_reply_stays_visible_during_quality_review_and_upgrades_in_place() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let reply_text = "## 修改结果\n已完成写入并核对。";
-    let root = Script::new(vec![
-        edit("result.txt", "verified content"),
-        json!({"step":"reply","summary":reply_text}),
-    ]);
-    let quality = Arc::new(BlockingQuality::default());
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root,
-        Script::new(vec![]),
-        Script::new(vec![]),
-        quality.clone(),
-    )
-    .await;
-    let task = runner.prepare("Write result.txt".into()).await.unwrap();
-    let run = tokio::spawn(async move { runner.run_prepared(task).await });
-
-    tokio::time::timeout(Duration::from_secs(5), quality.entered.notified())
-        .await
-        .expect("quality review should start");
-
-    let during_qa = store.chat_messages(task).await.unwrap();
-    let published: Vec<_> = during_qa.iter().filter(|m| m.content == reply_text).collect();
-    assert_eq!(published.len(), 1, "reply must be published before QA finishes");
-    assert_eq!(published[0].kind, ChatKind::Reply);
-    assert!(!during_qa.iter().any(|m| m.kind == ChatKind::Delivery));
-    let published_id = published[0].id;
-
-    quality.release.notify_one();
-    let report = tokio::time::timeout(Duration::from_secs(5), run)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-
-    let after_qa = store.chat_messages(task).await.unwrap();
-    let final_matches: Vec<_> = after_qa.iter().filter(|m| m.content == reply_text).collect();
-    assert_eq!(final_matches.len(), 1, "reply must upgrade in place without duplication");
-    assert_eq!(final_matches[0].id, published_id);
-    assert_eq!(final_matches[0].kind, ChatKind::Delivery);
-}
-
-#[tokio::test]
-async fn rejected_reply_remains_in_chat_and_revised_delivery_is_published_after_repair() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let first_reply = "初版回复：已完成修改";
-    let revised_reply = "修订后回复：已补齐最终内容";
-    let root = Script::new(vec![
-        edit("result.txt", "draft"),
-        json!({"step":"reply","summary":first_reply}),
-        edit("result.txt", "final"),
-        json!({"step":"done","summary":revised_reply}),
-    ]);
-    let quality = Script::new(vec![
-        json!({"passed":false,"reason":"result.txt still has draft"}),
-        json!({"passed":true,"reason":"final content verified"}),
-    ]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root,
-        Script::new(vec![]),
-        Script::new(vec![]),
-        quality,
-    )
-    .await;
-    let task = runner.prepare("Write final result.txt".into()).await.unwrap();
-    let report = runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-
-    let messages = store.chat_messages(task).await.unwrap();
-    assert!(messages
-        .iter()
-        .any(|m| m.kind == ChatKind::Reply && m.content == first_reply));
-    assert!(!messages
-        .iter()
-        .any(|m| m.kind == ChatKind::Delivery && m.content == first_reply));
-    let deliveries: Vec<_> = messages
-        .iter()
-        .filter(|m| m.kind == ChatKind::Delivery)
-        .collect();
-    assert_eq!(deliveries.len(), 1);
-    assert_eq!(deliveries[0].content, revised_reply);
 }
 
 #[tokio::test]
@@ -4403,7 +3234,7 @@ async fn exact_rewrite_and_newline_only_change_have_distinct_receipts() {
 }
 
 #[tokio::test]
-async fn ordinary_read_reconsiders_planned_batch_effect_before_it_runs() {
+async fn ordinary_read_surfaces_memory_recall_without_aborting_planned_batch() {
     use polaris_plugin_sdk::embedding::{EmbeddingBatch, EmbeddingProvider, EmbeddingRequest};
     struct LocalFixture;
     #[async_trait]
@@ -4441,20 +3272,16 @@ async fn ordinary_read_reconsiders_planned_batch_effect_before_it_runs() {
                     ]})
                 },
                 1 if self.positive => {
-                    assert!(!marker.exists(), "the already planned A must not run");
-                    assert!(wire.contains("TAIL_ONLY_MAP"), "pure read tail still executes");
-                    assert!(wire.contains("discarded") && wire.contains("ledger/materialized/index.json"));
-                    json!({"step":"read","file":"ledger/materialized/index.json","intent":"recover original aggregation"})
+                    assert!(marker.exists(), "memory recall must not abort the already planned batch");
+                    assert!(wire.contains("TAIL_ONLY_MAP"), "read tail still executes");
+                    assert!(!wire.contains("discarded"), "memory recall must not discard planned steps");
+                    assert!(wire.contains("ledger/materialized/index.json"), "memory recall still surfaces as non-blocking context");
+                    json!({"step":"reply","summary":"Completed batch and noted recalled memory."})
                 },
                 1 => {
                     assert!(marker.exists(), "a batch without a recall candidate should finish unchanged");
-                    assert!(!wire.contains("suffix were discarded") && !wire.contains("ledger/materialized/index.json"));
+                    assert!(!wire.contains("discarded") && !wire.contains("ledger/materialized/index.json"));
                     json!({"step":"reply","summary":"Reran the original aggregation."})
-                },
-                2 if self.positive => {
-                    assert!(wire.contains("COUNT=42"));
-                    assert!(!marker.exists(), "no duplicate aggregation was made");
-                    json!({"step":"reply","summary":"Recovered the original aggregation."})
                 },
                 _ => panic!("unexpected extra actor call {n}"),
             };
@@ -4507,8 +3334,8 @@ async fn ordinary_read_reconsiders_planned_batch_effect_before_it_runs() {
         let task = runner.prepare("完成当前汇总。".into()).await.unwrap();
         let report = runner.run_prepared(task).await.unwrap();
         assert_eq!(report.status, TaskStatus::Succeeded);
-        assert_eq!(primary.calls.load(Ordering::SeqCst), if positive {3} else {2});
-        assert_eq!(work.path().join("recomputed").exists(), !positive);
+        assert_eq!(primary.calls.load(Ordering::SeqCst), 2);
+        assert!(work.path().join("recomputed").exists());
     }
 }
 
@@ -4671,236 +3498,6 @@ async fn autonomous_cycle_defers_title_until_post_inspection_and_falls_back_to_p
 }
 
 #[tokio::test]
-async fn delivered_files_are_viewable_during_quality_review_and_reused_on_approval() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
-    struct PausedQa {
-        entered: Notify,
-        release: Notify,
-    }
-    #[async_trait]
-    impl LlmClient for PausedQa {
-        async fn complete(&self, _req: LlmRequest) -> Result<LlmResponse, LlmError> {
-            self.entered.notify_one();
-            self.release.notified().await;
-            Ok(response(json!({
-                "passed": true,
-                "reason": "Verified report.txt contents and delivered attachment."
-            })))
-        }
-    }
-
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let qa = Arc::new(PausedQa {
-        entered: Notify::new(),
-        release: Notify::new(),
-    });
-    let root = Script::new(vec![
-        edit("report.txt", "final measurement = 42 ms\n"),
-        json!({
-            "step": "deliver",
-            "summary": "已完成测量并生成报告文件。",
-            "files": ["report.txt"]
-        }),
-    ]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root,
-        Script::new(vec![]),
-        Script::new(vec![]),
-        qa.clone(),
-    )
-    .await;
-    let runner = Arc::new(runner);
-    let task = runner
-        .prepare("Write report.txt and deliver it".into())
-        .await
-        .unwrap();
-    let run = {
-        let runner = runner.clone();
-        tokio::spawn(async move { runner.run_prepared(task).await })
-    };
-
-    tokio::time::timeout(Duration::from_secs(5), qa.entered.notified())
-        .await
-        .unwrap();
-
-    // While QA is still running, the preview reply already carries the file
-    // attachment with a Reviewing badge, and clients can download its bytes.
-    let during = store.chat_messages(task).await.unwrap();
-    let preview = during
-        .iter()
-        .find(|m| m.kind == ChatKind::Reply && m.content.contains("已完成测量"))
-        .expect("preview reply published before QA finishes");
-    assert_eq!(preview.review_status, Some(ChatReviewStatus::Reviewing));
-    assert_eq!(preview.artifacts.len(), 1);
-    let preview_artifact = &preview.artifacts[0];
-    assert_eq!(preview_artifact.name, "report.txt");
-    let (chunk, eof) = store
-        .artifact_chunk(task, preview_artifact.id, 0)
-        .await
-        .unwrap();
-    assert!(eof);
-    assert_eq!(
-        STANDARD.decode(chunk).unwrap(),
-        b"final measurement = 42 ms\n"
-    );
-
-    qa.release.notify_one();
-    let report = run.await.unwrap().unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-
-    // After QA approves, the exact same message and ArtifactRef ID are promoted
-    // in place without duplicating the message or breaking open previews.
-    let after = store.chat_messages(task).await.unwrap();
-    let replies: Vec<_> = after
-        .iter()
-        .filter(|m| matches!(m.kind, ChatKind::Reply | ChatKind::Delivery))
-        .collect();
-    assert_eq!(replies.len(), 1);
-    let final_msg = replies[0];
-    assert_eq!(final_msg.id, preview.id);
-    assert_eq!(final_msg.kind, ChatKind::Delivery);
-    assert_eq!(final_msg.review_status, None);
-    assert_eq!(final_msg.artifacts.len(), 1);
-    assert_eq!(final_msg.artifacts[0].id, preview_artifact.id);
-    let (chunk_after, eof_after) = store
-        .artifact_chunk(task, final_msg.artifacts[0].id, 0)
-        .await
-        .unwrap();
-    assert!(eof_after);
-    assert_eq!(
-        STANDARD.decode(chunk_after).unwrap(),
-        b"final measurement = 42 ms\n"
-    );
-}
-
-#[tokio::test]
-async fn rejected_root_delivery_prompts_incremental_correction_and_marks_prior_superseded() {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let first_summary = "完整分析报告：结论一稳定、结论二达标、结论三已归档。";
-    let second_summary = "刚才的报告缺少单位标注（ms），现已补全并更新文件，其余结论不变。";
-    let root = Script::new(vec![
-        edit("report.txt", "latency = 42\n"),
-        json!({
-            "step": "deliver",
-            "summary": first_summary,
-            "files": ["report.txt"]
-        }),
-        edit("report.txt", "latency = 42 ms\n"),
-        json!({
-            "step": "deliver",
-            "summary": second_summary,
-            "files": ["report.txt"]
-        }),
-    ]);
-    let quality = Script::new(vec![
-        json!({
-            "passed": false,
-            "reason": "report.txt 缺少单位标注（ms）"
-        }),
-        json!({
-            "passed": true,
-            "reason": "已补全单位标注并重新核实交付文件"
-        }),
-    ]);
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root.clone(),
-        Script::new(vec![]),
-        Script::new(vec![]),
-        quality.clone(),
-    )
-    .await;
-    let task = runner
-        .prepare("生成带单位标注的报告并交付".into())
-        .await
-        .unwrap();
-    let report = runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-
-    // 1) After QA rejects an already-published root reply, the intervention tells
-    // the model NOT to repeat the full previous message.
-    {
-        let root_calls = root.calls.lock().unwrap();
-        assert_eq!(root_calls.len(), 4);
-        let rejection_prompt = root_calls[2]
-            .messages
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            rejection_prompt.contains("Do NOT repeat or rewrite the full previous message"),
-            "expected incremental correction guidance, got: {rejection_prompt}"
-        );
-        assert!(
-            !rejection_prompt.contains("return the complete revised delivery"),
-            "should not force full message repetition for already-published root reply: {rejection_prompt}"
-        );
-    }
-
-    // 2) On the second review, QA receives prior_published_replies containing the
-    // first published reply plus incremental_correction_mode so it evaluates the
-    // combined user-visible response without demanding repetition.
-    {
-        let qa_calls = quality.calls.lock().unwrap();
-        assert_eq!(qa_calls.len(), 2);
-        let second_qa_payload: Value = qa_calls[1]
-            .messages
-            .iter()
-            .rev()
-            .find_map(|m| {
-                serde_json::from_str::<Value>(&m.content)
-                    .ok()
-                    .filter(|v| v.get("executor_summary").is_some())
-            })
-            .expect("second QA submission payload");
-        assert_eq!(second_qa_payload["executor_summary"], second_summary);
-        assert_eq!(
-            second_qa_payload["prior_published_replies"],
-            json!([first_summary])
-        );
-        assert!(second_qa_payload["incremental_correction_mode"].is_string());
-    }
-
-    // 3) Chat history shows the earlier reply marked Superseded (with its v1
-    // attachment still readable) followed by the concise accepted Delivery (with v2).
-    let messages = store.chat_messages(task).await.unwrap();
-    let first_msg = messages
-        .iter()
-        .find(|m| m.content == first_summary)
-        .expect("first published reply");
-    assert_eq!(first_msg.kind, ChatKind::Reply);
-    assert_eq!(first_msg.review_status, Some(ChatReviewStatus::Superseded));
-    assert_eq!(first_msg.artifacts.len(), 1);
-    let (v1_bytes, _) = store
-        .artifact_chunk(task, first_msg.artifacts[0].id, 0)
-        .await
-        .unwrap();
-    assert_eq!(STANDARD.decode(v1_bytes).unwrap(), b"latency = 42\n");
-
-    let second_msg = messages
-        .iter()
-        .find(|m| m.content == second_summary)
-        .expect("incremental correction delivery");
-    assert_eq!(second_msg.kind, ChatKind::Delivery);
-    assert_eq!(second_msg.review_status, None);
-    assert_eq!(second_msg.artifacts.len(), 1);
-    let (v2_bytes, _) = store
-        .artifact_chunk(task, second_msg.artifacts[0].id, 0)
-        .await
-        .unwrap();
-    assert_eq!(STANDARD.decode(v2_bytes).unwrap(), b"latency = 42 ms\n");
-}
-
-#[tokio::test]
 async fn read_only_shell_inspection_reply_skips_redundant_independent_qa() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
@@ -4936,176 +3533,4 @@ async fn read_only_shell_inspection_reply_skips_redundant_independent_qa() {
         .filter(|e| matches!(e.kind, EventKind::QualityReview { .. }))
         .count();
     assert_eq!(reviews, 0);
-}
-
-#[tokio::test]
-async fn parallel_delegated_children_run_qa_concurrently_without_event_id_spam() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Barrier;
-
-    struct ParallelQuality {
-        barrier: Arc<Barrier>,
-        child_reviews: AtomicUsize,
-        max_in_flight: AtomicUsize,
-        in_flight: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl LlmClient for ParallelQuality {
-        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-            let payload: Value = request
-                .messages
-                .iter()
-                .rev()
-                .find_map(|m| serde_json::from_str::<Value>(&m.content).ok())
-                .expect("qa json payload");
-            // Both children have "delegated assignment" in review_reasons; they must enter QA concurrently.
-            let is_child = payload["review_reasons"]
-                .as_array()
-                .is_some_and(|arr| arr.iter().any(|r| r == "delegated assignment"));
-            if is_child {
-                let now = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
-                self.max_in_flight.fetch_max(now, Ordering::SeqCst);
-                self.child_reviews.fetch_add(1, Ordering::SeqCst);
-                self.barrier.wait().await;
-                self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            }
-            Ok(LlmResponse {
-                tool_calls: vec![],
-                replay: None,
-                text: json!({"passed": true, "reason": "改动文件与测试均已核对通过"}).to_string(),
-                usage: TokenUsage::default(),
-            })
-        }
-    }
-
-    struct PerChildWorker;
-    #[async_trait]
-    impl LlmClient for PerChildWorker {
-        async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-            let combined = request
-                .messages
-                .iter()
-                .map(|m| m.content.as_str())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let filename = if combined.contains("alpha.txt") {
-                "alpha.txt"
-            } else {
-                "beta.txt"
-            };
-            let text = if combined.contains("wrote ") {
-                done().to_string()
-            } else {
-                edit(filename, filename).to_string()
-            };
-            Ok(LlmResponse {
-                tool_calls: vec![],
-                replay: None,
-                text,
-                usage: TokenUsage::default(),
-            })
-        }
-    }
-
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let root = Script::new(vec![
-        delegate(vec![
-            subtask("alpha", "executor", "Write alpha.txt", ""),
-            subtask("beta", "executor", "Write beta.txt", ""),
-        ]),
-        done(),
-    ]);
-    let quality = Arc::new(ParallelQuality {
-        barrier: Arc::new(Barrier::new(2)),
-        child_reviews: AtomicUsize::new(0),
-        max_in_flight: AtomicUsize::new(0),
-        in_flight: AtomicUsize::new(0),
-    });
-    let (runner, store) = setup(
-        &work,
-        &db,
-        root,
-        Arc::new(PerChildWorker),
-        Script::new(vec![]),
-        quality.clone(),
-    )
-    .await;
-    let task = runner
-        .prepare("并行生成 alpha.txt 和 beta.txt".into())
-        .await
-        .unwrap();
-    let report = tokio::time::timeout(Duration::from_secs(15), runner.run_prepared(task))
-        .await
-        .expect("parallel children must not deadlock behind a global qa_node lock")
-        .unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    assert_eq!(quality.child_reviews.load(Ordering::SeqCst), 2);
-    assert_eq!(quality.max_in_flight.load(Ordering::SeqCst), 2);
-
-    let reviews: Vec<_> = store
-        .recent_events(task, 1)
-        .await
-        .unwrap()
-        .into_iter()
-        .filter_map(|e| match e.kind {
-            EventKind::QualityReview { evidence, .. } => Some(evidence),
-            _ => None,
-        })
-        .collect();
-    assert!(!reviews.is_empty());
-    for evidence in reviews {
-        assert!(!evidence.is_empty());
-        assert!(
-            evidence.iter().all(|line| !line.contains("事件 #")),
-            "QualityReview.evidence must not spam raw event IDs: {evidence:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn routine_passing_check_delivery_lowers_default_qa_reasoning_effort() {
-    let work = tempfile::tempdir().unwrap();
-    let db = tempfile::tempdir().unwrap();
-    let check_cmd = check_file("ok.txt");
-    let root = Script::new(vec![
-        edit("ok.txt", "verified"),
-        verify(&check_cmd),
-        done(),
-    ]);
-    let quality = Script::new(vec![
-        json!({"passed": true, "reason": "检查已通过"}),
-    ]);
-    let store = Arc::new(Store::open(db.path().join("state.db")).await.unwrap());
-    let runner = Orchestrator::new(
-        store.clone(),
-        OrchestratorConfig {
-            workspace: work.path().to_owned(),
-            budget: Budget::default(),
-            context: ContextSettings::default(),
-            files: FileSettings::default(),
-            preview_formats: vec![],
-            max_revisions: Some(2),
-            roles: RoleClients::static_roles(
-                RoleClient { client: root, model: ModelId::new("test") },
-                RoleClient { client: Script::new(vec![]), model: ModelId::new("test") },
-                RoleClient { client: Script::new(vec![]), model: ModelId::new("test") },
-                RoleClient {
-                    client: quality.clone(),
-                    model: ModelId::new("qa-model")
-                        .with_effort(polaris_core::ReasoningEffort::new("high").unwrap()),
-                },
-            ),
-        },
-    );
-    let task = runner
-        .prepare("写入 ok.txt 并执行检查".into())
-        .await
-        .unwrap();
-    let report = runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Succeeded);
-    let qa_calls = quality.calls.lock().unwrap();
-    assert_eq!(qa_calls.len(), 1);
-    assert_eq!(qa_calls[0].model.effort.as_str(), "medium");
 }

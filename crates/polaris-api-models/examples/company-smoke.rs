@@ -51,7 +51,6 @@ async fn main() -> anyhow::Result<()> {
     let primary = models.primary(&settings).await?;
     let mut assistant = models.role(&Default::default(), &primary).await?;
     let executor = models.role(&settings.executor, &primary).await?;
-    let quality_gate = models.role(&settings.quality_gate, &primary).await?;
     let tech_director = models.role(&settings.tech_director, &primary).await?;
     let delegated = std::env::args().any(|a| a == "--delegate");
     let premature = std::env::args().any(|a| a == "--premature");
@@ -93,8 +92,7 @@ async fn main() -> anyhow::Result<()> {
             context: settings.context,
             files: settings.files,
             preview_formats: Vec::new(),
-            max_revisions: Some(3),
-            roles: RoleClients::static_roles(assistant, executor, tech_director, quality_gate),
+            roles: RoleClients::static_roles(assistant, executor, tech_director),
         },
     );
     let start = std::time::Instant::now();
@@ -129,7 +127,7 @@ async fn main() -> anyhow::Result<()> {
             {
                 println!(
                     "{role:?} {status:?}: {}",
-                    polaris_runtime::util::scrub(&summary)
+                    summary
                         .chars()
                         .take(1000)
                         .collect::<String>()

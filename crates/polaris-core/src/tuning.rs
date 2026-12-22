@@ -3,35 +3,6 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
-#[serde(rename_all = "snake_case")]
-pub enum PromptProfile {
-    #[default]
-    Auto,
-    Generic,
-    Gpt,
-    Gemini,
-    Claude,
-    Deepseek,
-    Grok,
-    Local,
-}
-
-impl PromptProfile {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::Generic => "generic",
-            Self::Gpt => "gpt",
-            Self::Gemini => "gemini",
-            Self::Claude => "claude",
-            Self::Deepseek => "deepseek",
-            Self::Grok => "grok",
-            Self::Local => "local",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum ExecutionTransport {
@@ -60,13 +31,12 @@ impl ExecutionTransport {
 }
 
 /// Effective per-profile execution loop knobs resolved through layered defaults
-/// (global default -> family -> transport -> model -> user global -> calibrated override).
+/// (global default -> transport -> user global -> calibrated override).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 pub struct ExecutionKnobs {
     pub format_repairs: u32,
     pub replace_kib: u32,
     pub compact_at_pct: u32,
-    pub review_receipt_kib: u32,
 }
 
 impl ExecutionKnobs {
@@ -75,14 +45,13 @@ impl ExecutionKnobs {
             format_repairs: tuning.format_repairs,
             replace_kib: tuning.replace_kib,
             compact_at_pct: tuning.compact_at_pct,
-            review_receipt_kib: tuning.review_receipt_kib,
         }
     }
 }
 
-/// Sparse declarative or calibrated overrides for the four adaptive execution knobs.
+/// Sparse declarative or calibrated overrides for the adaptive execution knobs.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct ExecutionKnobOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -93,9 +62,6 @@ pub struct ExecutionKnobOverrides {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub compact_at_pct: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub review_receipt_kib: Option<u32>,
 }
 
 impl ExecutionKnobOverrides {
@@ -103,7 +69,6 @@ impl ExecutionKnobOverrides {
         self.format_repairs.is_none()
             && self.replace_kib.is_none()
             && self.compact_at_pct.is_none()
-            && self.review_receipt_kib.is_none()
     }
 
     pub fn apply_to(&self, knobs: &mut ExecutionKnobs) {
@@ -115,9 +80,6 @@ impl ExecutionKnobOverrides {
         }
         if let Some(v) = self.compact_at_pct {
             knobs.compact_at_pct = v;
-        }
-        if let Some(v) = self.review_receipt_kib {
-            knobs.review_receipt_kib = v;
         }
     }
 
@@ -131,9 +93,6 @@ impl ExecutionKnobOverrides {
         }
         if let Some(v) = self.compact_at_pct {
             check.compact_at_pct = v;
-        }
-        if let Some(v) = self.review_receipt_kib {
-            check.review_receipt_kib = v;
         }
         check.validate()
     }
@@ -191,7 +150,6 @@ impl ProfileScopeKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExecutionPolicySnapshot {
     pub tuning: RuntimeTuning,
-    pub prompt_overrides: std::collections::BTreeMap<String, PromptProfile>,
     pub execution_overrides: std::collections::BTreeMap<String, ExecutionKnobOverrides>,
 }
 
@@ -199,16 +157,8 @@ impl ExecutionPolicySnapshot {
     pub fn from_settings(settings: &crate::AppSettings) -> Self {
         Self {
             tuning: settings.tuning,
-            prompt_overrides: settings.prompt_overrides.clone(),
             execution_overrides: settings.execution_overrides.clone(),
         }
-    }
-
-    pub fn prompt_profile(&self, model_id: &str) -> PromptProfile {
-        self.prompt_overrides
-            .get(model_id)
-            .copied()
-            .unwrap_or(self.tuning.prompt_profile)
     }
 }
 
@@ -233,9 +183,6 @@ pub struct CalibrationMetricsSnapshot {
     pub replace_conflicts: u64,
     pub replace_size_conflicts: u64,
     pub replace_conflict_rate: f64,
-    pub qa_reviews: u64,
-    pub qa_reworks: u64,
-    pub qa_rework_rate: f64,
     pub compactions: u64,
 }
 
@@ -284,7 +231,6 @@ pub struct CalibrationRevision {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 pub struct ModelBehaviorProfile {
     pub scope: ProfileScopeKey,
-    pub profile: PromptProfile,
     pub metrics: CalibrationMetricsSnapshot,
     pub effective_knobs: ExecutionKnobs,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -330,15 +276,14 @@ macro_rules! runtime_tuning {
         $($key:ident: $default:literal, $min:literal..=$max:literal, $unit:literal $(, $timing:ident)?;)+
     })+) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-        #[serde(default, deny_unknown_fields)]
+        #[serde(default)]
         pub struct RuntimeTuning {
-            pub prompt_profile: PromptProfile,
             $($(pub $key: u32,)+)+
         }
 
         impl Default for RuntimeTuning {
             fn default() -> Self {
-                Self { prompt_profile: PromptProfile::default(), $($($key: $default,)+)+ }
+                Self { $($($key: $default,)+)+ }
             }
         }
 
@@ -442,17 +387,8 @@ runtime_tuning! {
         diff_cells: 250_000, 0..=4_000_000, "";
     }
     review(review) {
-        document_edit_bytes: 4_096, 0..=1_048_576, "B", round;
         child_idle_secs: 90, 5..=86_400, "s";
-        review_receipt_kib: 0, 0..=4_096, "KiB";
-        review_tail_bytes: 512, 0..=65_536, "B";
-        review_operation_bytes: 240, 16..=8_192, "B";
         workspace_summary_paths: 100, 1..=4_096, "";
-        midrun_audit_max_per_task: 2, 0..=10, "";
-        midrun_audit_cooldown_steps: 4, 0..=64, "";
-        midrun_audit_repeat_failures: 3, 1..=20, "";
-        midrun_audit_file_churn: 4, 2..=32, "";
-        midrun_audit_unverified_writes: 6, 2..=64, "";
     }
     embeddings(lookup) {
         query_cache_entries: 128, 0..=4_096, "";
@@ -577,7 +513,6 @@ runtime_tuning! {
     service(operation) {
         memory_refresh_ms: 250, 0..=60_000, "ms";
         update_drain_secs: 60, 1..=86_400, "s";
-        credential_cache_secs: 5, 0..=5, "s";
     }
     maintenance(cycle) {
         maintenance_poll_secs: 60, 1..=3_600, "s";
@@ -599,7 +534,7 @@ mod tests {
         tuning.validate().unwrap();
         let defaults = serde_json::to_value(tuning).unwrap();
         let fields: Vec<_> = RuntimeTuning::GROUPS.iter().flat_map(|group| group.fields).collect();
-        assert_eq!(fields.len() + 1, defaults.as_object().unwrap().len());
+        assert_eq!(fields.len(), defaults.as_object().unwrap().len());
         for field in fields {
             let n = defaults[field.key].as_u64().unwrap() as u32;
             assert!((field.min..=field.max).contains(&n));
@@ -617,16 +552,16 @@ mod tests {
     }
 
     #[test]
-    fn sparse_policy_overrides_are_typed() {
+    fn sparse_policy_overrides_are_typed_and_ignore_legacy_fields() {
         let tuning: RuntimeTuning = serde_json::from_value(json!({
             "prompt_profile": "claude", "max_retries": 0,
         })).unwrap();
         assert_eq!(tuning, RuntimeTuning {
-            prompt_profile: PromptProfile::Claude, max_retries: 0, ..RuntimeTuning::default()
+            max_retries: 0, ..RuntimeTuning::default()
         });
         for invalid in [
-            json!({"max_retry": 1}), json!({"max_retries": -1}),
-            json!({"max_retries": 1.5}), json!({"prompt_profile": "invalid"}),
+            json!({"max_retries": -1}),
+            json!({"max_retries": 1.5}),
         ] {
             assert!(serde_json::from_value::<RuntimeTuning>(invalid).is_err());
         }

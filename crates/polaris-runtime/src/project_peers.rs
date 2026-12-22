@@ -57,7 +57,7 @@ impl ProjectPeers {
     ) -> Result<Option<String>, sqlx::Error> {
         let team = sqlx::query_as::<_, (String, String)>(
             "SELECT id, json_extract(body, '$.title') FROM agent_nodes
-             WHERE task_id=? AND id!=? AND status IN ('pending','running','waiting')
+             WHERE task_id=? AND id!=? AND status IN ('pending','running','idle','waiting')
              AND role!='quality_gate' ORDER BY id",
         )
         .bind(task.to_string())
@@ -70,7 +70,7 @@ impl ProjectPeers {
         }
         let mut active = Vec::new();
         for (id, title) in &team {
-            let title = abbreviate(&store.redact(title).await, title_limit);
+            let title = abbreviate(title, title_limit);
             active.push(serde_json::json!({"id":id,"title":title}));
         }
         self.team = Some(team);
@@ -162,7 +162,7 @@ impl ProjectPeers {
             let same_workspace = current_effective == peer_effective;
             let isolated_worktree = peer_has_wt || !same_logical;
             let title = if let Some(title) = title {
-                let title = abbreviate(&store.redact(&title).await, tuning.peer_title_chars as usize);
+                let title = abbreviate(&title, tuning.peer_title_chars as usize);
                 (!title.is_empty()).then_some(title)
             } else {
                 None
@@ -177,7 +177,7 @@ impl ProjectPeers {
                 status,
                 same_workspace,
                 isolated_worktree,
-                goal: abbreviate(&store.redact(&goal).await, tuning.peer_goal_chars as usize),
+                goal: abbreviate(&goal, tuning.peer_goal_chars as usize),
                 title,
                 phase,
                 steps,
@@ -456,8 +456,6 @@ mod tests {
                 instruction: "Isolated work".into(),
                 verification: None,
                 status: polaris_core::AgentStatus::Running,
-                wait_reason: None,
-                wait_target: None,
                 result: String::new(),
             })
             .await

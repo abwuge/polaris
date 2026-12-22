@@ -424,17 +424,7 @@ impl Store {
             return Err(StoreError::Invalid("reserved chat correction identity".into()));
         }
         validate(record)?;
-        record.content = self.redact(&record.content).await;
-        record.title = self.redact(&record.title).await;
-        if let Some(locator) = &mut record.source_locator {
-            *locator = self.redact(locator).await;
-        }
-        record.scope_reason = self.redact(&record.scope_reason).await;
-        for path in &mut record.paths {
-            path.disclosure = self.redact(&path.disclosure).await;
-            path.uri = self.redact(&path.uri).await;
-        }
-        Ok(self.redact(reason).await)
+        Ok(reason.to_owned())
     }
 
     pub(super) async fn write_memory_change(
@@ -734,9 +724,8 @@ impl Store {
                 "chat correction evidence is reserved".into(),
             ));
         }
-        let clean = self.redact_evidence(content).await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let evidence = Self::insert_evidence(&mut tx, task, kind, &clean, previously_truncated).await?;
+        let evidence = Self::insert_evidence(&mut tx, task, kind, content, previously_truncated).await?;
         tx.commit().await?;
         self.notify_memory_work();
         Ok(evidence)
@@ -862,7 +851,7 @@ impl Store {
         if !["correct", "inapplicable", "error"].contains(&kind) {
             return Err(StoreError::Invalid("invalid memory feedback".into()));
         }
-        let note = self.redact(note.trim()).await;
+        let note = note.trim().to_owned();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (task, version, project) = Self::usage_item_revision(&mut tx, usage_id, memory_id).await?;
         let previous_kind: Option<String> = sqlx::query_scalar(

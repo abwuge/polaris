@@ -294,78 +294,113 @@ async fn process_pending_integrations_detailed(
         }
         let task_id = wt.task_id;
         let repo_root = wt.repo_root.clone();
-        let lock = state.pool.chat_lock(task_id).await;
-        let Ok(chat_guard) = lock.clone().try_lock_owned() else {
+        // Serialize slow git operations per task with `worktree_git_lock` so
+        // `chat_lock` is never held across git rebase/commit/checkout and
+        // `handle_followup` / `submit_user_message` remain immediately responsive.
+        let git_lock = state.pool.worktree_git_lock(task_id).await;
+        let Ok(git_guard) = git_lock.clone().try_lock_owned() else {
             report.busy.insert(repo_root);
             continue;
         };
 
-        let task_status = match state.store.get_task(task_id).await {
-            Ok((row, _)) => row.status,
-            Err(error) => {
-                if !matches!(error, StoreError::NotFound(_)) {
-                    warn!(%task_id, %error, "failed to read queued task");
+        let (wt, mut pending) = {
+            let lock = state.pool.chat_lock(task_id).await;
+            let Ok(chat_guard) = lock.clone().try_lock_owned() else {
+                report.busy.insert(repo_root);
+                drop(git_guard);
+                drop(git_lock);
+                state.pool.prune_worktree_git_lock(task_id).await;
+                continue;
+            };
+
+            let task_status = match state.store.get_task(task_id).await {
+                Ok((row, _)) => row.status,
+                Err(error) => {
+                    if !matches!(error, StoreError::NotFound(_)) {
+                        warn!(%task_id, %error, "failed to read queued task");
+                        report.retry = true;
+                    }
+                    drop(chat_guard);
+                    drop(lock);
+                    state.pool.prune_chat_lock(task_id).await;
+                    drop(git_guard);
+                    drop(git_lock);
+                    state.pool.prune_worktree_git_lock(task_id).await;
+                    continue;
+                }
+            };
+            if task_status != TaskStatus::Halted {
+                if task_status == TaskStatus::Running {
+                    report.busy.insert(repo_root);
+                } else if matches!(
+                    task_status,
+                    TaskStatus::Succeeded | TaskStatus::Aborted | TaskStatus::Failed
+                ) {
+                    let _ = state.store.clear_worktree_pending_integration(task_id).await;
+                }
+                drop(chat_guard);
+                drop(lock);
+                state.pool.prune_chat_lock(task_id).await;
+                drop(git_guard);
+                drop(git_lock);
+                state.pool.prune_worktree_git_lock(task_id).await;
+                continue;
+            }
+
+            let pending = state.store.pending_worktree_integration(task_id).await;
+            let Ok(Some((wt, mut pending))) = pending else {
+                if let Err(error) = pending {
+                    warn!(%task_id, %error, "failed to reload pending integration");
                     report.retry = true;
                 }
                 drop(chat_guard);
                 drop(lock);
                 state.pool.prune_chat_lock(task_id).await;
+                drop(git_guard);
+                drop(git_lock);
+                state.pool.prune_worktree_git_lock(task_id).await;
                 continue;
-            }
-        };
-        if task_status != TaskStatus::Halted {
-            if task_status == TaskStatus::Running {
-                report.busy.insert(repo_root);
-            } else if matches!(
-                task_status,
-                TaskStatus::Succeeded | TaskStatus::Aborted | TaskStatus::Failed
-            ) {
-                let _ = state.store.clear_worktree_pending_integration(task_id).await;
-            }
-            drop(chat_guard);
-            drop(lock);
-            state.pool.prune_chat_lock(task_id).await;
-            continue;
-        }
+            };
 
-        let pending = state.store.pending_worktree_integration(task_id).await;
-        let Ok(Some((wt, mut pending))) = pending else {
-            if let Err(error) = pending {
-                warn!(%task_id, %error, "failed to reload pending integration");
-                report.retry = true;
-            }
-            drop(chat_guard);
-            drop(lock);
-            state.pool.prune_chat_lock(task_id).await;
-            continue;
-        };
-
-        // The list can predate a declined authorization on a concurrent pass.
-        if pending.requires_user {
-            drop(chat_guard);
-            drop(lock);
-            state.pool.prune_chat_lock(task_id).await;
-            continue;
-        }
-
-        // If an earlier item in this batch just hit a signing failure, re-park
-        // remaining signing-required items without prompting the signer again.
-        if pending.signing_required {
-            if let Some(detail) = signing_failed_detail.as_ref() {
-                pending.requires_user = true;
-                pending.detail = detail.clone();
-                pending.files.clear();
-                if let Err(error) = state.store.update_integration_wait(task_id, &pending).await {
-                    warn!(%task_id, %error, "failed to re-park queued signing worktree after batch signing failure");
-                }
-                state.broadcast_global(ServerEvent::TasksChanged);
-                state.broadcast_global(ServerEvent::AutonomousChanged);
+            // The list can predate a declined authorization on a concurrent pass.
+            if pending.requires_user {
                 drop(chat_guard);
                 drop(lock);
                 state.pool.prune_chat_lock(task_id).await;
+                drop(git_guard);
+                drop(git_lock);
+                state.pool.prune_worktree_git_lock(task_id).await;
                 continue;
             }
-        }
+
+            // If an earlier item in this batch just hit a signing failure, re-park
+            // remaining signing-required items without prompting the signer again.
+            if pending.signing_required {
+                if let Some(detail) = signing_failed_detail.as_ref() {
+                    pending.requires_user = true;
+                    pending.detail = detail.clone();
+                    pending.files.clear();
+                    if let Err(error) = state.store.update_integration_wait(task_id, &pending).await {
+                        warn!(%task_id, %error, "failed to re-park queued signing worktree after batch signing failure");
+                    }
+                    state.broadcast_global(ServerEvent::TasksChanged);
+                    state.broadcast_global(ServerEvent::AutonomousChanged);
+                    drop(chat_guard);
+                    drop(lock);
+                    state.pool.prune_chat_lock(task_id).await;
+                    drop(git_guard);
+                    drop(git_lock);
+                    state.pool.prune_worktree_git_lock(task_id).await;
+                    continue;
+                }
+            }
+
+            // Release chat_lock BEFORE slow git operations so user messages are never blocked.
+            drop(chat_guard);
+            drop(lock);
+            state.pool.prune_chat_lock(task_id).await;
+            (wt, pending)
+        };
 
         // Observe BEFORE the attempt. If an external checkout clears the
         // blockage during integration, the next tick must see a change.
@@ -374,7 +409,21 @@ async fn process_pending_integrations_detailed(
             unavailable: HashSet::new(),
         };
         let mut approval = pending.approval.clone();
-        match integrate_reviewed_worktree(&state.store, &wt, &pending.subject, &mut approval).await {
+        let outcome =
+            integrate_reviewed_worktree(&state.store, &wt, &pending.subject, &mut approval).await;
+
+        // Briefly re-acquire chat_lock ONLY for the task state transition critical section.
+        let lock = state.pool.chat_lock(task_id).await;
+        let Ok(chat_guard) = lock.clone().try_lock_owned() else {
+            report.busy.insert(repo_root);
+            drop(lock);
+            drop(git_guard);
+            drop(git_lock);
+            state.pool.prune_worktree_git_lock(task_id).await;
+            continue;
+        };
+
+        match outcome {
             outcome @ (IntegrationOutcome::Integrated { .. }
             | IntegrationOutcome::AlreadyApplied
             | IntegrationOutcome::NoChanges) => {
@@ -390,6 +439,9 @@ async fn process_pending_integrations_detailed(
                         drop(chat_guard);
                         drop(lock);
                         state.pool.prune_chat_lock(task_id).await;
+                        drop(git_guard);
+                        drop(git_lock);
+                        state.pool.prune_worktree_git_lock(task_id).await;
                         continue;
                     }
                 };
@@ -544,6 +596,9 @@ async fn process_pending_integrations_detailed(
                 state.pool.prune_chat_lock(task_id).await;
             }
         }
+        drop(git_guard);
+        drop(git_lock);
+        state.pool.prune_worktree_git_lock(task_id).await;
     }
     report
 }
@@ -663,28 +718,6 @@ mod tests {
         }
     }
 
-    struct AlwaysPassQa;
-
-    #[async_trait]
-    impl LlmClient for AlwaysPassQa {
-        async fn input_token_bound(&self, _: &LlmRequest) -> Option<u64> {
-            Some(10)
-        }
-
-        fn output_token_ceiling(&self, _: &polaris_runtime::llm::ModelId) -> Option<u32> {
-            Some(10)
-        }
-
-        async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
-            Ok(LlmResponse {
-                text: json!({"passed": true, "reason": "verified"}).to_string(),
-                tool_calls: vec![],
-                replay: None,
-                usage: TokenUsage::default(),
-            })
-        }
-    }
-
     struct TestProvider {
         client: Arc<dyn LlmClient>,
     }
@@ -782,7 +815,6 @@ mod tests {
             ])),
             saw_conflict_notice: Mutex::new(false),
         });
-        let qa: Arc<dyn LlmClient> = Arc::new(AlwaysPassQa);
         let rc = |c: Arc<dyn LlmClient>| RoleClient {
             client: c,
             model: "mock-model".into(),
@@ -799,12 +831,10 @@ mod tests {
                 context: ContextSettings::default(),
                 files: FileSettings::default(),
                 preview_formats: Vec::new(),
-                max_revisions: Some(2),
                 roles: RoleClients::static_roles(
                     rc(script.clone()),
                     rc(script.clone()),
                     rc(script),
-                    rc(qa),
                 ),
             },
         );
@@ -1491,7 +1521,6 @@ mod tests {
             ])),
             saw_conflict_notice: Mutex::new(false),
         });
-        let qa: Arc<dyn LlmClient> = Arc::new(AlwaysPassQa);
         let rc = |c: Arc<dyn LlmClient>| RoleClient {
             client: c,
             model: "mock-model".into(),
@@ -1508,12 +1537,10 @@ mod tests {
                 context: ContextSettings::default(),
                 files: FileSettings::default(),
                 preview_formats: Vec::new(),
-                max_revisions: Some(2),
                 roles: RoleClients::static_roles(
                     rc(script.clone()),
                     rc(script.clone()),
                     rc(script),
-                    rc(qa),
                 ),
             },
         );
@@ -1703,5 +1730,94 @@ mod tests {
         let _ = handle.await;
         assert!(!store.has_pending_worktree_integration(task_id).await.unwrap());
         assert!(!wt.worktree_root.exists());
+    }
+
+    #[tokio::test]
+    async fn worktree_git_integration_does_not_block_handle_followup() {
+        use polaris_core::{AgentId, AgentNode, AgentRole, AgentStatus};
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        init_repo(&repo);
+        let model = Arc::new(ScriptModel {
+            repo: repo.clone(),
+            turns: Mutex::new(VecDeque::from([json!({
+                "step": "reply",
+                "summary": "在 git 集成期间依然即时响应了用户新消息"
+            })])),
+            saw_conflict_notice: Mutex::new(false),
+        });
+        let (state, store) = build_state(dir.path(), Some(model)).await;
+
+        let goal = Goal {
+            id: GoalId::new(),
+            text: "初始任务".into(),
+        };
+        store.put_goal(&goal).await.unwrap();
+        let task_id = TaskId::new();
+        store
+            .put_task(
+                &TaskState {
+                    id: task_id,
+                    goal_id: goal.id,
+                    status: TaskStatus::Succeeded,
+                },
+                repo.to_str().unwrap(),
+            )
+            .await
+            .unwrap();
+        let root_id = AgentId::new();
+        store
+            .put_agent(&AgentNode {
+                id: root_id,
+                task_id,
+                parent_id: None,
+                role: AgentRole::Assistant,
+                model_binding: None,
+                title: "Assistant".into(),
+                instruction: "初始任务".into(),
+                verification: None,
+                status: AgentStatus::Succeeded,
+                result: "已完成".into(),
+            })
+            .await
+            .unwrap();
+
+        // Hold the dedicated worktree git lock to simulate an in-flight slow git rebase/commit/checkout.
+        let git_lock = state.pool.worktree_git_lock(task_id).await;
+        let _git_guard = git_lock.lock().await;
+        // Verify chat_lock is strictly independent of worktree_git_lock.
+        assert!(
+            state.pool.chat_lock(task_id).await.try_lock().is_ok(),
+            "holding worktree_git_lock must not contend with chat_lock"
+        );
+
+        let user_msg = store
+            .send_user_message(
+                task_id,
+                Uuid::new_v4(),
+                "git 合入期间还能立刻回复我吗？".into(),
+                vec![],
+                false,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // handle_followup must complete promptly even while worktree_git_lock is held.
+        timeout(
+            Duration::from_secs(3),
+            crate::ws::handle_followup(&state, task_id),
+        )
+        .await
+        .expect("handle_followup must not block while worktree_git_lock is held");
+
+        let messages = store.chat_messages(task_id).await.unwrap();
+        assert!(
+            messages.iter().any(|m| {
+                m.reply_to == Some(user_msg.id)
+                    && m.content.contains("在 git 集成期间依然即时响应了用户新消息")
+            }),
+            "followup reply should be persisted while worktree_git_lock is held: {messages:?}"
+        );
     }
 }

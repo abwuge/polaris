@@ -76,14 +76,21 @@ fn is_local_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn classify_billing(profile: &ProviderProfile, plugin_kind: Option<PluginKind>) -> BillingKind {
-    if matches!(plugin_kind, Some(PluginKind::Account | PluginKind::Agent)) {
-        return BillingKind::Subscription;
+fn classify_billing(
+    profile: &ProviderProfile,
+    declared_billing: Option<BillingKind>,
+    has_live_quota: bool,
+) -> BillingKind {
+    if let Some(kind) = declared_billing.filter(|k| *k != BillingKind::Unknown) {
+        return kind;
     }
     if is_loopback_endpoint(&profile.endpoint) {
         return BillingKind::Local;
     }
-    if !profile.endpoint.trim().is_empty() || !profile.protocol.trim().is_empty() {
+    if has_live_quota {
+        return BillingKind::Subscription;
+    }
+    if !profile.endpoint.trim().is_empty() {
         return BillingKind::PayAsYouGo;
     }
     BillingKind::Unknown
@@ -93,7 +100,8 @@ fn classify_billing(profile: &ProviderProfile, plugin_kind: Option<PluginKind>) 
 /// live agent quota (with short timeout/graceful fallback), and Store 24h/7d stats.
 pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<ProviderUsageFact>> {
     let profiles = state.store.list_providers().await?;
-    let mut plugin_by_protocol: HashMap<String, (PluginKind, Option<String>)> = HashMap::new();
+    let mut plugin_by_protocol: HashMap<String, (PluginKind, Option<String>, Option<BillingKind>)> =
+        HashMap::new();
     if let Some(plugins) = &state.plugins {
         for info in plugins.list().await {
             if info.incompatible {
@@ -102,11 +110,17 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
             if let Some(agent) = info.manifest.agent {
                 let desc = (!agent.cost_description.trim().is_empty())
                     .then_some(agent.cost_description);
-                plugin_by_protocol.insert(agent.protocol, (info.manifest.kind, desc));
+                plugin_by_protocol.insert(
+                    agent.protocol,
+                    (info.manifest.kind, desc, agent.billing_kind),
+                );
             } else if let Some(account) = info.manifest.account {
                 let desc = (!account.cost_description.trim().is_empty())
                     .then_some(account.cost_description);
-                plugin_by_protocol.insert(account.protocol, (info.manifest.kind, desc));
+                plugin_by_protocol.insert(
+                    account.protocol,
+                    (info.manifest.kind, desc, account.billing_kind),
+                );
             }
         }
     }
@@ -114,11 +128,11 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
     let mut facts = Vec::with_capacity(profiles.len());
     for profile in profiles {
         let plugin_meta = plugin_by_protocol.get(&profile.protocol);
-        let plugin_kind = plugin_meta.map(|(kind, _)| *kind);
-        let billing = classify_billing(&profile, plugin_kind);
+        let plugin_kind = plugin_meta.map(|(kind, _, _)| *kind);
+        let declared_billing = plugin_meta.and_then(|(_, _, billing)| *billing);
 
         let cost_description = plugin_meta
-            .and_then(|(_, desc)| desc.clone())
+            .and_then(|(_, desc, _)| desc.clone())
             .or_else(|| {
                 state
                     .models
@@ -171,6 +185,8 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
             (None, None)
         };
 
+        let billing = classify_billing(&profile, declared_billing, remaining_fraction.is_some());
+
         facts.push(ProviderUsageFact {
             provider_id: profile.id,
             provider_name: profile.name,
@@ -191,7 +207,7 @@ pub async fn collect_provider_usage_facts(state: &AppState) -> Result<Vec<Provid
 /// Summarize multi-group agent usage quotas:
 /// - Within a single model group (e.g. 5h + 7d windows for the same model family),
 ///   the effective available quota is the minimum across its buckets.
-/// - Across distinct model groups (e.g. Claude vs Gemini vs Helium), an exhausted
+/// - Across distinct model groups (e.g. group A vs group B), an exhausted
 ///   bucket in one group must not hide 100% available quota in another group; take
 ///   the best available group's remaining fraction and prefer the earliest reset
 ///   time among groups that still have meaningful surplus (>15%).
@@ -1315,13 +1331,13 @@ fn build_autonomous_dossier(input: AutonomousDossierInput<'_>) -> PatrolDossier 
          {ignored_block}\n\n\
          Currently running tasks across workspaces (do NOT duplicate in-flight work):\n\
          {running_tasks_block}\n\n\
-         Verified worktrees already completed and awaiting user commit signing (isolated; do NOT duplicate these changes, and do NOT stop/downgrade to read-only audit or publish signing ask cards because of them):\n\
+         Verified worktrees awaiting user commit signing:\n\
          {pending_signing_block}\n\n\
-         Active long-term tasks requiring proactive patrol attention (multi-stage work or delayed outcomes):\n\
+         Active long-term tasks:\n\
          {long_term_block}\n\n\
-         Open user todos across workspaces (prioritize requested features, UX and experience work):\n\
+         Open user todos across workspaces:\n\
          {open_todo_block}\n\n\
-         Open objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n\
+         Open objective signals across workspaces:\n\
          {candidate_block}\n\n\
          Active Launchpad items (most recent first, avoid duplicates):\n\
          {active_items_block}\n\n\
@@ -1793,42 +1809,51 @@ mod tests {
 
     #[test]
     fn billing_classification_is_objective() {
-        let sub = ProviderProfile {
-            id: "codex".into(),
-            name: "Codex".into(),
-            protocol: "codex".into(),
+        let plugin_profile = ProviderProfile {
+            id: "plugin-conn".into(),
+            name: "Plugin".into(),
+            protocol: "custom-plugin".into(),
             endpoint: "".into(),
             model_catalog_url: None,
-            default_model: "gpt-5".into(),
+            default_model: "model-a".into(),
         };
+        // Explicit plugin metadata wins; absence of metadata/quota/endpoint stays Unknown.
         assert_eq!(
-            classify_billing(&sub, Some(PluginKind::Agent)),
+            classify_billing(&plugin_profile, Some(BillingKind::Subscription), false),
             BillingKind::Subscription
         );
         assert_eq!(
-            classify_billing(&sub, Some(PluginKind::Account)),
+            classify_billing(&plugin_profile, Some(BillingKind::PayAsYouGo), true),
+            BillingKind::PayAsYouGo
+        );
+        assert_eq!(
+            classify_billing(&plugin_profile, None, true),
             BillingKind::Subscription
+        );
+        assert_eq!(
+            classify_billing(&plugin_profile, None, false),
+            BillingKind::Unknown
         );
 
         let local = ProviderProfile {
-            id: "ollama".into(),
-            name: "Ollama".into(),
+            id: "local-gw".into(),
+            name: "Local".into(),
             protocol: "openai".into(),
             endpoint: "http://127.0.0.1:11434/v1".into(),
             model_catalog_url: None,
-            default_model: "qwen".into(),
+            default_model: "model-local".into(),
         };
-        assert_eq!(classify_billing(&local, None), BillingKind::Local);
+        assert_eq!(classify_billing(&local, None, false), BillingKind::Local);
 
         let payg = ProviderProfile {
-            id: "openai".into(),
-            name: "OpenAI".into(),
+            id: "remote-api".into(),
+            name: "Remote".into(),
             protocol: "openai".into(),
-            endpoint: "https://api.openai.com/v1".into(),
+            endpoint: "https://api.example.com/v1".into(),
             model_catalog_url: None,
-            default_model: "gpt-5".into(),
+            default_model: "model-remote".into(),
         };
-        assert_eq!(classify_billing(&payg, None), BillingKind::PayAsYouGo);
+        assert_eq!(classify_billing(&payg, None, false), BillingKind::PayAsYouGo);
     }
 
     #[tokio::test]
@@ -2065,7 +2090,11 @@ mod tests {
         assert!(dossier.contains("Collaboration mode:\nauto (low-interruption default"));
         assert!(dossier.contains("Pending unresolved decision cards (ask/preview/topic) already on Launchpad: 2"));
         assert!(dossier.contains("conflicting memories"));
-        assert!(dossier.contains("reproduce a concrete interaction problem"));
+        assert!(dossier.contains("objective signals"));
+        assert!(!dossier.contains("ChatGPT"));
+        assert!(!dossier.contains("Value Priority Order"));
+        assert!(!dossier.contains("Bug-Fix Gate"));
+        assert!(!dossier.contains("prioritize requested features"));
         assert!(dossier.contains(&format!("key=open_todo:{todo_id}")));
         assert!(dossier.contains("long_term=1"));
         assert!(dossier.contains("精简输出"));
@@ -2517,19 +2546,17 @@ mod tests {
         assert_eq!(dossier.todo_ids, expected_todo_ids);
 
         let goal = dossier.goal;
-        // Prompt enforces Value Priority Order & Bug-Fix Value / Regression-Risk Gate.
-        assert!(goal.contains("Value Priority Order"));
-        assert!(goal.contains("Bug-Fix Value & Regression-Risk Gate"));
-        assert!(goal.contains("not every bug is worth fixing"));
-        assert!(goal.contains("Regression risk & change cost"));
-        assert!(goal.contains("No audit-loop busywork"));
+        // Prompt remains neutral without hardcoded external client benchmarks or UX/bug-fix gates.
+        assert!(!goal.contains("ChatGPT"));
+        assert!(!goal.contains("Value Priority Order"));
+        assert!(!goal.contains("Bug-Fix Value & Regression-Risk Gate"));
 
         // Split the dedicated sections to check exact placement and noise cap.
         let (_, after_todos) = goal
-            .split_once("Open user todos across workspaces (prioritize requested features, UX and experience work):\n")
+            .split_once("Open user todos across workspaces:\n")
             .expect("dedicated open user todos section missing");
         let (todos_section, after_signals) = after_todos
-            .split_once("\n\nOpen objective signals across workspaces (ordered reference pool, NOT a mandatory assignment):\n")
+            .split_once("\n\nOpen objective signals across workspaces:\n")
             .expect("objective signals section missing");
         let (signals_section, _) = after_signals
             .split_once("\n\nActive Launchpad items")

@@ -675,7 +675,7 @@ impl polaris_plugin_sdk::llm::models::ModelProvider for ApiProvider {
     }
 
     fn cost_description(&self, profile: &ProviderProfile) -> String {
-        if profile.protocol == "ollama" {
+        if polaris_responses::is_loopback_endpoint(&profile.endpoint) {
             "local inference; no remote token charge".into()
         } else {
             "API; price depends on the configured gateway".into()

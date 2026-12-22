@@ -416,6 +416,9 @@ pub struct AccountPluginUi {
     pub pending: String,
     pub usage_url: Option<String>,
     pub cost_description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub billing_kind: Option<polaris_core::BillingKind>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -446,6 +449,9 @@ pub struct AgentPluginMeta {
     pub protocol: String,
     pub name: String,
     pub cost_description: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub billing_kind: Option<polaris_core::BillingKind>,
     #[serde(default)]
     pub native_resume: bool,
     #[serde(default)]

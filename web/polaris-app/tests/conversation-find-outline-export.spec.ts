@@ -15,8 +15,6 @@ const assistantNode: AgentNode = {
   status: 'succeeded',
   instruction: '',
   result: '',
-  wait_reason: null,
-  wait_target: null,
   verification: null,
 };
 
@@ -28,8 +26,6 @@ const executorNode: AgentNode = {
   status: 'succeeded',
   instruction: 'Verify stack limits',
   result: 'Verified RUST_MIN_STACK in executor.',
-  wait_reason: null,
-  wait_target: null,
   verification: null,
 };
 

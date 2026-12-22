@@ -266,83 +266,6 @@ async fn dispatch_before_completion_preserves_one_output_through_restart_compact
     }
 }
 
-// Crash after the provider turn is durable but before the scheduler settles
-// its audience. Restart as the main assignment, not a waiting parent.
-async fn resume_waiting(answer: Answer, trigger: WaitingRequest) {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(crate::Store::open(dir.path().join("resume.db")).await.unwrap());
-    let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
-    let agent = store.agents(task).await.unwrap()[0].id;
-    let has_call = matches!(answer, Answer::Tool(..));
-    let model = Model::new(dir.path(), vec![answer, Answer::Text("fresh assignment result")]);
-    let make = || {
-        let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
-        executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(), task, agent)
-    };
-    let mut original = make();
-    original.begin_waiting_request(json!({"type":"waiting_fixture"}), None);
-    original.decide_during_delegation(trigger).await.unwrap();
-    drop(original);
-    let mut restored = make();
-    assert!(restored.restore_context().await.unwrap());
-    restored.append_context("Reconcile the original task after an interruption.".into());
-    restored.step().await.unwrap();
-    assert!(!model.marker.exists(), "a stale tool call must not run on restart");
-    assert_eq!(restored.terminal_summary().as_deref(), Some("fresh assignment result"));
-    drop(restored);
-    // The information closing the old turn was already in the committed
-    // input of the new decision. Losing its local acknowledgement again
-    // must not append the neutral output or fetch another model response.
-    let mut second = make();
-    assert!(second.restore_context().await.unwrap());
-    second.step().await.unwrap();
-    assert_eq!(second.terminal_summary().as_deref(), Some("fresh assignment result"));
-    let requests = model.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2, "one new decision, not a replay of the supervisor");
-    let retained = &requests[1].replay.as_ref().unwrap().input;
-    assert!(retained.starts_with(&requests[0].response_input()));
-    assert!(requests[1].messages.iter().any(|m| m.content.contains("Reconcile the original")));
-    assert_eq!(requests[1].context_items.len(), usize::from(has_call));
-    if has_call {
-        assert_eq!(requests[1].context_items[0]["call_id"], "saved-call");
-        assert_eq!(requests[1].context_items[0]["type"], "function_call_output");
-        assert!(requests[1].context_items[0]["output"].as_str().unwrap().contains("interrupted"));
-    }
-}
-
-#[tokio::test]
-async fn interrupted_unsent_waiting_input_preserves_the_previous_tool_receipt() {
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(crate::Store::open(dir.path().join("resume.db")).await.unwrap());
-    let task = store.queue_task("verify".into(), dir.path().to_str().unwrap(), false).await.unwrap();
-    let agent = store.agents(task).await.unwrap()[0].id;
-    std::fs::write(dir.path().join("observation"), "receipt_marker").unwrap();
-    let model = Model::new(dir.path(), vec![
-        Answer::Tool("read", r#"{"file":"observation","intent":"read result"}"#),
-        Answer::Text("fresh"),
-    ]);
-    let make = || {
-        let client = crate::llm::durable::scoped(model.clone(), store.clone(), task, agent);
-        executor(client, dir.path()).with_agent(agent).with_durable_context(store.clone(), task, agent)
-    };
-    let mut original = make();
-    original.step().await.unwrap();
-    original.begin_waiting_request(json!({"type":"waiting_fixture"}), None);
-    let batch = original.freeze_input(Some(WaitingRequest::Supervision)).await.unwrap();
-    original.checkpoint(None::<&()>, None).await.unwrap();
-    drop(original);
-    let mut restored = make();
-    assert!(restored.restore_context().await.unwrap());
-    restored.step().await.unwrap();
-    let requests = model.requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
-    let second = &requests[1];
-    assert_eq!(second.context_items, [batch.output.unwrap()]);
-    assert!(second.context_items[0]["output"].as_str().unwrap().contains("receipt_marker"));
-    assert_eq!(second.messages.iter().filter(|m| m.content.contains("waiting_fixture")).count(), 1);
-    assert!(second.messages.iter().any(|m| m.content.contains("interrupted")));
-}
-
 #[tokio::test]
 async fn early_dispatch_recovers_only_call_ids_committed_in_the_provider_window() {
     // Simulate stopping after the operation checkpoint but before recording
@@ -462,26 +385,9 @@ async fn interrupted_tool(answer: fn(&'static str, &'static str) -> Answer) {
     assert!(!output["output"].as_str().unwrap().contains("interrupted"));
 }
 
-#[tokio::test]
-async fn interrupted_supervision_text_cannot_become_a_work_result() {
-    resume_waiting(Answer::Text("watchdog draft"), WaitingRequest::Supervision).await;
-}
 
-#[tokio::test]
-async fn interrupted_supervision_submission_cannot_become_a_work_result() {
-    resume_waiting(Answer::Tool("done", r#"{"summary":"watchdog draft"}"#), WaitingRequest::Supervision).await;
-}
 
-#[tokio::test]
-async fn interrupted_waiting_tool_is_not_dispatched_as_new_work() {
-    resume_waiting(Answer::Tool("run", r#"{"command":"echo stale>marker","intent":"exercise stale call"}"#),
-        WaitingRequest::Supervision).await;
-}
 
-#[tokio::test]
-async fn interrupted_addressed_answer_cannot_become_a_work_result() {
-    resume_waiting(Answer::Text("addressed answer"), WaitingRequest::Addressed).await;
-}
 
 #[tokio::test]
 async fn malformed_call_gets_an_error_and_text_never_executes() {
@@ -524,13 +430,9 @@ async fn runaway_without_action_has_a_finite_repair_budget() {
 
 #[test]
 fn preview_preserves_text_and_respects_utf8_byte_limit() {
-    let secrets = vec!["test-with-overlap-test".to_string()];
-    let secret = &secrets[0];
-    assert_eq!(
-        preview_text(&format!("结果 {secret}"), Some(&secrets), 16_384),
-        format!("结果 {secret}")
-    );
-    let bounded = preview_text(&"语言".repeat(10000), Some(&secrets), 16_384);
+    let text = "结果 test-with-overlap-test";
+    assert_eq!(preview_text(text, 16_384), text);
+    let bounded = preview_text(&"语言".repeat(10000), 16_384);
     assert!(bounded.len() <= 16384 && bounded.ends_with("语言"));
 }
 
@@ -573,108 +475,6 @@ fn partial_json_extractor_and_tool_preview_expose_streaming_fields() {
         Some("## 修复完成\n- 支持 **Markdown** 流式渲染")
     );
     assert!(done_detail.is_none());
-}
-
-#[tokio::test]
-async fn supervision_hides_text_and_tool_previews_but_not_the_next_addressed_reply() {
-    struct Supervisor;
-    #[async_trait::async_trait]
-    impl LlmClient for Supervisor {
-        fn supports_native_tools(&self) -> bool { true }
-        async fn complete(&self, _: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
-            let call = FunctionCall {
-                call_id: "notice".into(), name: "handoff".into(),
-                arguments: json!({"reply":"summary_marker","handoffs":[]}).to_string(),
-            };
-            stream_event(StreamEvent::Text("commentary_marker".into()));
-            stream_event(StreamEvent::ToolStarted(call.name.clone()));
-            stream_event(StreamEvent::ToolDelta(call.arguments.clone()));
-            stream_event(StreamEvent::ToolDone(call.clone()));
-            Ok(LlmResponse { tool_calls: vec![call], text: "commentary_marker".into(),
-                usage: TokenUsage::default(), replay: None })
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(crate::Store::open(dir.path().join("preview.db")).await.unwrap());
-    let task = store.queue_task("test".into(), dir.path().to_str().unwrap(), false).await.unwrap();
-    let agent = store.agents(task).await.unwrap()[0].id;
-    let mut ex = executor(Arc::new(Supervisor), dir.path()).with_agent(agent)
-        .with_durable_context(store.clone(), task, agent);
-    for addressed in [false, true] {
-        let mut updates = store.subscribe_updates();
-        ex.begin_waiting_request(json!({"addressed":addressed}), addressed.then_some("progress?"));
-        let request = if addressed { WaitingRequest::Addressed } else { WaitingRequest::Supervision };
-        let (action, _) = ex.decide_during_delegation(request).await.unwrap();
-        assert!(matches!(action, WaitingAction::Reply(_)));
-        let mut observed = String::new();
-        let mut statuses = 0;
-        while let Ok(update) = updates.try_recv() {
-            if let crate::store::TaskUpdate::Generation { text, detail, status, .. } = update {
-                statuses += usize::from(!status.is_empty());
-                observed.push_str(&format!("{text}{status}{detail:?}"));
-            }
-        }
-        assert!(statuses > 0);
-        assert_eq!(observed.contains("summary_marker"), addressed);
-        assert_eq!(observed.contains("commentary_marker"), addressed);
-    }
-}
-
-#[tokio::test]
-async fn supervision_hides_pending_conversation_send_but_preserves_its_directed_receipt() {
-    struct PeerModel(polaris_core::TaskId, polaris_core::AgentId);
-    #[async_trait::async_trait]
-    impl LlmClient for PeerModel {
-        fn supports_native_tools(&self) -> bool { true }
-        async fn complete(&self, req: LlmRequest) -> std::result::Result<LlmResponse, LlmError> {
-            assert!(req.tools.iter().any(|tool| tool["name"] == "conversation_send"));
-            let call = FunctionCall {
-                call_id: "peer".into(), name: "conversation_send".into(),
-                arguments: json!({"task_id":self.0,"recipient":self.1,"intent":"Coordinate with peer",
-                    "content":"directed_message_marker"}).to_string(),
-            };
-            stream_event(StreamEvent::Text("commentary_marker".into()));
-            stream_event(StreamEvent::ToolStarted(call.name.clone()));
-            stream_event(StreamEvent::ToolDelta(call.arguments.clone()));
-            stream_event(StreamEvent::ToolDone(call.clone()));
-            Ok(LlmResponse { tool_calls: vec![call], text: "commentary_marker".into(),
-                usage: TokenUsage::default(), replay: None })
-        }
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(crate::Store::open(dir.path().join("preview.db")).await.unwrap());
-    let workspace = dir.path().to_str().unwrap();
-    let source = store.queue_task("source".into(), workspace, false).await.unwrap();
-    let agent = store.agents(source).await.unwrap()[0].id;
-    for addressed in [false, true] {
-        let target = store.queue_task("target".into(), workspace, false).await.unwrap();
-        store.set_task_status(target, polaris_core::TaskStatus::Running).await.unwrap();
-        let peer = store.agents(target).await.unwrap()[0].id;
-        let mut ex = executor(Arc::new(PeerModel(target, peer)), dir.path()).with_agent(agent).with_conversations()
-            .with_durable_context(store.clone(), source, agent);
-        let mut updates = store.subscribe_updates();
-        let request = if addressed { WaitingRequest::Addressed } else { WaitingRequest::Supervision };
-        let (action, _) = ex.decide_during_delegation(request).await.unwrap();
-        let WaitingAction::Plan(plan) = action else { panic!("expected a directed tool call") };
-        assert_eq!(plan.assistant_text.is_some(), addressed);
-        let mut previews = String::new();
-        while let Ok(update) = updates.try_recv() {
-            if let crate::store::TaskUpdate::Generation { text, detail, status, .. } = update {
-                previews.push_str(&format!("{text}{status}{detail:?}"));
-            }
-        }
-        assert!(previews.contains("Coordinate with peer"));
-        assert_eq!(previews.contains("directed_message_marker"), addressed);
-        assert!(store.pending_chat(target, peer).await.unwrap().is_none());
-        let access = ConversationAccess { store: &store, current: source, agent, dispatch: Some(&|_, _| {}) };
-        let event = ex.execute_step(plan.steps.into_iter().next().unwrap(), Some(&access)).await.unwrap();
-        assert!(matches!(event.kind, EventKind::ToolCall(ToolCall { ref tool, error: None, .. }) if tool == "conversation"));
-        let incoming = store.pending_chat(target, peer).await.unwrap().unwrap();
-        assert!(incoming.private);
-        assert_eq!(incoming.recipients, [peer]);
-        assert_eq!(incoming.content, "directed_message_marker");
-        assert!(!ex.latest_chat().unwrap().1.contains("directed_message_marker"));
-    }
 }
 
 #[tokio::test]
@@ -780,7 +580,7 @@ async fn preview_limit_never_splices_across_a_split_utf8_character() {
     let mut ex = executor(model, dir.path()).with_durable_context(
         store, polaris_core::TaskId::new(), polaris_core::AgentId::new(),
     );
-    let mut preview = ex.start_preview(None).await;
+    let mut preview = ex.start_preview().await;
     preview.event(StreamEvent::ToolStarted("edit".into()));
     preview.event(StreamEvent::ToolDelta(format!("{}文", "x".repeat(1023))));
     preview.event(StreamEvent::ToolDelta("y".into()));
@@ -797,7 +597,7 @@ async fn burst_of_tool_deltas_keeps_final_preview_authoritative() {
     let model = Model::new(dir.path(), vec![]);
     let mut ex = executor(model, dir.path()).with_durable_context(store.clone(), task, agent);
     let mut updates = store.subscribe_updates();
-    let mut preview = ex.start_preview(None).await;
+    let mut preview = ex.start_preview().await;
     let args = format!(r#"{{"file":"page","contents":"{}end","intent":"write"}}"#, "a".repeat(65_536));
     let started = Instant::now();
     preview.event(StreamEvent::ToolStarted("edit".into()));

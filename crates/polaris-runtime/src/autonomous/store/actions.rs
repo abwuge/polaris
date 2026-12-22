@@ -145,7 +145,7 @@ impl Store {
         id: Uuid,
         input: ResolveAutonomousItemInput,
     ) -> Result<AutonomousItem> {
-        let reason = self.redact(&input.reason).await.trim().to_owned();
+        let reason = input.reason.trim().to_owned();
         if reason.is_empty()
             || reason.chars().count() > MAX_RESOLUTION_REASON_CHARS
             || reason.chars().any(|c| c.is_control() && c != '\n')
@@ -157,7 +157,7 @@ impl Store {
 
         let evidence = match input.evidence {
             Some(raw) => {
-                let clean = self.redact(&raw).await.trim().to_owned();
+                let clean = raw.trim().to_owned();
                 if clean.is_empty() {
                     None
                 } else if clean.len() > MAX_RESOLUTION_EVIDENCE_BYTES

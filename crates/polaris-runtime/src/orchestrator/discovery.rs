@@ -2,6 +2,8 @@
 //! performs it; siblings join the same native checkpoint, never a transcript
 //! synthesized from the operation log.
 use super::*;
+#[cfg(test)]
+use crate::executor::Delegation;
 use crate::executor::{EvidenceManifest, SharedReads};
 use crate::llm::{durable::SharedWindow, FunctionCall, LlmError};
 use polaris_plugin_sdk::agent::{AgentClient, AgentEvent, AgentInput, SharedSession};
@@ -13,6 +15,7 @@ mod native;
 pub(super) struct Discovery {
     phase: Mutex<Phase>,
     leader: watch::Sender<Option<String>>,
+    remaining: std::sync::atomic::AtomicUsize,
 }
 struct ReadyDiscovery {
     seed: Option<Seed>,
@@ -65,8 +68,11 @@ pub(super) struct DiscoveryCandidate<'a> {
 
 pub(super) struct DiscoveryPlan {
     pub groups: Vec<Option<Arc<Discovery>>>,
+    #[allow(dead_code)]
     pub group_count: usize,
+    #[allow(dead_code)]
     pub grouped_tasks: usize,
+    #[allow(dead_code)]
     pub skipped_reason: Option<&'static str>,
 }
 
@@ -144,6 +150,7 @@ impl Discovery {
             Arc::new(Self {
                 phase: Mutex::new(Phase::Pending(goal)),
                 leader,
+                remaining: std::sync::atomic::AtomicUsize::new(indices.len()),
             })
         };
         for (key, indices) in buckets {
@@ -196,11 +203,7 @@ impl Discovery {
             .tasks
             .iter()
             .map(|task| {
-                let model_override = match (&task.model, task.economy) {
-                    (Some(model), _) => model.clone(),
-                    (None, true) => "__economy__".into(),
-                    (None, false) => String::new(),
-                };
+                let model_override = task.model.clone().unwrap_or_default();
                 DiscoveryCandidate {
                     title: task.title.as_str(),
                     fresh: task.resume_agent.is_none(),
@@ -224,37 +227,35 @@ impl Discovery {
         node: &AgentNode,
         binding: &RoleClient,
         executor: &mut Executor,
+        cancel: &CancellationToken,
+        updating: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         // This lock belongs only to the current delegation. The first admitted
-        // worker collects evidence; the others perform no inference yet.
+        // worker collects evidence; the others suspend in Idle and respond to
+        // P0 cancellation or service updates immediately.
         let mut phase = match self.phase.try_lock() {
             Ok(phase) => phase,
             Err(_) => {
-                let mut leader_rx = self.leader.subscribe();
-                let target = leader_rx.borrow_and_update().clone();
-                let mut waiting = node.clone();
-                waiting.set_waiting(AgentWaitReason::PeerDiscovery, target);
-                run.save_node(&waiting).await?;
+                let mut idle_node = node.clone();
+                idle_node.status = AgentStatus::Idle;
+                run.save_node(&idle_node).await?;
                 let phase = {
                     let lock = self.phase.lock();
                     tokio::pin!(lock);
-                    loop {
-                        if waiting.wait_target.is_some() {
-                            break lock.await;
-                        }
-                        tokio::select! {
-                            guard = &mut lock => break guard,
-                            changed = leader_rx.changed() => {
-                                if changed.is_err() {
-                                    break lock.await;
+                    tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => return Err(OrchestratorError::Cancelled),
+                        _ = async {
+                            loop {
+                                if *updating.borrow() {
+                                    break;
                                 }
-                                let leader = leader_rx.borrow_and_update().clone();
-                                if leader.as_deref().is_some_and(|title| !title.trim().is_empty()) {
-                                    waiting.set_waiting(AgentWaitReason::PeerDiscovery, leader);
-                                    run.save_node(&waiting).await?;
+                                if updating.changed().await.is_err() {
+                                    std::future::pending::<()>().await;
                                 }
                             }
-                        }
+                        } => return Err(OrchestratorError::PausedForUpdate),
+                        guard = &mut lock => guard,
                     }
                 };
                 run.save_node(node).await?;
@@ -389,6 +390,16 @@ impl Discovery {
             }
         }
         Ok(())
+    }
+
+    pub(super) async fn release_peer(&self) {
+        if self
+            .remaining
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
+            == 1
+        {
+            self.finish().await;
+        }
     }
 
     pub(super) async fn finish(&self) {
@@ -659,6 +670,7 @@ mod tests {
             Discovery::plan(&Delegation {
                 tasks: serde_json::from_value(json!([entry, other])).unwrap(),
                 shared_context: Some(text.into()),
+                auto_merge: true,
             })
         };
         let matched = plan(&entry, "same files");
@@ -677,6 +689,7 @@ mod tests {
         let single = Discovery::plan(&Delegation {
             tasks: vec![serde_json::from_value(entry.clone()).unwrap()],
             shared_context: Some("single".into()),
+            auto_merge: true,
         });
         assert_eq!(single.group_count, 0);
         assert_eq!(single.skipped_reason, Some("single_task"));
@@ -694,7 +707,6 @@ mod tests {
         for (key, value) in [
             ("model", json!("other")),
             ("reasoning_effort", json!("high")),
-            ("economy", json!(true)),
         ] {
             let mut other = entry.clone();
             other[key] = value;
@@ -712,18 +724,17 @@ mod tests {
 
     #[test]
     fn mixed_batch_forms_shared_discovery_subgroups_for_each_homogeneous_pair() {
-        let econ_a = json!({"role":"executor", "title":"econ-a", "economy":true, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
-        let econ_b = json!({"role":"executor", "title":"econ-b", "economy":true, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
-        let main_a = json!({"role":"executor", "title":"main-a", "economy":false, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
-        let main_b = json!({"role":"executor", "title":"main-b", "economy":false, "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let worker_a = json!({"role":"executor", "title":"worker-a", "model":"fast-worker", "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let worker_b = json!({"role":"executor", "title":"worker-b", "model":"fast-worker", "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let main_a = json!({"role":"executor", "title":"main-a", "instruction":"read", "dod":{"criteria":[],"checks":[]}});
+        let main_b = json!({"role":"executor", "title":"main-b", "instruction":"read", "dod":{"criteria":[],"checks":[]}});
         let tech = json!({"role":"technical", "title":"tech", "instruction":"plan", "dod":{"criteria":[],"checks":[]}});
-        let resumed = json!({"role":"executor", "title":"resumed", "economy":true, "resume_agent":AgentId::new(), "instruction":"continue", "dod":{"criteria":[],"checks":[]}});
+        let resumed = json!({"role":"executor", "title":"resumed", "model":"fast-worker", "resume_agent":AgentId::new(), "instruction":"continue", "dod":{"criteria":[],"checks":[]}});
 
-        // 2x Hydrogen + 1x Main + 1x Tech + 1x Resumed -> only the 2 fresh Hydrogen tasks share a scout.
+        // 2x fast-worker + 1x Main + 1x Tech + 1x Resumed -> only the 2 fresh fast-worker tasks share a scout.
         let mixed = Discovery::plan(&Delegation {
-            tasks: serde_json::from_value(json!([econ_a, main_a, econ_b, tech, resumed])).unwrap(),
-            shared_context: Some("Inspect shared modules".into()),
-        });
+            tasks: serde_json::from_value(json!([worker_a, main_a, worker_b, tech, resumed])).unwrap(),
+            shared_context: Some("Inspect shared modules".into()), auto_merge: true });
         assert_eq!(mixed.group_count, 1);
         assert_eq!(mixed.grouped_tasks, 2);
         assert!(mixed.skipped_reason.is_none());
@@ -739,14 +750,13 @@ mod tests {
         let Phase::Pending(goal) = &*mixed.groups[0].as_ref().unwrap().phase.try_lock().unwrap() else {
             panic!("expected pending shared discovery goal");
         };
-        assert!(goal.contains(r#"["econ-a","econ-b"]"#));
+        assert!(goal.contains(r#"["worker-a","worker-b"]"#));
         assert!(!goal.contains("main-a"));
 
-        // 2x Hydrogen + 2x Main -> two independent shared discovery groups.
+        // 2x fast-worker + 2x Main -> two independent shared discovery groups.
         let two_groups = Discovery::plan(&Delegation {
-            tasks: serde_json::from_value(json!([econ_a, main_a, econ_b, main_b])).unwrap(),
-            shared_context: Some("Inspect shared modules".into()),
-        });
+            tasks: serde_json::from_value(json!([worker_a, main_a, worker_b, main_b])).unwrap(),
+            shared_context: Some("Inspect shared modules".into()), auto_merge: true });
         assert_eq!(two_groups.group_count, 2);
         assert_eq!(two_groups.grouped_tasks, 4);
         assert!(Arc::ptr_eq(

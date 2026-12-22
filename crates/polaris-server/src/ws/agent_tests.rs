@@ -18,17 +18,14 @@ async fn setup(dir: &Path) -> AppState {
     let plugin = Arc::new(AccountPlugin {
         worker: Worker::start(&worker, dir, dir, Default::default()).unwrap(),
         has_account: true,
-        agent: Some((
-            crate::model_plugin::AgentPrivacy::new(dir, "device-sentinel"),
-            polaris_plugin_sdk::agent::AgentCapabilities {
-                native_resume: true,
-                native_fork: true,
-                account_management: true,
-                local_memory_isolated: true,
-                mcp_tool_mode: polaris_plugin_sdk::agent::McpToolMode::Flat,
-                ..Default::default()
-            },
-        )),
+        agent: Some(polaris_plugin_sdk::agent::AgentCapabilities {
+            native_resume: true,
+            native_fork: true,
+            account_management: true,
+            local_memory_isolated: true,
+            mcp_tool_mode: polaris_plugin_sdk::agent::McpToolMode::Flat,
+            ..Default::default()
+        }),
         protocols: ["local".into()],
         cost_description: String::new(),
     });
@@ -109,7 +106,6 @@ async fn task_pin_overrides_role_settings_and_survives_followup_without_global_c
     };
     settings.executor = different.clone();
     settings.tech_director = different.clone();
-    settings.quality_gate = different.clone();
     settings.memory.reflection = different.clone();
     settings.memory.enabled = true;
     state.store.save_app_settings(&settings).await.unwrap();
@@ -131,7 +127,6 @@ async fn task_pin_overrides_role_settings_and_survives_followup_without_global_c
         for role in [
             &plan.executor,
             &plan.tech_director,
-            &plan.quality_gate,
             &plan.reflection,
         ] {
             assert_eq!(role.profile_id, "local");

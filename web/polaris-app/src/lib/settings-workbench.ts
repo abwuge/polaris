@@ -98,7 +98,6 @@ export function countDirtySettingsByTab(
   if (draft.model_preference !== saved.model_preference) counts.models += 1;
   if (!stableEqual(draft.tech_director, saved.tech_director)) counts.models += 1;
   if (!stableEqual(draft.executor, saved.executor)) counts.models += 1;
-  if (!stableEqual(draft.quality_gate, saved.quality_gate)) counts.models += 1;
   if (!stableEqual(draft.memory.reflection, saved.memory.reflection)) counts.models += 1;
   if (draft.ignore_cross_service_switch_warning !== saved.ignore_cross_service_switch_warning) {
     counts.models += 1;
@@ -117,7 +116,6 @@ export function countDirtySettingsByTab(
     counts.execution += 1;
   }
   if (draft.task_budget.max_steps !== saved.task_budget.max_steps) counts.execution += 1;
-  if (draft.default_max_revisions !== saved.default_max_revisions) counts.execution += 1;
 
   // Memory (excluding memory.reflection, which belongs to the Models tab)
   if (draft.memory.enabled !== saved.memory.enabled) counts.memory += 1;
@@ -174,7 +172,6 @@ export function countDirtySettingsByTab(
       counts.runtime += 1;
     }
   }
-  counts.runtime += countRecordDiffs(draft.prompt_overrides, saved.prompt_overrides);
   counts.runtime += countRecordDiffs(draft.execution_overrides, saved.execution_overrides);
 
   return counts;
@@ -226,7 +223,6 @@ export function discardSettingsTab(
       next.model_preference = saved.model_preference;
       next.tech_director = structuredClone(saved.tech_director);
       next.executor = structuredClone(saved.executor);
-      next.quality_gate = structuredClone(saved.quality_gate);
       next.memory.reflection = structuredClone(saved.memory.reflection);
       next.ignore_cross_service_switch_warning = saved.ignore_cross_service_switch_warning;
       break;
@@ -235,7 +231,6 @@ export function discardSettingsTab(
       next.task_budget = structuredClone(saved.task_budget);
       next.context = structuredClone(saved.context);
       next.files = structuredClone(saved.files);
-      next.default_max_revisions = saved.default_max_revisions;
       break;
     case "memory": {
       const reflectionBinding = structuredClone(next.memory.reflection);
@@ -248,7 +243,6 @@ export function discardSettingsTab(
       break;
     case "runtime":
       next.tuning = structuredClone(saved.tuning);
-      next.prompt_overrides = structuredClone(saved.prompt_overrides);
       next.execution_overrides = structuredClone(saved.execution_overrides);
       break;
   }
@@ -483,9 +477,6 @@ const STATIC_SETTINGS_ENTRIES: readonly SettingsSearchEntry[] = [
       "max_tokens",
       "max_wall_clock_secs",
       "max_steps",
-      "default_max_revisions",
-      "retry",
-      "retries",
       "duration",
       "tokens",
       "steps",
@@ -630,29 +621,6 @@ const STATIC_SETTINGS_ENTRIES: readonly SettingsSearchEntry[] = [
       "knobs",
     ],
     targetSelector: '[data-settings-anchor="runtime-behavior"]',
-  },
-  {
-    id: "runtime.promptProfile",
-    tab: "runtime",
-    titleKey: "tuning.prompt",
-    subtitleKey: "tuning.group.tools",
-    keywordsKey: "settings.search.kw.promptProfile",
-    keywords: [
-      "prompt",
-      "prompt_profile",
-      "prompt_overrides",
-      "gpt",
-      "gemini",
-      "claude",
-      "deepseek",
-      "grok",
-      "local",
-      "generic",
-    ],
-    targetSelector: "#runtime-prompt",
-    focusSelector: "#runtime-prompt",
-    disclosure: { kind: "runtime-group", groupKey: "tools" },
-    isField: true,
   },
 ];
 

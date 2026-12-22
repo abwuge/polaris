@@ -162,7 +162,6 @@ pub enum ConversationAction {
         use_memory: bool,
     },
     OwnedTasks,
-    AwaitTask { task_id: TaskId },
     StopTask { task_id: TaskId },
     Send {
         task_id: TaskId,
@@ -356,8 +355,8 @@ impl ConversationAccess<'_> {
                     .create_project_todo(polaris_core::ProjectTodo {
                         id: *id,
                         workspace,
-                        title: self.store.redact(title).await,
-                        description: self.store.redact(description).await,
+                        title: title.to_owned(),
+                        description: description.to_owned(),
                         source: Some(polaris_core::TodoSource {
                             task_id: self.current,
                             message_id: *message_id,
@@ -385,8 +384,8 @@ impl ConversationAccess<'_> {
                 if self.store.scoped_project_todo(&workspace, *id).await?.is_none() {
                     return Err(StoreError::Invalid("待办不属于当前项目".into()));
                 }
-                let saved = self.store.update_project_todo(*id, self.store.redact(title).await,
-                    self.store.redact(description).await, *closed).await?;
+                let saved = self.store.update_project_todo(*id, title.to_owned(),
+                    description.to_owned(), *closed).await?;
                 let readback = self.store.project_todo(*id).await?;
                 if readback != saved { return Err(StoreError::Invalid("待办更新回读不一致".into())); }
                 Ok(json!({"status":"updated","todo":readback,"verified":true}))
@@ -403,8 +402,8 @@ impl ConversationAccess<'_> {
                 quick_replies,
                 commit_sha,
             } => {
-                let title = self.store.redact(title).await.trim().to_owned();
-                let summary = self.store.redact(summary).await.trim().to_owned();
+                let title = title.trim().to_owned();
+                let summary = summary.trim().to_owned();
                 if title.is_empty() || title.chars().count() > 200 || title.chars().any(char::is_control) {
                     return Err(StoreError::Invalid("卡片标题须为 1–200 字的单行文字".into()));
                 }
@@ -423,7 +422,7 @@ impl ConversationAccess<'_> {
                 };
                 let cost_summary = match cost_summary {
                     Some(text) if !text.trim().is_empty() => {
-                        Some(self.store.redact(text).await.trim().to_owned())
+                        Some(text.trim().to_owned())
                     }
                     _ => None,
                 };
@@ -432,13 +431,13 @@ impl ConversationAccess<'_> {
                         if html.len() > 256 * 1024 {
                             return Err(StoreError::Invalid("预览 HTML 不能超过 256 KB".into()));
                         }
-                        Some(self.store.redact(html).await)
+                        Some(html.clone())
                     }
                     _ => None,
                 };
                 let mut clean_replies = Vec::with_capacity(quick_replies.len().min(6));
                 for reply in quick_replies.iter().take(6) {
-                    let trimmed = self.store.redact(reply).await.trim().to_owned();
+                    let trimmed = reply.trim().to_owned();
                     if !trimmed.is_empty() {
                         clean_replies.push(trimmed);
                     }
@@ -580,10 +579,9 @@ impl ConversationAccess<'_> {
                 note,
             } => {
                 self.require_autonomous_patrol("更新工作区巡检策略").await?;
-                let clean_note = self.store.redact(note).await;
                 let saved = self
                     .store
-                    .set_autonomous_workspace_policy(workspace, *status, &clean_note, "ai")
+                    .set_autonomous_workspace_policy(workspace, *status, note, "ai")
                     .await?;
                 Ok(json!({"status": "updated", "policy": saved, "verified": true}))
             }
@@ -597,13 +595,9 @@ impl ConversationAccess<'_> {
                 if target != self.current {
                     self.require_autonomous_patrol("跨任务更新长期任务状态").await?;
                 }
-                let clean_focus = match focus {
-                    Some(raw) => Some(self.store.redact(raw).await),
-                    None => None,
-                };
                 let saved = self
                     .store
-                    .set_task_long_term(target, *enabled, clean_focus.as_deref())
+                    .set_task_long_term(target, *enabled, focus.as_deref())
                     .await?;
                 let readback = self.store.task_long_term(target).await?;
                 if readback != saved {
@@ -713,7 +707,7 @@ impl ConversationAccess<'_> {
                     }
                 }
                 let owner = TaskOwner { task_id: self.current, agent_id: self.agent };
-                let id = self.store.queue_owned_task(*request_id, owner, self.store.redact(goal).await,
+                let id = self.store.queue_owned_task(*request_id, owner, goal.to_owned(),
                     &path.to_string_lossy(), *use_memory).await?;
                 let (task, _) = self.store.get_task(id).await?;
                 if task.status == TaskStatus::Pending { dispatch(id, TaskDispatch::Wake); }
@@ -757,19 +751,6 @@ impl ConversationAccess<'_> {
                     }
                 }
                 Ok(page.finish())
-            }
-            ConversationAction::AwaitTask { task_id } => {
-                self.require_owned(*task_id).await?;
-                let (task, _) = self.store.get_task(*task_id).await?;
-                let result = self.store.agents(*task_id).await?.into_iter()
-                    .find(|n| n.parent_id.is_none() && n.role == polaris_core::AgentRole::Assistant)
-                    .map(|n| n.result).unwrap_or_default();
-                let mut value = json!({"task_id":task_id,"status":task.status,"result":"","truncated":false});
-                let overhead = page_envelope_size(&value, room)?;
-                let excerpt = fitting_prefix(&result, room.saturating_sub(overhead), |text| escaped_bytes(text) <= room.saturating_sub(overhead));
-                value["result"] = json!(excerpt);
-                value["truncated"] = json!(excerpt.len() != result.len());
-                Ok(value)
             }
             ConversationAction::StopTask { task_id } => {
                 self.require_owned(*task_id).await?;
@@ -853,7 +834,7 @@ impl ConversationAccess<'_> {
                         "目标任务不属于同一项目，不允许跨项目投递消息".into(),
                     ));
                 }
-                let content = self.store.redact(trimmed).await;
+                let content = trimmed.to_owned();
                 if content.len() > MAX_CONVERSATION_SEND_BYTES {
                     return Err(StoreError::Invalid(format!(
                         "消息内容不能超过 {MAX_CONVERSATION_SEND_BYTES} 字节"
@@ -1141,7 +1122,7 @@ impl Store {
         let list_limit = self.tuning().conversation_list_kib as usize * 1024;
         let mut pending = rows.try_next().await?;
         while let Some(row) = pending {
-            let title = self.redact(row.get("title")).await;
+            let title: &str = row.get("title");
             let origin: Option<&str> = row.get("origin");
             let mut label = title.lines().next().unwrap_or_default();
             if label.is_empty() && origin == Some("autonomous") {
@@ -1206,7 +1187,7 @@ impl Store {
             let item = json!({"id":row.get::<String,_>("id"),"task_id":task,"kind":row.get::<String,_>("kind"),
                 "sender":serde_json::from_str::<Value>(row.get("sender"))?,
                 "cursor":{"seq":seq,"offset":0,"through_seq":seq},"excerpt":""});
-            let excerpt = self.redact(row.get("excerpt")).await;
+            let excerpt: String = row.get("excerpt");
             pending = rows.try_next().await?;
             if !page.push(item, Some(excerpt), pending.is_some())? { break; }
         }
@@ -1287,7 +1268,7 @@ impl Store {
             let seq: i64 = row.get("seq");
             let start = if seq == cursor.seq { cursor.offset } else { 0 };
             let mut item = decode(row)?;
-            let text = self.redact(item["content"].as_str().unwrap_or_default()).await;
+            let text = item["content"].as_str().unwrap_or_default().to_owned();
             let rest = text.get(start..)
                 .ok_or_else(|| StoreError::Invalid("无效的对话分页位置".into()))?;
             item["content"] = json!("");

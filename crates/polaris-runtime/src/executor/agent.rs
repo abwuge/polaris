@@ -136,17 +136,22 @@ impl Assignment {
         }
     }
 
-    /// Release an MCP request before waiting on a long-lived child. A later
-    /// message brings back the actual report, or steers the waiting parent.
-    /// Terminal submissions also finish their current prompt so the provider
-    /// can account for usage. Neither acknowledgement asserts acceptance.
+    /// Close a terminal or idle turn so the provider can finish usage accounting
+    /// and leave the MCP session cleanly idle without a dangling tool callback.
+    /// Non-blocking orchestration tools (`delegate`, `agent_send`, `agent_cancel`,
+    /// `agent_status`, `agent_merge`) are NOT boundary tools: they return an
+    /// immediate `ToolResult` in the same turn so the agent can keep working in parallel.
     pub(super) async fn acknowledge_boundary(
         &mut self,
         call: &FunctionCall,
     ) -> AgentResult<Option<TokenUsage>> {
-        let (content, terminal) = match call.name.as_str() {
-            "delegate" | "conversation_await_task" => ("Request queued. Stop now. The host will send the outcome or a new instruction as a follow-up message. Do not poll or assume success.", false),
-            "done" | "deliver" | "blocked" | "handoff" => ("Submission received for validation. End this turn now without further actions. Do not repeat your submission.", true),
+        let content = match call.name.as_str() {
+            "done" | "deliver" | "blocked" => {
+                "Submission received for validation. End this turn now without further actions. Do not repeat your submission."
+            }
+            "idle" => {
+                "Entered idle state. End this turn now; Polaris will wake you when an event arrives."
+            }
             _ => return Ok(None),
         };
         self.send(
@@ -156,7 +161,7 @@ impl Assignment {
                 images: Vec::new(),
                 is_error: false,
             },
-            terminal,
+            true,
         )
         .await?;
         loop {
@@ -169,9 +174,7 @@ impl Assignment {
                 AgentEvent::Tool(call) => {
                     self.input(AgentInput::ToolResult {
                         call_id: call.call_id,
-                        content:
-                            "This turn is closed. No action ran. Stop and await the next message."
-                                .into(),
+                        content: "This turn is closed. No action ran. End this turn now.".into(),
                         images: Vec::new(),
                         is_error: true,
                     })
@@ -227,9 +230,8 @@ impl Executor {
         frame: crate::acquisition::Frame,
         lookup: Option<MemoryLookup>,
         batch: InputBatch,
-        waiting_request: Option<WaitingRequest>,
     ) -> AgentResult<DecisionInput> {
-        let mut preview = self.start_preview(waiting_request).await;
+        let mut preview = self.start_preview().await;
         let result = REQUESTED_MEMORY
             .scope(lookup, async {
                 crate::acquisition::FRAME
@@ -326,9 +328,7 @@ impl Executor {
             instructions: self.instructions(),
             goal: text,
             images,
-            // The role can receive addressed instructions while waiting for
-            // children. The host also checks the current phase on every call.
-            tools: self.functions(true),
+            tools: self.functions(),
             session_key: Some(session_key.clone()),
             resume,
             fork_from: if resume { None } else { self.pending_fork.as_ref().map(|f| f.seed.id.clone()) },

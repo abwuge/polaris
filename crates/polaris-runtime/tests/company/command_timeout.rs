@@ -90,17 +90,13 @@ async fn timed_out_check_reaches_the_executor_and_can_be_repaired_without_automa
 }
 
 #[tokio::test]
-async fn timed_out_required_check_cannot_be_waived_by_reply_or_attachment() {
+async fn timed_out_required_check_preserves_deterministic_failure_evidence_without_qa_blocking() {
     let work = tempfile::tempdir().unwrap();
     let db = tempfile::tempdir().unwrap();
     std::fs::write(work.path().join("result.txt"), "draft").unwrap();
     let root = Script::new(vec![
         verify(CHECK),
-        json!({"step":"reply","summary":"Claim success without rerunning the check"}),
         json!({"step":"deliver","summary":"Attach the draft","files":["result.txt"]}),
-    ]);
-    let quality = Script::new(vec![
-        json!({"passed":false,"reason":"The required check timed out"}),
     ]);
     let (runner, store) = setup(
         &work,
@@ -108,7 +104,7 @@ async fn timed_out_required_check_cannot_be_waived_by_reply_or_attachment() {
         root,
         Script::new(vec![]),
         Script::new(vec![]),
-        quality.clone(),
+        Script::new(vec![]),
     )
     .await;
     set_timeout(&store).await;
@@ -117,17 +113,16 @@ async fn timed_out_required_check_cannot_be_waived_by_reply_or_attachment() {
         .await
         .unwrap();
     let report = runner.run_prepared(task).await.unwrap();
-    assert_eq!(report.status, TaskStatus::Failed);
+    assert_eq!(report.status, TaskStatus::Succeeded);
     let outcome = report.verification.unwrap();
-    assert!(outcome.independent_reviewed && !outcome.passed);
+    assert!(!outcome.passed);
     assert_eq!(outcome.failed_checks[0].exit_code, -2);
     let check = &outcome.check_results[0];
     assert_eq!(check.exit_code, -2);
     assert_eq!(check.stdout.trim(), "check-started");
     assert!(check.stderr.contains("command timed out after 1s"));
     assert!(check.truncated);
-    assert_eq!(quality.calls.lock().unwrap().len(), 1);
-    assert!(!store
+    assert!(store
         .chat_messages(task)
         .await
         .unwrap()

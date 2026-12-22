@@ -51,11 +51,18 @@ export function senderLabel(
   return t("chat.fromConversation", { id: title || sender.role.task_id.slice(0, 8) });
 }
 
+export function isRoleDirective(message: ChatMessage): boolean {
+  return (
+    message.kind === "message" &&
+    message.sender.type === "role" &&
+    message.recipients.length > 0
+  );
+}
+
 export function isInteraction(message: ChatMessage, deliveredMessageId?: string): boolean {
   return (
     message.kind === "delivery" ||
     message.kind === "message" ||
-    message.kind === "handoff" ||
     (message.kind === "reply" &&
       (message.reply_to !== null || message.id === deliveredMessageId))
   );
@@ -101,9 +108,6 @@ export function assistantMainMessages(
     if (message.kind === "delivery") return true;
     if (message.kind === "tool") {
       return message.sender.type === "role" && message.sender.role === assistantId;
-    }
-    if (message.kind === "handoff") {
-      return inRole(message, assistantId);
     }
     if (message.kind === "message") {
       return assistantPosts.has(message.id);
@@ -248,7 +252,7 @@ export function buildTimeline(
 
     const currentSender = senderKey(message.sender);
     const currentMs = Date.parse(message.timestamp);
-    const isSpecial = message.kind === "handoff" || message.kind === "delivery";
+    const isSpecial = isRoleDirective(message) || message.kind === "delivery";
     const grouped =
       !isSpecial &&
       currentSender === lastSender &&

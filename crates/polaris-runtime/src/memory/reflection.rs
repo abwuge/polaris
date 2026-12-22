@@ -449,7 +449,7 @@ impl MemoryService {
                     };
                     Utc::now().timestamp() + delay
                 };
-                let detail = self.store.redact(&error.to_string()).await;
+                let detail = error.to_string();
                 if !daily {
                     tracing::warn!(job_id = %id, task_id = %task_id, "memory reflection failed: {detail}");
                 }

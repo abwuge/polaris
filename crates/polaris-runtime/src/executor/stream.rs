@@ -57,7 +57,6 @@ pub(super) struct Preview {
     show_draft: bool,
     args_full: bool,
     target: Option<Target>,
-    secrets: Option<Arc<[String]>>,
     text: String,
     tool_name: Option<String>,
     tool_args: String,
@@ -69,7 +68,6 @@ pub(super) struct Preview {
 pub(super) struct LiveStepGuard {
     text_limit: usize,
     target: Target,
-    secrets: Option<Arc<[String]>>,
     status: String,
 }
 
@@ -82,25 +80,22 @@ impl LiveStepGuard {
         let tuning = target.0.tuning();
         let text_limit = tuning.preview_text_kib as usize * 1024;
         let (status, detail) = format_live_step(step, &tuning)?;
-        let secrets = target.0.cached_secrets().await;
         let detail = detail
-            .map(|d| preview_text(&d, secrets.as_deref(), text_limit))
+            .map(|d| preview_text(&d, text_limit))
             .filter(|d| !d.is_empty());
-        let status = preview_text(&status, secrets.as_deref(), text_limit);
+        let status = preview_text(&status, text_limit);
         target
             .0
             .generation_progress(target.1, target.2, status.clone(), String::new(), detail);
         Some(Self {
             text_limit,
             target,
-            secrets,
             status,
         })
     }
 
     pub(super) fn run_progress(&self, command: String) -> ProgressCallback {
         let target = self.target.clone();
-        let secrets = self.secrets.clone();
         let status = self.status.clone();
         let text_limit = self.text_limit;
         Arc::new(move |stdout: &str, stderr: &str| {
@@ -113,7 +108,7 @@ impl LiveStepGuard {
                 detail.push_str("\n\n[stderr]\n");
                 detail.push_str(stderr);
             }
-            let detail = preview_text(&detail, secrets.as_deref(), text_limit);
+            let detail = preview_text(&detail, text_limit);
             target.0.generation_progress(
                 target.1,
                 target.2,
@@ -137,7 +132,7 @@ impl Drop for LiveStepGuard {
     }
 }
 
-fn preview_text(text: &str, _secrets: Option<&[String]>, limit: usize) -> String {
+fn preview_text(text: &str, limit: usize) -> String {
     let mut start = text.len().saturating_sub(limit);
     while !text.is_char_boundary(start) {
         start += 1;
@@ -153,6 +148,11 @@ fn tool_action_label(name: &str) -> &'static str {
         "replace" => "修改文件",
         "run" => "运行命令",
         "delegate" => "委派子任务",
+        "agent_send" => "发送子代理消息",
+        "agent_cancel" => "停止子代理",
+        "agent_status" => "查询子代理状态",
+        "agent_merge" => "合并子代理工作区",
+        "idle" => "进入空闲等待",
         "recall" => "查阅记忆",
         "list_models" => "查询模型",
         "generate_image" => "生成图像",
@@ -161,7 +161,6 @@ fn tool_action_label(name: &str) -> &'static str {
         "report" => "汇报进度",
         "send_update" => "回复用户",
         "blocked" => "说明阻塞",
-        "handoff" => "回复与交接",
         n if n.starts_with("conversation_") => "处理对话与待办",
         _ => "调用工具",
     }
@@ -289,6 +288,9 @@ fn format_live_step(step: &ExecutorStep, tuning: &RuntimeTuning) -> Option<(Stri
         )),
         ExecutorStep::ListModels { intent } => {
             Some((status_with_intent("正在查询模型", None, intent), None))
+        }
+        ExecutorStep::Critique { intent, .. } => {
+            Some((status_with_intent("正在获取第一性原理批判参考", None, intent), None))
         }
         ExecutorStep::Conversation { intent, .. } => {
             Some((status_with_intent("正在处理对话与待办", None, intent), None))
@@ -500,7 +502,7 @@ fn render_tool_preview(
                 (None, None) => None,
             }
         }
-        "done" | "deliver" | "blocked" | "handoff" | "send_update" => None,
+        "done" | "deliver" | "blocked" | "send_update" | "idle" => None,
         // A draft peer message is prose, not evidence that the tool ran.
         "conversation_send" if !show_draft => None,
         _ => fields.remove("query")
@@ -517,8 +519,6 @@ fn render_tool_preview(
         "send_update" => fields.remove("message")
             .filter(|s| !s.trim().is_empty()),
         "blocked" => fields.remove("reason")
-            .filter(|s| !s.trim().is_empty()),
-        "handoff" => fields.remove("reply")
             .filter(|s| !s.trim().is_empty()),
         _ => None,
     };
@@ -553,11 +553,11 @@ impl Preview {
             }
         };
         let visible = combined
-            .map(|text| preview_text(&text, self.secrets.as_deref(), text_limit))
+            .map(|text| preview_text(&text, text_limit))
             .unwrap_or_default();
-        let status = preview_text(&status, self.secrets.as_deref(), text_limit);
+        let status = preview_text(&status, text_limit);
         let detail = detail
-            .map(|d| preview_text(&d, self.secrets.as_deref(), text_limit))
+            .map(|d| preview_text(&d, text_limit))
             .filter(|d| !d.is_empty());
         store.generation_progress(*task, *agent, status, visible, detail);
         self.last = partial.then(Instant::now);
@@ -618,7 +618,7 @@ impl Preview {
                     self.tool_args.push_str(take);
                     self.args_full = take.len() < delta.len() || self.tool_args.len() == limit;
                 }
-                // Buffer the original prefix, but parse and redact only a frame
+                // Buffer the original prefix, and parse only a frame
                 // that can actually be sent. ToolDone below is never throttled.
                 if !self.partial_ready() { return; }
                 let (status, text, detail) =
@@ -654,18 +654,13 @@ impl Drop for Preview {
 }
 
 impl Executor {
-    pub(super) async fn start_preview(&mut self, request: Option<WaitingRequest>) -> Preview {
+    pub(super) async fn start_preview(&mut self) -> Preview {
         self.disarm_preview();
-        let secrets = match &self.durable {
-            Some((store, ..)) => store.cached_secrets().await,
-            None => None,
-        };
         let mut preview = Preview {
             tuning: self.tuning(),
-            show_draft: self.show_draft(request),
+            show_draft: self.show_draft(),
             args_full: false,
             target: self.durable.clone(),
-            secrets,
             text: String::new(),
             tool_name: None,
             tool_args: String::new(),
@@ -684,9 +679,7 @@ impl Executor {
         id: uuid::Uuid,
         request: LlmRequest,
         tools: &[serde_json::Value],
-        waiting_request: Option<WaitingRequest>,
     ) -> std::result::Result<LlmResponse, LlmError> {
-        let waiting = waiting_request.is_some();
         let context = crate::llm::capacity::ObservedContext {
             model: self.model.id.clone(),
             system_hash: crate::util::hash(request.system.as_deref().unwrap_or_default()),
@@ -708,7 +701,7 @@ impl Executor {
             return self.finish_inference(infer.await, context);
         }
 
-        let preview = self.start_preview(waiting_request).await;
+        let preview = self.start_preview().await;
         let preview = Arc::new(Mutex::new(preview));
         let sink_preview = preview.clone();
         let (tx, mut rx) = mpsc::channel(1);
@@ -725,15 +718,11 @@ impl Executor {
             biased;
             finished = &mut future => finished,
             Some(call) = rx.recv() => {
-                // Linked replies are consumed directly by the waiting parent.
-                // Invalid arguments also need the final receipt before repair.
-                let linked = matches!(call.name.as_str(), "handoff" | "conversation_await_task")
-                    || (waiting && matches!(call.name.as_str(), "done" | "deliver" | "blocked"));
                 // ToolDone and the provider's final result may arrive in the
                 // same poll. In that case drain the local commit first.
                 let plugin_tools = self.tools.specs_for_role(self.role);
-                let dispatch = !linked && !turn.settling() && native::decision(&call, tools, &plugin_tools)
-                        .and_then(|value| self.decode(&value.to_string(), waiting)).is_ok();
+                let dispatch = !turn.settling() && native::decision(&call, tools, &plugin_tools)
+                        .and_then(|value| self.decode(&value.to_string())).is_ok();
                 if dispatch {
                     let retain = retains_preview(std::slice::from_ref(&call));
                     let (commentary, guard) = preview

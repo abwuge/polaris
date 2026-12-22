@@ -112,9 +112,8 @@ pub(super) async fn append_directory(
         if !listed.insert(path) {
             continue;
         }
-        let path = store.redact(path).await;
         let topic = crate::project_peers::abbreviate(
-            &store.redact(topic).await, tuning.peer_goal_chars as usize,
+            topic, tuning.peer_goal_chars as usize,
         );
         // Keep the locator if the remaining window fits it but not its topic.
         for investigated in [topic.as_str(), "…"] {
@@ -184,9 +183,7 @@ mod tests {
                     model_binding: None,
                     title: "test".into(),
                     status: AgentStatus::Running,
-                    wait_reason: None,
-                    wait_target: None,
-                    instruction: String::new(),
+instruction: String::new(),
                     result: String::new(),
                     verification: None,
                 })

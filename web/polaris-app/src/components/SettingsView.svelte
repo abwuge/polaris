@@ -1010,13 +1010,6 @@
                       {session}
                     />
                     <RoleBinding
-                      label={t("role.quality_gate")}
-                      description={t("settings.role.qualityGate.desc")}
-                      icon="quality_gate"
-                      bind:binding={draft.quality_gate}
-                      {session}
-                    />
-                    <RoleBinding
                       label={t("role.reflection")}
                       description={t("settings.role.reflection.desc")}
                       icon="reflection"
@@ -1116,11 +1109,6 @@
                     <OptionalNumber
                       label={t("settings.limits.steps")}
                       bind:value={draft.task_budget.max_steps}
-                    />
-                    <OptionalNumber
-                      label={t("settings.limits.retries")}
-                      min={0}
-                      bind:value={draft.default_max_revisions}
                     />
                   </div>
                 </div>

@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 use crate::maintenance::Maintenance;
 use polaris_core::{AutonomousDecisionSummary, TaskId};
-use polaris_runtime::CancelHandle;
+use polaris_runtime::TaskControlHandle;
 use tokio::sync::{Mutex, OwnedSemaphorePermit, RwLock, Semaphore};
 
 pub const MAX_UNAUTHED_WS_CONNS: usize = 16;
@@ -85,8 +85,11 @@ impl PreAuthGate {
 
 #[derive(Default)]
 pub struct RuntimePool {
-    tasks: Mutex<HashMap<TaskId, CancelHandle>>,
+    tasks: Mutex<HashMap<TaskId, TaskControlHandle>>,
     chats: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
+    /// Separate lock for slow git rebase/commit/checkout in worktree_coordinator
+    /// so git integration never blocks `handle_followup` / `submit_user_message`.
+    worktree_git_locks: Mutex<HashMap<TaskId, Arc<Mutex<()>>>>,
     last_autonomous_decision: RwLock<Option<AutonomousDecisionSummary>>,
     /// Manual triggers and the background timer must serialize admission on this server.
     pub(crate) autonomous_cycle_lock: Mutex<()>,
@@ -134,11 +137,16 @@ impl RuntimePool {
             .or_insert_with(|| Arc::new(Mutex::new(()))).clone()
     }
 
-    pub async fn get(&self, task_id: TaskId) -> Option<CancelHandle> {
+    pub async fn worktree_git_lock(&self, id: TaskId) -> Arc<Mutex<()>> {
+        self.worktree_git_locks.lock().await.entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+    }
+
+    pub async fn get(&self, task_id: TaskId) -> Option<TaskControlHandle> {
         self.tasks.lock().await.get(&task_id).cloned()
     }
 
-    pub async fn clear_cancel(&self, task_id: TaskId) {
+    pub async fn clear_control(&self, task_id: TaskId) {
         self.tasks.lock().await.remove(&task_id);
     }
 
@@ -149,12 +157,20 @@ impl RuntimePool {
         }
     }
 
-    pub async fn remove(&self, task_id: TaskId) {
-        self.clear_cancel(task_id).await;
-        self.prune_chat_lock(task_id).await;
+    pub async fn prune_worktree_git_lock(&self, task_id: TaskId) {
+        let mut locks = self.worktree_git_locks.lock().await;
+        if locks.get(&task_id).is_some_and(|lock| Arc::strong_count(lock) == 1) {
+            locks.remove(&task_id);
+        }
     }
 
-    pub async fn set_cancel(&self, task_id: TaskId, cancel: CancelHandle) {
-        self.tasks.lock().await.insert(task_id, cancel);
+    pub async fn remove(&self, task_id: TaskId) {
+        self.clear_control(task_id).await;
+        self.prune_chat_lock(task_id).await;
+        self.prune_worktree_git_lock(task_id).await;
+    }
+
+    pub async fn set_control(&self, task_id: TaskId, control: TaskControlHandle) {
+        self.tasks.lock().await.insert(task_id, control);
     }
 }

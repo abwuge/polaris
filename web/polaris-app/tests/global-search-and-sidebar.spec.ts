@@ -109,8 +109,6 @@ const assistantNode: AgentNode = {
   status: 'succeeded',
   instruction: '',
   result: '',
-  wait_reason: null,
-  wait_target: null,
   verification: null,
 };
 

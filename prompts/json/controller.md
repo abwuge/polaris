@@ -1,6 +1,8 @@
-{"step":"list_models","intent":"resolve requested model"}
-{"step":"delegate","tasks":[{"title":"scope","instruction":"assignment","role":"executor","dod":{"criteria":["observable result"],"checks":["command"]}}],"integration_checks":[],"intent":"reason"}
+{"step":"list_models","intent":"inspect available models and objective metadata"}
+{"step":"delegate","tasks":[{"title":"scope","instruction":"assignment","role":"executor","dod":{"criteria":["observable result"],"checks":["command"]}}],"integration_checks":[],"auto_merge":true,"intent":"reason"}
+{"step":"agent_cancel","agent_id":"child UUID","reason":"optional reason","intent":"reason"}
+{"step":"agent_status","agent_id":null,"intent":"inspect child status"}
+{"step":"agent_merge","agent_id":"child UUID","action":"merge","intent":"merge or discard retained child worktree"}
+{"step":"idle","reason":"optional reason"}
 
-The delegate object may include shared_context (a common workspace question). Each delegate task may include model, reasoning_effort, resume_agent and public tool message UUIDs in activity_ids.
-
-For reply_during_delegation or supervise_during_delegation, use ordinary operations as needed, then return {"reply":"answer","handoffs":[{"recipients":["child UUID"],"content":"instruction"}]}. An empty handoffs array is valid. Optional stop_children is an array of child UUIDs.
+`delegate` returns spawned child handles immediately so you can keep working in parallel. It may include `shared_context` and `auto_merge` (default `true`). Each task may include `model`, `reasoning_effort`, `resume_agent`, and `activity_ids`.

@@ -867,10 +867,7 @@ impl Plugins {
                     protocols: [agent_meta.protocol.clone()],
                     cost_description: agent_meta.cost_description.clone(),
                     has_account: entry.manifest.account.is_some(),
-                    agent: Some((
-                        crate::model_plugin::AgentPrivacy::new(&self.home, &self.token),
-                        capabilities,
-                    )),
+                    agent: Some(capabilities),
                 }));
             } else if let Some(account) = &entry.manifest.account {
                 providers.push(Arc::new(AccountPlugin {

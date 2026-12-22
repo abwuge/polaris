@@ -165,7 +165,6 @@ impl Store {
             if let Ok(mut settings) = serde_json::from_str::<AppSettings>(&saved) {
                 for role in [
                     &mut settings.executor,
-                    &mut settings.quality_gate,
                     &mut settings.tech_director,
                     &mut settings.memory.reflection,
                 ] {
@@ -191,7 +190,6 @@ impl Store {
             .await?;
         tx.commit().await?;
         write_credential(&self.credentials_dir, id, "").map_err(StoreError::Invalid)?;
-        self.invalidate_secret_cache().await;
         Ok(())
     }
 
@@ -448,7 +446,7 @@ mod settings_tests {
         };
         settings.memory.reflection = binding;
         settings.memory.embedding.remote.credential_id = id.clone();
-        settings.quality_gate.profile_id = "another-provider".into();
+        settings.tech_director.profile_id = "another-provider".into();
         store.save_app_settings(&settings).await.unwrap();
         store.delete_provider(&id).await.unwrap();
         let saved = store.load_app_settings().await.unwrap();
@@ -457,7 +455,7 @@ mod settings_tests {
         assert!(saved.executor.model_override.is_empty());
         assert!(saved.memory.reflection.profile_id.is_empty());
         assert!(saved.memory.embedding.remote.credential_id.is_empty());
-        assert_eq!(saved.quality_gate.profile_id, "another-provider");
+        assert_eq!(saved.tech_director.profile_id, "another-provider");
         assert_eq!(saved.default_workspace, "/work");
     }
 
@@ -472,7 +470,6 @@ mod settings_tests {
         settings.tuning.command_timeout_secs = 37;
         settings.tuning.db_connections = 3;
         settings.tuning.db_lock_timeout_ms = 1_234;
-        settings.tuning.prompt_profile = polaris_core::PromptProfile::Gemini;
         store.save_app_settings(&settings).await.unwrap();
         assert_eq!(observer.tuning(), settings.tuning);
         let mut invalid = settings.clone();

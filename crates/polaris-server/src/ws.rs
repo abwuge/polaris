@@ -612,7 +612,6 @@ async fn handle_inbound_connection(
                                             }
                                         }
                                         app.store.put_provider(&profile).await?;
-                                        app.store.invalidate_secret_cache().await;
                                         app.models.invalidate_provider(&id);
                                         if let Some(plugins) = &app.plugins {
                                             plugins.invalidate_agent_usage(&id).await;
@@ -1028,7 +1027,7 @@ async fn handle_inbound_connection(
                 }
             }
             Command::StopAgent { task_id, agent_id } => {
-                let requested = state.pool.get(task_id).await.is_some_and(|cancel| cancel.stop_agent(agent_id));
+                let requested = state.pool.get(task_id).await.is_some_and(|handle| handle.cancel_agent(agent_id));
                 if requested {
                     reply.ok();
                 } else {
@@ -1064,13 +1063,9 @@ async fn handle_inbound_connection(
                 enabled,
                 focus,
             } => {
-                let clean_focus = match focus {
-                    Some(raw) => Some(state.store.redact(&raw).await),
-                    None => None,
-                };
                 match state
                     .store
-                    .set_task_long_term(task_id, enabled, clean_focus.as_deref())
+                    .set_task_long_term(task_id, enabled, focus.as_deref())
                     .await
                 {
                     Ok(_) => reply.ok(),
@@ -1475,7 +1470,6 @@ async fn handle_inbound_connection(
                 .await;
                 match result {
                     Ok(()) => {
-                        state.store.invalidate_secret_cache().await;
                         state.models.invalidate_provider(&provider_id);
                         reply.ok();
                         state.broadcast_global(ServerEvent::ProvidersChanged);
@@ -1718,7 +1712,7 @@ async fn start_task_with_autonomous(
             request_id, &digest, goal_text, &workspace_text, use_memory, temporary, TaskStatus::Running, images, files, Some(&initial),
         ).await?
     };
-    state.pool.set_cancel(task_id, orchestrator.cancel_handle()).await;
+    state.pool.set_control(task_id, orchestrator.control_handle()).await;
     let activity = state.pool.maintenance.activity();
     drop(admission);
 
@@ -1846,6 +1840,21 @@ async fn set_task_model(
         .store
         .set_task_pending_model_switch(task_id, Some(&pending))
         .await?;
+    if pending.armed {
+        if let Ok(agents) = state.store.agents(task_id).await {
+            if let Some(root) = agents.into_iter().find(|n| {
+                n.role == polaris_core::AgentRole::Assistant && n.parent_id.is_none()
+            }) {
+                let _ = state
+                    .store
+                    .enqueue_actor_event(task_id, root.id, &polaris_runtime::ActorEvent::ModelSwitchArmed)
+                    .await;
+            }
+        }
+        if let Some(handle) = state.pool.get(task_id).await {
+            handle.wake_mailbox(None);
+        }
+    }
     Ok(())
 }
 
@@ -1910,7 +1919,7 @@ async fn execute_queued_task(state: &AppState, task: TaskId) -> anyhow::Result<(
         sync_root_model_binding(state, task, &plan.assistant).await;
         state.broadcast_global(ServerEvent::TaskModelsChanged { task_id: task });
     }
-    state.pool.set_cancel(task, orchestrator.cancel_handle()).await;
+    state.pool.set_control(task, orchestrator.control_handle()).await;
     state.store.set_task_status(task, TaskStatus::Running).await?;
     let round = if continuing { TaskRound::Continue } else { TaskRound::Prepared };
     drop(admission);
@@ -1948,7 +1957,6 @@ async fn task_runner(
         ModelPlan {
             executor: Default::default(),
             tech_director: Default::default(),
-            quality_gate: Default::default(),
             ..ModelPlan::new(&settings, &primary)
         }
     };
@@ -1988,7 +1996,6 @@ async fn task_runner(
         context: settings.context.clone(),
         files: settings.files,
         preview_formats,
-        max_revisions: settings.default_max_revisions,
         roles: RoleClients::dynamic(
             assistant,
             state.models.clone(),
@@ -2038,7 +2045,7 @@ async fn run_task_round(
         TaskRound::Prepared => Box::pin(orchestrator.run_prepared(task)).await,
         TaskRound::Followup(previous_status) => Box::pin(orchestrator.run_followup(task, previous_status)).await,
         TaskRound::Retry => Box::pin(orchestrator.run_retry(task)).await,
-        TaskRound::Continue => Box::pin(orchestrator.run_continued(task)).await,
+        TaskRound::Continue => Box::pin(orchestrator.resume_task_graph(task)).await,
     };
     match result {
         Ok(report) => info!(?report.status, "task finished {}", report.task_id),
@@ -2057,7 +2064,7 @@ async fn run_task_round(
             }
         }
     }
-    state.pool.clear_cancel(task).await;
+    state.pool.clear_control(task).await;
     state.broadcast_global(ServerEvent::TasksChanged);
     if let Ok((row, _)) = state.store.get_task(task).await {
         state.store.publish_status(task, row.status);
@@ -2253,7 +2260,7 @@ pub(crate) async fn spawn_auto_resume_worktree_task(
     if !state.store.resume_halted_task_for_worktree(task).await? {
         return Ok(());
     }
-    state.pool.set_cancel(task, runner.cancel_handle()).await;
+    state.pool.set_control(task, runner.control_handle()).await;
     let activity = state.pool.maintenance.activity();
     drop(admission);
     let state = state.clone();
@@ -2321,7 +2328,7 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
         sync_root_model_binding(state, task, &plan.assistant).await;
         state.broadcast_global(ServerEvent::TaskModelsChanged { task_id: task });
     }
-    state.pool.set_cancel(task, runner.cancel_handle()).await;
+    state.pool.set_control(task, runner.control_handle()).await;
     let activity = state.pool.maintenance.activity();
     drop(admission);
     let state = state.clone();
@@ -2340,9 +2347,13 @@ async fn recover_task(state: &AppState, request: (TaskId, &str), task: TaskId, r
 pub fn dispatch_chat(state: AppState, task_id: TaskId) {
     tokio::spawn(async move {
         let Ok((task, _)) = state.store.get_task(task_id).await else { return; };
-        if task.status == TaskStatus::Pending {
+        if task.status == TaskStatus::Running {
+            if let Some(handle) = state.pool.get(task_id).await {
+                handle.wake_mailbox(None);
+            }
+        } else if task.status == TaskStatus::Pending {
             schedule_queued_task(state, task_id);
-        } else if task.status != TaskStatus::Running {
+        } else {
             let admission = state.pool.maintenance.admission().await;
             if *admission == Phase::Open {
                 let _activity = state.pool.maintenance.activity();
@@ -2353,8 +2364,8 @@ pub fn dispatch_chat(state: AppState, task_id: TaskId) {
     });
 }
 
-/// Stop pending descendants before they can be admitted; running tasks use the
-/// same cooperative cancellation path as ordinary user-created tasks.
+/// Stop pending descendants before they can be admitted; running tasks use
+/// `TaskControlHandle::cancel_task` to trigger P0 cancellation across the Actor tree.
 async fn stop_task_tree(state: &AppState, task: TaskId) -> anyhow::Result<()> {
     let _admission = state.pool.maintenance.admission().await;
     for id in state.store.task_subtree(task).await? {
@@ -2363,19 +2374,24 @@ async fn stop_task_tree(state: &AppState, task: TaskId) -> anyhow::Result<()> {
             state.store.finish_task_and_pending_chat(id, TaskStatus::Aborted).await?;
             state.store.publish_status(id, TaskStatus::Aborted);
         } else if row.status == TaskStatus::Running {
-            if let Some(cancel) = state.pool.get(id).await { cancel.cancel(); }
+            if let Some(handle) = state.pool.get(id).await {
+                handle.cancel_task();
+            }
         }
     }
     state.broadcast_global(ServerEvent::TasksChanged);
     Ok(())
 }
 
-async fn handle_followup(state: &AppState, task_id: TaskId) {
+pub(crate) async fn handle_followup(state: &AppState, task_id: TaskId) {
     let lock = state.pool.chat_lock(task_id).await;
     let _guard = lock.lock().await;
     let result = async {
         let (task, workspace) = state.store.get_task(task_id).await?;
         if matches!(task.status, TaskStatus::Running | TaskStatus::Pending) {
+            if let Some(handle) = state.pool.get(task_id).await {
+                handle.wake_mailbox(None);
+            }
             return Ok(());
         }
         let root = state
@@ -2402,11 +2418,11 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
                 state.broadcast_global(ServerEvent::TaskModelsChanged { task_id });
             }
             state.store.put_progress(task_id, 0, 0, 0, 0).await?;
-            state.pool.set_cancel(task_id, runner.cancel_handle()).await;
+            state.pool.set_control(task_id, runner.control_handle()).await;
             state.store.begin_task_round(task_id, Some(task.status)).await?;
             run_task_round(state, task_id, runner, TaskRound::Followup(task.status)).await;
         }
-        respond_closed_chat(state, task_id).await
+        Ok::<(), anyhow::Error>(())
     }
     .await;
     if let Err(error) = result {
@@ -2427,89 +2443,6 @@ async fn handle_followup(state: &AppState, task_id: TaskId) {
     drop(lock);
     state.pool.prune_chat_lock(task_id).await;
     state.store.notify_worktree_pending_if_present(task_id).await;
-}
-
-async fn respond_closed_chat(state: &AppState, task: TaskId) -> anyhow::Result<()> {
-    let settings = state.store.load_app_settings().await?;
-    let models = &state.models;
-    let plan = match state.store.task_model_plan(task).await? {
-        Some(plan) => plan,
-        None => {
-            let primary = models.primary(&settings).await?;
-            polaris_runtime::llm::models::ModelPlan::new(&settings, &primary)
-        }
-    };
-    for node in state.store.agents(task).await? {
-        if node.role == polaris_core::AgentRole::Assistant && node.parent_id.is_none() {
-            continue;
-        }
-        let role = node.id;
-        if state.store.pending_chat(task, role).await?.is_none() {
-            continue;
-        }
-        let planned = plan.role(node.role);
-        let configured;
-        let assignment = if node.role != polaris_core::AgentRole::QualityGate {
-            let binding = node.model_binding.as_ref().unwrap_or(planned);
-            if binding.profile_id.is_empty() { &plan.assistant } else { binding }
-        } else if plan.all_roles == Some(true) {
-            &plan.assistant
-        } else if let Some(binding) = node.model_binding.as_ref()
-            .filter(|binding| !binding.profile_id.is_empty())
-            .or_else(|| (!planned.profile_id.is_empty()).then_some(planned))
-        {
-            binding
-        } else {
-            // Legacy QA nodes may not have a recorded binding. Resolve only
-            // that empty slot without treating it as a message for the assistant.
-            let mut role = settings.quality_gate.clone();
-            if role.profile_id.is_empty() {
-                role.profile_id = if plan.assistant.profile_id.is_empty() {
-                    models.primary(&settings).await?.id
-                } else {
-                    plan.assistant.profile_id.clone()
-                };
-                if settings.quality_gate == RoleSettings::default() {
-                    role.model_override.clone_from(&plan.assistant.model_override);
-                }
-            }
-            configured = role;
-            &configured
-        };
-        let selected = models.binding_with_effort(assignment, &plan.reasoning_effort).await?;
-        let client = polaris_runtime::chat::persistent_reply_client(&state.store, task, role, selected.client.clone());
-        while let Some(message) = state.store.pending_chat(task, role).await? {
-            if *state.pool.maintenance.admission().await != Phase::Open {
-                return Ok(());
-            }
-            state.store.mark_chat_processing(message.id, role).await?;
-            // The model transport owns its idle timeout. An active reply
-            // may outlive a fixed request deadline.
-            match polaris_runtime::chat::respond_pending_with_context(
-                &state.store, task, role, &client, &selected.model,
-                polaris_runtime::chat::ReplyContext {memory:Some(&state.memory),models:Some(models),task_tokens_left:None},
-            ).await {
-                Ok((_, tokens)) => {
-                    // A closed member chat is separate from the last execution
-                    // budget, but belongs to the lifetime usage ledger.
-                    let binding = RoleSettings {
-                        profile_id: assignment.profile_id.clone(),
-                        model_override: selected.model.id.clone(),
-                        reasoning_effort: Some(selected.model.effort.clone()),
-                    };
-                    state.store.append_closed_chat_usage(task, &node, binding, tokens).await?;
-                }
-                Err(error) => {
-                    let error = error.to_string();
-                    state
-                        .store
-                        .finish_delivery(message.id, role, Some(&error))
-                        .await?;
-                }
-            }
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -3056,7 +2989,7 @@ mod memory_protocol_tests {
         // Use the same admitted execution path as a freshly submitted task.
         let (runner, plan) = task_runner(state, workspace, false, None, false).await?;
         state.store.save_task_model_plan(task, &plan).await?;
-        state.pool.set_cancel(task, runner.cancel_handle()).await;
+        state.pool.set_control(task, runner.control_handle()).await;
         state.store.set_task_status(task, TaskStatus::Running).await?;
         let activity = state.pool.maintenance.activity();
         let state = state.clone();
@@ -3205,7 +3138,7 @@ mod memory_protocol_tests {
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         assert_eq!(std::fs::read_to_string(dir.path().join("handoff-marker")).unwrap().trim(), "x");
         assert_eq!(store.get_task(original).await.unwrap().1, workspace.to_str().unwrap());
-        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(model.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         assert!(store.chat_messages(original).await.unwrap().iter().any(|m| m.content == "finished after handoff"));
     }
 
@@ -3420,8 +3353,7 @@ mod memory_protocol_tests {
             instruction: goal.text.clone(), verification: Some(polaris_core::Verification {
                 criteria: vec!["Keep this criterion".into()], checks: vec!["true".into()],
             }),
-            status: polaris_core::AgentStatus::Failed, wait_reason: None, wait_target: None,
-            result: "Model request failed".into(),
+            status: polaris_core::AgentStatus::Failed,result: "Model request failed".into(),
         }).await.unwrap();
         store.send_user_message(
             original.id, Uuid::new_v4(), "Prior follow-up to resume".into(), vec![root], false, None,
@@ -3511,7 +3443,7 @@ mod memory_protocol_tests {
     }
 
     #[tokio::test]
-    async fn stop_task_resumes_assistant_or_acceptance_without_replaying_completed_write() {
+    async fn stop_task_resumes_assistant_without_replaying_completed_write() {
         use polaris_runtime::llm::{models::ModelProvider, LlmClient, LlmError, LlmRequest, LlmResponse};
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::time::{timeout, Duration};
@@ -3541,11 +3473,10 @@ mod memory_protocol_tests {
                 let text = match call {
                     0 if cfg!(windows) => r#"{"step":"run","command":"echo x>>out.txt","intent":"one-time append"}"#,
                     0 => r#"{"step":"run","command":"printf x >> out.txt","intent":"one-time append"}"#,
-                    1 | 4 => return std::future::pending().await,
-                    2 => r#"{"step":"done","summary":"stopped task delivered"}"#,
-                    3 if cfg!(windows) => r#"{"run_check":{"command":"findstr /x x out.txt >nul && (echo c)>check-marker.txt","intent":"verify contents"}}"#,
-                    3 => r#"{"run_check":{"command":"test \"$(cat out.txt)\" = x && printf c > check-marker.txt","intent":"verify contents"}}"#,
-                    5 => r#"{"passed":true,"criteria":["file written"],"reason":"Reviewed the earlier check and removal of its marker"}"#,
+                    1 => return std::future::pending().await,
+                    2 if cfg!(windows) => r#"{"step":"run","required":true,"command":"findstr /x x out.txt >nul && (echo c)>check-marker.txt","intent":"verify contents"}"#,
+                    2 => r#"{"step":"run","required":true,"command":"test \"$(cat out.txt)\" = x && printf c > check-marker.txt","intent":"verify contents"}"#,
+                    3 => r#"{"step":"done","summary":"stopped task delivered"}"#,
                     n => panic!("unexpected model request {n}"),
                 };
                 Ok(LlmResponse { tool_calls: vec![], replay: None, text: text.into(), usage: Default::default() })
@@ -3619,59 +3550,35 @@ mod memory_protocol_tests {
         let message_id = Uuid::new_v4();
         let guidance = "Preserve the existing marker without appending it again.";
         store.send_user_message(task_id, message_id, guidance.into(), vec![], false, None).await.unwrap();
-        for (stop, snapshot, resume) in [(3, 4, 5), (6, 7, 8)] {
-            assert!(matches!(roundtrip(&tx, &mut rx, stop, Command::StopTask { task_id }).await,
-                ServerEvent::Ok { .. }));
-            timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
-            assert!(matches!(roundtrip(&tx, &mut rx, snapshot, Command::GetTaskSnapshot { task_id }).await,
-                ServerEvent::TaskSnapshot { status: TaskStatus::Aborted, can_resume: true, .. }));
-            let messages = store.chat_messages(task_id).await.unwrap();
-            let original = messages.iter().find(|message| message.id == message_id).unwrap();
-            assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Interrupted);
-            assert!(!store.tasks_with_pending_chat().await.unwrap().contains(&task_id));
-            if stop == 6 {
-                // A workspace change invalidates the prior receipt. Resume must not recreate this file.
-                std::fs::remove_file(workspace.join("check-marker.txt")).unwrap();
-            }
-            let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
-            assert!(matches!(roundtrip(&tx, &mut rx, resume, command).await,
-                ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id));
-            let first_resumed = timeout(deadline, observed.recv()).await.unwrap().unwrap();
-            let qa = if stop == 3 {
-                assert_recovery_request(&first_resumed, "Continue", "Write the file and finish", "one-time append");
-                assert!(first_resumed.messages.iter().any(|message| message.content.contains(guidance)));
-                let messages = store.chat_messages(task_id).await.unwrap();
-                let original = messages.iter().find(|message| message.id == message_id).unwrap();
-                assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Processing);
-                let before = timeout(deadline, observed.recv()).await.unwrap().unwrap();
-                assert_eq!(acceptance_input(&before)["checks_without_current_receipt"], serde_json::json!([acceptance_check]));
-                timeout(deadline, observed.recv()).await.unwrap().unwrap()
-            } else {
-                // The proposal is already durable. Resume acceptance directly;
-                // the removed marker invalidates its saved check fingerprint.
-                first_resumed
-            };
-            let review = acceptance_input(&qa);
-            if stop == 3 {
-                assert_eq!(review["check_results"][0]["exit_code"], 0);
-                assert_eq!(review["check_results"][0]["command"], acceptance_check);
-            } else {
-                assert_eq!(review["check_results"], serde_json::json!([]));
-                assert_eq!(review["checks_without_current_receipt"], serde_json::json!([acceptance_check]));
-            }
-        }
+        assert!(matches!(roundtrip(&tx, &mut rx, 3, Command::StopTask { task_id }).await,
+            ServerEvent::Ok { .. }));
+        timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
+        assert!(matches!(roundtrip(&tx, &mut rx, 4, Command::GetTaskSnapshot { task_id }).await,
+            ServerEvent::TaskSnapshot { status: TaskStatus::Aborted, can_resume: true, .. }));
+        let messages = store.chat_messages(task_id).await.unwrap();
+        let original = messages.iter().find(|message| message.id == message_id).unwrap();
+        assert_eq!(original.deliveries[0].status, polaris_core::DeliveryStatus::Interrupted);
+        assert!(!store.tasks_with_pending_chat().await.unwrap().contains(&task_id));
+
+        let command = Command::ResumeTask { request_id: Uuid::new_v4(), task_id };
+        assert!(matches!(roundtrip(&tx, &mut rx, 5, command).await,
+            ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id));
+        let first_resumed = timeout(deadline, observed.recv()).await.unwrap().unwrap();
+        assert_recovery_request(&first_resumed, "Continue", "Write the file and finish", "one-time append");
+        assert!(first_resumed.messages.iter().any(|message| message.content.contains(guidance)));
+        let _final_done = timeout(deadline, observed.recv()).await.unwrap().unwrap();
 
         timeout(deadline, state.pool.maintenance.idle()).await.unwrap();
         assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
         assert_eq!(store.list_tasks().await.unwrap().len(), 1);
         assert_eq!(store.get_task(task_id).await.unwrap().1, workspace.to_str().unwrap());
         assert_eq!(std::fs::read_to_string(workspace.join("out.txt")).unwrap().trim(), "x");
-        assert!(!workspace.join("check-marker.txt").exists());
+        assert_eq!(std::fs::read_to_string(workspace.join("check-marker.txt")).unwrap().trim(), "c");
         let messages = store.chat_messages(task_id).await.unwrap();
         assert_eq!(messages.iter().filter(|message| message.id == message_id).count(), 1);
         assert_eq!(messages.iter().find(|message| message.id == message_id).unwrap().deliveries[0].status,
             polaris_core::DeliveryStatus::Delivered);
-        assert_eq!(model.calls.load(Ordering::SeqCst), 6);
+        assert_eq!(model.calls.load(Ordering::SeqCst), 4);
         drop(tx);
         handle.await.unwrap();
     }
@@ -3714,32 +3621,25 @@ mod memory_protocol_tests {
             }
 
             async fn complete(&self, request: LlmRequest) -> Result<LlmResponse, LlmError> {
-                let review = request
-                    .system
-                    .as_deref()
-                    .is_some_and(|system| system.contains("independent acceptance review"));
                 let call = self.calls.fetch_add(1, Ordering::SeqCst);
                 self.requests.send(request).unwrap();
-                let text = if review {
-                    match &self.finish_review {
-                        Some(release) => release.notified().await,
-                        None => return std::future::pending().await,
-                    }
-                    r#"{"passed":true,"criteria":["file written"],"reason":"verified"}"#
-                } else if call == 0 && self.finish_review.is_none() {
+                let text = if let Some(release) = &self.finish_review {
+                    release.notified().await;
+                    r#"{"step":"done","summary":"recovery fixture delivered"}"#
+                } else if call == 0 {
                     if cfg!(windows) {
                         r#"{"step":"run","command":"echo x>>out.txt","intent":"one-time append"}"#
                     } else {
                         r#"{"step":"run","command":"printf x >> out.txt","intent":"one-time append"}"#
                     }
-                } else if call == 1 && self.finish_review.is_none() {
+                } else if call == 1 {
                     if cfg!(windows) {
                         r#"{"step":"run","required":true,"command":"findstr /x x out.txt >nul && (echo c)>>check-marker.txt","intent":"verify contents"}"#
                     } else {
                         r#"{"step":"run","required":true,"command":"test \"$(cat out.txt)\" = x && printf c >> check-marker.txt","intent":"verify contents"}"#
                     }
                 } else {
-                    r#"{"step":"done","summary":"recovery fixture delivered"}"#
+                    return std::future::pending().await;
                 };
                 Ok(LlmResponse { tool_calls: vec![], replay: None,
                     text: text.into(),
@@ -3859,8 +3759,6 @@ mod memory_protocol_tests {
                 assert_eq!(current["id"], question.to_string());
                 assert_eq!(current["content"], FOLLOWUP_QUESTION);
                 assert!(first.messages.iter().any(|message| message.content.contains("record one diagnostic step")));
-                let review = timeout(DEADLINE, observed.recv()).await.unwrap().unwrap();
-                assert!(acceptance_input(&review)["check_results"].as_array().unwrap().is_empty());
                 timeout(DEADLINE, server.pool.maintenance.idle()).await.unwrap();
                 assert_eq!(store.get_task(task).await.unwrap().0.status, TaskStatus::Failed);
                 assert_eq!(store.list_tasks().await.unwrap().len(), 1);
@@ -3897,36 +3795,6 @@ mod memory_protocol_tests {
             Ok(())
         }
 
-        fn review_evidence(request: &LlmRequest) -> serde_json::Value {
-            assert!(
-                request
-                    .system
-                    .as_deref()
-                    .unwrap_or_default()
-                    .contains("independent acceptance review"),
-                "expected pending acceptance, not another executor step"
-            );
-            let value = request
-                .messages
-                .iter()
-                .filter_map(|message| serde_json::from_str::<serde_json::Value>(&message.content).ok())
-                .find(|value| value.get("workspace_evidence").is_some())
-                .expect("acceptance must receive the interrupted round's evidence");
-            assert!(value["workspace_evidence"]
-                .as_str()
-                .unwrap()
-                .contains("out.txt"));
-            assert!(value["new_execution_events"]
-                .to_string()
-                .contains("one-time append"));
-            assert_eq!(value["check_results"][0]["exit_code"], 0);
-            assert!(value["check_results"][0]["command"]
-                .as_str()
-                .unwrap()
-                .contains("check-marker.txt"));
-            value
-        }
-
         #[test]
         fn process_recovery_fixture_rejects_duplicate_markers() {
             let workspace = tempfile::tempdir().unwrap();
@@ -3955,7 +3823,7 @@ mod memory_protocol_tests {
         }
 
         #[test]
-        fn process_recovery_resumes_pending_acceptance_without_replaying_steps() {
+        fn process_recovery_resumes_interrupted_assistant_without_replaying_steps() {
             const CHILD: &str = "POLARIS_TEST_RECOVERY_CHILD";
             let dirs = std::env::var_os(CHILD).is_none().then(|| {
                 (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap())
@@ -4014,18 +3882,11 @@ mod memory_protocol_tests {
                 .unwrap();
                 timeout(DEADLINE, async {
                     for _ in 0..3 {
-                        let request = observed.recv().await.unwrap();
-                        assert!(!request
-                            .system
-                            .as_deref()
-                            .unwrap_or_default()
-                            .contains("independent acceptance review"));
+                        let _request = observed.recv().await.unwrap();
                     }
-                    let review = observed.recv().await.unwrap();
-                    review_evidence(&review);
                 })
                 .await
-                .expect("initial round reached acceptance");
+                .expect("initial round completed write and required check");
                 assert_eq!(
                     store.get_task(task_id).await.unwrap().0.status,
                     TaskStatus::Running
@@ -4046,7 +3907,7 @@ mod memory_protocol_tests {
                 }
             }
             let mut child = Child(std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "ws::memory_protocol_tests::process_recovery::process_recovery_resumes_pending_acceptance_without_replaying_steps", "--nocapture"])
+                .args(["--exact", "ws::memory_protocol_tests::process_recovery::process_recovery_resumes_interrupted_assistant_without_replaying_steps", "--nocapture"])
                 .env(CHILD, &data).env("POLARIS_TEST_RECOVERY_WORKSPACE", &workspace)
                 .spawn().unwrap());
             let deadline = std::time::Instant::now() + DEADLINE;
@@ -4055,13 +3916,11 @@ mod memory_protocol_tests {
                     break serde_json::from_slice(&bytes).unwrap();
                 }
                 assert!(child.0.try_wait().unwrap().is_none(), "original process exited before writing the recovery fixture");
-                assert!(std::time::Instant::now() < deadline, "original process did not reach acceptance");
+                assert!(std::time::Instant::now() < deadline, "original process did not reach waiting step");
                 std::thread::sleep(Duration::from_millis(10));
             };
             child.0.kill().unwrap();
             assert!(!child.0.wait().unwrap().success());
-            // The interrupted review already ran the check. Preserve its
-            // workspace fingerprint so the saved result can be reused.
 
             make_runtime().block_on(async {
                 let store = Arc::new(Store::open(&db).await.unwrap());
@@ -4089,12 +3948,8 @@ mod memory_protocol_tests {
                 assert!(matches!(response, ServerEvent::TaskStarted { task_id: resumed } if resumed == task_id),
                     "startup must preserve the original resumable conversation for {task_id}: {response:?}");
 
-                let review = timeout(DEADLINE, observed.recv()).await.unwrap().unwrap();
-                assert!(review.system.as_deref().unwrap_or_default().contains("independent acceptance review"),
-                    "restart must continue the pending acceptance, not rerun the assistant");
-                let evidence = acceptance_input(&review);
-                assert_eq!(evidence["check_results"][0]["exit_code"], 0);
-                assert!(evidence["check_results"][0]["command"].as_str().unwrap().contains("check-marker.txt"));
+                let resumed_req = timeout(DEADLINE, observed.recv()).await.unwrap().unwrap();
+                assert_recovery_request(&resumed_req, "Continue", "Write the file and finish", "one-time append");
                 assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Running);
                 verify_once(&workspace).unwrap();
                 release.notify_one();
@@ -4255,14 +4110,11 @@ mod memory_protocol_tests {
         assert_eq!(edit_dispatches.load(Ordering::Relaxed), 1);
         {
             let requests = model.0.lock().unwrap();
-            assert_eq!(requests.len(), 16);
+            assert_eq!(requests.len(), 15);
             for retried in &requests[3..13] {
                 assert_eq!(retried.response_input(), requests[2].response_input());
             }
             assert_recovery_request(&requests[13], "Retry", "Write the file and finish", "first file edit");
-            let review = acceptance_input(&requests[15]);
-            assert_eq!(review["check_results"][0]["exit_code"], 0);
-            assert_eq!(review["check_results"][0]["command"], check);
         }
         drop(tx);
         handle.await.unwrap();
@@ -4360,13 +4212,13 @@ mod memory_protocol_tests {
             .await
             .unwrap();
         store.put_provider(&ProviderProfile {
-            id: "test-qa".into(), name: "Test QA".into(), protocol: "test".into(),
-            model_catalog_url: None, endpoint: String::new(), default_model: "qa-review".into(),
+            id: "test-tech".into(), name: "Test Tech".into(), protocol: "test".into(),
+            model_catalog_url: None, endpoint: String::new(), default_model: "tech-lead".into(),
         }).await.unwrap();
         let mut settings = store.load_app_settings().await.unwrap();
         settings.primary_provider = "test".into();
-        settings.quality_gate = RoleSettings {
-            profile_id: "test-qa".into(), model_override: "qa-review".into(), reasoning_effort: None,
+        settings.tech_director = RoleSettings {
+            profile_id: "test-tech".into(), model_override: "tech-lead".into(), reasoning_effort: None,
         };
         store.save_app_settings(&settings).await.unwrap();
         let (global_tx, _) = broadcast::channel(16);
@@ -4536,7 +4388,7 @@ mod memory_protocol_tests {
                 ServerEvent::TaskSnapshot { title, goal_text, .. }
                     if title.as_deref() == Some(expected_title) && goal_text == "Write out.txt"));
             let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
-            assert_eq!(plan.quality_gate.model_override, "qa-review");
+            assert_eq!(plan.assistant.model_override, "main");
             if index == 0 {
                 assert!(matches!(
                     roundtrip(
@@ -4707,29 +4559,7 @@ mod memory_protocol_tests {
             }
         }).await.unwrap();
         let plan = store.task_model_plan(task_id).await.unwrap().unwrap();
-        assert!(plan.quality_gate.profile_id.is_empty());
-        let reviewer = store.agents(task_id).await.unwrap().into_iter()
-            .find(|node| node.role == AgentRole::QualityGate).unwrap();
-        let binding = reviewer.model_binding.as_ref().unwrap();
-        assert_eq!(binding.profile_id, "test-qa");
-        assert_eq!(binding.model_override, "qa-review");
-        let qa_dm = Uuid::new_v4();
-        assert!(matches!(roundtrip(&tx, &mut rx, 34, Command::SendMessage {
-            task_id, message_id: qa_dm, content: "Why did the check pass?".into(),
-            recipients: vec![reviewer.id], broadcast: false, confirmation: None,
-            private: Some(true), quote: None, images: None, files: None,
-        }).await, ServerEvent::Ok { .. }));
-        timeout(Duration::from_secs(5), async {
-            loop {
-                let rows = store.chat_messages(task_id).await.unwrap();
-                if let Some(reply) = rows.iter().find(|m| m.reply_to == Some(qa_dm)) {
-                    assert_eq!(reply.sender, ChatSender::Role(reviewer.id));
-                    assert_eq!(reply.content, "I independently verified the delivery.");
-                    break;
-                }
-                sleep(Duration::from_millis(15)).await;
-            }
-        }).await.unwrap();
+        assert!(plan.tech_director.profile_id.is_empty());
         assert_eq!(store.get_task(task_id).await.unwrap().0.status, TaskStatus::Succeeded);
         drop(tx);
         handle.await.unwrap();
@@ -4966,19 +4796,8 @@ mod memory_protocol_tests {
                 } else {
                     match self.parent_turn.fetch_add(1, Ordering::SeqCst) {
                         0 => json!({"step":"conversation","action":"start_task","request_id":self.request_id,"goal":"OWNED_CHILD_MARKER","workspace":self.workspace,"use_memory":false,"intent":"start independent child"}),
-                        1 => {
-                            let id = request.messages.iter().find_map(|m| {
-                                let (_, text) = m.content.split_once("\nobservation: ")?;
-                                let receipt:Value = serde_json::from_str(text).ok()?;
-                                receipt.get("owner")?;
-                                receipt.get("task_id").cloned()
-                            }).expect("missing actual child receipt");
-                            json!({"step":"conversation","action":"await_task","task_id":id,"intent":"await child result"})
-                        },
-                        2 => json!({"step":"conversation","action":"update_todo","id":self.todo,"title":"Updated during wait","description":"Verified","closed":false,"intent":"update user todo"}),
-                        3 => json!({"reply":"Todo updated.","handoffs":[],"complete":true}),
-                        4 => json!({"step":"read","file":"child.txt","intent":"verify child bytes"}),
-                        5 => json!({"step":"done","summary":"owned child verified"}),
+                        1 => json!({"step":"conversation","action":"update_todo","id":self.todo,"title":"Updated asynchronously","description":"Verified","closed":false,"intent":"update user todo"}),
+                        2 => json!({"step":"done","summary":"parent finished while owned child runs asynchronously"}),
                         n => panic!("unexpected owned parent step {n}"),
                     }
                 };
@@ -4999,8 +4818,7 @@ mod memory_protocol_tests {
         settings.primary_provider="owned".into();
         let role=RoleSettings{reasoning_effort: None, profile_id:"owned".into(),model_override:"main".into()};
         settings.executor=role.clone();
-        settings.tech_director=role.clone();
-        settings.quality_gate=role;
+        settings.tech_director=role;
         store.save_app_settings(&settings).await.unwrap();
         store.create_project_todo(ProjectTodo{id:model.todo,workspace:model.workspace.clone(),title:"Before".into(),description:"Before".into(),source:None,closed:false}).await.unwrap();
         let (global_tx, _) = broadcast::channel(32);
@@ -5017,30 +4835,22 @@ mod memory_protocol_tests {
         let rows=build_task_list(&store).await.unwrap();
         let child=rows.iter().find(|row|row.owner==Some(polaris_core::TaskOwner{task_id:parent,agent_id:root})).expect("native owned task").id;
         assert_eq!(rows.iter().filter(|row|row.owner.is_none()).count(),1);
-        timeout(Duration::from_secs(10),async {
-            loop {
-                if model.parent_turn.load(Ordering::SeqCst)>=2 { break; }
-                sleep(Duration::from_millis(10)).await;
-            }
-        }).await.unwrap();
-        let msg=store.send_user_message(parent,Uuid::new_v4(),"Update the todo now".into(),vec![root],false,None).await.unwrap();
-        timeout(Duration::from_secs(10),async {
-            loop {
-                if store.chat_messages(parent).await.unwrap().iter().any(|m|m.id==msg.id&&m.deliveries[0].status==DeliveryStatus::Delivered){break;}
-                sleep(Duration::from_millis(10)).await;
-            }
-        }).await.unwrap();
-        assert_eq!(store.project_todo(model.todo).await.unwrap().title,"Updated during wait");
-        assert_eq!(store.get_task(child).await.unwrap().0.status,TaskStatus::Running);
-        assert_eq!(store.get_task(parent).await.unwrap().0.status,TaskStatus::Running);
-        model.release.notify_one();
+        // Background independent owned tasks must NEVER block parent's done!
         timeout(Duration::from_secs(10),async {
             loop {
                 if store.get_task(parent).await.unwrap().0.status==TaskStatus::Succeeded{break;}
                 sleep(Duration::from_millis(10)).await;
             }
         }).await.unwrap();
-        assert_eq!(store.get_task(child).await.unwrap().0.status,TaskStatus::Succeeded);
+        assert_eq!(store.project_todo(model.todo).await.unwrap().title,"Updated asynchronously");
+        assert_eq!(store.get_task(child).await.unwrap().0.status,TaskStatus::Running);
+        model.release.notify_one();
+        timeout(Duration::from_secs(10),async {
+            loop {
+                if store.get_task(child).await.unwrap().0.status==TaskStatus::Succeeded{break;}
+                sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
         assert_eq!(std::fs::read_to_string(workspace.join("child.txt")).unwrap(),"native child result");
         if let ServerEvent::TaskSnapshot{progress,..}=build_snapshot(&state,parent).await.unwrap().0 {
             assert!(progress.subtree_usage.input_tokens>progress.recorded_usage.input_tokens);
@@ -5186,9 +4996,7 @@ mod memory_protocol_tests {
             instruction: goal.text.clone(),
             verification: None,
             status: AgentStatus::Running,
-            wait_reason: None,
-            wait_target: None,
-            result: String::new(),
+result: String::new(),
         };
         store.put_agent(&agent).await.unwrap();
         assert_eq!(store.reconcile_orphaned_tasks().await.unwrap(), 1);
@@ -5401,8 +5209,7 @@ mod memory_protocol_tests {
             settings.task_budget.max_tokens=None;
             let binding=RoleSettings {reasoning_effort:None,profile_id:"local-fixture".into(),model_override:"mock".into()};
             settings.executor=binding.clone();
-            settings.tech_director=binding.clone();
-            settings.quality_gate=binding;
+            settings.tech_director=binding;
             store.save_app_settings(&settings).await.unwrap();
             store.put_provider(&ProviderProfile {
                 id:"local-fixture".into(),name:"Loopback synthetic".into(),protocol:"situational-fixture".into(),
@@ -7130,9 +6937,7 @@ mod memory_protocol_tests {
             instruction: "runtime switch task".into(),
             verification: None,
             status: polaris_core::AgentStatus::Running,
-            wait_reason: None,
-            wait_target: None,
-            result: String::new(),
+result: String::new(),
         };
         store.put_agent(&root_node).await.unwrap();
 

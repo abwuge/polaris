@@ -100,9 +100,6 @@
     if (current.compact_at_pct !== next.compact_at_pct) {
       diffs.push(`compact_at_pct ${current.compact_at_pct}% → ${next.compact_at_pct}%`);
     }
-    if (current.review_receipt_kib !== next.review_receipt_kib) {
-      diffs.push(`review_receipt_kib ${current.review_receipt_kib} → ${next.review_receipt_kib} KiB`);
-    }
     return diffs;
   }
 
@@ -111,7 +108,6 @@
     if (overrides.format_repairs != null) parts.push(`repairs=${overrides.format_repairs}`);
     if (overrides.replace_kib != null) parts.push(`replace=${overrides.replace_kib}KiB`);
     if (overrides.compact_at_pct != null) parts.push(`compact=${overrides.compact_at_pct}%`);
-    if (overrides.review_receipt_kib != null) parts.push(`qa=${overrides.review_receipt_kib}KiB`);
     return parts.join(" · ");
   }
 
@@ -232,7 +228,6 @@
                 <th>{t("tuning.behavior.colScope")}</th>
                 <th>{t("tuning.behavior.colFormat")}</th>
                 <th>{t("tuning.behavior.colReplace")}</th>
-                <th>{t("tuning.behavior.colQa")}</th>
                 <th>{t("tuning.behavior.colKnobs")}</th>
               </tr>
             </thead>
@@ -281,20 +276,8 @@
                       <span class="muted">—</span>
                     {/if}
                   </td>
-                  <td>
-                    {#if item.metrics.qa_reviews > 0}
-                      <div class="metric-cell" title={`${item.metrics.qa_reworks}/${item.metrics.qa_reviews}`}>
-                        <span class="metric-val {rateTone(item.metrics.qa_rework_rate, 0.35, 0.5)}">
-                          {pct(item.metrics.qa_rework_rate)}
-                        </span>
-                        <span class="bar"><span class="fill {rateTone(item.metrics.qa_rework_rate, 0.35, 0.5)}" style={`width:${Math.min(100, item.metrics.qa_rework_rate * 100)}%`}></span></span>
-                      </div>
-                    {:else}
-                      <span class="muted">—</span>
-                    {/if}
-                  </td>
                   <td class="mono knobs-cell">
-                    {item.effective_knobs.format_repairs} / {item.effective_knobs.replace_kib}K / {item.effective_knobs.compact_at_pct}% / {item.effective_knobs.review_receipt_kib}K
+                    {item.effective_knobs.format_repairs} / {item.effective_knobs.replace_kib}K / {item.effective_knobs.compact_at_pct}%
                   </td>
                 </tr>
               {/each}

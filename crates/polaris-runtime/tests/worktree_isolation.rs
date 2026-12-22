@@ -50,18 +50,6 @@ impl LlmClient for Script {
     }
 }
 
-struct AlwaysPassQa;
-
-#[async_trait]
-impl LlmClient for AlwaysPassQa {
-    async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        Ok(response(json!({
-            "passed": true,
-            "reason": "verified"
-        })))
-    }
-}
-
 struct Metered(Arc<dyn LlmClient>);
 
 #[async_trait]
@@ -116,7 +104,6 @@ fn init_repo(dir: &Path) {
 }
 
 fn orchestrator_for(store: Arc<Store>, workspace: &Path, root: Arc<dyn LlmClient>) -> Orchestrator {
-    let qa = Arc::new(AlwaysPassQa);
     Orchestrator::new(
         store,
         OrchestratorConfig {
@@ -129,12 +116,10 @@ fn orchestrator_for(store: Arc<Store>, workspace: &Path, root: Arc<dyn LlmClient
             context: ContextSettings::default(),
             files: FileSettings::default(),
             preview_formats: Vec::new(),
-            max_revisions: Some(2),
             roles: RoleClients::static_roles(
                 binding(root.clone()),
                 binding(root.clone()),
                 binding(root),
-                binding(qa),
             ),
         },
     )

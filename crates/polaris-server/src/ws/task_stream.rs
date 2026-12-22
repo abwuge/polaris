@@ -121,7 +121,6 @@ pub(super) async fn task_models(
                 ("assistant", plan.assistant),
                 ("tech_director", plan.tech_director),
                 ("executor", plan.executor),
-                ("quality_gate", plan.quality_gate),
                 ("reflection", plan.reflection),
             ]
             .into_iter()

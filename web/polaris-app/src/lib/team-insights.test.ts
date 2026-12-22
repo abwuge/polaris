@@ -133,7 +133,7 @@ describe("token and cache metrics", () => {
 
 describe("role tree filtering, status summaries, and descendant counts", () => {
   const nodes: AgentNode[] = [
-    makeNode("root", { role: "assistant", title: "Lead Assistant", status: "waiting" }),
+    makeNode("root", { role: "assistant", title: "Lead Assistant", status: "idle" }),
     makeNode("dir", { parent_id: "root", role: "tech_director", title: "Frontend Lead", status: "running" }),
     makeNode("worker-ok", {
       parent_id: "dir",

@@ -48,7 +48,7 @@ impl Store {
                 .unwrap_or(query);
             let item = json!({"id":row.get::<String,_>("id"),"task_id":row.get::<String,_>("task_id"),
                 "cursor":{"seq":row.get::<i64,_>("seq"),"offset":0},"observed_at":row.get::<String,_>("at"),"excerpt":""});
-            let excerpt = self.redact(line).await;
+            let excerpt = line.to_owned();
             pending = rows.try_next().await?;
             if !page.push(item, Some(excerpt), pending.is_some())? { break; }
         }

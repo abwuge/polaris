@@ -1,5 +1,5 @@
 use super::*;
-use crate::{chat::ChatReply, executor::ExecutorStep};
+use crate::executor::ExecutorStep;
 
 fn call(name: &str, args: Value) -> FunctionCall {
     FunctionCall {
@@ -14,9 +14,8 @@ fn builtin_tools(
     conversations: bool,
     images: bool,
     memory: bool,
-    waiting: bool,
 ) -> Vec<Value> {
-    tools(role, conversations, images, memory, waiting, true, &[])
+    tools(role, conversations, images, memory, true, &[])
 }
 
 fn builtin_decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, String> {
@@ -25,7 +24,7 @@ fn builtin_decision(call: &FunctionCall, tools: &[Value]) -> Result<Value, Strin
 
 #[test]
 fn advertised_calls_match_executor_operations() {
-    let all = builtin_tools(AgentRole::Assistant, true, true, true, true);
+    let all = builtin_tools(AgentRole::Assistant, true, true, true);
     let id = uuid::Uuid::new_v4();
     let samples = [
         ("inspect", json!({"path":"."})),
@@ -89,7 +88,6 @@ fn advertised_calls_match_executor_operations() {
             json!({"request_id":id,"goal":"Tests","workspace":"/tmp"}),
         ),
         ("conversation_owned_tasks", json!({})),
-        ("conversation_await_task", json!({"task_id":id})),
         ("conversation_stop_task", json!({"task_id":id})),
         (
             "autonomous_publish_item",
@@ -145,27 +143,32 @@ fn advertised_calls_match_executor_operations() {
                 "task_id":null
             }),
         ),
-        (
-            "handoff",
-            json!({"reply":"Assigned","handoffs":[{"recipients":[id],"content":"Test"}]}),
-        ),
+        ("agent_send", json!({"recipient":id,"content":"Pivot to module B"})),
+        ("agent_cancel", json!({"agent_id":id,"reason":"No longer needed"})),
+        ("agent_status", json!({"agent_id":null})),
+        ("agent_merge", json!({"agent_id":id,"action":"merge"})),
+        ("idle", json!({"reason":"Waiting for children"})),
         (
             "send_update",
             json!({"message":"初步猜测问题在配置加载，正在核实。"}),
+        ),
+        (
+            "critique",
+            json!({
+                "problem":"Whether to add a special-case rule",
+                "proposed_change":"Remove the special-case rule instead",
+                "alternatives":["Keep legacy read-only compatibility"],
+                "constraints":["Never block user messages"]
+            }),
         ),
     ];
 
     assert_eq!(all.len(), samples.len());
     for (name, mut args) in samples {
-        if !matches!(name, "report" | "send_update" | "done" | "blocked" | "deliver" | "handoff") {
+        if !matches!(name, "report" | "send_update" | "done" | "blocked" | "deliver" | "idle") {
             args["intent"] = "verify".into();
         }
         let value = builtin_decision(&call(name, args), &all).unwrap();
-        if name == "handoff" {
-            assert!(value.get("step").is_none());
-            serde_json::from_value::<ChatReply>(value).unwrap();
-            continue;
-        }
         if let Some(action) = name.strip_prefix("conversation_") {
             assert_eq!(value["action"], action);
             assert_eq!(value["step"], "conversation");
@@ -191,10 +194,10 @@ fn advertised_calls_match_executor_operations() {
 
 #[test]
 fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
-    let tools = builtin_tools(AgentRole::Assistant, false, false, false, false);
+    let tools = builtin_tools(AgentRole::Assistant, false, false, false);
     let mut request = json!({
         "file":"a", "offset":3, "max_bytes":10, "intent":"compare sections", "task_title":"Compare",
-        "phase":"Read", "review_criteria":["different regions"],
+        "phase":"Read",
         "also":[{"file":"b","max_bytes":19000},{"file":"c","offset":40},{"file":"d"}]
     });
     let args = builtin_decision(&call("read", request.clone()), &tools).unwrap();
@@ -212,7 +215,6 @@ fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
     }
     assert_eq!(args["task_title"], "Compare");
     assert_eq!(args["phase"], "Read");
-    assert_eq!(args["review_criteria"], json!(["different regions"]));
     assert!(args.get("step").is_none());
     assert!(args.get("file").is_none());
     request["also"].as_array_mut().unwrap().push(json!({"file":"e"}));
@@ -234,7 +236,7 @@ fn grouped_reads_are_bounded_and_cannot_introduce_another_action_or_role() {
 
 #[test]
 fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
-    let all = builtin_tools(AgentRole::Assistant, true, false, false, false);
+    let all = builtin_tools(AgentRole::Assistant, true, false, false);
     let inspect = call("inspect", json!({
         "path":".","pattern":"first","intent":"compare","phase":"Search",
         "also":[{"path":"src","pattern":"next","offset":12,"max_bytes":7}]
@@ -265,7 +267,7 @@ fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
         assert_eq!(step["workspace"], "/project");
         serde_json::from_value::<ExecutorStep>(step.clone()).unwrap();
     }
-    let worker = builtin_tools(AgentRole::Executor, true, false, false, false);
+    let worker = builtin_tools(AgentRole::Executor, true, false, false);
     assert!(builtin_decision(&call(probe, args.clone()), &worker).is_err());
     for extra in [
         json!({"mode":"list","workspace":"/other"}),
@@ -284,14 +286,14 @@ fn grouped_inspections_and_probes_keep_scope_and_cannot_embed_another_action() {
 
 #[test]
 fn native_tools_are_scoped_to_available_capabilities() {
-    let limited = builtin_tools(AgentRole::Executor, false, false, false, false);
+    let limited = builtin_tools(AgentRole::Executor, false, false, false);
     let names: Vec<_> = limited
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
     assert_eq!(
         names,
-        ["read", "inspect", "edit", "replace", "run", "report", "done", "blocked"]
+        ["read", "inspect", "edit", "replace", "run", "critique", "report", "done", "blocked", "agent_send"]
     );
     for t in limited {
         let fields = &t["parameters"]["properties"];
@@ -300,20 +302,26 @@ fn native_tools_are_scoped_to_available_capabilities() {
         }
     }
 
-    let child = builtin_tools(AgentRole::Executor, true, false, true, false);
+    let child = builtin_tools(AgentRole::Executor, true, false, true);
     assert!(child.iter().any(|t| t["name"] == "conversation_read"));
     assert!(child.iter().any(|t| t["name"] == "recall"));
     assert!(!child.iter().any(|t| t["name"] == "conversation_start_task"));
-    let active = builtin_tools(AgentRole::Assistant, true, true, true, false);
+    let active = builtin_tools(AgentRole::Assistant, true, true, true);
     let handoff = call("handoff", json!({"reply":"ready","handoffs":[]}));
     assert!(builtin_decision(&handoff, &active).is_err());
+    let await_task = call("conversation_await_task", json!({"task_id": uuid::Uuid::new_v4(), "intent": "wait"}));
+    assert!(builtin_decision(&await_task, &active).is_err());
 
-    let technical = builtin_tools(AgentRole::TechDirector, true, true, true, true);
+    let technical = builtin_tools(AgentRole::TechDirector, true, true, true);
     for name in [
         "delegate",
+        "agent_send",
+        "agent_cancel",
+        "agent_status",
+        "agent_merge",
+        "idle",
         "list_models",
         "conversation_start_task",
-        "handoff",
     ] {
         assert!(technical.iter().any(|tool| tool["name"] == name));
     }
@@ -330,7 +338,7 @@ fn native_tools_are_scoped_to_available_capabilities() {
         assert!(fields.get("task_title").is_none());
         assert!(fields.get("project_rules").is_none());
     }
-    assert!(builtin_decision(&handoff, &technical).is_ok());
+    assert!(builtin_decision(&handoff, &technical).is_err());
     let delivery = call("deliver", json!({"summary":"Ready","files":["out.txt"]}));
     assert!(builtin_decision(&delivery, &technical).is_err());
     assert!(builtin_decision(&delivery, &active).is_ok());
@@ -338,10 +346,10 @@ fn native_tools_are_scoped_to_available_capabilities() {
 
 #[test]
 fn metadata_accompanies_the_operation_without_changing_its_arguments() {
-    let available = builtin_tools(AgentRole::Assistant, true, true, true, false);
+    let available = builtin_tools(AgentRole::Assistant, true, true, true);
     let mut expected = json!({
         "need":{"lookup":"read","memory_id":"hit","version":2},
-        "intent":"verify","phase":"Read","review_criteria":["Verified"],"review_reasoning_effort":"vendor-deep",
+        "intent":"verify","phase":"Read",
         "task_title":"Review",
         "project_rules":[{"message_id":"msg","quote":"Always","rule":"Always"}],
         "memory_reflection":{"checkpoint":"token","changes":[]}
@@ -354,7 +362,7 @@ fn metadata_accompanies_the_operation_without_changing_its_arguments() {
 
 #[test]
 fn reject_spoofed_or_invalid_calls_before_dispatch() {
-    let available = builtin_tools(AgentRole::Assistant, true, true, true, true);
+    let available = builtin_tools(AgentRole::Assistant, true, true, true);
     for (name, args) in [
         ("unknown", json!({})),
         ("read", json!({"file":"a","intent":"read","step":"run"})),
@@ -414,7 +422,7 @@ fn plugin_tools_strip_confirmed_and_map_to_executor_step() {
         },
     }];
 
-    let defs = tools(AgentRole::Assistant, false, false, false, false, false, &plugin_tools);
+    let defs = tools(AgentRole::Assistant, false, false, false, false, &plugin_tools);
     let def = defs
         .iter()
         .find(|t| t["name"] == "computer_use_scroll")
@@ -471,7 +479,7 @@ fn plugin_tools_strip_confirmed_and_map_to_executor_step() {
 
 #[test]
 fn ordinary_root_assistant_hides_patrol_tools_and_cross_task_long_term_target() {
-    let ordinary = tools(AgentRole::Assistant, true, false, false, false, false, &[]);
+    let ordinary = tools(AgentRole::Assistant, true, false, false, false, &[]);
     assert!(ordinary.iter().all(|t| t["name"] != "autonomous_probe_workspace"));
     assert!(ordinary.iter().all(|t| t["name"] != "autonomous_set_workspace_policy"));
     let lt = ordinary
@@ -516,7 +524,7 @@ fn ordinary_root_assistant_hides_patrol_tools_and_cross_task_long_term_target() 
     )
     .is_err());
 
-    let patrol = tools(AgentRole::Assistant, true, false, false, false, true, &[]);
+    let patrol = tools(AgentRole::Assistant, true, false, false, true, &[]);
     assert!(patrol.iter().any(|t| t["name"] == "autonomous_probe_workspace"));
     assert!(patrol.iter().any(|t| t["name"] == "autonomous_set_workspace_policy"));
     let patrol_lt = patrol
@@ -533,10 +541,10 @@ fn ordinary_root_assistant_hides_patrol_tools_and_cross_task_long_term_target() 
 fn send_update_is_root_only_and_rejects_empty_message() {
     assert!(crate::tools::is_reserved_tool_name("send_update"));
 
-    let root_tools = builtin_tools(AgentRole::Assistant, true, false, false, false);
+    let root_tools = builtin_tools(AgentRole::Assistant, true, false, false);
     assert!(root_tools.iter().any(|t| t["name"] == "send_update"));
     for role in [AgentRole::Executor, AgentRole::TechDirector] {
-        let non_root = builtin_tools(role, true, false, false, false);
+        let non_root = builtin_tools(role, true, false, false);
         assert!(
             non_root.iter().all(|t| t["name"] != "send_update"),
             "non-root role {role:?} must not expose send_update"

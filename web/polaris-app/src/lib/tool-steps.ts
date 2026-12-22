@@ -195,6 +195,8 @@ export function toolKindLabel(kind: ToolStepKind | "unknown"): string {
       return t("tool.kind.edit");
     case "run":
       return t("tool.kind.run");
+    case "critique":
+      return t("tool.kind.critique");
     case "delegate":
       return t("tool.kind.delegate");
     case "recall":
@@ -764,6 +766,7 @@ function inferAutoPhase(step: ToolStepView): string {
     case "read":
     case "recall":
     case "list_models":
+    case "critique":
       return t("tool.chapter.investigate");
     case "edit":
     case "replace":

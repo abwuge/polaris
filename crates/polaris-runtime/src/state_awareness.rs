@@ -358,7 +358,7 @@ struct CommitDelta {
 }
 
 async fn git_commit_delta(
-    store: &Store,
+    _store: &Store,
     workspace: &Path,
     old_head: &str,
     new_head: &str,
@@ -398,8 +398,7 @@ async fn git_commit_delta(
         for line in String::from_utf8_lossy(&out.stdout).lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
-                let redacted = store.redact(trimmed).await;
-                subjects.push(abbreviate(&redacted, 120));
+                subjects.push(abbreviate(trimmed, 120));
             }
         }
     }
@@ -495,7 +494,7 @@ async fn capture_project_peers_state(
         let same_workspace = peer_effective == current_effective;
 
         let title = if let Some(raw_title) = title {
-            let cleaned = abbreviate(&store.redact(&raw_title).await, title_limit);
+            let cleaned = abbreviate(&raw_title, title_limit);
             (!cleaned.is_empty()).then_some(cleaned)
         } else {
             None

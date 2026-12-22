@@ -29,13 +29,13 @@ fn resolve_effort(
         .unwrap_or_else(|| levels[levels.len() / 2].clone())
 }
 
-/// Background reflection is structured JSON extraction and should not inherit
-/// an expensive `high` interactive effort unless explicitly configured or pinned.
-fn resolve_reflection_effort(
+/// Background reflection is structured JSON extraction and selects an explicit
+/// configured effort when valid, otherwise the lowest advertised tier from the
+/// provider's ordered `reasoning_efforts` list (or `None` when none is advertised).
+pub(crate) fn resolve_reflection_effort(
     option: Option<&ModelOption>,
     choice: Option<&ReasoningEffort>,
-    inherited: Option<&ReasoningEffort>,
-) -> ReasoningEffort {
+) -> Option<ReasoningEffort> {
     let levels: Vec<_> = option
         .and_then(|m| m.reasoning_efforts.as_deref())
         .unwrap_or_default()
@@ -44,70 +44,10 @@ fn resolve_reflection_effort(
         .collect();
     if let Some(explicit) = choice {
         if levels.is_empty() || levels.contains(explicit) {
-            return explicit.clone();
+            return Some(explicit.clone());
         }
     }
-    if !levels.is_empty() {
-        if let Some(low) = levels
-            .iter()
-            .find(|level| level.as_str().eq_ignore_ascii_case("low"))
-        {
-            return low.clone();
-        }
-        return levels[0].clone();
-    }
-    let is_heavy = |effort: &ReasoningEffort| {
-        matches!(
-            effort.as_str().to_ascii_lowercase().as_str(),
-            "high" | "xhigh" | "max" | "deep"
-        )
-    };
-    let advertised = option
-        .and_then(|m| m.default_reasoning_effort.as_ref())
-        .and_then(|value| ReasoningEffort::new(value).ok())
-        .filter(|effort| !is_heavy(effort));
-    let safe_inherited = inherited.filter(|effort| !is_heavy(effort)).cloned();
-    [advertised, safe_inherited, Some(ReasoningEffort::default())]
-        .into_iter()
-        .flatten()
-        .next()
-        .unwrap_or_default()
-}
-
-/// Routine QA reviews where every required check already passed and no explicit
-/// review effort or semantic criteria were requested can safely use a lighter
-/// reasoning tier without upgrading an already-light effort or picking a tier
-/// outside the provider's advertised catalog.
-pub(crate) fn resolve_routine_review_effort(
-    option: Option<&ModelOption>,
-    current: &ReasoningEffort,
-) -> ReasoningEffort {
-    let levels: Vec<_> = option
-        .and_then(|m| m.reasoning_efforts.as_deref())
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|v| ReasoningEffort::new(v).ok())
-        .collect();
-    if !levels.is_empty() {
-        let current_pos = levels.iter().position(|level| level == current);
-        if let Some(low_pos) = levels
-            .iter()
-            .position(|level| level.as_str().eq_ignore_ascii_case("low"))
-        {
-            if current_pos.is_none_or(|pos| pos > low_pos) {
-                return levels[low_pos].clone();
-            }
-            return current.clone();
-        }
-        if let Some(pos) = current_pos {
-            return levels[pos.saturating_sub(1)].clone();
-        }
-        return levels[0].clone();
-    }
-    match current.as_str().to_ascii_lowercase().as_str() {
-        "high" | "xhigh" | "max" => ReasoningEffort::default(),
-        _ => current.clone(),
-    }
+    levels.first().cloned()
 }
 
 struct Catalog {
@@ -203,32 +143,6 @@ impl Models {
         }))
     }
 
-    fn cached_catalog_with_source(
-        &self,
-        profile: &ProviderProfile,
-    ) -> Option<(Arc<Vec<ModelOption>>, &'static str)> {
-        let signature = serde_json::to_string(profile).ok()?;
-        let ttl = self.catalog_ttl(profile);
-        let inventory = self.inventory.lock().unwrap();
-        let slot = inventory.get(&profile.id).filter(|entry| entry.signature == signature)?;
-        if let Some(options) = slot
-            .catalog
-            .get()
-            .filter(|entry| entry.fetched.elapsed() < ttl)
-            .and_then(|entry| entry.options.as_ref().ok())
-        {
-            return Some((options.clone(), "fresh"));
-        }
-        slot.last_good
-            .as_ref()
-            .map(|options| (options.clone(), "last_good"))
-    }
-
-    fn cached_catalog(&self, profile: &ProviderProfile) -> Option<Arc<Vec<ModelOption>>> {
-        self.cached_catalog_with_source(profile)
-            .map(|(options, _)| options)
-    }
-
     // Each connection shares one in-flight fetch. Invalidating its slot detaches
     // any outstanding fetch, so an old response cannot repopulate the cache.
     async fn catalog(&self, profile: &ProviderProfile) -> Result<Arc<Vec<ModelOption>>> {
@@ -310,8 +224,7 @@ impl Models {
             let binding = match role {
                 polaris_core::AgentRole::Executor => Some(&app.executor),
                 polaris_core::AgentRole::TechDirector => Some(&app.tech_director),
-                polaris_core::AgentRole::QualityGate => Some(&app.quality_gate),
-                polaris_core::AgentRole::Assistant => None,
+                polaris_core::AgentRole::Assistant | polaris_core::AgentRole::QualityGate => None,
             };
             match binding.filter(|binding| !binding.profile_id.is_empty()) {
                 Some(binding) => binding.profile_id.clone(),
@@ -326,6 +239,13 @@ impl Models {
         let options = tokio::time::timeout(self.discovery_timeout(), self.catalog(&profile))
             .await.ok()?.ok()?;
         options.iter().find(|option| option.id == model)?.limits
+    }
+
+    pub(crate) fn cost_description(&self, profile: &ProviderProfile) -> Option<String> {
+        self.provider(&profile.protocol)
+            .ok()
+            .map(|p| p.cost_description(profile))
+            .filter(|s| !s.trim().is_empty())
     }
 
     pub(crate) async fn delegation_models(&self, max_tokens: Option<u64>) -> Result<Vec<(ProviderProfile, Vec<ModelOption>)>> {
@@ -360,22 +280,6 @@ impl Models {
     ) -> Result<ModelId> {
         let profile = self.profile(&role.profile_id).await?;
         self.select_model(&profile, role, Some(inherited)).await
-    }
-
-    pub(crate) async fn routine_review_effort(
-        &self,
-        role: &RoleSettings,
-        current: &ModelId,
-    ) -> ReasoningEffort {
-        let option = match self.profile(&role.profile_id).await {
-            Ok(profile) => tokio::time::timeout(self.discovery_timeout(), self.catalog(&profile))
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .and_then(|items| items.iter().find(|item| item.id == current.id).cloned()),
-            Err(_) => None,
-        };
-        resolve_routine_review_effort(option.as_ref(), &current.effort)
     }
 
     async fn build_role(
@@ -420,15 +324,20 @@ impl Models {
         let option = options
             .as_ref()
             .and_then(|items| items.iter().find(|item| item.id == *id));
-        let effort = resolve_reflection_effort(option, role.reasoning_effort.as_ref(), inherited);
-        if role
-            .reasoning_effort
-            .as_ref()
-            .is_some_and(|requested| requested != &effort)
-            && self.provider(&provider.protocol)?.agent_only()
-        {
-            anyhow::bail!("{} 已不提供指定的思考强度，请重新选择", id);
+        let resolved = resolve_reflection_effort(option, role.reasoning_effort.as_ref());
+        if let (Some(requested), Some(chosen)) = (role.reasoning_effort.as_ref(), resolved.as_ref()) {
+            if requested != chosen && self.provider(&provider.protocol)?.agent_only() {
+                anyhow::bail!("{} 已不提供指定的思考强度，请重新选择", id);
+            }
         }
+        let effort = resolved
+            .or_else(|| {
+                option
+                    .and_then(|m| m.default_reasoning_effort.as_ref())
+                    .and_then(|value| ReasoningEffort::new(value).ok())
+            })
+            .or_else(|| inherited.cloned())
+            .unwrap_or_default();
         let client = self.provider(&provider.protocol)?.client(provider).await?;
         Ok(RoleClient {
             client,
@@ -518,74 +427,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reflection_effort_decouples_from_inherited_high_unless_explicit() {
-        let neon = ModelOption {
-            id: "gemini-4-neon".into(),
-            name: "Neon".into(),
+    fn reflection_effort_uses_ordered_list_lowest_or_explicit_and_none_when_unadvertised() {
+        let ordered = ModelOption {
+            id: "model-ordered".into(),
+            name: "Ordered".into(),
             capabilities: None,
             cost_hint: None,
             limits: None,
-            reasoning_efforts: Some(vec!["minimal".into(), "low".into(), "medium".into(), "high".into()]),
-            default_reasoning_effort: Some("high".into()),
+            reasoning_efforts: Some(vec!["tier_0".into(), "tier_1".into(), "tier_2".into(), "tier_3".into()]),
+            default_reasoning_effort: Some("tier_3".into()),
         };
-        let high = ReasoningEffort::new("high").unwrap();
-        let medium = ReasoningEffort::new("medium").unwrap();
-        assert_eq!(resolve_reflection_effort(Some(&neon), None, Some(&high)).as_str(), "low");
-        assert_eq!(resolve_reflection_effort(Some(&neon), Some(&medium), Some(&high)).as_str(), "medium");
-        assert_eq!(resolve_reflection_effort(Some(&neon), Some(&high), Some(&high)).as_str(), "high");
+        let tier_1 = ReasoningEffort::new("tier_1").unwrap();
+        let tier_3 = ReasoningEffort::new("tier_3").unwrap();
+        let invalid = ReasoningEffort::new("unknown_tier").unwrap();
 
-        let custom = ModelOption {
-            reasoning_efforts: Some(vec!["light".into(), "normal".into(), "deep".into()]),
-            default_reasoning_effort: Some("deep".into()),
-            ..neon.clone()
+        // No explicit choice -> lowest tier by list position (levels.first()).
+        assert_eq!(
+            resolve_reflection_effort(Some(&ordered), None).as_ref().map(ReasoningEffort::as_str),
+            Some("tier_0")
+        );
+        // Valid explicit choice is respected.
+        assert_eq!(
+            resolve_reflection_effort(Some(&ordered), Some(&tier_1)).as_ref().map(ReasoningEffort::as_str),
+            Some("tier_1")
+        );
+        assert_eq!(
+            resolve_reflection_effort(Some(&ordered), Some(&tier_3)).as_ref().map(ReasoningEffort::as_str),
+            Some("tier_3")
+        );
+        // Explicit choice absent from advertised list falls back to lowest tier.
+        assert_eq!(
+            resolve_reflection_effort(Some(&ordered), Some(&invalid)).as_ref().map(ReasoningEffort::as_str),
+            Some("tier_0")
+        );
+
+        // When no reasoning_efforts are advertised: explicit passes through, absent returns None.
+        let unadvertised = ModelOption {
+            reasoning_efforts: None,
+            default_reasoning_effort: None,
+            ..ordered
         };
-        let deep = ReasoningEffort::new("deep").unwrap();
-        assert_eq!(resolve_reflection_effort(Some(&custom), None, Some(&deep)).as_str(), "light");
-        assert_eq!(resolve_reflection_effort(None, None, Some(&high)).as_str(), "medium");
-    }
-
-    #[test]
-    fn routine_review_effort_lowers_heavy_tiers_without_upgrading_or_leaving_catalog() {
-        let neon = ModelOption {
-            id: "gemini-4-neon".into(),
-            name: "Neon".into(),
-            capabilities: None,
-            cost_hint: None,
-            limits: None,
-            reasoning_efforts: Some(vec!["minimal".into(), "low".into(), "medium".into(), "high".into()]),
-            default_reasoning_effort: Some("high".into()),
-        };
-        let minimal = ReasoningEffort::new("minimal").unwrap();
-        let low = ReasoningEffort::new("low").unwrap();
-        let medium = ReasoningEffort::new("medium").unwrap();
-        let high = ReasoningEffort::new("high").unwrap();
-        assert_eq!(resolve_routine_review_effort(Some(&neon), &high).as_str(), "low");
-        assert_eq!(resolve_routine_review_effort(Some(&neon), &medium).as_str(), "low");
-        assert_eq!(resolve_routine_review_effort(Some(&neon), &low).as_str(), "low");
-        assert_eq!(resolve_routine_review_effort(Some(&neon), &minimal).as_str(), "minimal");
-
-        let custom = ModelOption {
-            reasoning_efforts: Some(vec!["light".into(), "normal".into(), "deep".into()]),
-            default_reasoning_effort: Some("deep".into()),
-            ..neon.clone()
-        };
-        let deep = ReasoningEffort::new("deep").unwrap();
-        let normal = ReasoningEffort::new("normal").unwrap();
-        let light = ReasoningEffort::new("light").unwrap();
-        assert_eq!(resolve_routine_review_effort(Some(&custom), &deep).as_str(), "normal");
-        assert_eq!(resolve_routine_review_effort(Some(&custom), &normal).as_str(), "light");
-        assert_eq!(resolve_routine_review_effort(Some(&custom), &light).as_str(), "light");
-
-        let single = ModelOption {
-            reasoning_efforts: Some(vec!["high".into()]),
-            default_reasoning_effort: Some("high".into()),
-            ..neon
-        };
-        assert_eq!(resolve_routine_review_effort(Some(&single), &high).as_str(), "high");
-
-        assert_eq!(resolve_routine_review_effort(None, &high).as_str(), "medium");
-        assert_eq!(resolve_routine_review_effort(None, &medium).as_str(), "medium");
-        assert_eq!(resolve_routine_review_effort(None, &low).as_str(), "low");
+        assert_eq!(resolve_reflection_effort(Some(&unadvertised), None), None);
+        assert_eq!(resolve_reflection_effort(None, None), None);
+        assert_eq!(
+            resolve_reflection_effort(None, Some(&tier_3)).as_ref().map(ReasoningEffort::as_str),
+            Some("tier_3")
+        );
     }
 
     #[tokio::test]
@@ -779,77 +666,5 @@ mod tests {
         models.invalidate_provider(&profile.id);
         let err = models.model_options(&profile).await.unwrap_err();
         assert!(err.to_string().contains("检查 Antigravity 登录状态超时"));
-    }
-
-    #[tokio::test]
-    async fn cached_catalog_reuses_last_good_after_ttl_and_respects_signature_and_invalidation() {
-        struct StaticProvider;
-        #[async_trait::async_trait]
-        impl ModelProvider for StaticProvider {
-            fn protocols(&self) -> Vec<&str> {
-                vec!["antigravity"]
-            }
-            async fn client(&self, _: &ProviderProfile) -> Result<Arc<dyn crate::llm::LlmClient>> {
-                unreachable!()
-            }
-            async fn models(&self, _: &ProviderProfile) -> Result<Vec<ModelOption>> {
-                Ok(vec![
-                    ModelOption {
-                        id: "gemini-helium".into(),
-                        name: "Helium".into(),
-                        capabilities: None,
-                        cost_hint: None,
-                        limits: None,
-                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into(), "xhigh".into()]),
-                        default_reasoning_effort: Some("high".into()),
-                    },
-                    ModelOption {
-                        id: "gemini-4-hydrogen".into(),
-                        name: "Hydrogen".into(),
-                        capabilities: None,
-                        cost_hint: None,
-                        limits: None,
-                        reasoning_efforts: Some(vec!["low".into(), "medium".into(), "high".into()]),
-                        default_reasoning_effort: Some("medium".into()),
-                    },
-                ])
-            }
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let store = Arc::new(Store::open(dir.path().join("cached.db")).await.unwrap());
-        let mut settings = store.load_app_settings().await.unwrap();
-        settings.tuning.catalog_ttl_secs = 0;
-        store.save_app_settings(&settings).await.unwrap();
-
-        let profile = ProviderProfile {
-            id: "agy".into(),
-            name: "Antigravity".into(),
-            protocol: "antigravity".into(),
-            model_catalog_url: None,
-            endpoint: String::new(),
-            default_model: "gemini-helium".into(),
-        };
-        store.put_provider(&profile).await.unwrap();
-        let models = Models::new(store, vec![Arc::new(StaticProvider)]);
-
-        assert!(models.cached_catalog(&profile).is_none());
-        let _ = models.model_options(&profile).await.unwrap();
-
-        // With TTL=0, the fresh entry is immediately expired, yet cached_catalog reuses last_good.
-        let (cached, source) = models
-            .cached_catalog_with_source(&profile)
-            .expect("last_good should remain usable after TTL expiry");
-        assert_eq!(source, "last_good");
-        assert_eq!(cached.len(), 2);
-
-        // Changing profile signature must not reuse stale inventory.
-        let mut changed = profile.clone();
-        changed.endpoint = "https://other.example".into();
-        assert!(models.cached_catalog(&changed).is_none());
-
-        // Explicit invalidation clears cached_catalog too.
-        models.invalidate_provider(&profile.id);
-        assert!(models.cached_catalog(&profile).is_none());
     }
 }

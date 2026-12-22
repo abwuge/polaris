@@ -875,7 +875,7 @@ export class Session {
   // Only manually assigned roles can still be affected. Reflection is metered separately.
   cappedAgentRoles(settings: AppSettings | null): string {
     if (settings?.task_budget.max_tokens == null) return "";
-    return (["tech_director", "executor", "quality_gate"] as const)
+    return (["tech_director", "executor"] as const)
       .filter((role) => this.#agentProfile(settings[role].profile_id))
       .map(roleLabel).join(t("common.listSeparator"));
   }
@@ -2380,11 +2380,27 @@ export class Session {
         return group;
       }
     }
-    const joined = normCandidates.join(" ");
-    for (const keyword of ["gemini", "claude", "gpt"]) {
-      if (!joined.includes(keyword)) continue;
-      const matched = groups.find((group) => group.name.toLowerCase().includes(keyword));
-      if (matched) return matched;
+    const tokenize = (value: string): string[] =>
+      normalize(value)
+        .split(/[^a-z0-9]+/)
+        .filter((token) => token.length >= 3 && !/^\d+$/.test(token));
+    const candidateTokens = Array.from(new Set(normCandidates.flatMap(tokenize)));
+    if (candidateTokens.length > 0) {
+      let bestGroup: AgentUsageGroup | undefined;
+      let bestScore = 0;
+      for (const group of groups) {
+        const groupTokens = new Set(tokenize(group.name));
+        let score = 0;
+        for (const token of candidateTokens) {
+          if (groupTokens.has(token)) score += 2;
+          else if (group.name.toLowerCase().includes(token)) score += 1;
+        }
+        if (score > bestScore) {
+          bestScore = score;
+          bestGroup = group;
+        }
+      }
+      if (bestGroup) return bestGroup;
     }
     if (groups.length === 1) return groups[0];
     return undefined;

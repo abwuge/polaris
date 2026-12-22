@@ -49,18 +49,6 @@ impl LlmClient for Script {
     }
 }
 
-struct AlwaysPassQa;
-
-#[async_trait]
-impl LlmClient for AlwaysPassQa {
-    async fn complete(&self, _request: LlmRequest) -> Result<LlmResponse, LlmError> {
-        Ok(response(json!({
-            "passed": true,
-            "reason": "verified"
-        })))
-    }
-}
-
 struct Metered(Arc<dyn LlmClient>);
 
 #[async_trait]
@@ -89,7 +77,6 @@ async fn setup(
     root: Arc<dyn LlmClient>,
 ) -> (Orchestrator, Arc<Store>) {
     let store = Arc::new(Store::open(db.path().join("test.db")).await.unwrap());
-    let qa = Arc::new(AlwaysPassQa);
     let runner = Orchestrator::new(
         store.clone(),
         OrchestratorConfig {
@@ -102,12 +89,10 @@ async fn setup(
             context: ContextSettings::default(),
             files: FileSettings::default(),
             preview_formats: Vec::new(),
-            max_revisions: Some(2),
             roles: RoleClients::static_roles(
                 binding(root.clone()),
                 binding(root.clone()),
                 binding(root),
-                binding(qa),
             ),
         },
     );

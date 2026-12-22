@@ -39,16 +39,9 @@ test('runtime renders every declared limit with its effective default and constr
   await expect(page.locator('.settings-footer')).toHaveCount(0);
 });
 
-test('search, validate and save one shared draft with exact-model prompt overrides', async ({ page }) => {
+test('search, validate and save one shared draft for runtime tuning limits', async ({ page }) => {
   const saved = await runtime(page);
   const save = page.getByRole('button', { name: 'Save Settings' });
-  await page.getByLabel('Default prompt profile', { exact: true }).selectOption('generic');
-  await page.getByText('Per-model prompt profiles', { exact: true }).click();
-  await page.getByLabel('Exact model ID').fill('  layout-model  ');
-  await page.getByLabel('Profile for this model').selectOption('gemini');
-  await page.getByRole('button', { name: 'Add model profile' }).click();
-  await page.getByLabel('Exact model ID').fill('layout-model');
-  await expect(page.getByRole('button', { name: 'Add model profile' })).toBeDisabled();
   const search = page.getByRole('searchbox', { name: 'Search by name or key' });
   await search.fill('MAX_RETRIES');
   const field = page.locator('#runtime-max_retries');
@@ -66,16 +59,14 @@ test('search, validate and save one shared draft with exact-model prompt overrid
   await save.click();
   await expect.poll(() => saved.length).toBe(1);
   expect(saved[0]).toEqual({
-    ...fixtureSettings(), prompt_overrides: { 'layout-model': 'gemini' },
-    tuning: { ...DEFAULT_SETTINGS.tuning, max_retries: 0, prompt_profile: 'generic' },
+    ...fixtureSettings(),
+    tuning: { ...DEFAULT_SETTINGS.tuning, max_retries: 0 },
   });
   await page.getByRole('switch', { name: 'Changed only' }).check();
   await expect(page.getByRole('spinbutton')).toHaveCount(1);
   await page.getByRole('button', { name: /Reset Retries per model request/ }).click();
-  await page.getByRole('button', { name: 'Remove profile for layout-model' }).click();
   await page.getByRole('button', { name: 'Discard' }).click();
   await expect(field).toHaveValue('0');
-  await expect(page.getByLabel('layout-model', { exact: true })).toHaveValue('gemini');
 });
 
 test('runtime reflection pages and per-request timeout share one validated draft', async ({ page }) => {

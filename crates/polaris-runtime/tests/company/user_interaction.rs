@@ -147,11 +147,10 @@ async fn quick_initial_reply_updates_and_qa_retry_preserve_progress_messages() {
     // 1. Initial guess via send_update (Reply, review_status=None)
     // 2. Accompanying text alongside edit (Reply, review_status=None)
     // 3. Milestone update via send_update (Reply, review_status=None)
-    // 4. First QA preview (Reply, review_status=Superseded)
-    // 5. Final QA-approved message upgraded in place (Delivery, review_status=None)
+    // 4. Direct final Delivery without QA blocking (Delivery, review_status=None)
     assert_eq!(
         root_public.len(),
-        5,
+        4,
         "unexpected root public messages: {:#?}",
         root_public
             .iter()
@@ -171,16 +170,9 @@ async fn quick_initial_reply_updates_and_qa_retry_preserve_progress_messages() {
     assert_eq!(root_public[2].review_status, None);
     assert!(root_public[2].content.contains("核实完成：根因已确认"));
 
-    assert_eq!(root_public[3].kind, ChatKind::Reply);
-    assert_eq!(
-        root_public[3].review_status,
-        Some(ChatReviewStatus::Superseded)
-    );
+    assert_eq!(root_public[3].kind, ChatKind::Delivery);
+    assert_eq!(root_public[3].review_status, None);
     assert!(root_public[3].content.contains("第一版交付说明"));
-
-    assert_eq!(root_public[4].kind, ChatKind::Delivery);
-    assert_eq!(root_public[4].review_status, None);
-    assert!(root_public[4].content.contains("最终交付说明"));
 }
 
 #[tokio::test]

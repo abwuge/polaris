@@ -163,72 +163,57 @@ async fn terminal_acknowledgement_blocks_late_tools_and_preserves_usage() {
 }
 
 #[tokio::test]
-async fn delegation_yields_to_an_addressed_message_and_receives_the_report_in_one_session() {
-    let (_work, script, executor) = setup(vec![
+async fn agent_mcp_delegate_returns_handles_without_stop_now_and_continues_in_same_turn() {
+    let (work, script, executor) = setup(vec![
         tool(
             "d",
             "delegate",
             json!({"tasks":[{"title":"child","role":"executor","instruction":"read",
             "dod":{"criteria":[],"checks":[]}}],"intent":"delegate"}),
         ),
-        finish(),
         tool(
-            "reply",
-            "handoff",
-            json!({"reply":"child is working","handoffs":[]}),
+            "e",
+            "edit",
+            json!({"file":"parent.txt","contents":"parallel edit","intent":"work in parallel"}),
         ),
-        finish(),
-        AgentEvent::Text("verified".into()),
+        AgentEvent::Text("done in parallel".into()),
         finish(),
     ]);
     let mut executor = executor.with_role(polaris_core::AgentRole::Assistant);
+    let (mut plan1, _) = executor.decide_step(None).await.unwrap();
+    assert!(matches!(plan1.steps.as_slice(), [ExecutorStep::Delegate { .. }]));
+    // Host records immediate spawned handles without ending the Agent MCP turn!
+    executor.record_orchestration_step(
+        plan1.steps.remove(0),
+        json!({"spawned":[{"agent_id":uuid::Uuid::new_v4(),"status":"running"}]}).to_string(),
+        false,
+        StepEvent::report(1, "delegate", Vec::new(), "spawned"),
+    );
+
+    // Next decision immediately sends the ToolResult for "d" (no "Stop now" truncation!)
+    // and receives the parallel "edit" tool call in the exact same session & turn!
+    let (mut plan2, _) = executor.decide_step(None).await.unwrap();
+    assert!(matches!(plan2.steps.as_slice(), [ExecutorStep::Edit { .. }]));
+    executor.execute_step(plan2.steps.remove(0), None).await.unwrap();
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("parent.txt")).unwrap(),
+        "parallel edit"
+    );
+
     executor.step().await.unwrap();
-    let step = executor.begin_delegation();
-    assert_eq!(executor.take_usage().total(), 43);
-    executor.begin_waiting_request(json!({"user_message":{"content":"what is happening?"}}), None);
-    let (action, usage) = executor.decide_during_delegation(WaitingRequest::Addressed).await.unwrap();
-    assert!(matches!(action, WaitingAction::Reply(_)));
-    assert_eq!(usage.total(), 43);
-    executor.finish_delegation(step, DelegationResult {
-        observations: "child report".into(),
-        merged: 1,
-        workspace_changed: false,
-    });
-    executor.step().await.unwrap();
-    assert_eq!(executor.terminal_summary().as_deref(), Some("verified"));
+    assert_eq!(executor.terminal_summary().as_deref(), Some("done in parallel"));
     assert_eq!(script.assignments.lock().unwrap().len(), 1);
     let sent = script.replies.lock().unwrap();
-    assert!(matches!(&sent[0],AgentInput::ToolResult{call_id,is_error:false,..} if call_id=="d"));
-    assert!(matches!(&sent[1],AgentInput::Message{text,..} if text.contains("what is happening?")));
-    assert!(
-        matches!(&sent[2],AgentInput::ToolResult{call_id,is_error:false,..} if call_id=="reply")
-    );
-    assert!(matches!(&sent[3],AgentInput::Message{text,..} if text.contains("child report")));
-}
-
-#[tokio::test]
-async fn interrupted_plugin_supervision_resumes_without_a_fabricated_tool_id() {
-    let (work, first, mut original) = setup(vec![tool(
-        "previous-process-call", "edit", json!({"file":"note","contents":"once","intent":"write"}),
-    )]);
-    original.step().await.unwrap();
-    let key = first.assignments.lock().unwrap()[0].session_key.clone();
-    original.begin_waiting_request(json!({"type":"supervision_fixture"}), None);
-    original.freeze_input(Some(WaitingRequest::Supervision)).await.unwrap();
-    let checkpoint = original.save_state();
-    drop(original);
-    let script = Script::new(vec![vec![AgentEvent::Text("fresh".into()), finish()]]);
-    let mut restored = Executor::new(script.clone(), ModelId::new("agent"), work.path().into(),
-        "test role".into(), vec![]);
-    restored.restore_state(checkpoint);
-    restored.step().await.unwrap();
-    assert_eq!(restored.terminal_summary().as_deref(), Some("fresh"));
-    let resumed = script.assignments.lock().unwrap();
-    assert!(resumed[0].resume);
-    assert_eq!(resumed[0].session_key, key);
-    assert!(resumed[0].goal.contains("interrupted"));
-    assert!(resumed[0].goal.contains("note"));
-    assert!(script.replies.lock().unwrap().is_empty());
+    match &sent[0] {
+        AgentInput::ToolResult { call_id, content, is_error, .. } => {
+            assert_eq!(call_id, "d");
+            assert!(!is_error);
+            assert!(content.contains("spawned"));
+            assert!(!content.contains("Stop now"));
+        }
+        other => panic!("expected ToolResult for delegate, got {other:?}"),
+    }
+    assert!(matches!(&sent[1], AgentInput::ToolResult { call_id, is_error: false, .. } if call_id == "e"));
 }
 
 #[tokio::test]
@@ -386,7 +371,6 @@ async fn agent_receives_and_enforces_the_same_configured_utf8_limit() {
     ]);
     let mut settings = polaris_core::AppSettings::default();
     settings.tuning.replace_kib = 1;
-    settings.tuning.prompt_profile = polaris_core::PromptProfile::Gemini;
     executor.configure_prompt(&settings);
     let path = work.path().join("note");
     std::fs::write(&path, &old).unwrap();
@@ -397,7 +381,6 @@ async fn agent_receives_and_enforces_the_same_configured_utf8_limit() {
     let assignments = script.assignments.lock().unwrap();
     let instructions = &assignments[0].instructions;
     assert!(instructions.contains("1024 UTF-8 bytes"));
-    assert!(instructions.contains("transcript cursors"));
     assert!(!instructions.contains("delegate"));
     assert!(!instructions.contains("functions directly"));
     let default_limit = (polaris_core::RuntimeTuning::default().replace_kib * 1024).to_string();
@@ -585,8 +568,7 @@ async fn terminal_ack_expiry_does_not_mask_failures_or_release_other_requests() 
         ("done", None, Some(expired)),
         ("done", Some("session closed"), None),
         ("done", Some("cancelled"), None),
-        ("delegate", Some(expired), None),
-        ("conversation_await_task", Some(expired), None),
+        ("idle", Some("session closed"), None),
     ] {
         let mut assignment = Assignment {
             session: Box::new(TransientSession {

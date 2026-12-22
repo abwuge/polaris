@@ -1906,12 +1906,16 @@ mod tests {
         assert_eq!(handoff.server_binary, server_bin.canonicalize()?);
         assert!(!handoff.restore_visible);
 
-        // Wait briefly for the spawned replacement UI script to write the marker.
+        // Wait briefly for the spawned replacement UI script to finish writing the marker.
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !marker.exists() && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut marker_content = String::new();
+        while marker_content.is_empty() && Instant::now() < deadline {
+            marker_content = std::fs::read_to_string(&marker).unwrap_or_default();
+            if marker_content.is_empty() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
-        assert_eq!(std::fs::read_to_string(&marker)?, home.display().to_string());
+        assert_eq!(marker_content, home.display().to_string());
         Ok(())
     }
 

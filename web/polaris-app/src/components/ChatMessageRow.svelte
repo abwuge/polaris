@@ -22,7 +22,7 @@
     ChatQuoteSource,
   } from "../lib/protocol/generated";
   import type { Session } from "../lib/session.svelte";
-  import { memberLabel, senderLabel } from "../lib/chat";
+  import { isRoleDirective, memberLabel, senderLabel } from "../lib/chat";
   import { agentStatusDetail, t, tDynamic } from "../lib/i18n";
   import { formatShortTime } from "../lib/format";
   import {
@@ -87,8 +87,9 @@
   } = $props();
 
   const isUser = $derived(message.sender.type === "user");
+  const isDirective = $derived(isRoleDirective(message));
   const richHuman = $derived(
-    mode === "assistant" && !isUser && message.kind !== "handoff",
+    mode === "assistant" && !isUser && !isDirective,
   );
   const senderRole = $derived.by(() => {
     const sender = message.sender;
@@ -115,7 +116,7 @@
 
   const isCompactDelegation = $derived(
     mode === "assistant" &&
-      message.kind === "handoff" &&
+      isDirective &&
       message.recipients.length === 1 &&
       Boolean(role && message.sender.type === "role" && message.sender.role === role),
   );
@@ -147,7 +148,7 @@
     return t("msg.delivery.failed", { who, error: d.error ? tDynamic(d.error) : t("msg.replyFailed") });
   }
   const menuTargetAgent = $derived.by((): AgentId | undefined => {
-    if (message.kind === "handoff" && message.recipients.length === 1) {
+    if (isDirective && message.recipients.length === 1) {
       return message.recipients[0];
     }
     if (mode === "group" && message.sender.type === "role") {
@@ -225,7 +226,7 @@
       <button
         type="button"
         class="delegation-bar"
-        title={`${roleName(delegationTarget.id)} · ${agentStatusDetail(delegationTarget.status, delegationTarget.wait_reason, delegationTarget.wait_target)}`}
+        title={`${roleName(delegationTarget.id)} · ${agentStatusDetail(delegationTarget.status)}`}
         onclick={() => onselectAgent?.(delegationTarget.id)}
       >
         <span class="delegation-left">
@@ -234,7 +235,7 @@
             class:running={delegationTarget.status === "running"}
             class:succeeded={delegationTarget.status === "succeeded"}
             class:failed={delegationTarget.status === "failed"}
-            class:waiting={delegationTarget.status === "waiting"}
+            class:waiting={delegationTarget.status === "idle"}
           ></span>
           <strong class="delegation-title">{t("msg.delegatedTo", { who: roleName(delegationTarget.id) })}</strong>
           <span class="delegation-preview" data-quote-content>{message.content}</span>
@@ -252,7 +253,7 @@
     tabindex="-1"
     class:from-user={isUser}
     class:grouped
-    class:is-handoff={message.kind === "handoff"}
+    class:is-handoff={isDirective}
     class:is-delivery={message.kind === "delivery"}
     class:is-superseded={message.review_status === "superseded"}
     oncontextmenu={handleMenu}
@@ -307,8 +308,8 @@
           {#if message.private}
             <span class="meta-tag">{t("msg.privateTag")}</span>
           {/if}
-          {#if message.kind === "handoff"}
-            <span class="meta-tag handoff">{t("msg.handoffTag")}</span>
+          {#if isDirective}
+            <span class="meta-tag handoff">{t("msg.directiveTag")}</span>
           {:else if message.kind === "delivery"}
             <span class="delivery-mark" role="img" aria-label={t("chat.delivered")} title={t("chat.delivered")}>
               <CheckCircle2 size={13} />
@@ -325,7 +326,7 @@
         </div>
       {/if}
 
-      {#if message.kind === "handoff"}
+      {#if isDirective}
         <div class="handoff-card">
           {#if message.recipients.length > 0}
             <div class="handoff-head">
@@ -490,7 +491,7 @@
           {oncopy}
           onquote={() => onquote({ type: "message", message_id: message.id }, message.content)}
           onedit={isUser && onedit ? () => onedit(message.content) : undefined}
-          onnewtask={!isUser && message.kind !== "handoff" && onnewtask
+          onnewtask={!isUser && !isDirective && onnewtask
             ? () => onnewtask(message.content)
             : undefined}
         />

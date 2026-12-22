@@ -15,7 +15,6 @@ use serde::Deserialize;
 use uuid::Uuid;
 
 mod agent;
-pub use agent::Privacy as AgentPrivacy;
 
 #[derive(Deserialize)]
 #[serde(untagged)]
@@ -29,7 +28,7 @@ pub struct AccountPlugin {
     pub protocols: [String; 1],
     pub cost_description: String,
     pub has_account: bool,
-    pub agent: Option<(AgentPrivacy, AgentCapabilities)>,
+    pub agent: Option<AgentCapabilities>,
 }
 
 #[async_trait]
@@ -42,11 +41,10 @@ impl ModelProvider for AccountPlugin {
     }
 
     async fn client(&self, profile: &ProviderProfile) -> Result<Arc<dyn LlmClient>> {
-        if let Some((privacy, capabilities)) = &self.agent {
+        if let Some(capabilities) = &self.agent {
             return Ok(Arc::new(agent::Binding {
                 worker: self.worker.clone(),
                 profile: profile.clone(),
-                privacy: privacy.clone(),
                 capabilities: capabilities.clone(),
             }));
         }

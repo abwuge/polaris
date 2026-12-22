@@ -209,7 +209,7 @@ test("keeps model-to-model messages (group chat, member DM, and handoffs) strict
       seq: 1,
       sender: { type: "role", role: assistantId },
       recipients: [workerId],
-      kind: "handoff",
+      kind: "message",
       content: richPayload,
       reply_to: null,
       private: false,

@@ -304,7 +304,7 @@ test("message bottom quick action bar supports hover, keyboard focus, copy verba
       seq: 3,
       sender: { type: "role", role: assistantId },
       recipients: [workerId],
-      kind: "handoff",
+      kind: "message",
       content: "Run verification suite",
       reply_to: null,
       private: false,

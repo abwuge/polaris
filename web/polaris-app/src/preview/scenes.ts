@@ -461,7 +461,6 @@ export function createMockState(previewPluginSource?: string): MockState {
     profiles: [
       {
         scope: { model: "llama3:latest", role: "executor", transport: "json" },
-        profile: "local",
         metrics: {
           sample_tasks: 4,
           turns: 16,
@@ -473,22 +472,17 @@ export function createMockState(previewPluginSource?: string): MockState {
           replace_conflicts: 2,
           replace_size_conflicts: 0,
           replace_conflict_rate: 0.333,
-          qa_reviews: 4,
-          qa_reworks: 1,
-          qa_rework_rate: 0.25,
           compactions: 1,
         },
         effective_knobs: {
           format_repairs: 5,
           replace_kib: 32,
           compact_at_pct: 80,
-          review_receipt_kib: 32,
         },
         health: "degraded",
       },
       {
         scope: { model: "gpt-5.2", role: "assistant", transport: "functions" },
-        profile: "gpt",
         metrics: {
           sample_tasks: 9,
           turns: 42,
@@ -500,16 +494,12 @@ export function createMockState(previewPluginSource?: string): MockState {
           replace_conflicts: 1,
           replace_size_conflicts: 0,
           replace_conflict_rate: 0.056,
-          qa_reviews: 9,
-          qa_reworks: 1,
-          qa_rework_rate: 0.111,
           compactions: 2,
         },
         effective_knobs: {
           format_repairs: 2,
           replace_kib: 64,
           compact_at_pct: 90,
-          review_receipt_kib: 0,
         },
         health: "healthy",
       },
@@ -524,14 +514,12 @@ export function createMockState(previewPluginSource?: string): MockState {
           format_repairs: 5,
           replace_kib: 32,
           compact_at_pct: 80,
-          review_receipt_kib: 32,
         },
         proposed_overrides: { format_repairs: 7 },
         proposed_knobs: {
           format_repairs: 7,
           replace_kib: 32,
           compact_at_pct: 80,
-          review_receipt_kib: 32,
         },
         confidence: 0.81,
       },
