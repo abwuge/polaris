@@ -110,6 +110,7 @@ fn init_git_repo(dir: &Path) {
     run(&["config", "user.name", "Polaris Test"]);
     run(&["config", "user.email", "test@polaris.local"]);
     run(&["config", "commit.gpgsign", "false"]);
+    run(&["config", "core.autocrlf", "false"]);
     std::fs::write(
         dir.join("shared.txt"),
         "line1\nline2\nline3\nline4\nline5\nline6\nline7\nline8\nline9\nline10\n",
@@ -1085,7 +1086,11 @@ async fn git_worktree_three_way_merge_auto_merges_isolates_conflicts_and_support
                             "intent": "explicitly merge deferred child"
                         })
                     } else {
-                        json!({"step": "done", "summary": "all git worktree merge phases verified"})
+                        json!({
+                            "step": "done",
+                            "summary": "all git worktree merge phases verified",
+                            "commit_message": "test: merge child worktree edits"
+                        })
                     }
                 }
             };
@@ -1707,7 +1712,11 @@ async fn drain_for_update_preserves_child_worktree_and_hot_resumes_on_restart() 
                 .collect::<Vec<_>>()
                 .join("\n");
             let step = if joined.contains("[Child completed]") {
-                json!({"step": "done", "summary": "hot-resumed child merged cleanly"})
+                json!({
+                    "step": "done",
+                    "summary": "hot-resumed child merged cleanly",
+                    "commit_message": "test: merge resumed child edits"
+                })
             } else {
                 json!({"step": "idle", "reason": "await hot-resumed child"})
             };

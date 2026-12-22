@@ -609,6 +609,7 @@ mod tests {
             );
         };
         run(&["init", "-b", "main"]);
+        run(&["config", "core.autocrlf", "false"]);
         fs::write(
             dir.join("shared.txt"),
             "line 1\nline 2\nline 3\nline 4\nline 5\nline 6\nline 7\nline 8\n",
