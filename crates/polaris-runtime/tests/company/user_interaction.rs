@@ -373,11 +373,17 @@ async fn mid_task_user_message_interrupts_batch_with_root_reply_priority() {
     let ready_file = work.path().join("step0.ready");
     let release_file = work.path().join("step0.go");
     let cmd = if cfg!(windows) {
-        format!(
-            "echo ok > \"{}\" & :wait & if not exist \"{}\" (ping -n 1 127.0.0.1 > nul & goto wait)",
-            ready_file.display(),
-            release_file.display()
+        let script = db.path().join("wait_step0.cmd");
+        std::fs::write(
+            &script,
+            format!(
+                "@echo off\r\necho ok > \"{}\"\r\n:wait\r\nif exist \"{}\" exit /b 0\r\nping -n 1 -w 50 127.0.0.1 > nul\r\ngoto wait\r\n",
+                ready_file.display(),
+                release_file.display()
+            ),
         )
+        .unwrap();
+        format!("\"{}\"", script.display())
     } else {
         format!(
             "touch '{}' && while [ ! -f '{}' ]; do sleep 0.02; done",

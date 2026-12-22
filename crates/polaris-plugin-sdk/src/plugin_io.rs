@@ -1006,29 +1006,30 @@ mod tests {
     async fn worker_streaming_idle_watchdog_resets_on_events_and_releases_semaphore() {
         let dir = tempfile::tempdir().unwrap();
         // A tiny shell worker:
-        // - Request 1 ("complete"): emits two Reasoning events 90ms apart (total 180ms > 150ms idle),
+        // - Request 1 ("complete"): emits two Reasoning events 200ms apart,
         //   then hangs silently until cancelled/next line.
-        // - Request 2 ("ping"): immediately returns {"id":2,"result":{"Ok":"pong"}}.
+        // - Request 2 ("ping"): immediately returns {"id":<id>,"result":{"Ok":"pong"}}.
         let script = r#"
 while IFS= read -r line; do
   case "$line" in
     *'"method":"complete"'*)
-      sleep 0.08
-      printf '{"id":1,"event":"Reasoning"}\n'
-      sleep 0.08
-      printf '{"id":1,"event":"Reasoning"}\n'
+      sleep 0.2
+      printf '{"id":2,"event":"Reasoning"}\n'
+      sleep 0.2
+      printf '{"id":2,"event":"Reasoning"}\n'
       ;;
     *'"method":"ping"'*)
-      printf '{"id":2,"result":{"Ok":"pong"}}\n'
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"id":%s,"result":{"Ok":"pong"}}\n' "$id"
       ;;
   esac
 done
 "#;
         let policy = WorkerPolicy {
             max_in_flight: 1,
-            request: Duration::from_secs(2),
-            model_connect: Duration::from_millis(20),
-            model_idle: Duration::from_millis(130), // total watchdog = 150ms
+            request: Duration::from_secs(5),
+            model_connect: Duration::from_millis(150),
+            model_idle: Duration::from_millis(350), // total watchdog = 500ms
             ..WorkerPolicy::default()
         };
 
@@ -1041,6 +1042,10 @@ done
         )
         .unwrap();
 
+        // Warm up the shell process so spawn overhead does not eat into the watchdog window.
+        let ready: String = worker.call("ping", Value::Null).await.unwrap();
+        assert_eq!(ready, "pong");
+
         let started = tokio::time::Instant::now();
         let err = worker.complete::<Value>(Value::Null).await.unwrap_err();
         let elapsed = started.elapsed();
@@ -1048,9 +1053,9 @@ done
             err.to_string().contains("空闲超时"),
             "expected streaming idle watchdog error, got: {err}"
         );
-        // Must have survived past the first 150ms because events at 80ms & 160ms reset the watchdog.
+        // Must have survived past the first 500ms because events at ~200ms & ~400ms reset the watchdog.
         assert!(
-            elapsed >= Duration::from_millis(240),
+            elapsed >= Duration::from_millis(650),
             "watchdog should reset on each event (elapsed: {elapsed:?})"
         );
         // Semaphore permit (max_in_flight=1) must be released so a subsequent RPC succeeds.
